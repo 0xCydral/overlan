@@ -11,6 +11,7 @@ pub mod member;
 pub mod modal;
 pub mod notice;
 pub mod power;
+pub mod scroll;
 pub mod section;
 pub mod segmented;
 pub mod skeleton;
