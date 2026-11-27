@@ -16,6 +16,11 @@ workspace = true
 overlan-ipc.workspace = true
 overlan-ui.workspace = true
 iced.workspace = true
-anyhow.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+directories.workspace = true
+sys-locale.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

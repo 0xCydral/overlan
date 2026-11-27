@@ -59,6 +59,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # apps
 clap = { version = "4.5", features = ["derive"] }
 directories = "6"
+sys-locale = "0.3"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "svg", "advanced", "x11", "wayland", "linux-theme-detection"] }
 
 [workspace.lints.rust]
