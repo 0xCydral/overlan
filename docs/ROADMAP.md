@@ -27,8 +27,10 @@ Windows is the primary platform, Linux second, macOS last.
 
 ## Phase 4 — Platform
 - [x] `overlan-tun`: Wintun (Windows), TUN (Linux), utun (macOS)
-- [ ] `overlan-sys`: address, metric, firewall rules, network profile (Windows), equivalents on Linux
-- [ ] `overlan-service`: Windows service, systemd unit, IPC server
+- [x] `overlan-sys`: address, metric, firewall rules, network profile (Windows), equivalents on Linux
+- [x] `overlan-ipc`: GUI-service protocol over a restricted named pipe / Unix socket
+- [x] `overlan-service`: Windows service, systemd unit, IPC server
+- [ ] Privileged verification on real hardware (Wintun + firewall + routes, Linux TUN + ufw)
 
 ## Phase 5 — Application
 - [x] `overlan-ui`: theme, tokens and reusable widgets
