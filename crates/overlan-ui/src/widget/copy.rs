@@ -10,6 +10,10 @@ use crate::theme::metrics::{RADIUS, TEXT_SMALL};
 use crate::theme::{color, font};
 use crate::widget::tooltip::{Position, tip};
 
+/// Horizontal padding inside a [`copy_chip`], in pixels. Text placed above or
+/// below a chip can use it to line up with the chip's value.
+pub const CHIP_PADDING_X: f32 = 6.0;
+
 /// A monospace value followed by a copy glyph, pressable as one target.
 ///
 /// `tooltip` names the action ("Copy address"). The chip is as wide as its
@@ -30,7 +34,7 @@ pub fn copy_chip<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     let chip = button(content)
-        .padding(Padding::from([3.0, 6.0]))
+        .padding(Padding::from([3.0, CHIP_PADDING_X]))
         .on_press(on_press)
         .style(|_theme, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
