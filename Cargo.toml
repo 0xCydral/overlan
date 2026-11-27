@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*"]
+members = ["crates/*", "apps/*", "tools/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,6 +20,7 @@ overlan-tun = { path = "crates/overlan-tun" }
 overlan-sys = { path = "crates/overlan-sys" }
 overlan-ipc = { path = "crates/overlan-ipc" }
 overlan-ui = { path = "crates/overlan-ui" }
+overlan-update = { path = "crates/overlan-update" }
 
 # async and runtime
 tokio = { version = "1.54", default-features = false }
@@ -51,6 +52,7 @@ windows-sys = "0.61"
 windows-service = "0.8"
 windows-registry = "0.6"
 if-addrs = "0.15"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # errors and diagnostics
 thiserror = "2"
