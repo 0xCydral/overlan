@@ -68,6 +68,14 @@ impl AppliedReport {
     pub fn outcome(&self, step: Step) -> Option<&Outcome> {
         self.steps.iter().find(|s| s.step == step).map(|s| &s.outcome)
     }
+
+    pub(crate) fn push(&mut self, step: Step, outcome: Outcome) {
+        self.steps.push(StepReport { step, outcome });
+    }
+
+    pub(crate) fn warn(&mut self, message: impl Into<String>) {
+        self.warnings.push(message.into());
+    }
 }
 
 #[cfg(test)]
