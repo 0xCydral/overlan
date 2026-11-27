@@ -446,6 +446,33 @@ pub fn ufw_rules(settings: &NetworkSettings) -> Vec<UfwRule> {
     ]
 }
 
+/// The metric of one line of `ip -4 route show` output. A route without a
+/// `metric` token has metric 0.
+pub fn parse_route_metric(line: &str) -> u32 {
+    let mut tokens = line.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "metric" {
+            return tokens.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// Whether the output of `ufw status` says the firewall is active.
+pub fn ufw_status_is_active(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("status: active"))
+}
+
+/// Whether the output of `ufw allow`/`deny`/`insert` says the rule already
+/// existed (`ufw` prints `Skipping adding existing rule`).
+pub fn ufw_skipped_existing_rule(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim_start().starts_with("Skipping"))
+}
+
 fn sorted_ports(ports: &[u16]) -> Vec<u16> {
     let mut ports = ports.to_vec();
     ports.sort_unstable();
@@ -765,6 +792,49 @@ mod tests {
     fn effective_metric_does_not_overflow() {
         let candidate = RouteCandidate::new(1, u32::MAX, u32::MAX);
         assert_eq!(candidate.effective_metric, u64::from(u32::MAX) * 2);
+    }
+
+    #[test]
+    fn route_metric_parsing() {
+        assert_eq!(parse_route_metric("255.255.255.255 dev overlan scope link"), 0);
+        assert_eq!(
+            parse_route_metric("224.0.0.0/4 dev overlan scope link metric 50"),
+            50
+        );
+        assert_eq!(
+            parse_route_metric("224.0.0.0/4 dev eth0 metric 100 linkdown"),
+            100
+        );
+        assert_eq!(parse_route_metric("224.0.0.0/4 dev eth0 metric"), 0);
+        assert_eq!(parse_route_metric("224.0.0.0/4 dev eth0 metric x"), 0);
+        assert_eq!(parse_route_metric(""), 0);
+    }
+
+    #[test]
+    fn ufw_output_parsing() {
+        assert!(ufw_status_is_active(
+            "Status: active
+
+To   Action  From
+"
+        ));
+        assert!(ufw_status_is_active("Status: Active"));
+        assert!(!ufw_status_is_active("Status: inactive"));
+        assert!(!ufw_status_is_active(""));
+        assert!(!ufw_status_is_active(
+            "ERROR: You need to be root to run this script"
+        ));
+
+        assert!(ufw_skipped_existing_rule(
+            "Skipping adding existing rule
+"
+        ));
+        assert!(ufw_skipped_existing_rule("Skipping inserting existing rule"));
+        assert!(!ufw_skipped_existing_rule(
+            "Rule added
+"
+        ));
+        assert!(!ufw_skipped_existing_rule("Rule inserted"));
     }
 
     #[test]

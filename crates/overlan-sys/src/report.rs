@@ -69,10 +69,12 @@ impl AppliedReport {
         self.steps.iter().find(|s| s.step == step).map(|s| &s.outcome)
     }
 
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))] // unused where there is no backend
     pub(crate) fn push(&mut self, step: Step, outcome: Outcome) {
         self.steps.push(StepReport { step, outcome });
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows backend reports warnings
     pub(crate) fn warn(&mut self, message: impl Into<String>) {
         self.warnings.push(message.into());
     }
