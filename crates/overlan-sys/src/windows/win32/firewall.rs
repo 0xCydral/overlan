@@ -76,14 +76,18 @@ impl Firewall {
             let Some(rule) = item.dispatch().and_then(|d| d.cast::<INetFwRule>().ok()) else {
                 continue;
             };
-            let raw = read_raw(&rule)?;
-            if raw.grouping == FIREWALL_GROUP {
+            // Only the identity of foreign rules is read, so an unusual rule
+            // of another vendor can never make the snapshot fail.
+            // SAFETY: plain COM property getters on a live interface.
+            let (name, grouping) = unsafe { (text(rule.Name())?, text(rule.Grouping())?) };
+            if grouping == FIREWALL_GROUP {
+                let raw = read_raw(&rule)?;
                 group.push(ExistingRule {
-                    name: raw.name.clone(),
+                    name,
                     rule: raw.to_model(),
                 });
             } else {
-                foreign_names.insert(raw.name);
+                foreign_names.insert(name);
             }
         }
         Ok(Snapshot { group, foreign_names })
