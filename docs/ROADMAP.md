@@ -11,11 +11,11 @@ Windows is the primary platform, Linux second, macOS last.
 - [x] `overlan-crypto`: identities, Noise IK sessions, transport encryption, replay window, rekeying, move-notice signatures, admin backup sealing
 
 ## Phase 2 — Server and relay
-- [ ] Member registry and persistent state (atomic writes)
-- [ ] Client sessions, invites, bootstrap owner
-- [ ] Relay forwarding, peer list updates, presence, chat
-- [ ] Rate limiting and bounded resources
-- [ ] TCP/443 fallback listener
+- [x] Member registry and persistent state (atomic writes)
+- [x] Client sessions, invites, bootstrap owner
+- [x] Relay forwarding, peer list updates, presence, chat
+- [x] Rate limiting and bounded resources
+- [x] TCP/443 fallback listener
 
 ## Phase 3 — Client engine
 - [ ] Engine with in-memory TUN for tests
@@ -26,12 +26,12 @@ Windows is the primary platform, Linux second, macOS last.
 - [ ] In-process integration tests (server + clients)
 
 ## Phase 4 — Platform
-- [ ] `overlan-tun`: Wintun (Windows), TUN (Linux), utun (macOS)
+- [x] `overlan-tun`: Wintun (Windows), TUN (Linux), utun (macOS)
 - [ ] `overlan-sys`: address, metric, firewall rules, network profile (Windows), equivalents on Linux
 - [ ] `overlan-service`: Windows service, systemd unit, IPC server
 
 ## Phase 5 — Application
-- [ ] `overlan-ui`: theme, tokens and reusable widgets
+- [x] `overlan-ui`: theme, tokens and reusable widgets
 - [ ] `overlan` GUI: onboarding, group list, hosting, chat, help, settings, i18n (en/es)
 - [ ] Tray, autostart, notifications
 
