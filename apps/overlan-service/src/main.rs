@@ -4,6 +4,7 @@
 //! overlan-service run          # foreground, logs to the console (needs elevation)
 //! overlan-service install      # Windows: register and start the service
 //! overlan-service uninstall    # Windows: stop and remove the service
+//! overlan-service ctl status   # talk to the running service (see `ctl --help`)
 //! ```
 //!
 //! On Linux the service runs under systemd with `run` (see
@@ -18,6 +19,8 @@ use clap::{Parser, Subcommand};
 use overlan_ipc::Endpoint;
 use overlan_service::{Native, Options};
 use tracing_subscriber::EnvFilter;
+
+mod ctl;
 
 /// Log files larger than this are rotated at startup.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -39,6 +42,14 @@ enum Command {
         /// IPC endpoint (default: the system endpoint).
         #[arg(long)]
         ipc: Option<String>,
+    },
+    /// Control the running service (status, join, invite, ...).
+    Ctl {
+        /// IPC endpoint (default: the system endpoint).
+        #[arg(long)]
+        ipc: Option<String>,
+        #[command(subcommand)]
+        action: ctl::Action,
     },
     /// Register and start the Windows service.
     #[cfg(windows)]
@@ -67,9 +78,11 @@ fn main() -> Result<()> {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(overlan_service::run(Native, options, async {
-                    let _ = tokio::signal::ctrl_c().await;
-                }))
+                .block_on(overlan_service::run(Native, options, shutdown_signal()))
+        }
+        Command::Ctl { ipc, action } => {
+            let endpoint = ipc.map_or_else(Endpoint::service, Endpoint::at);
+            ctl::run(&endpoint, action)
         }
         #[cfg(windows)]
         Command::Install => overlan_service::windows::service::install(),
@@ -82,6 +95,22 @@ fn main() -> Result<()> {
             overlan_service::windows::service::dispatch(options)
         }
     }
+}
+
+/// Ctrl+C, or SIGTERM from systemd.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn filter() -> EnvFilter {
