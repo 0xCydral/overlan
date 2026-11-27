@@ -296,6 +296,12 @@ impl App {
                 },
                 Purpose::RemoveMember(name),
             ),
+            Some(Dialog::MoveServer { endpoints }) => self.send(
+                RequestKind::Admin {
+                    request: AdminCommand::PublishMove { endpoints },
+                },
+                Purpose::PublishMove,
+            ),
             None => Task::none(),
         }
     }
@@ -387,6 +393,10 @@ impl App {
             Some(Purpose::RemoveMember(name)) => {
                 let text = self.lang.tf(Key::MemberRemoved, &[("name", &name)]);
                 self.show_text_toast(toast::Kind::Ok, text)
+            }
+            Some(Purpose::PublishMove) => {
+                self.admin.move_published();
+                self.show_toast(toast::Kind::Ok, Key::MoveDone)
             }
             Some(Purpose::RevokeInvite) => {
                 self.send(admin_command(AdminCommand::ListInvites), Purpose::ListInvites)
@@ -561,6 +571,18 @@ impl App {
                 lang.t(Key::RemoveText).to_owned(),
                 Key::RemoveConfirm,
             ),
+            Dialog::MoveServer { endpoints } => {
+                let list = endpoints
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    lang.t(Key::MoveConfirmTitle).to_owned(),
+                    lang.tf(Key::MoveConfirmText, &[("address", &list)]),
+                    Key::MoveConfirm,
+                )
+            }
         };
         Some(confirm(
             &title,

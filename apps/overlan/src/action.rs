@@ -25,6 +25,7 @@ pub(crate) enum Purpose {
     RevokeInvite,
     RemoveMember(String),
     Stats,
+    PublishMove,
 }
 
 /// A confirmation the user must give before something destructive happens.
@@ -32,6 +33,7 @@ pub(crate) enum Purpose {
 pub(crate) enum Dialog {
     LeaveNetwork,
     RemoveMember { node_id: u32, name: String },
+    MoveServer { endpoints: Vec<std::net::SocketAddr> },
 }
 
 /// The main sections of a joined network.

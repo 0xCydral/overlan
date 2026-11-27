@@ -37,6 +37,7 @@ pub(crate) struct State {
     created: Option<Created>,
     invites: Option<Vec<InviteInfo>>,
     stats: Option<ServerStats>,
+    move_to: String,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,8 @@ pub(crate) enum Msg {
     Revoke(u32),
     Remove { node_id: u32, name: String },
     RefreshStats,
+    MoveTo(String),
+    Move,
 }
 
 impl State {
@@ -65,6 +68,11 @@ impl State {
 
     pub(crate) fn set_stats(&mut self, stats: ServerStats) {
         self.stats = Some(stats);
+    }
+
+    /// Clears the move form after the notice went out.
+    pub(crate) fn move_published(&mut self) {
+        self.move_to.clear();
     }
 
     /// Remembers a freshly created invite and clears the form.
@@ -109,8 +117,37 @@ impl State {
             Msg::Revoke(id) => Some(admin(AdminCommand::RevokeInvite { id }, Purpose::RevokeInvite)),
             Msg::Remove { node_id, name } => Some(Action::Ask(Dialog::RemoveMember { node_id, name })),
             Msg::RefreshStats => Some(admin(AdminCommand::Stats, Purpose::Stats)),
+            Msg::MoveTo(text) => {
+                self.move_to = validate::limit(&text, MAX_MOVE_CHARS);
+                None
+            }
+            Msg::Move => {
+                let endpoints = parse_endpoints(&self.move_to)?;
+                Some(Action::Ask(Dialog::MoveServer { endpoints }))
+            }
         }
     }
+}
+
+/// Longest text accepted in the move field (four IPv6 endpoints).
+const MAX_MOVE_CHARS: usize = 200;
+/// Most server endpoints a move notice may carry.
+const MAX_MOVE_ENDPOINTS: usize = 4;
+
+/// Parses `IP:port` endpoints separated by commas, semicolons or spaces.
+fn parse_endpoints(text: &str) -> Option<Vec<std::net::SocketAddr>> {
+    let endpoints: Vec<std::net::SocketAddr> = text
+        .split([',', ' ', ';'])
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| part.trim().parse())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let valid = !endpoints.is_empty()
+        && endpoints.len() <= MAX_MOVE_ENDPOINTS
+        && endpoints
+            .iter()
+            .all(|e| e.port() != 0 && !e.ip().is_unspecified());
+    valid.then_some(endpoints)
 }
 
 fn admin(request: AdminCommand, purpose: Purpose) -> Action {
@@ -128,6 +165,7 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
         pending_section(state, ctx),
         members_section(ctx, snapshot),
         server_section(state, ctx),
+        move_section(state, ctx),
     ])
 }
 
@@ -303,9 +341,62 @@ fn server_section<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
         .into()
 }
 
+fn move_section<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let busy = ctx.loading(|p| matches!(p, Purpose::PublishMove));
+    let parsed = parse_endpoints(&state.move_to);
+    let form = row![
+        field(lang.t(Key::MovePlaceholder), &state.move_to)
+            .on_input(Msg::MoveTo)
+            .on_submit(Msg::Move),
+        button(lang.t(Key::MoveAction))
+            .variant(Variant::Secondary)
+            .loading_maybe(busy)
+            .on_press_maybe((parsed.is_some() && busy.is_none()).then_some(Msg::Move)),
+    ]
+    .spacing(SPACE_SM)
+    .align_y(Alignment::Center);
+    let hint = if !state.move_to.trim().is_empty() && parsed.is_none() {
+        caption(lang.t(Key::MoveInvalid))
+    } else {
+        caption(lang.t(Key::MoveHint))
+    };
+    column![section_header(lang.t(Key::MoveSection), None), form, hint]
+        .spacing(SPACE_SM)
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_endpoints_are_validated() {
+        assert_eq!(
+            parse_endpoints(" 203.0.113.10:443, [2001:db8::1]:7443 "),
+            Some(vec![
+                "203.0.113.10:443".parse().unwrap_or_else(|_| unreachable!()),
+                "[2001:db8::1]:7443".parse().unwrap_or_else(|_| unreachable!()),
+            ])
+        );
+        assert_eq!(parse_endpoints(""), None);
+        assert_eq!(parse_endpoints("203.0.113.10"), None);
+        assert_eq!(parse_endpoints("0.0.0.0:443"), None);
+        assert_eq!(
+            parse_endpoints("1.1.1.1:1,1.1.1.1:2,1.1.1.1:3,1.1.1.1:4,1.1.1.1:5"),
+            None
+        );
+    }
+
+    #[test]
+    fn moving_asks_for_confirmation() {
+        let mut state = State::default();
+        state.update(Msg::MoveTo("203.0.113.10:443".into()), Lang::En);
+        assert!(matches!(
+            state.update(Msg::Move, Lang::En),
+            Some(Action::Ask(Dialog::MoveServer { .. }))
+        ));
+    }
 
     #[test]
     fn creating_an_invite_needs_a_label() {

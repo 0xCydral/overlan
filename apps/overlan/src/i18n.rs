@@ -363,6 +363,24 @@ catalog! {
         "Tr\u{e1}fico que pas\u{f3} por el servidor porque no hab\u{ed}a una ruta directa."
     ),
     NoData => ("No data yet", "Sin datos todav\u{ed}a"),
+    MoveSection => ("Server address", "Direcci\u{f3}n del servidor"),
+    MoveHint => (
+        "Moved the server to another machine? Enter its new address (IP:port). Every member is told and reconnects there. Keep the old server running a few days so members who are offline now also get the notice.",
+        "\u{bf}Mudaste el servidor a otra m\u{e1}quina? Escribe su nueva direcci\u{f3}n (IP:puerto). Todos los miembros reciben el aviso y se reconectan all\u{ed}. Deja el servidor anterior encendido unos d\u{ed}as para que tambi\u{e9}n se enteren quienes ahora est\u{e1}n desconectados."
+    ),
+    MovePlaceholder => ("New address, e.g. 203.0.113.10:443", "Nueva direcci\u{f3}n, p. ej. 203.0.113.10:443"),
+    MoveAction => ("Announce", "Anunciar"),
+    MoveInvalid => (
+        "Use IP:port, separated by commas (up to 4).",
+        "Usa IP:puerto, separadas por comas (hasta 4)."
+    ),
+    MoveConfirmTitle => ("Announce the new server address?", "\u{bf}Anunciar la nueva direcci\u{f3}n del servidor?"),
+    MoveConfirmText => (
+        "Every member will reconnect to {address}. Make sure the new server is already running there with a copy of this network.",
+        "Todos los miembros se reconectar\u{e1}n a {address}. Aseg\u{fa}rate de que el nuevo servidor ya est\u{e9} funcionando all\u{ed} con una copia de esta red."
+    ),
+    MoveConfirm => ("Announce", "Anunciar"),
+    MoveDone => ("New address announced", "Nueva direcci\u{f3}n anunciada"),
 
     // Settings
     SettingsProfile => ("Profile", "Perfil"),
