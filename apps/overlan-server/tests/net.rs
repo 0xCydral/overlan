@@ -1,0 +1,180 @@
+//! Real-socket tests of the server network layer (UDP and TCP fallback).
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use overlan_crypto::session::random_index;
+use overlan_crypto::sign::OwnerKey;
+use overlan_crypto::token::Token;
+use overlan_crypto::{Initiator, StaticKey};
+use overlan_proto::Datagram;
+use overlan_proto::datagram::write_handshake_init;
+use overlan_proto::handshake::{ClientHello, ServerHello};
+use overlan_proto::ipv4::Ipv4Net;
+use overlan_proto::tcp::{FrameDecoder, encode_frame};
+use overlan_proto::types::Role;
+use overlan_server::net::{self, ListenConfig};
+use overlan_server::{ServerCore, State, StateStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::oneshot;
+
+struct Running {
+    addr: SocketAddr,
+    server_key: overlan_crypto::PublicKey,
+    bootstrap: Token,
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    dir: std::path::PathBuf,
+}
+
+async fn start(tcp: bool) -> Running {
+    let dir = std::env::temp_dir().join(format!(
+        "overlan-net-test-{}-{}",
+        std::process::id(),
+        random_index().get()
+    ));
+    let bootstrap = Token::generate();
+    let net = Ipv4Net::new(Ipv4Addr::new(10, 88, 0, 0), 16).unwrap_or_else(|| unreachable!());
+    // Pick a free port by binding UDP to port 0 first.
+    let probe = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let addr = probe.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    drop(probe);
+    let state = State::create("Test", net, vec![addr], bootstrap.hash()).unwrap_or_else(|e| panic!("{e}"));
+    let server_key = state.server_key().public();
+    let store = StateStore::new(&dir);
+    let core = ServerCore::new(state, Instant::now());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let config = ListenConfig {
+        udp: addr,
+        tcp: tcp.then_some(addr),
+    };
+    let task = tokio::spawn(net::run(core, store, config, async move {
+        let _ = stopped.await;
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    Running {
+        addr,
+        server_key,
+        bootstrap,
+        stop: Some(stop),
+        task,
+        dir,
+    }
+}
+
+impl Running {
+    async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut self.task).await;
+        assert!(
+            matches!(result, Ok(Ok(Ok(())))),
+            "server did not shut down cleanly: {result:?}"
+        );
+        assert!(
+            StateStore::new(&self.dir).load().is_ok(),
+            "state must be persisted on shutdown"
+        );
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn owner_init(server: &Running) -> (Initiator, Vec<u8>, overlan_proto::SessionIndex) {
+    let key = StaticKey::generate();
+    let hello = ClientHello {
+        protocol: 1,
+        app_version: "test".into(),
+        device_name: "Owner".into(),
+        join_token: Some(server.bootstrap.0),
+        owner_key: Some(OwnerKey::generate().public()),
+    };
+    let mut noise = Vec::new();
+    let initiator = Initiator::start(&key, &server.server_key, &hello.encode(), &mut noise)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let index = random_index();
+    let mut datagram = Vec::new();
+    write_handshake_init(&mut datagram, index, &noise);
+    (initiator, datagram, index)
+}
+
+fn check_response(initiator: Initiator, index: overlan_proto::SessionIndex, response: &[u8]) {
+    let Ok(Datagram::HandshakeResponse { receiver, noise, .. }) = Datagram::parse(response) else {
+        panic!("expected a handshake response");
+    };
+    assert_eq!(receiver, index);
+    let (payload, _) = initiator.finish(noise).unwrap_or_else(|e| panic!("{e}"));
+    let hello = ServerHello::decode(&payload).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(hello.role, Role::Owner);
+}
+
+#[tokio::test]
+async fn udp_handshake_and_persistence() {
+    let server = start(false).await;
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (initiator, datagram, index) = owner_init(&server);
+    socket
+        .send_to(&datagram, server.addr)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut buf = vec![0u8; 2048];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .unwrap_or_else(|_| panic!("no response over UDP"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    check_response(initiator, index, &buf[..len]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_fallback_handshake() {
+    let server = start(true).await;
+    let mut stream = TcpStream::connect(server.addr)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (initiator, datagram, index) = owner_init(&server);
+    let mut frame = Vec::new();
+    encode_frame(&mut frame, &datagram).unwrap_or_else(|e| panic!("{e}"));
+    stream.write_all(&frame).await.unwrap_or_else(|e| panic!("{e}"));
+
+    let mut decoder = FrameDecoder::new();
+    let mut buf = vec![0u8; 4096];
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = stream.read(&mut buf).await.unwrap_or_else(|e| panic!("{e}"));
+            assert!(n > 0, "server closed the connection");
+            decoder.extend(&buf[..n]);
+            if let Some(frame) = decoder.next_frame().unwrap_or_else(|e| panic!("{e}")) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no response over TCP"));
+    check_response(initiator, index, &response);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_garbage_closes_the_connection() {
+    let server = start(true).await;
+    let mut stream = TcpStream::connect(server.addr)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    stream
+        .write_all(&[0xFF, 0xFF, 1, 2, 3])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "hostile framing must close the stream: {read:?}"
+    );
+    server.stop().await;
+}

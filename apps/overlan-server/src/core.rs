@@ -92,7 +92,7 @@ struct Client {
 }
 
 /// Wall-clock source in Unix milliseconds (injectable for tests).
-pub type UnixClock = Box<dyn Fn() -> u64 + Send>;
+pub type UnixClock = Box<dyn Fn() -> u64 + Send + Sync>;
 
 fn system_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -194,11 +194,11 @@ impl ServerCore {
     }
 
     /// A TCP fallback connection closed.
-    pub fn disconnected(&mut self, endpoint: Endpoint, out: &mut Vec<Outgoing>) {
+    pub fn disconnected(&mut self, endpoint: Endpoint, now: Instant, out: &mut Vec<Outgoing>) {
         if let Some(node) = self.by_endpoint.get(&endpoint).copied()
             && self.clients.get(&node).is_some_and(|c| c.endpoint == endpoint)
         {
-            self.go_offline(node, Instant::now(), out);
+            self.go_offline(node, now, out);
         }
     }
 
