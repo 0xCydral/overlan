@@ -1,0 +1,538 @@
+//! Typed translation catalog.
+//!
+//! Every user-visible string is a [`Key`]. The catalog is declared once by
+//! the `catalog!` macro with an English and a Spanish text per key, so a
+//! missing translation is a compile error. Texts may contain `{name}`
+//! placeholders that [`Lang::tf`] fills in; the tests verify that both
+//! languages use the same placeholders.
+
+use overlan_ipc::FailureCode;
+use serde::{Deserialize, Serialize};
+
+/// A language the interface is available in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Lang {
+    /// English.
+    #[default]
+    En,
+    /// Spanish.
+    Es,
+}
+
+impl Lang {
+    /// Every language, in the order shown in the language picker.
+    pub(crate) const ALL: [Self; 2] = [Self::En, Self::Es];
+
+    /// The name of the language in that language.
+    #[must_use]
+    pub(crate) const fn native_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Es => "Espa\u{f1}ol",
+        }
+    }
+
+    /// Maps a locale tag such as `es-MX`, `es_ES.UTF-8` or `en-US` to a
+    /// supported language.
+    #[must_use]
+    pub(crate) fn from_locale(tag: &str) -> Option<Self> {
+        let primary = tag.split(['-', '_', '.']).next()?.to_ascii_lowercase();
+        match primary.as_str() {
+            "en" => Some(Self::En),
+            "es" => Some(Self::Es),
+            _ => None,
+        }
+    }
+
+    /// The language to use when the user has not chosen one: the
+    /// `OVERLAN_LANG` environment variable (development override), then the
+    /// operating system locale, then English.
+    #[must_use]
+    pub(crate) fn detect() -> Self {
+        std::env::var("OVERLAN_LANG")
+            .ok()
+            .and_then(|tag| Self::from_locale(&tag))
+            .or_else(|| sys_locale::get_locale().and_then(|tag| Self::from_locale(&tag)))
+            .unwrap_or_default()
+    }
+
+    /// The text of `key` in this language.
+    #[must_use]
+    pub(crate) const fn t(self, key: Key) -> &'static str {
+        match self {
+            Self::En => key.en(),
+            Self::Es => key.es(),
+        }
+    }
+
+    /// The text of `key` with every `{name}` placeholder replaced by the
+    /// value paired with `name` in `args`.
+    #[must_use]
+    pub(crate) fn tf(self, key: Key, args: &[(&str, &str)]) -> String {
+        fill(self.t(key), args)
+    }
+
+    /// The user-facing explanation of a failure code.
+    #[must_use]
+    pub(crate) const fn failure(self, code: FailureCode) -> &'static str {
+        self.t(failure_key(code))
+    }
+}
+
+/// Replaces `{name}` placeholders in `template`. Unknown placeholders are
+/// left untouched.
+fn fill(template: &str, args: &[(&str, &str)]) -> String {
+    let mut out = template.to_owned();
+    for (name, value) in args {
+        out = out.replace(&format!("{{{name}}}"), value);
+    }
+    out
+}
+
+/// The catalog entry that explains `code`.
+#[must_use]
+pub(crate) const fn failure_key(code: FailureCode) -> Key {
+    match code {
+        FailureCode::InvalidCode => Key::FailInvalidCode,
+        FailureCode::CodeRejected => Key::FailCodeRejected,
+        FailureCode::Unreachable => Key::FailUnreachable,
+        FailureCode::NotJoined => Key::FailNotJoined,
+        FailureCode::Offline => Key::FailOffline,
+        FailureCode::Forbidden => Key::FailForbidden,
+        FailureCode::NotFound => Key::FailNotFound,
+        FailureCode::InvalidInput => Key::FailInvalidInput,
+        FailureCode::AdapterFailed => Key::FailAdapterFailed,
+        FailureCode::Internal => Key::FailInternal,
+    }
+}
+
+macro_rules! catalog {
+    ($($key:ident => ($en:expr, $es:expr),)+) => {
+        /// A translatable string.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub(crate) enum Key {
+            $(
+                #[doc = $en]
+                $key,
+            )+
+        }
+
+        impl Key {
+            /// Every key, for completeness tests.
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$key),+];
+
+            const fn en(self) -> &'static str {
+                match self {
+                    $(Self::$key => $en,)+
+                }
+            }
+
+            const fn es(self) -> &'static str {
+                match self {
+                    $(Self::$key => $es,)+
+                }
+            }
+        }
+    };
+}
+
+catalog! {
+    // General
+    Cancel => ("Cancel", "Cancelar"),
+    Save => ("Save", "Guardar"),
+    Copied => ("Copied", "Copiado"),
+    Dismiss => ("Dismiss", "Cerrar"),
+    Refresh => ("Refresh", "Actualizar"),
+    LanguageLabel => ("Language", "Idioma"),
+    ServiceLost => (
+        "Lost contact with the Overlan service.",
+        "Se perdi\u{f3} el contacto con el servicio de Overlan."
+    ),
+
+    // Service unavailable
+    UnavailableTitle => (
+        "The Overlan service is not running",
+        "El servicio de Overlan no est\u{e1} en ejecuci\u{f3}n"
+    ),
+    UnavailableBody => (
+        "Overlan uses a small background service to manage your virtual network. It starts with your computer. If this message stays, restart your computer or reinstall Overlan.",
+        "Overlan usa un peque\u{f1}o servicio en segundo plano para gestionar tu red virtual. Se inicia junto con el equipo. Si este mensaje no desaparece, reinicia el equipo o reinstala Overlan."
+    ),
+    IncompatibleTitle => ("Incompatible versions", "Versiones incompatibles"),
+    IncompatibleBody => (
+        "The Overlan service and this app are different versions. Update Overlan to the latest version.",
+        "El servicio y la aplicaci\u{f3}n de Overlan son de versiones distintas. Actualiza Overlan a la \u{fa}ltima versi\u{f3}n."
+    ),
+    LinkFailedTitle => (
+        "Cannot talk to the service",
+        "No se puede hablar con el servicio"
+    ),
+    LinkFailedBody => (
+        "The connection to the background service failed unexpectedly. Overlan keeps trying automatically.",
+        "La conexi\u{f3}n con el servicio en segundo plano fall\u{f3} de forma inesperada. Overlan sigue intent\u{e1}ndolo autom\u{e1}ticamente."
+    ),
+    Reconnecting => ("Trying to reconnect\u{2026}", "Reintentando la conexi\u{f3}n\u{2026}"),
+
+    // Onboarding
+    OnboardTitle => ("Join your network", "\u{da}nete a tu red"),
+    OnboardLead => (
+        "Play LAN games with your friends, wherever they are. Paste the invite code the network owner sent you.",
+        "Juega en red local con tus amigos, est\u{e9}n donde est\u{e9}n. Pega el c\u{f3}digo de invitaci\u{f3}n que te envi\u{f3} el propietario de la red."
+    ),
+    OnboardCodeLabel => ("Invite code", "C\u{f3}digo de invitaci\u{f3}n"),
+    OnboardCodeHint => ("It starts with OVL1-", "Empieza por OVL1-"),
+    OnboardCodePlaceholder => ("OVL1-\u{2026}", "OVL1-\u{2026}"),
+    OnboardNameLabel => ("Your name", "Tu nombre"),
+    OnboardNameHint => (
+        "How your friends will see you (up to 32 characters).",
+        "As\u{ed} te ver\u{e1}n tus amigos (hasta 32 caracteres)."
+    ),
+    OnboardNamePlaceholder => ("For example: Ana", "Por ejemplo: Ana"),
+    OnboardJoin => ("Join", "Unirme"),
+    OnboardJoining => ("Joining\u{2026}", "Conectando\u{2026}"),
+    OnboardOwnerToggle => (
+        "I'm creating this network (owner code)",
+        "Estoy creando esta red (c\u{f3}digo de propietario)"
+    ),
+    OnboardOwnerHint => (
+        "Use this only with the setup code you got when installing the server.",
+        "Util\u{ed}zalo solo con el c\u{f3}digo de configuraci\u{f3}n que obtuviste al instalar el servidor."
+    ),
+    ErrCodeEmpty => ("Paste your invite code.", "Pega tu c\u{f3}digo de invitaci\u{f3}n."),
+    ErrCodeFormat => (
+        "That doesn't look like an Overlan invite code. It starts with OVL1-.",
+        "Eso no parece un c\u{f3}digo de invitaci\u{f3}n de Overlan. Empieza por OVL1-."
+    ),
+    ErrNameEmpty => ("Enter a name.", "Escribe un nombre."),
+    ErrNameTooLong => ("Use 32 characters at most.", "Usa 32 caracteres como m\u{e1}ximo."),
+
+    // Status and header
+    StatusOnline => ("Online", "En l\u{ed}nea"),
+    StatusConnecting => ("Connecting\u{2026}", "Conectando\u{2026}"),
+    StatusOffline => ("Offline", "Desconectado"),
+    PowerConnect => ("Connect", "Conectar"),
+    PowerDisconnect => ("Disconnect", "Desconectar"),
+    PowerCancel => ("Cancel connecting", "Cancelar la conexi\u{f3}n"),
+    RoleOwner => ("Owner", "Propietario"),
+    RoleMember => ("Member", "Miembro"),
+    CopyAddress => ("Copy your address", "Copiar tu direcci\u{f3}n"),
+    ServerLabel => ("Server", "Servidor"),
+    Measuring => ("Measuring\u{2026}", "Midiendo\u{2026}"),
+    LossValue => ("{pct}% loss", "{pct}% de p\u{e9}rdida"),
+    QualityTip => (
+        "Latency and packet loss between your computer and the server. Lag in a game is roughly your ping plus the host's.",
+        "Latencia y p\u{e9}rdida de paquetes entre tu equipo y el servidor. El lag en una partida es m\u{e1}s o menos tu ping m\u{e1}s el de quien hostea."
+    ),
+    TransportUdp => ("UDP", "UDP"),
+    TransportUdpTip => (
+        "Fast connection: your traffic uses UDP, the best option for games.",
+        "Conexi\u{f3}n r\u{e1}pida: tu tr\u{e1}fico usa UDP, lo ideal para jugar."
+    ),
+    TransportTcp => ("TCP fallback", "TCP de respaldo"),
+    TransportTcpTip => (
+        "Your network blocks UDP, so Overlan falls back to TCP. It works, with a bit more lag.",
+        "Tu red bloquea UDP, as\u{ed} que Overlan usa TCP. Funciona, con algo m\u{e1}s de lag."
+    ),
+    ProblemTitle => ("Something needs attention", "Algo requiere tu atenci\u{f3}n"),
+
+    // Members
+    MembersOnline => ("Online", "En l\u{ed}nea"),
+    MembersOffline => ("Offline", "Desconectados"),
+    PathDirect => ("Direct", "Directo"),
+    PathDirectTip => (
+        "Connected straight to this player: the lowest latency.",
+        "Conectado directamente con este jugador: la menor latencia."
+    ),
+    PathRelay => ("Relay", "Relay"),
+    PathRelayTip => (
+        "No direct route is available, so traffic goes through the server. It works, with a bit more latency.",
+        "No hay una ruta directa, as\u{ed} que el tr\u{e1}fico pasa por el servidor. Funciona, con algo m\u{e1}s de latencia."
+    ),
+    LastSeen => ("seen {ago}", "visto {ago}"),
+    AgoNow => ("just now", "hace un momento"),
+    AgoMinutes => ("{n} min ago", "hace {n} min"),
+    AgoHours => ("{n} h ago", "hace {n} h"),
+    AgoDays => ("{n} d ago", "hace {n} d"),
+    EmptyAloneTitle => ("Nobody else is online", "No hay nadie m\u{e1}s conectado"),
+    EmptyAloneText => (
+        "Your friends will show up here when they open Overlan.",
+        "Tus amigos aparecer\u{e1}n aqu\u{ed} cuando abran Overlan."
+    ),
+    EmptyOfflineTitle => ("You are offline", "Est\u{e1}s desconectado"),
+    EmptyOfflineText => (
+        "Press the power button to join the network.",
+        "Pulsa el bot\u{f3}n de encendido para entrar a la red."
+    ),
+
+    // Hosting
+    HostCta => ("Host a game", "Hostear una partida"),
+    HostCtaTip => (
+        "Let the network know you have a game open",
+        "Avisa a la red de que tienes una partida abierta"
+    ),
+    HostNeedsConnection => (
+        "Connect to announce a game",
+        "Con\u{e9}ctate para anunciar una partida"
+    ),
+    HostGame => ("Game", "Juego"),
+    HostGamePlaceholder => ("For example: Minecraft", "Por ejemplo: Minecraft"),
+    HostPort => ("Port", "Puerto"),
+    HostPortPlaceholder => ("Optional", "Opcional"),
+    HostPortHint => (
+        "Only if the game asks for a port to join.",
+        "Solo si el juego pide un puerto para unirse."
+    ),
+    HostAnnounce => ("Announce", "Anunciar"),
+    HostStop => ("Stop", "Terminar"),
+    HostStopTip => ("Stop announcing the game", "Dejar de anunciar la partida"),
+    HostingNow => ("Hosting {game}", "Hosteando {game}"),
+    HostingShare => (
+        "Friends can join at {address}",
+        "Tus amigos pueden unirse en {address}"
+    ),
+    ErrGameEmpty => ("Enter the name of the game.", "Escribe el nombre del juego."),
+    ErrGameTooLong => ("Use 40 characters at most.", "Usa 40 caracteres como m\u{e1}ximo."),
+    ErrPortInvalid => (
+        "The port must be a number from 1 to 65535.",
+        "El puerto debe ser un n\u{fa}mero del 1 al 65535."
+    ),
+
+    // Chat
+    NavMembers => ("Members", "Miembros"),
+    NavChat => ("Chat", "Chat"),
+    NavManage => ("Manage", "Administrar"),
+    NavSettings => ("Settings", "Ajustes"),
+    ChatYou => ("You", "T\u{fa}"),
+    ChatEmptyTitle => ("No messages yet", "A\u{fa}n no hay mensajes"),
+    ChatEmptyText => (
+        "Messages sent while you are online show up here.",
+        "Aqu\u{ed} aparecen los mensajes enviados mientras est\u{e1}s conectado."
+    ),
+    ChatPlaceholder => ("Type a message", "Escribe un mensaje"),
+    ChatOfflinePlaceholder => ("Connect to send messages", "Con\u{e9}ctate para escribir"),
+    ChatSend => ("Send", "Enviar"),
+
+    // Removed
+    RemovedTitle => (
+        "You were removed from the network",
+        "Te han quitado de la red"
+    ),
+    RemovedBody => (
+        "The network owner removed this device and its access no longer works. To play again, ask the owner for a new invite.",
+        "El propietario de la red ha quitado este equipo y su acceso ya no es v\u{e1}lido. Para volver a jugar, p\u{ed}dele una invitaci\u{f3}n nueva."
+    ),
+    RemovedAction => ("Join another network", "Unirme a otra red"),
+
+    // Owner tools
+    InviteSection => ("Invite a friend", "Invitar a un amigo"),
+    InviteLabelPlaceholder => ("Friend's name", "Nombre del amigo"),
+    InviteCreate => ("Create invite", "Crear invitaci\u{f3}n"),
+    InviteHint => (
+        "Each code works once and expires after 7 days.",
+        "Cada c\u{f3}digo sirve una sola vez y caduca a los 7 d\u{ed}as."
+    ),
+    InviteReady => ("Invite for {label}", "Invitaci\u{f3}n para {label}"),
+    InviteCopyCode => ("Copy code", "Copiar c\u{f3}digo"),
+    InviteCopyMessage => ("Copy message", "Copiar mensaje"),
+    InviteMessage => (
+        "I'm inviting you to our game network on Overlan.\n1. Install Overlan.\n2. Open it, enter your name and paste this code:\n{code}",
+        "Te invito a nuestra red de juegos en Overlan.\n1. Instala Overlan.\n2. \u{c1}brelo, escribe tu nombre y pega este c\u{f3}digo:\n{code}"
+    ),
+    PendingSection => ("Pending invites", "Invitaciones pendientes"),
+    PendingEmpty => ("No pending invites", "No hay invitaciones pendientes"),
+    ExpiresIn => ("Expires in {span}", "Caduca en {span}"),
+    Expired => ("Expired", "Caducada"),
+    RevokeTip => ("Revoke invite", "Revocar invitaci\u{f3}n"),
+    MembersSection => ("Members", "Miembros"),
+    RemoveTip => ("Remove from network", "Quitar de la red"),
+    RemoveTitle => ("Remove {name}?", "\u{bf}Quitar a {name}?"),
+    RemoveText => (
+        "They will be disconnected right away and lose access. You can invite them again with a new code.",
+        "Se desconectar\u{e1} de inmediato y perder\u{e1} el acceso. Puedes volver a invitarle con un c\u{f3}digo nuevo."
+    ),
+    RemoveConfirm => ("Remove", "Quitar"),
+    MemberRemoved => ("{name} was removed", "{name} ya no est\u{e1} en la red"),
+    ServerSection => ("Server", "Servidor"),
+    StatsUptime => ("Uptime", "Tiempo encendido"),
+    StatsOnline => ("Members online", "Miembros en l\u{ed}nea"),
+    StatsRelayed => ("Relayed traffic", "Tr\u{e1}fico retransmitido"),
+    StatsRelayedTip => (
+        "Traffic that went through the server because no direct route was available.",
+        "Tr\u{e1}fico que pas\u{f3} por el servidor porque no hab\u{ed}a una ruta directa."
+    ),
+    NoData => ("No data yet", "Sin datos todav\u{ed}a"),
+
+    // Settings
+    SettingsProfile => ("Profile", "Perfil"),
+    SettingsName => ("Name others see", "Nombre que ven los dem\u{e1}s"),
+    SettingsNameSaved => ("Name saved", "Nombre guardado"),
+    SettingsNetwork => ("Network", "Red"),
+    SettingsRole => ("Your role", "Tu rol"),
+    SettingsGeneral => ("General", "General"),
+    SettingsTroubleshooting => ("Troubleshooting", "Soluci\u{f3}n de problemas"),
+    RepairTitle => ("Repair network", "Reparar la red"),
+    RepairText => (
+        "Use this if games can't see each other. It reapplies the network settings on this computer.",
+        "\u{da}salo si los juegos no se ven entre s\u{ed}. Vuelve a aplicar la configuraci\u{f3}n de red de este equipo."
+    ),
+    RepairButton => ("Repair", "Reparar"),
+    RepairDone => ("Network repaired", "Red reparada"),
+    LeaveTitle => ("Leave network", "Salir de la red"),
+    LeaveText => (
+        "This device will disconnect and forget the network. To come back you will need a new invite.",
+        "Este equipo se desconectar\u{e1} y olvidar\u{e1} la red. Para volver necesitar\u{e1}s una invitaci\u{f3}n nueva."
+    ),
+    LeaveButton => ("Leave network", "Salir de la red"),
+    LeaveConfirmTitle => ("Leave the network?", "\u{bf}Salir de la red?"),
+    LeaveConfirmText => (
+        "This device will disconnect and forget {network}. To come back you will need a new invite.",
+        "Este equipo se desconectar\u{e1} y olvidar\u{e1} {network}. Para volver necesitar\u{e1}s una invitaci\u{f3}n nueva."
+    ),
+    LeaveConfirm => ("Leave", "Salir"),
+    AboutSection => ("About", "Acerca de"),
+    AboutApp => ("App version", "Versi\u{f3}n de la app"),
+    AboutService => ("Service version", "Versi\u{f3}n del servicio"),
+
+    // Failures
+    FailInvalidCode => (
+        "That invite code isn't valid. Check that you pasted all of it.",
+        "Ese c\u{f3}digo de invitaci\u{f3}n no es v\u{e1}lido. Comprueba que lo pegaste completo."
+    ),
+    FailCodeRejected => (
+        "The server rejected this code. It may have been used already, expired or revoked. Ask the owner for a new one.",
+        "El servidor rechaz\u{f3} este c\u{f3}digo. Puede que ya se haya usado, haya caducado o lo hayan revocado. Pide uno nuevo al propietario."
+    ),
+    FailUnreachable => (
+        "Can't reach the server. Check your internet connection.",
+        "No se puede llegar al servidor. Revisa tu conexi\u{f3}n a internet."
+    ),
+    FailNotJoined => (
+        "This device isn't part of a network yet.",
+        "Este equipo todav\u{ed}a no forma parte de ninguna red."
+    ),
+    FailOffline => (
+        "You're not connected. Press the power button first.",
+        "No est\u{e1}s conectado. Pulsa antes el bot\u{f3}n de encendido."
+    ),
+    FailForbidden => (
+        "Only the network owner can do that.",
+        "Solo el propietario de la red puede hacer eso."
+    ),
+    FailNotFound => (
+        "That no longer exists. Refresh and try again.",
+        "Eso ya no existe. Actualiza e int\u{e9}ntalo de nuevo."
+    ),
+    FailInvalidInput => (
+        "Some of the information isn't valid. Check it and try again.",
+        "Alg\u{fa}n dato no es v\u{e1}lido. Rev\u{ed}salo e int\u{e9}ntalo de nuevo."
+    ),
+    FailAdapterFailed => (
+        "The virtual network adapter couldn't be started. Try Repair network in Settings, or restart your computer.",
+        "No se pudo iniciar el adaptador de red virtual. Prueba \u{ab}Reparar la red\u{bb} en Ajustes o reinicia el equipo."
+    ),
+    FailInternal => (
+        "Something went wrong inside Overlan. Try again.",
+        "Algo fall\u{f3} dentro de Overlan. Int\u{e9}ntalo de nuevo."
+    ),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    const FAILURES: [FailureCode; 10] = [
+        FailureCode::InvalidCode,
+        FailureCode::CodeRejected,
+        FailureCode::Unreachable,
+        FailureCode::NotJoined,
+        FailureCode::Offline,
+        FailureCode::Forbidden,
+        FailureCode::NotFound,
+        FailureCode::InvalidInput,
+        FailureCode::AdapterFailed,
+        FailureCode::Internal,
+    ];
+
+    fn placeholders(text: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('{') {
+            let Some(end) = rest[start..].find('}') else { break };
+            found.insert(rest[start + 1..start + end].to_owned());
+            rest = &rest[start + end + 1..];
+        }
+        found
+    }
+
+    #[test]
+    fn every_key_has_text_in_every_language() {
+        for &key in Key::ALL {
+            for lang in Lang::ALL {
+                assert!(!lang.t(key).trim().is_empty(), "{key:?} is empty in {lang:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn languages_use_the_same_placeholders() {
+        for &key in Key::ALL {
+            assert_eq!(
+                placeholders(Lang::En.t(key)),
+                placeholders(Lang::Es.t(key)),
+                "{key:?} differs in its placeholders"
+            );
+        }
+    }
+
+    #[test]
+    fn spanish_is_actually_translated() {
+        // Names and symbols that legitimately read the same in both languages.
+        let shared = [
+            Key::TransportUdp,
+            Key::OnboardCodePlaceholder,
+            Key::NavChat,
+            Key::SettingsGeneral,
+            Key::PathRelay,
+        ];
+        for &key in Key::ALL {
+            if !shared.contains(&key) {
+                assert_ne!(Lang::En.t(key), Lang::Es.t(key), "{key:?} was left untranslated");
+            }
+        }
+    }
+
+    #[test]
+    fn every_failure_code_has_a_distinct_text() {
+        for lang in Lang::ALL {
+            let texts: BTreeSet<_> = FAILURES.iter().map(|&code| lang.failure(code)).collect();
+            assert_eq!(texts.len(), FAILURES.len(), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn placeholders_are_filled() {
+        let text = Lang::Es.tf(Key::RemoveTitle, &[("name", "Luis")]);
+        assert_eq!(text, "\u{bf}Quitar a Luis?");
+        let text = Lang::En.tf(Key::AgoMinutes, &[("n", "5")]);
+        assert_eq!(text, "5 min ago");
+    }
+
+    #[test]
+    fn locale_tags_map_to_languages() {
+        assert_eq!(Lang::from_locale("es-MX"), Some(Lang::Es));
+        assert_eq!(Lang::from_locale("es_ES.UTF-8"), Some(Lang::Es));
+        assert_eq!(Lang::from_locale("EN-us"), Some(Lang::En));
+        assert_eq!(Lang::from_locale("fr-FR"), None);
+        assert_eq!(Lang::from_locale(""), None);
+    }
+
+    #[test]
+    fn language_is_stored_as_a_short_code() {
+        let json = serde_json::to_string(&Lang::Es).unwrap_or_default();
+        assert_eq!(json, r#""es""#);
+    }
+}
