@@ -148,6 +148,15 @@ published for that `node_id`.
 A device that is not a member and presents no valid token receives no
 response.
 
+### Session confirmation
+
+Right after processing `HandshakeResponse`, the client sends one transport
+keepalive on the new session. The server sends its initial state
+(`Reflexive`, `Peers`, `ChatHistory`, the latest `Move`) only after that
+first authenticated transport message arrives. This guarantees the client
+already holds the session keys, so the initial state is never lost to UDP
+reordering.
+
 ## Control messages
 
 Postcard-encoded enums. Receivers ignore variants they do not understand so
