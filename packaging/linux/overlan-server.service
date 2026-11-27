@@ -1,0 +1,44 @@
+[Unit]
+Description=Overlan coordination and relay server
+Documentation=https://github.com/Jchnc/overlan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=overlan-server
+Group=overlan-server
+EnvironmentFile=/etc/default/overlan-server
+ExecStart=/usr/local/bin/overlan-server run --data-dir /var/lib/overlan-server --listen ${OVERLAN_LISTEN}
+Restart=on-failure
+RestartSec=3
+
+# Privileged ports (443) without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# Sandbox: the server only needs its state directory and the network.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/overlan-server
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

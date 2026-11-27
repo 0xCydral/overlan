@@ -1,0 +1,193 @@
+#!/bin/sh
+# Overlan server management for a Linux VPS (systemd).
+#
+#   overlan-server.sh install --name NAME [--port 443] [--ip PUBLIC_IP] [--restore state.json]
+#   overlan-server.sh status
+#   overlan-server.sh owner-code            # new owner code (only before the owner joined)
+#   overlan-server.sh set-address [--port P] [--ip IP]
+#   overlan-server.sh backup FILE           # copy of the network state (keep it secret)
+#   overlan-server.sh uninstall [--purge]
+#
+# Run as root, from the directory that contains the `overlan-server` binary
+# (for `install`). Commands that change the stored state stop the server
+# briefly: the running server owns the state and would overwrite edits.
+
+set -eu
+
+BIN=/usr/local/bin/overlan-server
+USER_NAME=overlan-server
+DATA=/var/lib/overlan-server
+STATE="$DATA/state.json"
+DEFAULTS=/etc/default/overlan-server
+UNIT=/etc/systemd/system/overlan-server.service
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+
+die() { echo "error: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run as root"; }
+as_user() { runuser -u "$USER_NAME" -- "$@"; }
+
+detect_ip() {
+    ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1
+}
+
+is_private() {
+    case "$1" in
+        10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+current_port() {
+    if [ -f "$DEFAULTS" ]; then
+        sed -n 's/^OVERLAN_LISTEN=.*:\([0-9]*\)$/\1/p' "$DEFAULTS"
+    fi
+}
+
+open_firewall() {
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+        ufw allow "$1/udp" comment "Overlan" >/dev/null
+        ufw allow "$1/tcp" comment "Overlan" >/dev/null
+        echo "firewall: opened $1/udp and $1/tcp in ufw"
+    else
+        echo "firewall: ufw is not active; make sure UDP and TCP port $1 are reachable (also in the provider's panel)"
+    fi
+}
+
+parse_address_args() {
+    PORT=""
+    IP=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --port) PORT=$2; shift 2 ;;
+            --ip) IP=$2; shift 2 ;;
+            *) die "unknown option: $1" ;;
+        esac
+    done
+}
+
+cmd_install() {
+    need_root
+    NAME=""
+    PORT=443
+    IP=""
+    RESTORE=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --name) NAME=$2; shift 2 ;;
+            --port) PORT=$2; shift 2 ;;
+            --ip) IP=$2; shift 2 ;;
+            --restore) RESTORE=$2; shift 2 ;;
+            *) die "unknown option: $1" ;;
+        esac
+    done
+    [ -x "$SELF_DIR/overlan-server" ] || die "put the overlan-server binary next to this script"
+    [ -n "$RESTORE" ] || [ -n "$NAME" ] || die "--name is required for a new network"
+    [ -n "$IP" ] || IP=$(detect_ip)
+    [ -n "$IP" ] || die "could not detect the public IP; pass --ip"
+    if is_private "$IP"; then
+        echo "warning: $IP is a private address; pass --ip with the public IP if the VPS is behind NAT" >&2
+    fi
+
+    if systemctl is-active --quiet overlan-server 2>/dev/null; then
+        systemctl stop overlan-server
+    fi
+    install -m 0755 "$SELF_DIR/overlan-server" "$BIN"
+    id "$USER_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USER_NAME"
+    install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA"
+    printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$PORT" > "$DEFAULTS"
+    install -m 0644 "$SELF_DIR/overlan-server.service" "$UNIT"
+
+    if [ -n "$RESTORE" ]; then
+        [ -f "$RESTORE" ] || die "no such file: $RESTORE"
+        install -o "$USER_NAME" -g "$USER_NAME" -m 0600 "$RESTORE" "$STATE"
+        as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT" >/dev/null
+        echo "restored the network; new invites point to $IP:$PORT"
+    elif [ -f "$STATE" ]; then
+        echo "a network already exists; keeping it (binary and service updated)"
+    else
+        as_user "$BIN" init --data-dir "$DATA" --name "$NAME" --endpoint "$IP:$PORT" > "$DATA/init.json"
+        chmod 0600 "$DATA/init.json"
+    fi
+
+    systemctl daemon-reload
+    systemctl enable --now overlan-server >/dev/null
+    open_firewall "$PORT"
+    sleep 1
+    systemctl is-active --quiet overlan-server || die "the server did not start; see: journalctl -u overlan-server"
+
+    if [ -f "$DATA/init.json" ]; then
+        echo
+        echo "Owner code (paste it in the Overlan app, \"I'm creating this network\"):"
+        sed -n 's/.*"bootstrap_code": *"\([^"]*\)".*/\1/p' "$DATA/init.json"
+        rm -f "$DATA/init.json"
+    fi
+}
+
+cmd_status() {
+    need_root
+    systemctl --no-pager --lines=0 status overlan-server || true
+    as_user "$BIN" status --data-dir "$DATA"
+}
+
+with_server_stopped() {
+    was_active=0
+    if systemctl is-active --quiet overlan-server; then
+        was_active=1
+        systemctl stop overlan-server
+    fi
+    "$@"
+    if [ "$was_active" -eq 1 ]; then
+        systemctl start overlan-server
+    fi
+}
+
+cmd_owner_code() {
+    need_root
+    with_server_stopped as_user "$BIN" bootstrap --data-dir "$DATA" | sed -n 's/.*"bootstrap_code": *"\([^"]*\)".*/\1/p'
+}
+
+cmd_set_address() {
+    need_root
+    parse_address_args "$@"
+    [ -n "$PORT" ] || PORT=$(current_port)
+    [ -n "$PORT" ] || PORT=443
+    [ -n "$IP" ] || IP=$(detect_ip)
+    printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$PORT" > "$DEFAULTS"
+    with_server_stopped as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT"
+    open_firewall "$PORT"
+}
+
+cmd_backup() {
+    need_root
+    [ $# -eq 1 ] || die "usage: backup FILE"
+    umask 077
+    cp "$STATE" "$1"
+    echo "saved $1 (it contains the server's private key: keep it secret)"
+}
+
+cmd_uninstall() {
+    need_root
+    systemctl disable --now overlan-server 2>/dev/null || true
+    rm -f "$UNIT" "$DEFAULTS" "$BIN"
+    systemctl daemon-reload
+    if [ "${1:-}" = "--purge" ]; then
+        rm -rf "$DATA"
+        userdel "$USER_NAME" 2>/dev/null || true
+        echo "removed the server and its data"
+    else
+        echo "removed the server; the network state is kept in $DATA"
+    fi
+}
+
+command=${1:-}
+[ -n "$command" ] || { sed -n '2,13p' "$0"; exit 1; }
+shift
+case "$command" in
+    install) cmd_install "$@" ;;
+    status) cmd_status ;;
+    owner-code) cmd_owner_code ;;
+    set-address) cmd_set_address "$@" ;;
+    backup) cmd_backup "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    *) die "unknown command: $command" ;;
+esac
