@@ -13,7 +13,7 @@ jobs:
     # The oldest supported runner keeps the glibc requirement low.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Dependencies
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
@@ -25,11 +25,11 @@ jobs:
           cp target/release/overlan-server packaging/linux/overlan-server.sh packaging/linux/overlan-server.service dist/server/
           cp target/release/overlan target/release/overlan-service packaging/linux/overlan.service dist/client/
           chmod +x dist/server/overlan-server.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: overlan-server-linux-x86_64
           path: dist/server
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: overlan-client-linux-x86_64
           path: dist/client
@@ -43,7 +43,7 @@ jobs:
       WINTUN_ZIP_SHA256: 07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51
       WINTUN_DLL_SHA256: E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p overlan-service -p overlan
@@ -74,13 +74,13 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/overlan-setup.exe dist/Overlan-Setup.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: overlan-client-windows-x86_64
           path: |
             target/release/overlan.exe
             target/release/overlan-service.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Overlan-Setup
           path: dist/Overlan-Setup.exe
