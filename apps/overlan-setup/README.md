@@ -70,7 +70,12 @@ Overlan-Setup.exe --uninstall --quiet [--purge]
 ```
 
 `--quiet` shows no dialogs and does not open the app; the result is the exit
-code (0 done, 1 failed, 2 invalid arguments) and the log. An interactive
+code (0 done, 1 failed, 2 invalid arguments) and the log. This is how the
+service updates an install: it downloads and verifies a release, then starts
+`%ProgramData%\Overlan\updates\Overlan-Setup-<version>.exe --quiet` as
+`LocalSystem`, detached. The installer replaces the service (ending the old
+process); the new service reopens the app for the console user when it was open.
+See [`docs/OPERATIONS.md`](../../docs/OPERATIONS.md#5-updates). An interactive
 cancel also exits 0. `--purge` (only with `--uninstall`) deletes
 `%ProgramData%\Overlan` without asking; without it `--quiet` keeps the data.
 

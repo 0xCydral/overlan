@@ -60,7 +60,8 @@ background service and the Wintun driver library in `C:\Program Files\Overlan`,
 adds a Start menu shortcut and an entry in *Apps & features*. Nothing else is
 needed.
 
-- **Update:** run the new `Overlan-Setup.exe` over the old install (section 5).
+- **Update:** nothing to do, installed apps update themselves (section 5).
+  Running a newer `Overlan-Setup.exe` over the old install also works.
 - **Uninstall:** *Settings → Apps → Installed apps → Overlan → Uninstall*. It
   asks whether to also delete the network data in `%ProgramData%\Overlan`.
   The default keeps it, so installing again returns to the same network. For
@@ -91,14 +92,85 @@ Removing a member (Owner tools → Members) disconnects them immediately and
 their device can no longer authenticate. Invite them again with a new code if
 needed.
 
-## 5. Update
+## 5. Updates
 
-- **Server:** copy the new release files to the VPS and run
-  `./overlan-server.sh install` again (without `--name`). The network, port
-  and members are kept.
-- **Apps:** run the new `Overlan-Setup.exe` over the old install. It offers to
-  update, closes the app, replaces the service and the files and opens the app
-  again. Membership and settings are kept.
+### Apps: automatic
+
+Installed apps update themselves; members do nothing.
+
+- The background service looks for a new release about two minutes after it
+  starts and then every six hours. *Settings → Updates → Check for updates*
+  looks right away.
+- A newer release is downloaded and checked in the background (signature of
+  the release list, then the installer's size and SHA-256; see
+  [SECURITY.md](SECURITY.md)). The app then shows *"Overlan X is ready — Update
+  now"*.
+- It is installed when the member presses **Update now**, or by itself when the
+  service starts with a downloaded update waiting (typically after a reboot),
+  or when the virtual adapter has carried no real traffic for 30 minutes
+  (nobody is playing). A join in progress is never interrupted.
+- Installing closes the app, replaces the service (the connection drops for a
+  few seconds) and opens the app again. Membership and settings are kept.
+- The log shows every step: `%ProgramData%\Overlan\logs\service.log` (lines
+  about "update" and "installer") and, for the installer itself,
+  `setup.log` next to it. Downloads wait in `%ProgramData%\Overlan\updates`
+  (only SYSTEM and administrators can open it).
+- From a terminal: `overlan-service ctl check-update` prints the release on
+  offer (`null` when up to date) and `overlan-service ctl update` installs the
+  downloaded one.
+
+Only the Windows service updates itself. Without a published release, or when
+GitHub cannot be reached, nothing happens and the check is simply tried again.
+
+### Publishing a release (maintainer)
+
+Prerequisites: the signing key at `%USERPROFILE%\.overlan\update-signing.pem`
+(see [SECURITY.md](SECURITY.md#update-signing) for what it is and how to keep
+it), `git`, `cargo` and the GitHub CLI logged in with access to both
+`Jchnc/overlan` and `Jchnc/overlan-releases`.
+
+```powershell
+# On a clean, pushed main:
+.\scripts\publish-release.ps1 -Version 0.2.0 -Notes "What changed, in plain text."
+```
+
+The script, in order: checks the tree, branch, tag and that the version is
+newer; raises the version in `Cargo.toml` and `Cargo.lock`; commits
+`chore: release v0.2.0`, tags it and pushes; waits for the *Build* workflow of
+the tag and downloads the installer and the server tarball; signs
+`latest.json` (refusing a key that is not the one built into the apps) and
+verifies it the way an app will; creates the release in
+`Jchnc/overlan-releases` as a draft with `Overlan-Setup.exe`, `latest.json`,
+`overlan-server-linux-x86_64.tar.gz` and its `.sha256`, publishes it, and
+downloads the public files once more to check them. Installed apps pick it up
+within hours. Without `-Notes` the notes are the `feat:` and `fix:` commit
+subjects since the previous tag.
+
+`-DryRun` rehearses everything that stays on this PC: version bump (put back
+afterwards), notes, a signed and verified `latest.json` over placeholder
+files (or real ones with `-ArtifactsDir`), and prints what it would release.
+Nothing is committed, tagged, pushed or released.
+
+If the Build workflow fails, the tag is already pushed; the script says how to
+delete it (`git push origin :refs/tags/vX.Y.Z; git tag -d vX.Y.Z`), then fix
+main and run it again.
+
+### Server
+
+The release carries the server files in one tarball, so the VPS is updated from
+a public URL. As root on the VPS:
+
+```sh
+cd "$(mktemp -d)"
+curl -fsSL https://github.com/Jchnc/overlan-releases/releases/latest/download/overlan-server-linux-x86_64.tar.gz | tar xz
+./overlan-server.sh install
+```
+
+`install` without `--name` replaces the binary and keeps the network, port
+and members. Check the download against
+`overlan-server-linux-x86_64.tar.gz.sha256` from the same release if you want to
+be sure (the server is updated by hand, so it is not covered by the app's
+signature check).
 
 ## 6. Back up
 

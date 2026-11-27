@@ -50,5 +50,7 @@ Windows is the primary platform, Linux second, macOS last.
 - [x] Windows installer bundling Wintun and the service (`apps/overlan-setup`: one `Overlan-Setup.exe` that installs, updates and uninstalls)
 - [x] Installer verified elevated: update over an existing install, uninstall keeping data, reinstall
 - [ ] Code signing (Windows SmartScreen warns about unsigned downloads)
-- [ ] Signed auto-updates
+- [x] Signed auto-updates: signed manifest, hash-pinned installer, background download, install on request, at start or when idle, app reopened afterwards (`crates/overlan-update`, `apps/overlan-service/src/updater`, `scripts/publish-release.ps1`)
+- [ ] Auto-update verified elevated on a real release (update over an install, reopen of the app in the user's session)
+- [ ] Reproducible builds, so the signed installer can be compared with a local build
 - [ ] Linux packages; macOS later

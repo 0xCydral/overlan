@@ -22,10 +22,13 @@ A self-hosted virtual LAN for playing games with friends over the internet.
 | `crates/overlan-sys` | Platform network configuration |
 | `crates/overlan-ipc` | GUI ↔ service protocol |
 | `crates/overlan-ui` | Reusable iced components and theme |
+| `crates/overlan-update` | Signed update manifests, version and apply rules, restricted downloader |
 | `apps/overlan` | Desktop application |
 | `apps/overlan-service` | Background service |
 | `apps/overlan-setup` | Windows installer (`Overlan-Setup.exe`) |
 | `apps/overlan-server` | Coordination and relay server |
+| `tools/overlan-sign` | Release tool: signs `latest.json` |
+| `scripts/` | `publish-release.ps1`: tag, build, sign and publish a release |
 | `docs/` | [Operations](docs/OPERATIONS.md), [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), [roadmap](docs/ROADMAP.md) |
 
 ## Development

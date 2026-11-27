@@ -86,10 +86,15 @@ crates/
   overlan-ipc        GUI <-> service protocol and transports
                      (named pipe on Windows, Unix socket elsewhere).
   overlan-ui         reusable iced widgets, theme and design tokens.
+  overlan-update     update manifests and their signature check, version and
+                     apply rules, and the restricted HTTPS downloader.
 apps/
   overlan            GUI
   overlan-service    background service
   overlan-server     coordination + relay server
+  overlan-setup      Windows installer
+tools/
+  overlan-sign       release tool: signs the update manifest
 ```
 
 Dependency direction is strictly downward: `apps` → `core`/`ipc`/`ui`/`sys`/
@@ -225,10 +230,29 @@ All writes are atomic (write to temporary file, fsync, rename).
 ## Updates and distribution
 
 - Installers built in CI (Windows `Overlan-Setup.exe`, written in Rust: `apps/overlan-setup`; Linux `.deb`/AppImage, macOS later).
-- Updates are signed (minisign/Ed25519) and fetched from a public releases
-  repository. The app verifies signatures before installing.
-- The server binary is versioned with the app; the admin tools install the
-  matching server version.
+- Releases are published to a **public** repository, `Jchnc/overlan-releases`
+  (the code repository is private, so clients can fetch nothing from it): the
+  installer, the Linux server tarball and `latest.json`, the signed manifest.
+  `scripts/publish-release.ps1` makes a release end to end.
+- The Windows service updates itself (`apps/overlan-service/src/updater`).
+  One task owns everything slow: it reads `latest.json` about two minutes
+  after the service starts, then every six hours and on `CheckForUpdates`;
+  verifies the Ed25519 signature against the key compiled into the app
+  (`overlan-update`); and for a newer release downloads the installer into
+  `%ProgramData%\Overlan\updates` (SYSTEM and administrators only), checking
+  the signed size and SHA-256. Hosts are limited to GitHub's.
+- The service actor decides *when* to install, with a pure rule
+  (`overlan_update::policy`): when the GUI sends `ApplyUpdate`; at once when
+  the service starts with a verified installer already on disk; or after the
+  virtual adapter has carried no real traffic for 30 minutes. Never during a
+  join, and never more than three launches of the same release.
+- Installing = re-hash the file, then start `Overlan-Setup.exe --quiet`
+  detached. The installer closes the app and replaces the service (which ends
+  the old process); if an app was open, a marker file asks the new service to
+  reopen it in the console user's session.
+- The server binary is versioned with the app; the release also carries a
+  tarball of the server files, so the VPS is updated from a public URL (see
+  the operations guide).
 
 ## Observability
 
