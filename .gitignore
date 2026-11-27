@@ -5,3 +5,6 @@
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Wintun is downloaded from https://www.wintun.net, never committed
+wintun.dll
