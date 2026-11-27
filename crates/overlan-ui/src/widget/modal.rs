@@ -1,0 +1,133 @@
+//! Modal dialog overlay.
+//!
+//! ```
+//! use overlan_ui::widget::modal::{confirm, modal};
+//!
+//! #[derive(Clone)]
+//! enum Message {
+//!     Cancel,
+//!     Leave,
+//! }
+//!
+//! # fn view<'a>(page: iced::Element<'a, Message>, open: bool) -> iced::Element<'a, Message> {
+//! let dialog = open.then(|| {
+//!     confirm(
+//!         "Leave network?",
+//!         "You will be disconnected from every member.",
+//!         "Cancel",
+//!         "Leave",
+//!         true,
+//!         Message::Cancel,
+//!         Message::Leave,
+//!     )
+//! });
+//! modal(page, dialog, Some(Message::Cancel))
+//! # }
+//! ```
+
+use iced::widget::text::Wrapping;
+use iced::widget::{column, container, mouse_area, opaque, row, space, stack};
+use iced::{Alignment, Element, Length};
+
+use crate::style::container as shapes;
+use crate::theme::color;
+use crate::theme::font;
+use crate::theme::metrics::TEXT_SMALL;
+use crate::widget::button::{Variant, button};
+
+/// Width of a dialog, in pixels.
+pub const DIALOG_WIDTH: f32 = 340.0;
+
+/// A dialog box: title, body and a right-aligned row of actions.
+pub fn dialog<'a, Message: 'a>(
+    title: &str,
+    body: impl Into<Element<'a, Message>>,
+    actions: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let actions = row![space::horizontal()]
+        .extend(actions)
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+    container(
+        column![
+            iced::widget::text(title.to_owned())
+                .size(14)
+                .font(font::SEMIBOLD)
+                .color(color::TEXT),
+            body.into(),
+            actions,
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fixed(DIALOG_WIDTH))
+    .style(shapes::dialog)
+    .into()
+}
+
+/// A confirmation dialog with a wrapping `text`, a secondary cancel button
+/// and a primary (or, when `danger`, solid red) confirm button.
+pub fn confirm<'a, Message: Clone + 'a>(
+    title: &str,
+    text: &str,
+    cancel_label: &str,
+    confirm_label: &str,
+    danger: bool,
+    on_cancel: Message,
+    on_confirm: Message,
+) -> Element<'a, Message> {
+    let variant = if danger {
+        Variant::DangerSolid
+    } else {
+        Variant::Primary
+    };
+
+    dialog(
+        title,
+        iced::widget::text(text.to_owned())
+            .size(TEXT_SMALL + 0.5)
+            .color(color::TEXT_2)
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Length::Fill),
+        vec![
+            button(cancel_label).on_press(on_cancel).into(),
+            button(confirm_label).variant(variant).on_press(on_confirm).into(),
+        ],
+    )
+}
+
+/// Draws `dialog` centered over `base`, behind a flat translucent scrim that
+/// also blocks pointer input to `base`. With `None` nothing is drawn over
+/// `base`.
+///
+/// The result is always a [`stack!`] whose first child is `base`, so the
+/// widget tree of `base` (scroll offsets, focus, ...) is preserved when the
+/// dialog opens and closes.
+///
+/// `on_blur` is emitted when the scrim (not the dialog) is pressed; pass
+/// `None` for a dialog that can only be closed through its own buttons.
+pub fn modal<'a, Message: Clone + 'a>(
+    base: impl Into<Element<'a, Message>>,
+    dialog: Option<Element<'a, Message>>,
+    on_blur: Option<Message>,
+) -> Element<'a, Message> {
+    let layer: Element<'a, Message> = match dialog {
+        None => space().into(),
+        Some(dialog) => {
+            let scrim = container(opaque(dialog))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center(Length::Fill)
+                .style(shapes::scrim);
+
+            let mut area = mouse_area(scrim);
+            if let Some(message) = on_blur {
+                area = area.on_press(message);
+            }
+            opaque(area)
+        }
+    };
+
+    stack![base.into(), layer].into()
+}
