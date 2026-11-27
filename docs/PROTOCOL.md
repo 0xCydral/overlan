@@ -172,6 +172,7 @@ Client → server:
 | `Chat { text: String }` | group chat (max 1000 chars) |
 | `Stats { server_rtt_ms: u32, loss_pct: u8 }` | self-reported link quality |
 | `Admin { id: u32, request: AdminRequest }` | owner-only operations |
+| `Ping(u32)` | latency probe, answered with `Pong` |
 
 Server → client:
 
@@ -186,6 +187,7 @@ Server → client:
 | `Move(SignedMoveNotice)` | server move notice |
 | `AdminResult { id: u32, result: AdminResponse }` | answer to an admin request |
 | `Removed` | the member was removed; the client must forget the network |
+| `Pong(u32)` | answer to `Ping` |
 
 Peer ↔ peer:
 

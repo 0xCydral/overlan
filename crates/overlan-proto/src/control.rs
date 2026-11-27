@@ -274,6 +274,8 @@ pub enum ClientMessage {
         /// The request.
         request: AdminRequest,
     },
+    /// Latency probe; the server answers with [`ServerMessage::Pong`].
+    Ping(u32),
 }
 
 impl ClientMessage {
@@ -339,6 +341,8 @@ pub enum ServerMessage {
     },
     /// The member was removed; the client must forget the network.
     Removed,
+    /// Answer to [`ClientMessage::Ping`].
+    Pong(u32),
 }
 
 impl ServerMessage {
@@ -452,6 +456,7 @@ mod tests {
                 server_rtt_ms: 40,
                 loss_pct: 2,
             },
+            ClientMessage::Ping(9),
             ClientMessage::Admin {
                 id: 1,
                 request: AdminRequest::CreateInvite {

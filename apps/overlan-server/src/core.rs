@@ -444,6 +444,7 @@ impl ServerCore {
                 }
                 self.broadcast_peer(node, now, out);
             }
+            ClientMessage::Ping(id) => self.send(node, &ServerMessage::Pong(id), now, out),
             ClientMessage::Admin { id, request } => {
                 let result = self.admin(node, request, now, out);
                 self.send(node, &ServerMessage::AdminResult { id, result }, now, out);
