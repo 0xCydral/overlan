@@ -1,0 +1,107 @@
+//! What [`apply`](crate::apply) did.
+
+use std::fmt;
+
+/// One configuration step of [`apply`](crate::apply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// Firewall rules (Windows Defender Firewall, or `ufw` on Linux).
+    Firewall,
+    /// IPv4 interface metric (Windows).
+    InterfaceMetric,
+    /// Routes for limited broadcast and multicast.
+    Routes,
+    /// Network category of the connection profile (Windows).
+    NetworkProfile,
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Firewall => "firewall",
+            Self::InterfaceMetric => "interface metric",
+            Self::Routes => "routes",
+            Self::NetworkProfile => "network profile",
+        })
+    }
+}
+
+/// What happened to one [`Step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The system was modified.
+    Changed,
+    /// Everything was already as required.
+    Unchanged,
+    /// The step was not applied, for a reason that does not make the overall
+    /// configuration fail (for example, `ufw` is not installed or inactive).
+    Skipped(String),
+}
+
+/// The result of one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepReport {
+    /// Which step this is.
+    pub step: Step,
+    /// What happened.
+    pub outcome: Outcome,
+}
+
+/// Summary returned by [`apply`](crate::apply), meant for the service log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedReport {
+    /// One entry per step, in execution order.
+    pub steps: Vec<StepReport>,
+    /// Conditions that do not fail `apply` but may hurt LAN discovery, such
+    /// as a broadcast route that is not the preferred one.
+    pub warnings: Vec<String>,
+}
+
+impl AppliedReport {
+    /// Whether any step modified the system. `false` means a repeated
+    /// `apply` found everything in place.
+    pub fn changed(&self) -> bool {
+        self.steps.iter().any(|s| s.outcome == Outcome::Changed)
+    }
+
+    /// The outcome of `step`, if it ran.
+    pub fn outcome(&self, step: Step) -> Option<&Outcome> {
+        self.steps.iter().find(|s| s.step == step).map(|s| &s.outcome)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // panicking is how tests fail
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_reflects_steps() {
+        let mut report = AppliedReport::default();
+        assert!(!report.changed());
+        report.steps.push(StepReport {
+            step: Step::Firewall,
+            outcome: Outcome::Unchanged,
+        });
+        report.steps.push(StepReport {
+            step: Step::Routes,
+            outcome: Outcome::Skipped("n/a".into()),
+        });
+        assert!(!report.changed());
+        report.steps.push(StepReport {
+            step: Step::InterfaceMetric,
+            outcome: Outcome::Changed,
+        });
+        assert!(report.changed());
+        assert_eq!(
+            report.outcome(Step::Routes),
+            Some(&Outcome::Skipped("n/a".into()))
+        );
+        assert_eq!(report.outcome(Step::NetworkProfile), None);
+    }
+
+    #[test]
+    fn steps_have_readable_names() {
+        assert_eq!(Step::NetworkProfile.to_string(), "network profile");
+    }
+}
