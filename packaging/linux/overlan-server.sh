@@ -2,6 +2,7 @@
 # Overlan server management for a Linux VPS (systemd).
 #
 #   overlan-server.sh install --name NAME [--port 443] [--ip PUBLIC_IP] [--restore state.json]
+#                                         (run it again without --name to update the binary)
 #   overlan-server.sh status
 #   overlan-server.sh owner-code            # new owner code (only before the owner joined)
 #   overlan-server.sh set-address [--port P] [--ip IP]
@@ -68,7 +69,7 @@ parse_address_args() {
 cmd_install() {
     need_root
     NAME=""
-    PORT=443
+    PORT=""
     IP=""
     RESTORE=""
     while [ $# -gt 0 ]; do
@@ -81,7 +82,12 @@ cmd_install() {
         esac
     done
     [ -x "$SELF_DIR/overlan-server" ] || die "put the overlan-server binary next to this script"
-    [ -n "$RESTORE" ] || [ -n "$NAME" ] || die "--name is required for a new network"
+    # An update keeps the current port unless another one is given.
+    [ -n "$PORT" ] || PORT=$(current_port)
+    [ -n "$PORT" ] || PORT=443
+    if [ -z "$RESTORE" ] && [ ! -f "$STATE" ] && [ -z "$NAME" ]; then
+        die "--name is required for a new network"
+    fi
     [ -n "$IP" ] || IP=$(detect_ip)
     [ -n "$IP" ] || die "could not detect the public IP; pass --ip"
     if is_private "$IP"; then
@@ -180,7 +186,7 @@ cmd_uninstall() {
 }
 
 command=${1:-}
-[ -n "$command" ] || { sed -n '2,13p' "$0"; exit 1; }
+[ -n "$command" ] || { sed -n '2,14p' "$0"; exit 1; }
 shift
 case "$command" in
     install) cmd_install "$@" ;;
