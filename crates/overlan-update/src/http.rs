@@ -405,6 +405,34 @@ mod tests {
         }
     }
 
+    /// Talks to the real GitHub: `cargo test -p overlan-update -- --ignored`.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn the_real_manifest_address_answers_even_before_any_release() {
+        match Client::default().fetch_manifest(crate::MANIFEST_URL) {
+            Err(Error::NotFound) => {}
+            Ok(manifest) => assert!(manifest.verify(&crate::PUBLIC_KEY).is_ok(), "{manifest:?}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A release asset of another public repository takes the same road as
+    /// ours will: github.com, then a redirect to the asset host.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn a_real_release_asset_is_reached_through_githubs_redirect() {
+        let url = "https://github.com/cli/cli/releases/download/v2.40.0/gh_2.40.0_checksums.txt";
+        let body = Client::default()
+            .open(url, MANIFEST_TIMEOUT)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut text = String::new();
+        body.into_reader()
+            .take(1 << 20)
+            .read_to_string(&mut text)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(text.contains("gh_2.40.0_windows_amd64.zip"), "{text:.200}");
+    }
+
     #[test]
     fn relative_locations_resolve_against_the_current_origin() {
         assert_eq!(

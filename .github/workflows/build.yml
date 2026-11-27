@@ -25,10 +25,19 @@ jobs:
           cp target/release/overlan-server packaging/linux/overlan-server.sh packaging/linux/overlan-server.service dist/server/
           cp target/release/overlan target/release/overlan-service packaging/linux/overlan.service dist/client/
           chmod +x dist/server/overlan-server.sh
+          # A tarball keeps the executable bits that an artifact zip loses.
+          # The release script publishes it so a VPS can be updated from a
+          # public URL.
+          mkdir -p dist/tarball
+          tar -czf dist/tarball/overlan-server-linux-x86_64.tar.gz -C dist/server .
       - uses: actions/upload-artifact@v7
         with:
           name: overlan-server-linux-x86_64
           path: dist/server
+      - uses: actions/upload-artifact@v7
+        with:
+          name: overlan-server-tarball
+          path: dist/tarball/overlan-server-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: overlan-client-linux-x86_64
