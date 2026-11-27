@@ -6,7 +6,7 @@ A self-hosted virtual LAN for playing games with friends over the internet.
   TCP/443 as a last resort. No port forwarding.
 - **One app** — a single installer; no third-party VPN clients or services.
 - **Your server** — a tiny coordination/relay server on your own VPS,
-  installed and managed from the app.
+  installed with one script (see [operations](docs/OPERATIONS.md)).
 - **Fast and native** — Rust end to end, including the UI ([iced]).
 
 [iced]: https://iced.rs
@@ -25,7 +25,7 @@ A self-hosted virtual LAN for playing games with friends over the internet.
 | `apps/overlan` | Desktop application |
 | `apps/overlan-service` | Background service |
 | `apps/overlan-server` | Coordination and relay server |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), [roadmap](docs/ROADMAP.md) |
+| `docs/` | [Operations](docs/OPERATIONS.md), [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), [roadmap](docs/ROADMAP.md) |
 
 ## Development
 
