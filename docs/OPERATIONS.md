@@ -49,32 +49,55 @@ Other commands:
 
 Logs: `journalctl -u overlan-server`.
 
-## 2. The owner joins
+## 2. Install the app on a PC
 
-Install the app, choose "I'm creating this network" and paste the owner code.
-The owner code works once.
+Owners and members install the same way: send them `Overlan-Setup.exe` (the
+Windows job of the *Build* workflow produces it; see
+[`apps/overlan-setup`](../apps/overlan-setup/README.md)) and ask them to
+double-click it. Windows asks for administrator rights, a dialog asks to
+confirm, and the app opens when it is done. The installer puts the app, the
+background service and the Wintun driver library in `C:\Program Files\Overlan`,
+adds a Start menu shortcut and an entry in *Apps & features*. Nothing else is
+needed.
 
-## 3. Invite members
+- **Update:** run the new `Overlan-Setup.exe` over the old install (section 5).
+- **Uninstall:** *Settings → Apps → Installed apps → Overlan → Uninstall*. It
+  asks whether to also delete the network data in `%ProgramData%\Overlan`.
+  The default keeps it, so installing again returns to the same network. For
+  the owner, deleting it means losing the owner key (back it up first,
+  section 6).
+- **Silent install** (scripts, remote support): `Overlan-Setup.exe --quiet`
+  from an elevated shell; `Overlan-Setup.exe --uninstall --quiet [--purge]`
+  removes it. The exit code is 0 on success. The setup log is
+  `%ProgramData%\Overlan\logs\setup.log`.
+
+## 3. The owner joins
+
+Install the app (section 2), choose "I'm creating this network" and paste the
+owner code. The owner code works once.
+
+## 4. Invite members
 
 Owner tools → *Invite a friend*: type the friend's name and send them the
 generated message. Each code works once and expires after 7 days; pending
-codes can be revoked. Members install the app, paste the code and choose a
-name. Nothing else is needed on their side: no port forwarding, no other
-software.
+codes can be revoked. Members install the app (section 2), paste the code and
+choose a name. Nothing else is needed on their side: no port forwarding, no
+other software.
 
 Removing a member (Owner tools → Members) disconnects them immediately and
 their device can no longer authenticate. Invite them again with a new code if
 needed.
 
-## 4. Update
+## 5. Update
 
 - **Server:** copy the new release files to the VPS and run
   `./overlan-server.sh install` again (without `--name`). The network, port
   and members are kept.
-- **Apps:** install the new version over the old one. Membership and settings
-  are kept.
+- **Apps:** run the new `Overlan-Setup.exe` over the old install. It offers to
+  update, closes the app, replaces the service and the files and opens the app
+  again. Membership and settings are kept.
 
-## 5. Back up
+## 6. Back up
 
 The whole network (server key, members, pending invites) is one file:
 
@@ -86,7 +109,7 @@ Keep it somewhere private: whoever has it can impersonate the server. A copy
 taken after every invite batch is enough; members who joined after the last
 backup must be invited again if the backup is ever restored.
 
-## 6. Move to another VPS
+## 7. Move to another VPS
 
 Members keep working without new invites. The order matters:
 
@@ -116,11 +139,11 @@ Things to know:
   the new one and send every member a new invite (they choose *Leave network*
   in Settings and join again).
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 | Symptom | Check |
 |---|---|
-| App says "service not running" | Windows: `Get-Service Overlan`; reinstall the app |
+| App says "service not running" | Windows: `Get-Service Overlan`; run `Overlan-Setup.exe` again to repair |
 | "Connecting…" for a long time | The server port (UDP and TCP) is reachable; `overlan-server.sh status` |
 | Members see each other but a game does not | Settings → *Repair network*; the game may need the host's Overlan IP typed in |
 | Traffic goes through the relay | Normal behind strict NATs; it still works, with a little more latency |

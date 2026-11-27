@@ -224,7 +224,7 @@ All writes are atomic (write to temporary file, fsync, rename).
 
 ## Updates and distribution
 
-- Installers built in CI (Windows NSIS, Linux `.deb`/AppImage, macOS later).
+- Installers built in CI (Windows `Overlan-Setup.exe`, written in Rust: `apps/overlan-setup`; Linux `.deb`/AppImage, macOS later).
 - Updates are signed (minisign/Ed25519) and fetched from a public releases
   repository. The app verifies signatures before installing.
 - The server binary is versioned with the app; the admin tools install the

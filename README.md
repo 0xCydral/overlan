@@ -24,6 +24,7 @@ A self-hosted virtual LAN for playing games with friends over the internet.
 | `crates/overlan-ui` | Reusable iced components and theme |
 | `apps/overlan` | Desktop application |
 | `apps/overlan-service` | Background service |
+| `apps/overlan-setup` | Windows installer (`Overlan-Setup.exe`) |
 | `apps/overlan-server` | Coordination and relay server |
 | `docs/` | [Operations](docs/OPERATIONS.md), [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), [roadmap](docs/ROADMAP.md) |
 

@@ -43,6 +43,7 @@ Windows is the primary platform, Linux second, macOS last.
 - [ ] Encrypted admin backup and restore
 
 ## Phase 7 — Distribution
-- [ ] Windows installer bundling Wintun and the service
+- [x] Windows installer bundling Wintun and the service (`apps/overlan-setup`: one `Overlan-Setup.exe` that installs, updates and uninstalls)
+- [ ] Verify the installer on a clean Windows PC (elevated: service, shortcut, Apps & features, uninstall)
 - [ ] Signed auto-updates
 - [ ] Linux packages; macOS later
