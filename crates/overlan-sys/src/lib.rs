@@ -207,6 +207,21 @@ pub fn apply(settings: &NetworkSettings) -> Result<AppliedReport, SysError> {
     platform::apply(settings)
 }
 
+/// Deletes the firewall rules of the `Overlan` group (and nothing else),
+/// without needing the settings of an adapter. Meant for the uninstaller,
+/// which runs when the adapter no longer exists.
+///
+/// Idempotent: with no rule in the group it does nothing. Blocking, and
+/// needs administrator rights when there is something to delete.
+///
+/// # Errors
+///
+/// [`SysError::PermissionDenied`] when not elevated, [`SysError::Unsupported`]
+/// on platforms where the rules cannot be identified without the adapter
+/// (Linux: use [`remove`]).
+pub fn remove_firewall_rules() -> Result<(), SysError> {
+    platform::remove_firewall_rules()
+}
 /// Removes everything [`apply`] added that outlives the adapter: the firewall
 /// rules.
 ///

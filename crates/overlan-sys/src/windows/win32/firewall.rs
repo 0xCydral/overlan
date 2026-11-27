@@ -278,6 +278,36 @@ mod tests {
         }
     }
 
+    /// With no rule in the group, removing the group changes nothing and
+    /// needs no elevation. The test is skipped on a machine that has Overlan
+    /// rules: a test that runs by default must never delete them.
+    #[test]
+    fn removing_an_empty_group_is_a_no_op() {
+        {
+            let _com = ComGuard::init().unwrap();
+            let firewall = Firewall::open().unwrap();
+            if !firewall.snapshot().unwrap().group.is_empty() {
+                return;
+            }
+        }
+        crate::windows::remove_firewall_rules().unwrap();
+    }
+
+    /// `remove_firewall_rules` deletes the whole group without settings:
+    /// needs administrator rights.
+    #[test]
+    #[ignore = "modifies the system firewall: needs admin"]
+    fn remove_firewall_rules_deletes_the_group() {
+        let _com = ComGuard::init().unwrap();
+        let firewall = Firewall::open().unwrap();
+        for rule in &planned() {
+            firewall.add(rule).unwrap();
+        }
+        assert_ne!(firewall.snapshot().unwrap().group.len(), 0);
+        crate::windows::remove_firewall_rules().unwrap();
+        assert_eq!(firewall.snapshot().unwrap().group.len(), 0);
+    }
+
     /// Creates and removes real firewall rules: needs administrator rights.
     #[test]
     #[ignore = "modifies the system firewall: needs admin"]

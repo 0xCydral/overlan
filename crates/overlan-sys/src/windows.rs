@@ -48,6 +48,12 @@ pub(crate) fn apply(settings: &NetworkSettings) -> Result<AppliedReport, SysErro
 /// Deletes the firewall rules of the Overlan group. The interface metric,
 /// routes and network category belong to the adapter and vanish with it.
 pub(crate) fn remove(_settings: &NetworkSettings) -> Result<(), SysError> {
+    remove_firewall_rules()
+}
+
+/// Deletes exactly the firewall rules of the Overlan group; needs no
+/// network settings.
+pub(crate) fn remove_firewall_rules() -> Result<(), SysError> {
     let _com = win32::ComGuard::init()?;
     let firewall = win32::Firewall::open()?;
     let snapshot = firewall.snapshot()?;

@@ -45,6 +45,13 @@ pub(crate) fn apply(settings: &NetworkSettings) -> Result<AppliedReport, SysErro
     Ok(report)
 }
 
+/// The `ufw` rules are bound to the interface, so they cannot be removed
+/// without [`NetworkSettings`]: use [`remove`].
+#[allow(clippy::unnecessary_wraps)] // same signature as the real backends
+pub(crate) fn remove_firewall_rules() -> Result<(), SysError> {
+    Err(SysError::Unsupported)
+}
+
 /// Deletes the `ufw` rules and the routes that [`apply`] added. Missing rules
 /// and routes are fine.
 pub(crate) fn remove(settings: &NetworkSettings) -> Result<(), SysError> {
