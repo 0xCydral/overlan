@@ -198,11 +198,13 @@ Peer ↔ peer:
 
 ## Liveness
 
-- Clients send a keepalive to the server every 15 s and to each direct peer
-  every 20 s when idle. Both keep NAT mappings open.
+- Clients send a keepalive to the server every 15 s when idle and a `Ping`
+  every 2 s (latency, loss and jitter).
+- Peers exchange an encrypted `Ping` every 2 s on the active path. These
+  tiny probes keep NAT mappings open and measure the path.
 - The server marks a member offline after 45 s without traffic.
-- A direct path silent for 30 s is abandoned; traffic falls back to the relay
-  and punching is retried with exponential backoff.
+- A direct path silent for 7 s is abandoned; traffic falls back to the relay
+  immediately (the session is kept) and punching is retried every 30 s.
 
 ## Hole punching
 

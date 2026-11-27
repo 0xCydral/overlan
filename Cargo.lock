@@ -2807,11 +2807,10 @@ dependencies = [
 name = "overlan-core"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "overlan-crypto",
  "overlan-proto",
- "thiserror 2.0.21",
- "tokio",
+ "overlan-server",
+ "rand",
  "tracing",
 ]
 

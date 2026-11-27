@@ -15,7 +15,8 @@ workspace = true
 [dependencies]
 overlan-proto.workspace = true
 overlan-crypto.workspace = true
-tokio.workspace = true
-bytes.workspace = true
+rand.workspace = true
 tracing.workspace = true
-thiserror.workspace = true
+
+[dev-dependencies]
+overlan-server = { path = "../../apps/overlan-server" }
