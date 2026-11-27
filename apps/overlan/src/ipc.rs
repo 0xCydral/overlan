@@ -252,6 +252,9 @@ impl<T> Tracker<T> {
 mod tests {
     use std::io;
 
+    use futures::StreamExt;
+    use overlan_ipc::Listener;
+
     use super::*;
 
     #[test]
@@ -293,6 +296,116 @@ mod tests {
             LinkIssue::Incompatible
         );
         assert_eq!(LinkIssue::classify(&IpcError::Closed), LinkIssue::Failed);
+    }
+
+    /// A unique endpoint for one test.
+    fn test_endpoint(name: &str) -> Endpoint {
+        let unique = format!("overlan-gui-test-{}-{name}", std::process::id());
+        if cfg!(windows) {
+            Endpoint::at(format!(r"\\.\pipe\{unique}"))
+        } else {
+            Endpoint::at(
+                std::env::temp_dir()
+                    .join(format!("{unique}.sock"))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+    }
+
+    /// The client stream, driven on its own task as iced does.
+    struct Events(mpsc::UnboundedReceiver<Event>);
+
+    impl Events {
+        fn start(endpoint: Endpoint) -> Self {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut stream = Box::pin(connection(endpoint));
+                while let Some(event) = stream.next().await {
+                    if sender.send(event).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self(receiver)
+        }
+
+        async fn next(&mut self) -> Event {
+            match tokio::time::timeout(Duration::from_secs(5), self.0.recv()).await {
+                Ok(Some(event)) => event,
+                other => panic!("no event: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn client_asks_for_the_state_and_relays_requests_and_responses() {
+        let endpoint = test_endpoint("relay");
+        let mut listener = Listener::bind(&endpoint).unwrap_or_else(|e| panic!("{e}"));
+        let mut events = Events::start(endpoint);
+
+        let (mut reader, mut writer) = overlan_ipc::accept(&mut listener)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let first: Option<Request> = reader.read().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            first,
+            Some(Request {
+                id: INITIAL_REQUEST_ID,
+                command: RequestKind::GetState
+            })
+        );
+
+        let Event::Connected(handle) = events.next().await else {
+            panic!("expected the connection to be announced");
+        };
+        let connect = Request {
+            id: 7,
+            command: RequestKind::Connect,
+        };
+        assert!(handle.send(connect.clone()));
+        let received: Option<Request> = reader.read().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(received, Some(connect));
+
+        let answer = ServiceMessage::Response {
+            id: 7,
+            response: overlan_ipc::Response::Ok,
+        };
+        writer.write(&answer).await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(events.next().await, Event::Message(message) if message == answer));
+    }
+
+    #[tokio::test]
+    async fn client_reports_a_missing_service_once_and_connects_when_it_appears() {
+        let endpoint = test_endpoint("late");
+        let mut events = Events::start(endpoint.clone());
+        assert!(matches!(
+            events.next().await,
+            Event::Disconnected(LinkIssue::NotRunning)
+        ));
+
+        let mut listener = Listener::bind(&endpoint).unwrap_or_else(|e| panic!("{e}"));
+        let _client = overlan_ipc::accept(&mut listener).await;
+        assert!(matches!(events.next().await, Event::Connected(_)));
+    }
+
+    #[tokio::test]
+    async fn client_reconnects_after_the_service_drops_the_connection() {
+        let endpoint = test_endpoint("drop");
+        let mut listener = Listener::bind(&endpoint).unwrap_or_else(|e| panic!("{e}"));
+        let mut events = Events::start(endpoint);
+
+        let first = overlan_ipc::accept(&mut listener)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(events.next().await, Event::Connected(_)));
+        drop(first);
+        assert!(matches!(events.next().await, Event::Disconnected(_)));
+
+        let _second = overlan_ipc::accept(&mut listener)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(events.next().await, Event::Connected(_)));
     }
 
     #[test]
