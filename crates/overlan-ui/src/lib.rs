@@ -1,3 +1,5 @@
 //! Reusable iced widgets, theme and design tokens for Overlan.
 
+pub mod anim;
+pub mod icon;
 pub mod theme;
