@@ -7,6 +7,7 @@
 #   overlan-server.sh owner-code            # new owner code (only before the owner joined)
 #   overlan-server.sh set-address [--port P] [--ip IP]
 #   overlan-server.sh backup FILE           # copy of the network state (keep it secret)
+#   overlan-server.sh update                # install the latest public release
 #   overlan-server.sh uninstall [--purge]
 #
 # Run as root, from the directory that contains the `overlan-server` binary
@@ -163,6 +164,28 @@ cmd_set_address() {
     open_firewall "$PORT"
 }
 
+# The latest server release, published with every Overlan release.
+RELEASES=https://github.com/Jchnc/overlan-releases/releases/latest/download
+TARBALL=overlan-server-linux-x86_64.tar.gz
+
+cmd_update() {
+    need_root
+    command -v curl >/dev/null 2>&1 || die "curl is required"
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL -o "$work/$TARBALL" "$RELEASES/$TARBALL"
+    curl -fsSL -o "$work/$TARBALL.sha256" "$RELEASES/$TARBALL.sha256"
+    (cd "$work" && sha256sum -c "$TARBALL.sha256" >/dev/null) || die "checksum mismatch: not installing"
+    tar -xzf "$work/$TARBALL" -C "$work"
+    found=$(find "$work" -name overlan-server.sh -not -path "$work/$TARBALL*" | head -n 1)
+    [ -n "$found" ] || die "the release does not contain the installer"
+    # Run the new installer from the new files (it keeps the network and port).
+    sh "$found" install
+    # Keep this copy of the release files current for the next run.
+    cp "$(dirname "$found")"/overlan-server "$(dirname "$found")"/overlan-server.sh         "$(dirname "$found")"/overlan-server.service "$SELF_DIR"/
+    echo "now running: $("$BIN" --version)"
+}
+
 cmd_backup() {
     need_root
     [ $# -eq 1 ] || die "usage: backup FILE"
@@ -186,7 +209,7 @@ cmd_uninstall() {
 }
 
 command=${1:-}
-[ -n "$command" ] || { sed -n '2,14p' "$0"; exit 1; }
+[ -n "$command" ] || { sed -n '2,15p' "$0"; exit 1; }
 shift
 case "$command" in
     install) cmd_install "$@" ;;
@@ -194,6 +217,7 @@ case "$command" in
     owner-code) cmd_owner_code ;;
     set-address) cmd_set_address "$@" ;;
     backup) cmd_backup "$@" ;;
+    update) cmd_update ;;
     uninstall) cmd_uninstall "$@" ;;
     *) die "unknown command: $command" ;;
 esac

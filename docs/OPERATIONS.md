@@ -45,16 +45,19 @@ Other commands:
 | `overlan-server.sh owner-code` | A new owner code, while no owner has joined yet |
 | `overlan-server.sh set-address [--ip IP] [--port P]` | Change the address written into new invites |
 | `overlan-server.sh backup FILE` | Copy of the network state (contains the server's private key) |
+| `overlan-server.sh update` | Install the latest public release (checksum verified; keeps the network) |
 | `overlan-server.sh uninstall [--purge]` | Remove the server (`--purge` also deletes the network) |
 
 Logs: `journalctl -u overlan-server`.
 
 ## 2. Install the app on a PC
 
-Owners and members install the same way: send them `Overlan-Setup.exe` (the
-Windows job of the *Build* workflow produces it; see
-[`apps/overlan-setup`](../apps/overlan-setup/README.md)) and ask them to
-double-click it. Windows asks for administrator rights, a dialog asks to
+Owners and members install the same way: send them the link to the latest
+installer,
+<https://github.com/Jchnc/overlan-releases/releases/latest/download/Overlan-Setup.exe>
+(see [`apps/overlan-setup`](../apps/overlan-setup/README.md)), and ask them to
+double-click it. The installer is not code-signed, so Windows SmartScreen may
+show "Windows protected your PC": *More info → Run anyway*. Windows asks for administrator rights, a dialog asks to
 confirm, and the app opens when it is done. The installer puts the app, the
 background service and the Wintun driver library in `C:\Program Files\Overlan`,
 adds a Start menu shortcut and an entry in *Apps & features*. Nothing else is
@@ -107,8 +110,9 @@ Installed apps update themselves; members do nothing.
   now"*.
 - It is installed when the member presses **Update now**, or by itself when the
   service starts with a downloaded update waiting (typically after a reboot),
-  or when the virtual adapter has carried no real traffic for 30 minutes
-  (nobody is playing). A join in progress is never interrupted.
+  or when the virtual adapter has carried no real traffic for 30 minutes and
+  no other member is online (nobody is playing). A join in progress is never
+  interrupted.
 - Installing closes the app, replaces the service (the connection drops for a
   few seconds) and opens the app again. Membership and settings are kept.
 - The log shows every step: `%ProgramData%\Overlan\logs\service.log` (lines
@@ -157,20 +161,15 @@ main and run it again.
 
 ### Server
 
-The release carries the server files in one tarball, so the VPS is updated from
-a public URL. As root on the VPS:
+The release carries the server files in one tarball. As root on the VPS, in
+the folder that holds `overlan-server.sh`:
 
 ```sh
-cd "$(mktemp -d)"
-curl -fsSL https://github.com/Jchnc/overlan-releases/releases/latest/download/overlan-server-linux-x86_64.tar.gz | tar xz
-./overlan-server.sh install
+./overlan-server.sh update
 ```
 
-`install` without `--name` replaces the binary and keeps the network, port
-and members. Check the download against
-`overlan-server-linux-x86_64.tar.gz.sha256` from the same release if you want to
-be sure (the server is updated by hand, so it is not covered by the app's
-signature check).
+It downloads the latest release, checks it against the published
+`.sha256`, and reinstalls the binary keeping the network, port and members.
 
 ## 6. Back up
 
