@@ -2,7 +2,7 @@
 
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length};
-use overlan_ipc::{FailureCode, Snapshot, Status};
+use overlan_ipc::{FailureCode, Snapshot, Status, UpdateInfo};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::font;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM};
@@ -56,6 +56,32 @@ pub(crate) fn problem<'a, Message: Clone + 'a>(
     )
     .padding([0.0, SPACE_LG])
     .into()
+}
+
+/// The notice for a downloaded update. While it installs, the links give
+/// way to a short status: the app is about to restart.
+pub(crate) fn update_ready<'a, Message: Clone + 'a>(
+    ctx: &Ctx<'_>,
+    update: &UpdateInfo,
+    installing: bool,
+    on_install: Message,
+    on_later: Message,
+) -> Element<'a, Message> {
+    let lang = ctx.lang;
+    let title = lang.tf(Key::UpdateReadyTitle, &[("version", &update.version)]);
+    let card = notice(Kind::Info, title, lang.t(Key::UpdateReadyText));
+    let card = if installing {
+        card.action(secondary(lang.t(Key::UpdateStarting)).size(overlan_ui::theme::metrics::TEXT_SMALL))
+    } else {
+        card.action(
+            row![
+                link(lang.t(Key::UpdateNow), on_install),
+                link(lang.t(Key::UpdateLater), on_later)
+            ]
+            .spacing(SPACE_LG),
+        )
+    };
+    container(card).padding([0.0, SPACE_LG]).into()
 }
 
 /// The bottom navigation. The owner gets the extra "Manage" destination.

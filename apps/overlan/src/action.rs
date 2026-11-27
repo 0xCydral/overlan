@@ -21,6 +21,8 @@ pub(crate) enum Purpose {
     SetHosting,
     Chat,
     Repair,
+    CheckUpdate,
+    ApplyUpdate,
     CreateInvite(String),
     ListInvites,
     RevokeInvite,

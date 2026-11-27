@@ -103,6 +103,10 @@ pub(crate) const fn failure_key(code: FailureCode) -> Key {
         FailureCode::NotFound => Key::FailNotFound,
         FailureCode::InvalidInput => Key::FailInvalidInput,
         FailureCode::AdapterFailed => Key::FailAdapterFailed,
+        FailureCode::UpdateCheckFailed => Key::FailUpdateCheck,
+        FailureCode::NoUpdate => Key::FailNoUpdate,
+        FailureCode::UpdateFailed => Key::FailUpdateFailed,
+        FailureCode::Busy => Key::FailBusy,
         FailureCode::Internal => Key::FailInternal,
     }
 }
@@ -419,6 +423,37 @@ catalog! {
         "Este equipo se desconectar\u{e1} y olvidar\u{e1} {network}. Para volver necesitar\u{e1}s una invitaci\u{f3}n nueva."
     ),
     LeaveConfirm => ("Leave", "Salir"),
+    UpdatesSection => ("Updates", "Actualizaciones"),
+    UpdatesVersion => ("Installed version", "Versi\u{f3}n instalada"),
+    UpdatesAutomatic => (
+        "Overlan looks for updates by itself and installs them when nobody is playing.",
+        "Overlan busca actualizaciones solo y las instala cuando nadie est\u{e1} jugando."
+    ),
+    UpdatesDownloading => (
+        "Downloading Overlan {version}\u{2026}",
+        "Descargando Overlan {version}\u{2026}"
+    ),
+    UpdatesReady => (
+        "Overlan {version} is ready to install.",
+        "Overlan {version} est\u{e1} listo para instalar."
+    ),
+    UpdatesCheck => ("Check for updates", "Buscar actualizaciones"),
+    UpdatesUpToDate => ("Overlan is up to date", "Overlan est\u{e1} al d\u{ed}a"),
+    UpdatesFound => (
+        "Overlan {version} found. It downloads in the background.",
+        "Overlan {version} encontrado. Se descarga en segundo plano."
+    ),
+    UpdateReadyTitle => ("Overlan {version} is ready", "Overlan {version} est\u{e1} listo"),
+    UpdateReadyText => (
+        "Updating restarts the app. Your connection drops for a few seconds.",
+        "Actualizar reinicia la app. Tu conexi\u{f3}n se corta unos segundos."
+    ),
+    UpdateNow => ("Update now", "Actualizar ahora"),
+    UpdateLater => ("Later", "M\u{e1}s tarde"),
+    UpdateStarting => (
+        "Updating\u{2026} the app will reopen in a moment.",
+        "Actualizando\u{2026} la app se abrir\u{e1} de nuevo en un momento."
+    ),
     AboutSection => ("About", "Acerca de"),
     AboutApp => ("App version", "Versi\u{f3}n de la app"),
     AboutService => ("Service version", "Versi\u{f3}n del servicio"),
@@ -460,6 +495,22 @@ catalog! {
         "The virtual network adapter couldn't be started. Try Repair network in Settings, or restart your computer.",
         "No se pudo iniciar el adaptador de red virtual. Prueba \u{ab}Reparar la red\u{bb} en Ajustes o reinicia el equipo."
     ),
+    FailUpdateCheck => (
+        "Couldn't check for updates. Check your internet connection and try again.",
+        "No se pudo buscar actualizaciones. Revisa tu conexi\u{f3}n a internet e int\u{e9}ntalo de nuevo."
+    ),
+    FailNoUpdate => (
+        "There is no update to install.",
+        "No hay ninguna actualizaci\u{f3}n para instalar."
+    ),
+    FailUpdateFailed => (
+        "The update couldn't be started. Try again in a moment.",
+        "No se pudo iniciar la actualizaci\u{f3}n. Int\u{e9}ntalo de nuevo en un momento."
+    ),
+    FailBusy => (
+        "Overlan is busy right now. Try again in a moment.",
+        "Overlan est\u{e1} ocupado ahora mismo. Int\u{e9}ntalo de nuevo en un momento."
+    ),
     FailInternal => (
         "Something went wrong inside Overlan. Try again.",
         "Algo fall\u{f3} dentro de Overlan. Int\u{e9}ntalo de nuevo."
@@ -472,7 +523,7 @@ mod tests {
 
     use super::*;
 
-    const FAILURES: [FailureCode; 10] = [
+    const FAILURES: [FailureCode; 14] = [
         FailureCode::InvalidCode,
         FailureCode::CodeRejected,
         FailureCode::Unreachable,
@@ -482,6 +533,10 @@ mod tests {
         FailureCode::NotFound,
         FailureCode::InvalidInput,
         FailureCode::AdapterFailed,
+        FailureCode::UpdateCheckFailed,
+        FailureCode::NoUpdate,
+        FailureCode::UpdateFailed,
+        FailureCode::Busy,
         FailureCode::Internal,
     ];
 

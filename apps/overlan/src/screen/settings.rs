@@ -2,7 +2,7 @@
 
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length};
-use overlan_ipc::{AdminCommand, RequestKind, Role, Snapshot};
+use overlan_ipc::{AdminCommand, RequestKind, Role, Snapshot, UpdateInfo};
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
 use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, SPACE_XS};
@@ -36,6 +36,8 @@ pub(crate) enum Msg {
     Language(Lang),
     Repair,
     Leave,
+    CheckUpdates,
+    InstallUpdate,
 }
 
 impl State {
@@ -83,6 +85,8 @@ impl State {
             Msg::Language(lang) => Some(Action::SetLanguage(lang)),
             Msg::Repair => Some(Action::Send(RequestKind::RepairNetwork, Purpose::Repair)),
             Msg::Leave => Some(Action::Ask(Dialog::LeaveNetwork)),
+            Msg::CheckUpdates => Some(Action::Send(RequestKind::CheckForUpdates, Purpose::CheckUpdate)),
+            Msg::InstallUpdate => Some(Action::Send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate)),
         }
     }
 }
@@ -92,6 +96,7 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
         profile_section(state, ctx, snapshot),
         network_section(state, ctx, snapshot),
         general_section(ctx),
+        updates_section(ctx, snapshot.update.as_ref()),
         troubleshooting_section(ctx),
         about_section(ctx, snapshot),
     ])
@@ -184,6 +189,49 @@ fn general_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     .into()
 }
 
+fn updates_section<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let checking = ctx.loading(|p| *p == Purpose::CheckUpdate);
+    let installing = ctx.loading(|p| *p == Purpose::ApplyUpdate);
+    let status = update.map(|update| {
+        let key = if update.ready {
+            Key::UpdatesReady
+        } else {
+            Key::UpdatesDownloading
+        };
+        lang.tf(key, &[("version", &update.version)])
+    });
+
+    let mut buttons = row![
+        button(lang.t(Key::UpdatesCheck))
+            .loading_maybe(checking)
+            .on_press_maybe((checking.is_none() && installing.is_none()).then_some(Msg::CheckUpdates)),
+    ]
+    .spacing(SPACE_SM)
+    .align_y(Alignment::Center);
+    if update.is_some_and(|update| update.ready) {
+        buttons = buttons.push(
+            button(lang.t(Key::UpdateNow))
+                .variant(Variant::Primary)
+                .loading_maybe(installing)
+                .on_press_maybe(installing.is_none().then_some(Msg::InstallUpdate)),
+        );
+    }
+
+    let mut section = column![
+        section_header(lang.t(Key::UpdatesSection), None),
+        key_value(lang.t(Key::UpdatesVersion), APP_VERSION),
+    ]
+    .spacing(SPACE_SM);
+    if let Some(status) = status {
+        section = section.push(strong(status));
+    }
+    section
+        .push(caption(lang.t(Key::UpdatesAutomatic)).width(Length::Fill))
+        .push(container(buttons).padding([SPACE_XS, 0.0]))
+        .into()
+}
+
 fn troubleshooting_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let repairing = ctx.loading(|p| *p == Purpose::Repair);
@@ -270,6 +318,7 @@ mod tests {
             hosting: None,
             chat: Vec::new(),
             problem: None,
+            update: None,
         }
     }
 
@@ -325,6 +374,19 @@ mod tests {
         assert_eq!(
             state.update(Msg::Leave, None),
             Some(Action::Ask(Dialog::LeaveNetwork))
+        );
+    }
+
+    #[test]
+    fn update_buttons_send_their_requests() {
+        let mut state = State::default();
+        assert_eq!(
+            state.update(Msg::CheckUpdates, None),
+            Some(Action::Send(RequestKind::CheckForUpdates, Purpose::CheckUpdate))
+        );
+        assert_eq!(
+            state.update(Msg::InstallUpdate, None),
+            Some(Action::Send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate))
         );
     }
 

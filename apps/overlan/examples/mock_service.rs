@@ -11,7 +11,7 @@
 //! `ENDPOINT` is a pipe name (`\\.\pipe\overlan-mock`, the default on Windows)
 //! or a socket path (`/tmp/overlan-mock.sock`, the default elsewhere). The
 //! scenarios are `owner` (default), `member`, `disconnected`, `not-joined`,
-//! `removed` and `problem`. Join codes containing `REJECTED` or `UNREACHABLE` fail the
+//! `removed`, `problem` and `update` (a downloaded release is waiting). Join codes containing `REJECTED` or `UNREACHABLE` fail the
 //! way the real service would.
 
 use std::net::Ipv4Addr;
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use overlan_ipc::{
     AdminCommand, ChatMessage, Endpoint, Event, Failure, FailureCode, Hosting, InviteInfo, IpcError,
     Listener, Member, PathKind, Quality, Reader, Request, RequestKind, Response, Role, SelfInfo, ServerStats,
-    ServiceMessage, Snapshot, Status, Transport, Writer,
+    ServiceMessage, Snapshot, Status, Transport, UpdateInfo, Writer,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -38,6 +38,8 @@ enum Scenario {
     Removed,
     /// Connected, with a problem for the service to report.
     Problem,
+    /// Connected, with a downloaded update waiting to be installed.
+    Update,
 }
 
 impl Scenario {
@@ -49,6 +51,7 @@ impl Scenario {
             "not-joined" => Some(Self::NotJoined),
             "removed" => Some(Self::Removed),
             "problem" => Some(Self::Problem),
+            "update" => Some(Self::Update),
             _ => None,
         }
     }
@@ -99,7 +102,11 @@ impl Mock {
         let mut snapshot = empty_snapshot();
         let now = now_secs();
         match scenario {
-            Scenario::Owner | Scenario::Member | Scenario::Disconnected | Scenario::Problem => {
+            Scenario::Owner
+            | Scenario::Member
+            | Scenario::Disconnected
+            | Scenario::Problem
+            | Scenario::Update => {
                 let role = if scenario == Scenario::Member {
                     Role::Member
                 } else {
@@ -111,6 +118,13 @@ impl Mock {
                 }
                 if scenario == Scenario::Problem {
                     snapshot.problem = Some(FailureCode::AdapterFailed);
+                }
+                if scenario == Scenario::Update {
+                    snapshot.update = Some(UpdateInfo {
+                        version: "0.2.0".into(),
+                        notes: "Faster reconnects and a new Updates section.".into(),
+                        ready: true,
+                    });
                 }
             }
             Scenario::Removed => {
@@ -207,6 +221,19 @@ impl Mock {
                 Response::Ok
             }
             RequestKind::Admin { request } => self.admin(request),
+            RequestKind::CheckForUpdates => {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                Response::Update {
+                    update: self.snapshot().update,
+                }
+            }
+            RequestKind::ApplyUpdate => {
+                if self.snapshot().update.is_some_and(|update| update.ready) {
+                    Response::Ok
+                } else {
+                    failure(FailureCode::NoUpdate, "nothing to install")
+                }
+            }
         }
     }
 
@@ -388,6 +415,7 @@ fn empty_snapshot() -> Snapshot {
         hosting: None,
         chat: Vec::new(),
         problem: None,
+        update: None,
     }
 }
 

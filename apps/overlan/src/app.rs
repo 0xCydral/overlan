@@ -3,13 +3,15 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use iced::widget::column;
 use iced::{Element, Size, Subscription, Task, Theme, clipboard, window};
 use overlan_ipc::{
     AdminCommand, ChatMessage, Endpoint, Event as ServiceEvent, Failure, FailureCode, InviteInfo,
-    RequestKind, Response, Role, ServerStats, ServiceMessage, Snapshot, Status,
+    RequestKind, Response, Role, ServerStats, ServiceMessage, Snapshot, Status, UpdateInfo,
 };
 use overlan_ui::anim::{self, Clock};
 use overlan_ui::theme;
+use overlan_ui::theme::metrics::SPACE_SM;
 use overlan_ui::widget::modal::{confirm, modal};
 use overlan_ui::widget::toast::{self, toast_layer};
 
@@ -51,6 +53,8 @@ pub(crate) enum Message {
     ConfirmDialog,
     CloseDialog,
     DismissProblem,
+    InstallUpdate,
+    DismissUpdate,
     ToastExpired(u64),
 }
 
@@ -112,6 +116,8 @@ pub(crate) struct App {
     toast_seq: u64,
     unread_chat: u32,
     dismissed_problem: Option<FailureCode>,
+    /// The version whose notice the user sent away with "Later".
+    dismissed_update: Option<String>,
 }
 
 impl App {
@@ -139,6 +145,7 @@ impl App {
             toast_seq: 0,
             unread_chat: 0,
             dismissed_problem: None,
+            dismissed_update: None,
         }
     }
 
@@ -226,6 +233,15 @@ impl App {
             }
             Message::DismissProblem => {
                 self.dismissed_problem = self.snapshot.as_ref().and_then(|snapshot| snapshot.problem);
+                Task::none()
+            }
+            Message::InstallUpdate => self.send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate),
+            Message::DismissUpdate => {
+                self.dismissed_update = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.update.as_ref())
+                    .map(|update| update.version.clone());
                 Task::none()
             }
             Message::ToastExpired(id) => {
@@ -371,6 +387,7 @@ impl App {
             }
             Response::Invites { invites } => self.set_invites(invites),
             Response::Stats(stats) => self.set_stats(stats),
+            Response::Update { update } => self.on_update_checked(purpose.as_ref(), update.as_ref()),
             Response::Error(failure) => self.on_failure(purpose.as_ref(), &failure),
         }
     }
@@ -385,8 +402,22 @@ impl App {
         Task::none()
     }
 
+    fn on_update_checked(&mut self, purpose: Option<&Purpose>, update: Option<&UpdateInfo>) -> Task<Message> {
+        if purpose != Some(&Purpose::CheckUpdate) {
+            return Task::none();
+        }
+        match update {
+            None => self.show_toast(toast::Kind::Ok, Key::UpdatesUpToDate),
+            Some(update) => {
+                let text = self.lang.tf(Key::UpdatesFound, &[("version", &update.version)]);
+                self.show_text_toast(toast::Kind::Ok, text)
+            }
+        }
+    }
+
     fn on_ok(&mut self, purpose: Option<Purpose>) -> Task<Message> {
         match purpose {
+            Some(Purpose::ApplyUpdate) => self.show_toast(toast::Kind::Ok, Key::UpdateStarting),
             Some(Purpose::SetName) => self.show_toast(toast::Kind::Ok, Key::SettingsNameSaved),
             Some(Purpose::RenameNetwork) => self.show_toast(toast::Kind::Ok, Key::NetworkRenamed),
             Some(Purpose::Repair) => self.show_toast(toast::Kind::Ok, Key::RepairDone),
@@ -539,11 +570,27 @@ impl App {
             .problem
             .filter(|code| self.dismissed_problem != Some(*code))
             .map(|code| screen::shell::problem(ctx, code, Message::DismissProblem));
+        let update = snapshot
+            .update
+            .as_ref()
+            .filter(|update| update.ready && self.dismissed_update.as_ref() != Some(&update.version))
+            .map(|update| {
+                let installing = self.pending.any(|p| *p == Purpose::ApplyUpdate);
+                screen::shell::update_ready(
+                    ctx,
+                    update,
+                    installing,
+                    Message::InstallUpdate,
+                    Message::DismissUpdate,
+                )
+            });
+        let notices: Vec<Element<'a, Message>> = [problem, update].into_iter().flatten().collect();
+        let notices = (!notices.is_empty()).then(|| column(notices).spacing(SPACE_SM).into());
         let toolbar = screen::shell::toolbar(ctx, tab, self.is_owner(), self.unread_chat, Message::Navigate);
 
         screen::shell::frame(
             screen::shell::header(ctx, snapshot),
-            problem,
+            notices,
             toast_layer(page, toast),
             toolbar,
         )
