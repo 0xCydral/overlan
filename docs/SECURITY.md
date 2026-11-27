@@ -36,7 +36,7 @@ member's PC at risk. This document states what we protect against and how.
 | Malicious or compromised relay server | Peer traffic is end-to-end encrypted; the server sees only metadata (who talks to whom, volume). A compromised server could admit rogue members, so the server must be kept as secure as the owner's own account (see hardening). |
 | Forged server move | Move notices must be signed by the owner's Ed25519 key and carry a higher sequence number. |
 | Stolen owner PC / admin backup | Admin backups are encrypted with Argon2id + XChaCha20-Poly1305 and a user password. Device keys at rest are readable only by SYSTEM/root (and sealed with DPAPI on Windows). |
-| Malicious local user talking to the service | The IPC endpoint is restricted to interactive users on the machine; it exposes no secrets and cannot export keys. |
+| Malicious local user talking to the service | On Windows the named pipe rejects remote clients and its DACL grants interactive users only read/write data (not `FILE_CREATE_PIPE_INSTANCE`), so they cannot add a rogue server instance; the service creates the first instance at boot. On Linux the socket lives in a root-owned runtime directory. The protocol exposes no secrets and cannot export keys. |
 | Tampered update | Updates are signed; the updater verifies the signature against a public key compiled into the app. |
 | Denial of service against the server | Rate limits on handshakes and relay bandwidth per member; bounded queues; malformed input never panics. |
 

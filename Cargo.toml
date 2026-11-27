@@ -45,6 +45,7 @@ subtle = "2.6"
 
 # platform
 tun-rs = { version = "2.8", features = ["async_tokio"] }
+windows-sys = "0.61"
 
 # errors and diagnostics
 thiserror = "2"
