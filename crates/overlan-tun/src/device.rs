@@ -44,3 +44,31 @@ pub trait TunDevice: Send + Sync + 'static {
     /// an operating system interface, such as [`MemoryTun`](crate::MemoryTun).
     fn index(&self) -> Option<u32>;
 }
+
+/// Validates the arguments of a `recv` call.
+pub(crate) fn check_recv_buffer(buf: &[u8], mtu: u16) -> io::Result<()> {
+    if buf.len() < usize::from(mtu) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "receive buffer of {} bytes is smaller than the MTU ({mtu})",
+                buf.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates the argument of a `send` call.
+pub(crate) fn check_packet(packet: &[u8], mtu: u16) -> io::Result<()> {
+    if packet.is_empty() || packet.len() > usize::from(mtu) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "packet of {} bytes is empty or larger than the MTU ({mtu})",
+                packet.len()
+            ),
+        ));
+    }
+    Ok(())
+}
