@@ -1,4 +1,4 @@
-//! Section headers, list titles and key-value rows.
+//! Section headers, list titles, key-value rows and dividers.
 
 use iced::widget::{row, space};
 use iced::{Alignment, Element, Length};
@@ -76,4 +76,13 @@ pub fn key_value_mono<'a, Message: 'a>(key: &str, value: &str) -> Element<'a, Me
             .font(font::MONO)
             .color(color::TEXT),
     )
+}
+
+/// A 1px horizontal rule in the border color.
+pub fn divider<'a, Message: 'a>() -> Element<'a, Message> {
+    iced::widget::container("")
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(|_theme| crate::style::container::filled(color::BORDER, 0.0))
+        .into()
 }
