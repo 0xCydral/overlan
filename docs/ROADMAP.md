@@ -1,0 +1,46 @@
+# Roadmap
+
+Windows is the primary platform, Linux second, macOS last.
+
+## Phase 0 — Foundations
+- [x] Architecture, protocol and security design
+- [x] Workspace, lints, formatting, CI
+
+## Phase 1 — Protocol and crypto
+- [ ] `overlan-proto`: datagram framing, handshake payloads, control messages, invites
+- [ ] `overlan-crypto`: identities, Noise IK sessions, transport encryption, replay window, rekeying, move-notice signatures, admin backup sealing
+
+## Phase 2 — Server and relay
+- [ ] Member registry and persistent state (atomic writes)
+- [ ] Client sessions, invites, bootstrap owner
+- [ ] Relay forwarding, peer list updates, presence, chat
+- [ ] Rate limiting and bounded resources
+- [ ] TCP/443 fallback listener
+
+## Phase 3 — Client engine
+- [ ] Engine with in-memory TUN for tests
+- [ ] Server session, peer sessions over relay
+- [ ] Routing, anti-spoofing, broadcast/multicast fan-out
+- [ ] Hole punching and direct paths with fallback
+- [ ] Latency and loss statistics
+- [ ] In-process integration tests (server + clients)
+
+## Phase 4 — Platform
+- [ ] `overlan-tun`: Wintun (Windows), TUN (Linux), utun (macOS)
+- [ ] `overlan-sys`: address, metric, firewall rules, network profile (Windows), equivalents on Linux
+- [ ] `overlan-service`: Windows service, systemd unit, IPC server
+
+## Phase 5 — Application
+- [ ] `overlan-ui`: theme, tokens and reusable widgets
+- [ ] `overlan` GUI: onboarding, group list, hosting, chat, help, settings, i18n (en/es)
+- [ ] Tray, autostart, notifications
+
+## Phase 6 — Administration
+- [ ] Server install/repair/move over SSH from the app
+- [ ] Invites, member management, server statistics
+- [ ] Encrypted admin backup and restore
+
+## Phase 7 — Distribution
+- [ ] Windows installer bundling Wintun and the service
+- [ ] Signed auto-updates
+- [ ] Linux packages; macOS later

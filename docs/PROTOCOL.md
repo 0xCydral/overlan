@@ -1,0 +1,243 @@
+# Overlan — Wire Protocol (v1)
+
+All multi-byte integers are little-endian unless stated otherwise.
+
+## Transport
+
+Overlan speaks UDP. Every datagram starts with a one-byte message type.
+When UDP to the server is unavailable, the client opens a TCP connection to
+the server (default port 443) and sends the same datagrams, each prefixed by
+its length as a big-endian `u16`.
+
+| Type | Name | Direction |
+|---|---|---|
+| `0x01` | HandshakeInit | initiator → responder |
+| `0x02` | HandshakeResponse | responder → initiator |
+| `0x03` | Transport | both |
+| `0x04` | Relay | client ↔ server |
+| `0x05` | Punch | peer → peer |
+
+Unknown types and malformed datagrams are dropped silently.
+
+## Cryptography
+
+- Handshake: `Noise_IK_25519_ChaChaPoly_BLAKE2s` with prologue
+  `b"overlan/1"`. The initiator always knows the responder's static key in
+  advance (the server key from the invite; peer keys from the server's peer
+  list), so both sides are authenticated after one round trip.
+- Transport: ChaCha20-Poly1305 with the keys from the completed handshake.
+  The 96-bit nonce is `0x00000000 || counter_le64`. Counters start at 0 and
+  never repeat within a session.
+- Replay protection: a 2048-entry sliding window per session. Packets older
+  than the window or already seen are dropped.
+- Rekeying: the initiator starts a new handshake when a session is older
+  than 120 s or has sent 2^60 messages. A session is rejected after 180 s.
+  The previous session stays valid for 10 s after a new one is established so
+  in-flight packets are not lost.
+
+## Session indices
+
+Each side picks a random non-zero 32-bit index for every session it takes
+part in. Datagrams are addressed by the receiver's index, not by the source
+address, so sessions survive endpoint changes (Wi-Fi to cable, NAT rebinding).
+The endpoint of a session is updated to the source of the latest packet that
+authenticates successfully.
+
+## Messages
+
+### HandshakeInit (`0x01`)
+
+```
+u8   type = 0x01
+u32  sender_index
+[]   noise message 1  (ephemeral 32 | encrypted static 48 | encrypted payload)
+```
+
+### HandshakeResponse (`0x02`)
+
+```
+u8   type = 0x02
+u32  sender_index
+u32  receiver_index
+[]   noise message 2  (ephemeral 32 | encrypted payload)
+```
+
+### Transport (`0x03`)
+
+```
+u8   type = 0x03
+u32  receiver_index
+u64  counter
+[]   ciphertext  (plaintext + 16-byte tag)
+```
+
+The plaintext is empty (keepalive) or starts with a one-byte kind:
+
+| Kind | Content |
+|---|---|
+| `0x00` | one raw IPv4 packet (peer sessions only) |
+| `0x01` | one control message (see below) |
+
+### Relay (`0x04`)
+
+```
+u8   type = 0x04
+u32  node_id
+[]   inner datagram  (a HandshakeInit, HandshakeResponse or Transport
+                      belonging to a peer session)
+```
+
+- Client → server: `node_id` is the destination peer.
+- Server → client: `node_id` is the source peer, stamped by the server from
+  the authenticated session the frame arrived on. The server never trusts a
+  source id supplied by a client.
+
+The server forwards relay frames only between endpoints that hold an
+authenticated, non-expired server session. The inner datagram is end-to-end
+encrypted between the peers; the server cannot read or alter it undetected.
+
+### Punch (`0x05`)
+
+```
+u8   type = 0x05
+[16] random nonce
+```
+
+Unauthenticated, ignored on receipt. Its only purpose is to open a NAT
+mapping toward a peer's candidate endpoint during hole punching.
+
+## Handshake payloads
+
+Payloads are postcard-encoded structs.
+
+Client → server (`ClientHello`):
+
+```rust
+struct ClientHello {
+    protocol: u16,            // 1
+    app_version: String,
+    device_name: String,      // display name, max 32 chars
+    join_token: Option<[u8; 16]>,
+    owner_key: Option<[u8; 32]>, // only with the bootstrap token, see below
+}
+```
+
+The very first device to join uses the **bootstrap token** that the server
+prints once when it is installed (the admin app reads it over SSH). That
+handshake must also carry `owner_key`, the Ed25519 public key generated on
+the owner's device; the server stores it and gives that member the `Owner`
+role. The bootstrap token is then destroyed.
+
+Server → client (`ServerHello`):
+
+```rust
+struct ServerHello {
+    node_id: NodeId,          // u32, stable per member
+    address: Ipv4Addr,        // overlay address
+    prefix_len: u8,           // e.g. 16
+    network_name: String,
+    owner_key: [u8; 32],      // Ed25519 public key that signs move notices
+    role: Role,               // Member | Owner
+}
+```
+
+Peer → peer (`PeerHello`): `{ node_id: NodeId }`. The responder accepts the
+handshake only if the initiator's static key matches the key the server
+published for that `node_id`.
+
+A device that is not a member and presents no valid token receives no
+response.
+
+## Control messages
+
+Postcard-encoded enums. Receivers ignore variants they do not understand so
+newer clients and servers interoperate within protocol version 1.
+
+Client → server:
+
+| Message | Purpose |
+|---|---|
+| `Endpoints { local: Vec<SocketAddr> }` | local candidate endpoints for hole punching |
+| `Connect { peer: NodeId }` | request candidates to start hole punching |
+| `Presence { hosting: Option<Hosting> }` | what the member is hosting (game name, optional port) |
+| `Chat { text: String }` | group chat (max 1000 chars) |
+| `Stats { server_rtt_ms: u32, loss_pct: u8 }` | self-reported link quality |
+| `Admin { id: u32, request: AdminRequest }` | owner-only operations |
+
+Server → client:
+
+| Message | Purpose |
+|---|---|
+| `Peers(Vec<PeerInfo>)` | full member snapshot (sent after hello) |
+| `PeerChanged(PeerInfo)` / `PeerRemoved(NodeId)` | incremental updates |
+| `Candidates { peer: NodeId, endpoints: Vec<SocketAddr> }` | punching candidates (reflexive first, then local) |
+| `Reflexive(SocketAddr)` | the client's public endpoint as seen by the server |
+| `Chat { from: NodeId, text: String, at: u64 }` | chat message |
+| `ChatHistory(Vec<ChatEntry>)` | recent history for late joiners |
+| `Move(SignedMoveNotice)` | server move notice |
+| `AdminResult { id: u32, result: AdminResponse }` | answer to an admin request |
+| `Removed` | the member was removed; the client must forget the network |
+
+Peer ↔ peer:
+
+| Message | Purpose |
+|---|---|
+| `Ping { id: u32 }` / `Pong { id: u32 }` | path latency |
+| `Move(SignedMoveNotice)` | gossip of the latest move notice |
+
+## Liveness
+
+- Clients send a keepalive to the server every 15 s and to each direct peer
+  every 20 s when idle. Both keep NAT mappings open.
+- The server marks a member offline after 45 s without traffic.
+- A direct path silent for 30 s is abandoned; traffic falls back to the relay
+  and punching is retried with exponential backoff.
+
+## Hole punching
+
+1. Peer A sends `Connect { peer: B }` to the server.
+2. The server sends `Candidates` to A (B's endpoints) and to B (A's).
+3. The peer with the lower `node_id` is the initiator. It sends
+   `HandshakeInit` to every candidate every 250 ms for up to 10 s. The other
+   peer sends `Punch` to every candidate on the same schedule.
+4. The first candidate that yields a valid `HandshakeResponse` becomes the
+   direct path. Until then, and if punching fails, the peer session is
+   established through `Relay`.
+
+## Invites
+
+```
+u8      version = 1
+[32]    server static public key
+[16]    join token
+u8      endpoint count (1..=4)
+        per endpoint: u8 family (4 | 6), [4 | 16] ip, u16 port
+u8      network name length (<= 32)
+[]      network name (UTF-8)
+```
+
+Encoded as `OVL1-` followed by Crockford base32 without padding. The server
+stores only `BLAKE2s(token)`, an expiry (default 7 days) and a label. Tokens
+are single-use.
+
+## Move notices
+
+```rust
+struct MoveNotice {
+    server_key: [u8; 32],
+    endpoints: Vec<SocketAddr>,
+    sequence: u64,            // strictly increasing
+    issued_at: u64,           // unix seconds
+}
+struct SignedMoveNotice { notice: MoveNotice, signature: [u8; 64] } // Ed25519 by the owner key
+```
+
+Clients accept a notice only if the signature verifies against the owner key
+received in `ServerHello` and `sequence` is greater than the last accepted
+one.
+
+## Overhead and MTU
+
+Per-packet overhead on a direct IPv4 path: IP 20 + UDP 8 + header 13 + kind 1
++ tag 16 = 58 bytes (78 over IPv6, +5 when relayed). The overlay interface MTU
+is 1380, which fits common PPPoE and IPv6 paths without fragmentation.

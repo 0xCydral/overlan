@@ -1,0 +1,250 @@
+# Overlan — Architecture
+
+Overlan is a self-hosted virtual LAN for playing games with friends over the
+internet. Every member gets an address on a private overlay network, LAN game
+discovery works as if everyone were in the same room, and nobody has to open
+ports on their router.
+
+This document describes the system as a whole. The wire format lives in
+[PROTOCOL.md](PROTOCOL.md) and the threat model in [SECURITY.md](SECURITY.md).
+
+## Goals
+
+1. **It always connects.** No port forwarding, no ISP calls, works behind
+   CGNAT and strict firewalls. Direct peer-to-peer when possible, relayed
+   through the coordination server otherwise, TCP/443 as a last resort.
+2. **One app, nothing else to install.** A single installer per platform. No
+   third-party VPN clients, drivers or accounts. No third-party services at
+   runtime (no DDNS, no STUN providers, no cloud APIs).
+3. **Effortless.** Join with an invite code. Connect with one button. The admin
+   installs or moves the server from the app.
+4. **Network-efficient.** UDP transport, minimal per-packet overhead, no
+   TCP-over-TCP, direct paths preferred.
+5. **Secure by default.** Modern, well-known primitives (Noise, X25519,
+   ChaCha20-Poly1305, BLAKE2s, Ed25519). No custom cryptography. End-to-end
+   encryption between peers, even when relayed. Least privilege.
+6. **Fast and light.** Native Rust everywhere, including the UI (iced).
+
+## Non-goals (v1)
+
+- Layer-2 (Ethernet) emulation. Overlan is a layer-3 (IP) overlay; it carries
+  IPv4 unicast, broadcast and multicast, which covers modern LAN games.
+  Non-IP protocols such as IPX are out of scope.
+- Multiple networks per device, mesh federation, or exit-node/VPN routing of
+  general internet traffic.
+- Mobile platforms.
+
+## Platforms
+
+| Platform | Priority | TUN backend | Background service |
+|---|---|---|---|
+| Windows 10/11 x64 | Primary | Wintun (bundled, signed DLL) | Windows Service (LocalSystem) |
+| Linux x64 | Secondary | Kernel TUN (`/dev/net/tun`) | systemd unit (root, `CAP_NET_ADMIN`) |
+| macOS | Low | `utun` (built in) | launchd daemon |
+| Server | — | none | Linux static binary (musl), systemd |
+
+## Components
+
+```
+┌──────────────── user's PC ─────────────────┐          ┌───────── VPS ─────────┐
+│                                            │          │                       │
+│  overlan (GUI, iced)   ◄──local IPC──►     │          │   overlan-server      │
+│  unprivileged                              │   UDP    │   coordination +      │
+│                       overlan-service      │ ◄──────► │   relay               │
+│                       privileged:          │  TCP 443 │                       │
+│                       TUN + engine         │ fallback └───────────────────────┘
+│                            ▲               │                  ▲
+└────────────────────────────┼───────────────┘                  │ coordination
+                             │ direct (hole-punched) UDP        │
+                             ▼                                  │
+                      friend's overlan-service  ────────────────┘
+```
+
+- **GUI (`apps/overlan`)** — iced application. Never needs elevation. Talks to
+  the local service over IPC. Shows the group, ping, hosting, chat, admin tools.
+- **Service (`apps/overlan-service`)** — long-running privileged process that
+  owns the virtual adapter and runs the network engine. Installed once by the
+  installer. Keeps the device online even when the GUI is closed.
+- **Server (`apps/overlan-server`)** — single static binary on the admin's VPS.
+  Authenticates members, assigns virtual addresses, exchanges endpoints for
+  hole punching, relays traffic when a direct path is impossible, and carries
+  group features (presence, hosting announcements, chat).
+
+### Workspace layout
+
+```
+crates/
+  overlan-proto      wire types, framing, encoding. No I/O, no crypto state.
+  overlan-crypto     Noise sessions, transport keys, replay window, identities,
+                     invite and signature helpers.
+  overlan-core       client engine: sessions, path selection, NAT traversal,
+                     packet routing, broadcast fan-out, stats. Runtime-agnostic
+                     traits for the TUN device and sockets so it is testable.
+  overlan-tun        platform TUN implementations (Wintun, Linux, utun).
+  overlan-sys        platform network configuration: addresses, routes,
+                     interface metric, firewall rules, network profile.
+  overlan-ipc        GUI <-> service protocol and transports
+                     (named pipe on Windows, Unix socket elsewhere).
+  overlan-ui         reusable iced widgets, theme and design tokens.
+apps/
+  overlan            GUI
+  overlan-service    background service
+  overlan-server     coordination + relay server
+```
+
+Dependency direction is strictly downward: `apps` → `core`/`ipc`/`ui`/`sys`/
+`tun` → `crypto` → `proto`. `proto` and `crypto` never depend on Tokio or on
+platform code.
+
+## Identities and membership
+
+- **Device key**: an X25519 static key pair generated by the service on first
+  run. It never leaves the device (except inside an encrypted admin backup).
+  The public key is the device's identity.
+- **Server key**: an X25519 static key pair generated when the server is
+  installed. Its public key is part of every invite, so clients authenticate
+  the server from the first packet.
+- **Owner key**: an Ed25519 key pair held by the owner's device. It signs
+  server-move notices so clients only follow moves the owner approved.
+- **Members**: the server keeps a registry `device public key → member`
+  (display name, virtual address, role, created date). Removing a member
+  deletes the entry and closes its sessions immediately.
+
+### Invites
+
+An invite is a short-lived, single-use token. The owner asks the server to
+create one; the server stores only `BLAKE2s(token)` with an expiry (7 days).
+The invite code given to the friend encodes:
+
+```
+version | server public key | server endpoints (IP:port list) | token | network name
+```
+
+encoded as `OVL1-` + base32 (Crockford, no padding), so it survives being
+pasted through chat apps. Joining performs a Noise handshake with the server
+using the new device key and presents the token inside the encrypted
+handshake payload. The server consumes the token and registers the device key.
+A leaked code is useless once used, and useless to anyone who cannot also
+reach the server.
+
+## Addressing
+
+- Default overlay subnet: `10.88.0.0/16`, chosen to avoid the common home
+  ranges (`192.168.x.x`, `10.0.x.x`) and CGNAT (`100.64.0.0/10`). Configurable
+  per network at install time.
+- The server assigns each member a stable address (`.1` is reserved for the
+  server's virtual presence). Addresses persist across reconnects so games and
+  friends can remember them.
+- Broadcast (`255.255.255.255`, `10.88.255.255`) and multicast
+  (`224.0.0.0/4`) packets written to the TUN device are fanned out to every
+  online peer. This is what makes LAN game discovery work.
+
+## Data path
+
+1. A game sends an IPv4 packet to `10.88.0.23`. The OS routes it to the
+   Overlan adapter.
+2. The service reads it from the TUN device, looks up the peer owning that
+   address, and picks the best **path** to it:
+   - **Direct**: an established peer session over a hole-punched UDP path.
+   - **Relay**: the same peer session, but the encrypted datagram is wrapped
+     and sent to the server, which forwards it without being able to read it.
+3. The packet is encrypted with the peer session keys (ChaCha20-Poly1305) and
+   sent. The receiver decrypts, checks the replay window, verifies the source
+   address belongs to the sending peer (anti-spoofing) and writes it to its
+   TUN device.
+
+Peer sessions are always end-to-end; the relay never holds peer keys.
+
+## Connectivity
+
+Connection establishment, in order of preference:
+
+1. **Direct UDP via hole punching.** Each client keeps a session with the
+   server. The server sees each client's public (reflexive) endpoint and also
+   learns its local endpoints. When peer A wants to reach peer B, the server
+   sends each side the other's candidate endpoints. Both sides send Noise
+   handshake initiations to every candidate at the same time; the first path
+   that completes a handshake wins. NAT mappings are kept alive with
+   keepalives every 20 s.
+2. **Relayed UDP through the server.** Used immediately while hole punching is
+   in progress and permanently when it fails (symmetric NAT on both sides,
+   some CGNATs, restrictive networks). Traffic starts flowing on the relay
+   right away, so users never wait for punching to finish.
+3. **TCP on port 443.** When UDP to the server is blocked entirely, the client
+   tunnels the same datagrams over a TCP stream to the server on 443.
+
+The service upgrades from relay to direct transparently and falls back if a
+direct path goes silent.
+
+## Server moves without a domain
+
+Invites carry IP endpoints, not hostnames, so Overlan depends on no DNS
+service. To move to a new VPS:
+
+1. The owner installs the server on the new VPS from the app, restoring the
+   same server state (server key, members, addresses).
+2. The old server sends every connected client a **move notice** signed with
+   the owner key, containing the new endpoints. Clients verify the signature,
+   persist the new endpoints and reconnect.
+3. Clients that were offline learn the new endpoints from any online peer
+   that already knows them (peers share the latest signed notice).
+
+Because the server key is preserved, existing members keep working without
+new invites.
+
+## Group features
+
+Presence, hosting announcements, chat and ping statistics are control
+messages carried over the client–server session (not raw broadcasts), so the
+server knows who is online, offline members can be listed, and late joiners
+receive recent chat. Ping is measured on the actual path in use (direct or
+relayed).
+
+## Administration
+
+The owner's device is flagged with the `owner` role. Admin operations
+(create invite, list and remove members, server stats, move notice) are
+authenticated control messages on the existing encrypted session. SSH is used
+only to install, repair or move the server binary; day-to-day administration
+never needs it.
+
+Admin backup: an export file containing the owner key and server state,
+encrypted with a user password (Argon2id + XChaCha20-Poly1305), so the owner
+can administer from another PC.
+
+## Persistence
+
+| Where | What | Protection |
+|---|---|---|
+| Service data dir (`%ProgramData%\Overlan`, `/var/lib/overlan`) | device key, network config, cached peers, latest move notice | OS permissions (SYSTEM/root only); device key additionally sealed with DPAPI (machine scope) on Windows |
+| GUI config dir | language, notification and UI preferences | none needed (no secrets) |
+| Server data dir (`/var/lib/overlan-server`) | server key, members, invites (hashed), owner public key | `0600`, dedicated system user |
+
+All writes are atomic (write to temporary file, fsync, rename).
+
+## Updates and distribution
+
+- Installers built in CI (Windows NSIS, Linux `.deb`/AppImage, macOS later).
+- Updates are signed (minisign/Ed25519) and fetched from a public releases
+  repository. The app verifies signatures before installing.
+- The server binary is versioned with the app; the admin tools install the
+  matching server version.
+
+## Observability
+
+Structured logging with `tracing`. The service writes rotating log files to
+its data directory; the GUI can open them for troubleshooting. No telemetry.
+
+## Engineering standards
+
+- Rust stable, edition 2024. `#![forbid(unsafe_code)]` everywhere except the
+  narrow platform modules that require FFI, where every `unsafe` block carries
+  a `SAFETY:` comment.
+- Libraries return typed errors (`thiserror`); binaries use `anyhow` at the
+  edges.
+- `cargo fmt`, `cargo clippy -D warnings` and tests run in CI on Windows and
+  Linux.
+- Protocol and crypto code is covered by unit tests; the engine has
+  in-process integration tests (server + several clients over loopback with
+  in-memory TUN devices).
+- Conventional Commits.
