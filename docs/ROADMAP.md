@@ -7,8 +7,8 @@ Windows is the primary platform, Linux second, macOS last.
 - [x] Workspace, lints, formatting, CI
 
 ## Phase 1 — Protocol and crypto
-- [ ] `overlan-proto`: datagram framing, handshake payloads, control messages, invites
-- [ ] `overlan-crypto`: identities, Noise IK sessions, transport encryption, replay window, rekeying, move-notice signatures, admin backup sealing
+- [x] `overlan-proto`: datagram framing, handshake payloads, control messages, invites
+- [x] `overlan-crypto`: identities, Noise IK sessions, transport encryption, replay window, rekeying, move-notice signatures, admin backup sealing
 
 ## Phase 2 — Server and relay
 - [ ] Member registry and persistent state (atomic writes)
