@@ -323,7 +323,9 @@ impl Mock {
                     code: fake_code(id),
                 }
             }
-            AdminCommand::ListInvites => Response::Invites(self.lock().invites.clone()),
+            AdminCommand::ListInvites => Response::Invites {
+                invites: self.lock().invites.clone(),
+            },
             AdminCommand::RevokeInvite { id } => {
                 let mut model = self.lock();
                 let before = model.invites.len();

@@ -81,15 +81,16 @@ pub(crate) fn admin_response(response: AdminResponse) -> ipc::Response {
     match response {
         AdminResponse::Done => ipc::Response::Ok,
         AdminResponse::Invite { id, code } => ipc::Response::Invite { id, code },
-        AdminResponse::Invites(list) => ipc::Response::Invites(
-            list.into_iter()
+        AdminResponse::Invites(list) => ipc::Response::Invites {
+            invites: list
+                .into_iter()
                 .map(|i| ipc::InviteInfo {
                     id: i.id,
                     label: i.label,
                     expires_at: i.expires_at,
                 })
                 .collect(),
-        ),
+        },
         AdminResponse::Stats(s) => ipc::Response::Stats(ipc::ServerStats {
             uptime_secs: s.uptime_secs,
             online: s.online,
@@ -120,11 +121,13 @@ mod tests {
         }]));
         assert_eq!(
             invites,
-            ipc::Response::Invites(vec![ipc::InviteInfo {
-                id: 4,
-                label: "luis".into(),
-                expires_at: 99
-            }])
+            ipc::Response::Invites {
+                invites: vec![ipc::InviteInfo {
+                    id: 4,
+                    label: "luis".into(),
+                    expires_at: 99
+                }]
+            }
         );
         let stats = admin_response(AdminResponse::Stats(ServerStats {
             uptime_secs: 1,

@@ -120,7 +120,10 @@ pub enum Response {
         code: String,
     },
     /// Pending invites.
-    Invites(Vec<InviteInfo>),
+    Invites {
+        /// The invites, soonest expiry first.
+        invites: Vec<InviteInfo>,
+    },
     /// Server statistics.
     Stats(ServerStats),
     /// The request failed.
@@ -385,6 +388,67 @@ mod tests {
             let json = serde_json::to_string(&request).unwrap_or_else(|e| panic!("{e}"));
             let back: Request = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(back, request);
+        }
+    }
+
+    #[test]
+    fn every_response_variant_serializes() {
+        let snapshot = Snapshot {
+            service_version: "0.1.0".into(),
+            status: Status::Connected,
+            network_name: Some("Friday".into()),
+            me: None,
+            transport: Some(Transport::Udp),
+            server_quality: Quality::default(),
+            members: Vec::new(),
+            hosting: None,
+            chat: Vec::new(),
+            problem: None,
+        };
+        let responses = [
+            Response::Ok,
+            Response::State(Box::new(snapshot.clone())),
+            Response::Invite {
+                id: 1,
+                code: "OVL1-X".into(),
+            },
+            Response::Invites {
+                invites: vec![InviteInfo {
+                    id: 1,
+                    label: "luis".into(),
+                    expires_at: 9,
+                }],
+            },
+            Response::Stats(ServerStats {
+                uptime_secs: 1,
+                online: 2,
+                relayed_bytes: 3,
+            }),
+            Response::Error(Failure {
+                code: FailureCode::Internal,
+                detail: "x".into(),
+            }),
+        ];
+        for response in responses {
+            let message = ServiceMessage::Response { id: 3, response };
+            let json = serde_json::to_string(&message).unwrap_or_else(|e| panic!("{e}"));
+            let back: ServiceMessage = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(back, message);
+        }
+        let events = [
+            Event::State(Box::new(snapshot)),
+            Event::Chat(ChatMessage {
+                from: 1,
+                from_name: "Ana".into(),
+                text: "hi".into(),
+                at: 5,
+            }),
+        ];
+        for event in events {
+            let message = ServiceMessage::Event(event);
+            let json = serde_json::to_string(&message).unwrap_or_else(|e| panic!("{e}"));
+            let back: ServiceMessage = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(back, message);
         }
     }
 

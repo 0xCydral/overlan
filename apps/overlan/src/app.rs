@@ -364,7 +364,7 @@ impl App {
                 }
                 self.send(admin_command(AdminCommand::ListInvites), Purpose::ListInvites)
             }
-            Response::Invites(invites) => self.set_invites(invites),
+            Response::Invites { invites } => self.set_invites(invites),
             Response::Stats(stats) => self.set_stats(stats),
             Response::Error(failure) => self.on_failure(purpose.as_ref(), &failure),
         }
