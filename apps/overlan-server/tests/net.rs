@@ -91,6 +91,7 @@ fn owner_init(server: &Running) -> (Initiator, Vec<u8>, overlan_proto::SessionIn
         device_name: "Owner".into(),
         join_token: Some(server.bootstrap.0),
         owner_key: Some(OwnerKey::generate().public()),
+        fresh: true,
     };
     let mut noise = Vec::new();
     let initiator = Initiator::start(&key, &server.server_key, &hello.encode(), &mut noise)

@@ -24,6 +24,10 @@ pub struct ClientHello {
     pub join_token: Option<[u8; TOKEN_LEN]>,
     /// Owner signing key; only valid together with the bootstrap token.
     pub owner_key: Option<[u8; 32]>,
+    /// The client holds no state from an earlier session (it just started
+    /// or lost the server): the server sends the full initial state again
+    /// once this session is confirmed. `false` for a rekey.
+    pub fresh: bool,
 }
 
 impl ClientHello {
@@ -88,6 +92,10 @@ pub struct PeerHello {
     /// The initiator's node id; the responder checks it matches the
     /// initiator's static key as published by the server.
     pub node_id: NodeId,
+    /// Strictly increasing per initiator (seeded from its wall clock in
+    /// milliseconds). The responder rejects a value it has already seen,
+    /// so a captured handshake cannot be replayed to replace a live session.
+    pub stamp: u64,
 }
 
 impl PeerHello {
@@ -113,6 +121,7 @@ mod tests {
             device_name: "Jean".into(),
             join_token: Some([3; TOKEN_LEN]),
             owner_key: None,
+            fresh: true,
         }
     }
 
@@ -154,7 +163,10 @@ mod tests {
 
     #[test]
     fn peer_hello_round_trip() {
-        let hello = PeerHello { node_id: NodeId(12) };
+        let hello = PeerHello {
+            node_id: NodeId(12),
+            stamp: 1_700_000_000_000,
+        };
         assert_eq!(PeerHello::decode(&hello.encode()), Ok(hello));
         assert!(PeerHello::decode(&[]).is_err());
     }

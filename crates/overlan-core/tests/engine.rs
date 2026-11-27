@@ -19,6 +19,7 @@ const SERVER: &str = "192.0.2.1:443";
 
 struct Node {
     engine: Engine,
+    config: EngineConfig,
     addr: SocketAddr,
     tun: Vec<Vec<u8>>,
     events: Vec<Event>,
@@ -36,6 +37,8 @@ struct Sim {
     /// Drop UDP between these node indexes and the server (forces TCP).
     block_udp_to_server: Vec<usize>,
     next_tcp: u64,
+    /// Handshake initiations seen between clients: (from, to, datagram).
+    captured_inits: Vec<(SocketAddr, usize, Vec<u8>)>,
 }
 
 impl Sim {
@@ -57,6 +60,7 @@ impl Sim {
             block_direct: false,
             block_udp_to_server: Vec::new(),
             next_tcp: 1,
+            captured_inits: Vec::new(),
         };
         (sim, bootstrap)
     }
@@ -72,13 +76,41 @@ impl Sim {
             move_sequence: 0,
         };
         self.nodes.push(Node {
-            engine: Engine::new(config, self.now),
+            engine: Engine::new(config.clone(), self.now),
+            config,
             addr: addr.parse().unwrap_or_else(|_| unreachable!()),
             tun: Vec::new(),
             events: Vec::new(),
             tcp_id: None,
         });
         self.nodes.len() - 1
+    }
+
+    /// Restarts node `i` from its stored identity (like a service restart):
+    /// fresh engine state, a new UDP port, no join credentials.
+    fn restart(&mut self, i: usize, addr: &str) {
+        let mut config = self.nodes[i].config.clone();
+        config.join = None;
+        self.nodes[i] = Node {
+            engine: Engine::new(config.clone(), self.now),
+            config,
+            addr: addr.parse().unwrap_or_else(|_| unreachable!()),
+            tun: Vec::new(),
+            events: Vec::new(),
+            tcp_id: None,
+        };
+    }
+
+    /// Sends `payload` from node `from` to node `to` and reports whether it
+    /// arrived.
+    fn delivers(&mut self, from: usize, to: usize, payload: &[u8]) -> bool {
+        let (a, b) = (self.address(from), self.address(to));
+        let now = self.now;
+        self.nodes[from]
+            .engine
+            .handle_tun(&udp_packet(a, b, payload), now);
+        self.pump();
+        self.nodes[to].tun.last().map(|p| &p[28..]) == Some(payload)
     }
 
     fn node_by_addr(&self, addr: SocketAddr) -> Option<usize> {
@@ -130,6 +162,9 @@ impl Sim {
                 } else if let Some(j) = self.node_by_addr(to)
                     && !self.block_direct
                 {
+                    if datagram.first() == Some(&0x01) {
+                        self.captured_inits.push((from, j, datagram.clone()));
+                    }
                     self.nodes[j].engine.handle_udp(from, &datagram, now);
                 }
             }
@@ -163,6 +198,10 @@ impl Sim {
                         && !self.block_udp_to_server.contains(&j)
                     {
                         let from = self.server_addr;
+                        // Relayed handshake initiation: relay header, then 0x01.
+                        if item.datagram.first() == Some(&0x04) && item.datagram.get(5) == Some(&0x01) {
+                            self.captured_inits.push((from, j, item.datagram.clone()));
+                        }
                         self.nodes[j].engine.handle_udp(from, &item.datagram, now);
                     }
                 }
@@ -371,6 +410,69 @@ fn falls_back_to_tcp_when_udp_is_blocked() {
     let server = sim.nodes[owner].engine.server();
     assert!(server.connected, "should connect over TCP");
     assert!(matches!(server.transport, ServerTransport::Tcp(_)));
+}
+
+#[test]
+fn a_restarted_member_is_reachable_again_quickly() {
+    for block_direct in [false, true] {
+        let mut sim = Sim::pair_with(block_direct);
+        sim.run(Duration::from_secs(12));
+        assert!(sim.delivers(0, 1, b"before"), "no traffic before the restart");
+        assert!(
+            sim.delivers(1, 0, b"before back"),
+            "no traffic before the restart"
+        );
+
+        // The member restarts (higher node id, so not the preferred initiator)
+        // while the owner still holds the old session.
+        sim.restart(1, "198.51.100.20:6001");
+        sim.run(Duration::from_secs(8));
+        assert!(sim.nodes[1].engine.server().connected, "member did not reconnect");
+        assert!(
+            sim.delivers(0, 1, b"after"),
+            "owner cannot reach the restarted member (block_direct={block_direct})"
+        );
+        assert!(
+            sim.delivers(1, 0, b"after back"),
+            "restarted member cannot reach the owner (block_direct={block_direct})"
+        );
+    }
+}
+
+#[test]
+fn a_restarted_owner_is_reachable_again_quickly() {
+    let mut sim = Sim::pair();
+    sim.run(Duration::from_secs(5));
+    assert!(sim.delivers(0, 1, b"before"));
+    sim.restart(0, "203.0.113.10:5001");
+    sim.run(Duration::from_secs(8));
+    assert!(
+        sim.delivers(0, 1, b"after"),
+        "restarted owner cannot reach the member"
+    );
+    assert!(
+        sim.delivers(1, 0, b"after back"),
+        "member cannot reach the restarted owner"
+    );
+}
+
+#[test]
+fn replayed_peer_handshakes_do_not_break_the_session() {
+    let mut sim = Sim::pair();
+    sim.run(Duration::from_secs(5));
+    assert!(sim.delivers(0, 1, b"before"));
+    let captured = sim.captured_inits.clone();
+    assert!(!captured.is_empty(), "no peer handshake was captured");
+    // An on-path attacker replays every handshake it saw.
+    for (from, to, datagram) in captured {
+        let now = sim.now;
+        sim.nodes[to].engine.handle_udp(from, &datagram, now);
+    }
+    sim.pump();
+    // Past the grace period of a replaced session.
+    sim.run(Duration::from_secs(15));
+    assert!(sim.delivers(0, 1, b"after"), "the replay broke the session");
+    assert!(sim.delivers(1, 0, b"after back"), "the replay broke the session");
 }
 
 #[test]

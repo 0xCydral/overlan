@@ -141,9 +141,30 @@ struct ServerHello {
 }
 ```
 
-Peer → peer (`PeerHello`): `{ node_id: NodeId }`. The responder accepts the
-handshake only if the initiator's static key matches the key the server
-published for that `node_id`.
+`ClientHello` also carries `fresh: bool`: `true` when the client holds no
+state from an earlier session (it just started, or lost the server). The
+server then sends the full initial state (`Peers`, `ChatHistory`, the latest
+`Move`) again once the session is confirmed; a rekey sends `false`.
+
+Peer → peer (`PeerHello`): `{ node_id: NodeId, stamp: u64 }`. The responder
+accepts the handshake only if the initiator's static key matches the key the
+server published for that `node_id`, and only if `stamp` is greater than the
+last one it accepted from that peer. Stamps are seeded from the initiator's
+wall clock (ms) and incremented per handshake, so they keep increasing across
+restarts and a captured handshake cannot be replayed to replace a live
+session.
+
+Who initiates between peers:
+
+- Normally the peer with the lower `node_id`, for new sessions and rekeys.
+- The higher `node_id` initiates too after 2.5 s online without a session.
+  This recovers when the lower id still holds a stale session (the other
+  side restarted).
+- Tie-break: the lower id ignores an initiation while its own handshake is
+  pending or its session is younger than 2.5 s; the higher id always accepts
+  and abandons its own pending handshake. Both sides converge on one session.
+- A session set up through the relay resets the direct path; hole punching
+  finds it again.
 
 A device that is not a member and presents no valid token receives no
 response.

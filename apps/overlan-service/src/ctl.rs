@@ -99,8 +99,11 @@ fn print(response: Response) -> Result<()> {
         Response::Stats(stats) => serde_json::to_string_pretty(&stats)?,
         Response::Error(failure) => bail!("{:?}: {}", failure.code, failure.detail),
     };
-    writeln!(std::io::stdout().lock(), "{text}")?;
-    Ok(())
+    match writeln!(std::io::stdout().lock(), "{text}") {
+        // The reader went away (`ctl status | head`): not an error.
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 fn summary(snapshot: &Snapshot) -> Result<String> {

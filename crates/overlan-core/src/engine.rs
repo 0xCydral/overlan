@@ -50,6 +50,11 @@ const DIRECT_DEAD_AFTER: Duration = Duration::from_secs(7);
 const PROBE_WINDOW: Duration = Duration::from_secs(10);
 const PROBE_EVERY: Duration = Duration::from_millis(250);
 const CONNECT_RETRY: Duration = Duration::from_secs(30);
+/// The member with the higher node id waits this long without a session
+/// before it starts a handshake itself (normally the lower id initiates).
+/// This recovers when the other side kept a stale session, for example
+/// after this device restarted.
+const FALLBACK_INITIATE_AFTER: Duration = Duration::from_millis(2500);
 const PEER_QUEUE: usize = 16;
 
 /// Datagrams from the server arrive on one of these paths.
@@ -96,6 +101,10 @@ struct Peer {
     last_tx: Instant,
     next_connect: Instant,
     next_handshake: Instant,
+    /// When the current session was installed.
+    session_since: Instant,
+    /// Since when this peer has been online without a session.
+    waiting_since: Option<Instant>,
     queue: VecDeque<Vec<u8>>,
 }
 
@@ -117,6 +126,8 @@ impl Peer {
             last_tx: now,
             next_connect: now,
             next_handshake: now,
+            session_since: now,
+            waiting_since: None,
             queue: VecDeque::new(),
         }
     }
@@ -163,6 +174,11 @@ pub struct Engine {
     latest_move: Option<SignedMoveNotice>,
     removed: bool,
     probe_seq: u32,
+    /// Last stamp used in an outgoing peer handshake.
+    init_stamp: u64,
+    /// Highest handshake stamp accepted from each peer (replay protection);
+    /// kept across peer resets.
+    peer_stamps: HashMap<NodeId, u64>,
     scratch: Vec<u8>,
 }
 
@@ -214,6 +230,8 @@ impl Engine {
             latest_move: None,
             removed: false,
             probe_seq: 0,
+            init_stamp: wall_clock_ms(),
+            peer_stamps: HashMap::new(),
             scratch: vec![0; overlan_proto::limits::MAX_DATAGRAM_LEN],
         }
     }
@@ -575,6 +593,7 @@ impl Engine {
             device_name: self.config.device_name.clone(),
             join_token: join.map(|j| j.token),
             owner_key: join.and_then(|j| j.owner_key),
+            fresh: !self.link.confirmed,
         };
         let mut noise = Vec::with_capacity(256);
         let Ok(initiator) = Initiator::start(
@@ -819,13 +838,28 @@ impl Engine {
             peer.next_connect = now;
             self.out.push_back(Output::Event(Event::PeersChanged));
         }
-        let initiator = my_node < node;
+        let preferred = my_node < node;
         let needs_session = peer.session.is_none() && peer.handshake.is_none();
-        let needs_rekey = initiator
+        if peer.session.is_some() {
+            peer.waiting_since = None;
+        } else if peer.waiting_since.is_none() {
+            peer.waiting_since = Some(now);
+        }
+        // Normally the lower id initiates. The other side steps in when it
+        // has gone without a session for a while: the preferred initiator
+        // may hold a stale session it believes is alive.
+        let fallback = !preferred
+            && peer
+                .waiting_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= FALLBACK_INITIATE_AFTER);
+        let needs_rekey = preferred
             && peer.handshake.is_none()
             && peer.session.as_ref().is_some_and(|s| s.timers(now).needs_rekey);
         let can_reach = link_up || peer.direct.is_some();
-        if initiator && (needs_session || needs_rekey) && can_reach && now >= peer.next_handshake {
+        if (needs_rekey || (needs_session && (preferred || fallback)))
+            && can_reach
+            && now >= peer.next_handshake
+        {
             peer.next_handshake = now + PEER_HANDSHAKE_TIMEOUT;
             self.start_peer_handshake(node, now);
         }
@@ -894,13 +928,14 @@ impl Engine {
         };
         let remote = PublicKey(peer.info.public_key);
         let via = peer.direct.map_or(Via::Relay, Via::Direct);
+        self.init_stamp = self.init_stamp.max(wall_clock_ms()) + 1;
+        let hello = PeerHello {
+            node_id: my_node,
+            stamp: self.init_stamp,
+        };
         let mut noise = Vec::with_capacity(160);
-        let Ok(initiator) = Initiator::start(
-            &self.config.device_key,
-            &remote,
-            &PeerHello { node_id: my_node }.encode(),
-            &mut noise,
-        ) else {
+        let Ok(initiator) = Initiator::start(&self.config.device_key, &remote, &hello.encode(), &mut noise)
+        else {
             return;
         };
         let index = self.fresh_index();
@@ -978,10 +1013,39 @@ impl Engine {
         if !peer.info.online || peer.info.public_key != pending.remote().0 {
             return;
         }
+        // Replays of a captured handshake carry an old stamp.
+        if self
+            .peer_stamps
+            .get(&node)
+            .is_some_and(|last| hello.stamp <= *last)
+        {
+            debug!(%node, "ignoring a replayed peer handshake");
+            return;
+        }
+        // Tie-break when both sides initiate: the lower id's handshake wins.
+        // The lower id also keeps a session it just set up, so a late
+        // fallback handshake from the other side cannot split the pair onto
+        // two different sessions.
+        let my_node = self.me.as_ref().map(|m| m.node_id);
+        let preferred = my_node.is_some_and(|me| me < node);
+        if preferred
+            && (peer.handshake.is_some()
+                || (peer.session.is_some()
+                    && now.saturating_duration_since(peer.session_since) < FALLBACK_INITIATE_AFTER))
+        {
+            return;
+        }
         let mut noise_out = Vec::with_capacity(64);
         let Ok(keys) = pending.accept(&[], &mut noise_out) else {
             return;
         };
+        self.peer_stamps.insert(node, hello.stamp);
+        // Our own pending handshake lost the tie-break.
+        if let Some(peer) = self.peers.get_mut(&node)
+            && let Some((_, index, _)) = peer.handshake.take()
+        {
+            self.indices.remove(&index);
+        }
         let local = self.fresh_index();
         let mut datagram = Vec::with_capacity(noise_out.len() + 9);
         write_handshake_response(&mut datagram, local, sender, &noise_out);
@@ -1028,10 +1092,21 @@ impl Engine {
         {
             self.indices.remove(&older.local_index());
         }
-        if let Via::Direct(addr) = via {
-            peer.direct = Some(addr);
-            peer.direct_rx = now;
+        match via {
+            Via::Direct(addr) => {
+                peer.direct = Some(addr);
+                peer.direct_rx = now;
+            }
+            // A session set up through the relay says nothing about the old
+            // direct address (the peer may have restarted on another port):
+            // go back to the relay and let hole punching find the path again.
+            Via::Relay => {
+                peer.direct = None;
+                peer.next_connect = now;
+            }
         }
+        peer.session_since = now;
+        peer.waiting_since = None;
         peer.next_ping = now;
         debug!(%node, path = ?peer.path(), "peer session established");
         self.out.push_back(Output::Event(Event::PeersChanged));
@@ -1232,4 +1307,12 @@ impl Engine {
         self.probe_seq = self.probe_seq.wrapping_add(1);
         self.probe_seq
     }
+}
+
+/// Wall-clock milliseconds, used only to seed handshake stamps so they keep
+/// increasing across restarts of this device.
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

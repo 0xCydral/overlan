@@ -113,6 +113,7 @@ impl Client {
             device_name: name.into(),
             join_token: token.map(|t| t.0),
             owner_key: owner.map(OwnerKey::public),
+            fresh: true,
         };
         let mut noise = Vec::new();
         let initiator = Initiator::start(&self.key, &h.server_public, &hello.encode(), &mut noise)

@@ -253,7 +253,7 @@ impl ServerCore {
 
         self.sessions
             .insert(local, (node, Session::new(keys, local, sender, now)));
-        self.attach(node, from, local, now);
+        self.attach(node, from, local, hello.fresh, now);
         info!(%node, name = %member.name, endpoint = ?from, "session established");
     }
 
@@ -313,8 +313,12 @@ impl ServerCore {
         node
     }
 
-    fn attach(&mut self, node: NodeId, endpoint: Endpoint, index: SessionIndex, now: Instant) {
+    fn attach(&mut self, node: NodeId, endpoint: Endpoint, index: SessionIndex, fresh: bool, now: Instant) {
         if let Some(client) = self.clients.get_mut(&node) {
+            // A restarted client needs the peer list, chat and moves again.
+            if fresh {
+                client.welcomed = false;
+            }
             if let Some((old, _)) = client.previous.take() {
                 self.sessions.remove(&old);
             }
