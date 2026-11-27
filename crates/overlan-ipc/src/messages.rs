@@ -102,6 +102,11 @@ pub enum AdminCommand {
         /// New server endpoints.
         endpoints: Vec<SocketAddr>,
     },
+    /// Rename the network for every member.
+    RenameNetwork {
+        /// The new name.
+        name: String,
+    },
 }
 
 /// Answer to a [`Request`].

@@ -727,6 +727,12 @@ impl Engine {
                 self.out.push_back(Output::Event(Event::Removed));
             }
             ServerMessage::Pong(id) => self.link.stats.answered(id, now),
+            ServerMessage::NetworkRenamed(name) => {
+                if let Some(me) = self.me.as_mut() {
+                    me.network_name.clone_from(&name);
+                }
+                self.out.push_back(Output::Event(Event::NetworkRenamed(name)));
+            }
         }
     }
 

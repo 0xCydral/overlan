@@ -401,6 +401,14 @@ impl<P: Platform> Service<P> {
                 self.owner_key = None;
                 self.removed = true;
             }
+            Event::NetworkRenamed(name) => {
+                info!(network = %name, "network renamed");
+                if let Some(profile) = self.profile.as_mut() {
+                    profile.network_name = name;
+                    let profile = profile.clone();
+                    self.save_profile(&profile);
+                }
+            }
             Event::Disconnected | Event::PeersChanged => {}
         }
         self.dirty = true;
@@ -843,6 +851,13 @@ impl<P: Platform> Service<P> {
                 node_id: overlan_proto::NodeId(node_id),
             },
             AdminCommand::Stats => AdminRequest::Stats,
+            AdminCommand::RenameNetwork { name } => {
+                let name = name.trim().to_owned();
+                if overlan_proto::control::validate_network_name(&name).is_err() {
+                    return Some(failure(FailureCode::InvalidInput, "invalid network name"));
+                }
+                AdminRequest::RenameNetwork { name }
+            }
             AdminCommand::PublishMove { endpoints } => {
                 if endpoints.is_empty() || endpoints.len() > MAX_SERVER_ENDPOINTS {
                     return Some(failure(FailureCode::InvalidInput, "between 1 and 4 endpoints"));

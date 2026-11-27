@@ -487,6 +487,36 @@ fn the_owner_gets_the_move_answer_before_the_move_itself() {
 }
 
 #[test]
+fn the_owner_renames_the_network() {
+    let (mut h, owner, _) = setup_owner();
+    let rename = |name: &str| AdminRequest::RenameNetwork { name: name.into() };
+    // A blank name never gets past message validation.
+    let out = owner.send(
+        &mut h,
+        &ClientMessage::Admin {
+            id: 6,
+            request: rename("   "),
+        },
+    );
+    assert_eq!(owner.inbox(&h, &out), Vec::new());
+    assert_eq!(h.core.state().network_name, "Friends");
+    let out = owner.send(
+        &mut h,
+        &ClientMessage::Admin {
+            id: 7,
+            request: rename(" Friday LAN "),
+        },
+    );
+    let inbox = owner.inbox(&h, &out);
+    assert!(inbox.contains(&ServerMessage::AdminResult {
+        id: 7,
+        result: AdminResponse::Done
+    }));
+    assert!(inbox.contains(&ServerMessage::NetworkRenamed("Friday LAN".into())));
+    assert_eq!(h.core.state().network_name, "Friday LAN");
+}
+
+#[test]
 fn silent_members_go_offline() {
     let (mut h, owner, _) = setup_owner();
     assert_eq!(h.core.online(), 1);

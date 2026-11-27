@@ -37,6 +37,11 @@ pub(crate) enum Action {
         /// Who the invite is for.
         label: String,
     },
+    /// Owner: rename the network for everyone.
+    Rename {
+        /// The new name.
+        name: String,
+    },
     /// Owner: remove a member (see `status` for node ids).
     Remove {
         /// The member's node id.
@@ -67,6 +72,9 @@ pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
             Action::Leave => RequestKind::Leave,
             Action::Invite { label } => RequestKind::Admin {
                 request: AdminCommand::CreateInvite { label },
+            },
+            Action::Rename { name } => RequestKind::Admin {
+                request: AdminCommand::RenameNetwork { name },
             },
             Action::Remove { node_id } => RequestKind::Admin {
                 request: AdminCommand::RemoveMember { node_id },

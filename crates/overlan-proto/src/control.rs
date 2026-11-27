@@ -13,7 +13,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::DecodeError;
 use crate::limits::{
-    MAX_CANDIDATES, MAX_CHAT_CHARS, MAX_CHAT_HISTORY, MAX_CONTROL_LEN, MAX_MEMBERS, MAX_SERVER_ENDPOINTS,
+    MAX_CANDIDATES, MAX_CHAT_CHARS, MAX_CHAT_HISTORY, MAX_CONTROL_LEN, MAX_MEMBERS, MAX_NETWORK_NAME_LEN,
+    MAX_SERVER_ENDPOINTS,
 };
 use crate::types::{Hosting, NodeId, Role, validate_name};
 
@@ -131,6 +132,19 @@ pub struct ChatEntry {
     pub at: u64,
 }
 
+/// Checks a network name: not blank, at most [`MAX_NETWORK_NAME_LEN`] bytes,
+/// no control characters.
+///
+/// # Errors
+///
+/// [`DecodeError::Invalid`] when the name breaks a rule.
+pub fn validate_network_name(name: &str) -> Result<(), DecodeError> {
+    if name.trim().is_empty() || name.len() > MAX_NETWORK_NAME_LEN || name.chars().any(char::is_control) {
+        return Err(DecodeError::Invalid("network name"));
+    }
+    Ok(())
+}
+
 fn validate_chat(text: &str) -> Result<(), DecodeError> {
     let chars = text.chars().count();
     if chars == 0 || chars > MAX_CHAT_CHARS {
@@ -207,6 +221,11 @@ pub enum AdminRequest {
     Stats,
     /// Broadcast a signed move notice to every connected member.
     PublishMove(SignedMoveNotice),
+    /// Rename the network (shown to every member and in new invites).
+    RenameNetwork {
+        /// The new name.
+        name: String,
+    },
 }
 
 /// A pending invite as seen by the owner.
@@ -316,6 +335,10 @@ impl ClientMessage {
                 request: AdminRequest::PublishMove(notice),
                 ..
             } => notice.validate()?,
+            Self::Admin {
+                request: AdminRequest::RenameNetwork { name },
+                ..
+            } => validate_network_name(name)?,
             _ => {}
         }
         Ok(msg)
@@ -362,6 +385,8 @@ pub enum ServerMessage {
     Removed,
     /// Answer to [`ClientMessage::Ping`].
     Pong(u32),
+    /// The owner renamed the network.
+    NetworkRenamed(String),
 }
 
 impl ServerMessage {
@@ -387,6 +412,7 @@ impl ServerMessage {
                 list.iter().try_for_each(|e| validate_chat(&e.text))?;
             }
             Self::Move(notice) => notice.validate()?,
+            Self::NetworkRenamed(name) => validate_network_name(name)?,
             _ => {}
         }
         Ok(msg)
@@ -506,6 +532,7 @@ mod tests {
                 at: 5,
             }),
             ServerMessage::Move(notice()),
+            ServerMessage::NetworkRenamed("Friday LAN".into()),
             ServerMessage::AdminResult {
                 id: 3,
                 result: AdminResponse::Invite {

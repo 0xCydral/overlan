@@ -361,6 +361,10 @@ impl Mock {
                 })
             }
             AdminCommand::PublishMove { .. } => Response::Ok,
+            AdminCommand::RenameNetwork { name } => {
+                self.mutate(|model| model.snapshot.network_name = Some(name));
+                Response::Ok
+            }
         }
     }
 }

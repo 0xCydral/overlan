@@ -105,6 +105,8 @@ pub enum Event {
     Moved(SignedMoveNotice),
     /// This device was removed from the network; forget it.
     Removed,
+    /// The owner renamed the network.
+    NetworkRenamed(String),
 }
 
 /// Something the engine asks its host to do.

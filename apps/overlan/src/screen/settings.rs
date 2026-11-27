@@ -2,7 +2,7 @@
 
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length};
-use overlan_ipc::{RequestKind, Role, Snapshot};
+use overlan_ipc::{AdminCommand, RequestKind, Role, Snapshot};
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
 use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, SPACE_XS};
@@ -20,25 +20,31 @@ use crate::validate;
 /// The version of this application.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The display name being edited.
+/// The display name and network name being edited.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct State {
     name: String,
+    network: String,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Msg {
     Name(String),
     SaveName,
+    Network(String),
+    SaveNetwork,
     Language(Lang),
     Repair,
     Leave,
 }
 
 impl State {
-    /// Resets the draft to the current name.
-    pub(crate) fn sync(&mut self, current: Option<&str>) {
-        current.unwrap_or_default().clone_into(&mut self.name);
+    /// Resets the drafts to the current values.
+    pub(crate) fn sync(&mut self, snapshot: Option<&Snapshot>) {
+        own_name(snapshot).unwrap_or_default().clone_into(&mut self.name);
+        network_name(snapshot)
+            .unwrap_or_default()
+            .clone_into(&mut self.network);
     }
 
     /// The name to save, when it is valid and different from `current`.
@@ -47,15 +53,33 @@ impl State {
         (Some(name.as_str()) != current).then_some(name)
     }
 
-    pub(crate) fn update(&mut self, msg: Msg, current: Option<&str>) -> Option<Action> {
+    /// The network name to save, when it is valid and different.
+    fn pending_network(&self, current: Option<&str>) -> Option<String> {
+        let name = validate::network_name(&self.network).ok()?;
+        (Some(name.as_str()) != current).then_some(name)
+    }
+
+    pub(crate) fn update(&mut self, msg: Msg, snapshot: Option<&Snapshot>) -> Option<Action> {
         match msg {
             Msg::Name(name) => {
                 self.name = validate::limit(&name, validate::MAX_NAME_CHARS);
                 None
             }
             Msg::SaveName => self
-                .pending_name(current)
+                .pending_name(own_name(snapshot))
                 .map(|name| Action::Send(RequestKind::SetName { name }, Purpose::SetName)),
+            Msg::Network(name) => {
+                self.network = name.chars().take(validate::MAX_NETWORK_NAME_BYTES).collect();
+                None
+            }
+            Msg::SaveNetwork => self.pending_network(network_name(snapshot)).map(|name| {
+                Action::Send(
+                    RequestKind::Admin {
+                        request: AdminCommand::RenameNetwork { name },
+                    },
+                    Purpose::RenameNetwork,
+                )
+            }),
             Msg::Language(lang) => Some(Action::SetLanguage(lang)),
             Msg::Repair => Some(Action::Send(RequestKind::RepairNetwork, Purpose::Repair)),
             Msg::Leave => Some(Action::Ask(Dialog::LeaveNetwork)),
@@ -66,7 +90,7 @@ impl State {
 pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     page(vec![
         profile_section(state, ctx, snapshot),
-        network_section(ctx, snapshot),
+        network_section(state, ctx, snapshot),
         general_section(ctx),
         troubleshooting_section(ctx),
         about_section(ctx, snapshot),
@@ -106,14 +130,37 @@ fn profile_section<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &Snapshot) -> 
     section.into()
 }
 
-fn network_section<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
+fn network_section<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     let lang = ctx.lang;
+    let owner = snapshot.me.as_ref().is_some_and(|me| me.role == Role::Owner);
     let role = snapshot.me.as_ref().map(|me| match me.role {
         Role::Owner => Key::RoleOwner,
         Role::Member => Key::RoleMember,
     });
     let mut section = column![section_header(lang.t(Key::SettingsNetwork), None)].spacing(SPACE_SM);
-    if let Some(name) = &snapshot.network_name {
+    if owner {
+        let saving = ctx.loading(|p| *p == Purpose::RenameNetwork);
+        let can_save = state.pending_network(snapshot.network_name.as_deref()).is_some() && saving.is_none();
+        let form = row![
+            field(lang.t(Key::SettingsNetworkName), &state.network)
+                .on_input(Msg::Network)
+                .on_submit_maybe(can_save.then_some(Msg::SaveNetwork)),
+            button(lang.t(Key::Save))
+                .variant(Variant::Primary)
+                .loading_maybe(saving)
+                .on_press_maybe(can_save.then_some(Msg::SaveNetwork)),
+        ]
+        .spacing(SPACE_SM)
+        .align_y(Alignment::Center);
+        let hint = match validate::network_name(&state.network) {
+            Err(key) => caption(lang.t(key)).color(color::DANGER_TEXT),
+            Ok(_) => caption(lang.t(Key::SettingsNetworkNameHint)),
+        };
+        section = section
+            .push(caption(lang.t(Key::SettingsNetworkName)))
+            .push(form)
+            .push(hint);
+    } else if let Some(name) = &snapshot.network_name {
         section = section.push(key_value(lang.t(Key::SettingsNetwork), name));
     }
     if let Some(role) = role {
@@ -192,19 +239,74 @@ fn about_section<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Msg> {
     .into()
 }
 
+fn own_name(snapshot: Option<&Snapshot>) -> Option<&str> {
+    snapshot.and_then(|s| s.me.as_ref()).map(|me| me.name.as_str())
+}
+
+fn network_name(snapshot: Option<&Snapshot>) -> Option<&str> {
+    snapshot.and_then(|s| s.network_name.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
+    use overlan_ipc::{Quality, SelfInfo, Status};
+
     use super::*;
+
+    fn snapshot(name: &str, network: &str, role: Role) -> Snapshot {
+        Snapshot {
+            service_version: "0.1.0".into(),
+            status: Status::Connected,
+            network_name: Some(network.into()),
+            me: Some(SelfInfo {
+                node_id: 1,
+                name: name.into(),
+                address: std::net::Ipv4Addr::new(10, 88, 0, 2),
+                role,
+            }),
+            transport: None,
+            server_quality: Quality::default(),
+            members: Vec::new(),
+            hosting: None,
+            chat: Vec::new(),
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn renaming_the_network_requires_a_valid_changed_name() {
+        let current = snapshot("Ana", "Friday", Role::Owner);
+        let mut state = State::default();
+        state.sync(Some(&current));
+        assert_eq!(state.update(Msg::SaveNetwork, Some(&current)), None);
+
+        state.update(Msg::Network(" Saturday LAN ".into()), Some(&current));
+        assert_eq!(
+            state.update(Msg::SaveNetwork, Some(&current)),
+            Some(Action::Send(
+                RequestKind::Admin {
+                    request: AdminCommand::RenameNetwork {
+                        name: "Saturday LAN".into()
+                    }
+                },
+                Purpose::RenameNetwork
+            ))
+        );
+        state.update(Msg::Network("   ".into()), Some(&current));
+        assert_eq!(state.update(Msg::SaveNetwork, Some(&current)), None);
+    }
 
     #[test]
     fn saving_requires_a_valid_changed_name() {
+        let current = snapshot("Ana", "Friday", Role::Member);
+        let current = Some(&current);
         let mut state = State::default();
-        state.sync(Some("Ana"));
-        assert_eq!(state.update(Msg::SaveName, Some("Ana")), None);
+        state.sync(current);
+        assert_eq!(state.update(Msg::SaveName, current), None);
 
-        state.update(Msg::Name("Ana Maria".into()), Some("Ana"));
+        state.update(Msg::Name("Ana Maria".into()), current);
         assert_eq!(
-            state.update(Msg::SaveName, Some("Ana")),
+            state.update(Msg::SaveName, current),
             Some(Action::Send(
                 RequestKind::SetName {
                     name: "Ana Maria".into()
@@ -213,8 +315,8 @@ mod tests {
             ))
         );
 
-        state.update(Msg::Name("   ".into()), Some("Ana"));
-        assert_eq!(state.update(Msg::SaveName, Some("Ana")), None);
+        state.update(Msg::Name("   ".into()), current);
+        assert_eq!(state.update(Msg::SaveName, current), None);
     }
 
     #[test]

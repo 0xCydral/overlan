@@ -214,8 +214,7 @@ impl App {
                 self.perform_all(action)
             }
             Message::Settings(msg) => {
-                let name = own_name(self.snapshot.as_ref());
-                let action = self.settings.update(msg, name);
+                let action = self.settings.update(msg, self.snapshot.as_ref());
                 self.perform_all(action)
             }
             Message::Navigate(tab) => self.navigate(tab),
@@ -280,7 +279,7 @@ impl App {
             }
             Tab::Manage => self.perform_all(admin::State::refresh()),
             Tab::Settings => {
-                self.settings.sync(own_name(self.snapshot.as_ref()));
+                self.settings.sync(self.snapshot.as_ref());
                 Task::none()
             }
             Tab::Members => Task::none(),
@@ -389,6 +388,7 @@ impl App {
     fn on_ok(&mut self, purpose: Option<Purpose>) -> Task<Message> {
         match purpose {
             Some(Purpose::SetName) => self.show_toast(toast::Kind::Ok, Key::SettingsNameSaved),
+            Some(Purpose::RenameNetwork) => self.show_toast(toast::Kind::Ok, Key::NetworkRenamed),
             Some(Purpose::Repair) => self.show_toast(toast::Kind::Ok, Key::RepairDone),
             Some(Purpose::RemoveMember(name)) => {
                 let text = self.lang.tf(Key::MemberRemoved, &[("name", &name)]);
@@ -437,10 +437,9 @@ impl App {
             self.forget_network();
         }
 
-        let name = snapshot.me.as_ref().map(|me| me.name.clone());
         self.snapshot = Some(snapshot);
         if self.tab != Tab::Settings {
-            self.settings.sync(name.as_deref());
+            self.settings.sync(self.snapshot.as_ref());
         }
     }
 
@@ -594,13 +593,6 @@ impl App {
             Message::ConfirmDialog,
         ))
     }
-}
-
-/// The display name of this device, when known.
-fn own_name(snapshot: Option<&Snapshot>) -> Option<&str> {
-    snapshot
-        .and_then(|snapshot| snapshot.me.as_ref())
-        .map(|me| me.name.as_str())
 }
 
 fn admin_command(request: AdminCommand) -> RequestKind {

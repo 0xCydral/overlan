@@ -388,6 +388,16 @@ catalog! {
     SettingsNameSaved => ("Name saved", "Nombre guardado"),
     SettingsNetwork => ("Network", "Red"),
     SettingsRole => ("Your role", "Tu rol"),
+    SettingsNetworkName => ("Network name", "Nombre de la red"),
+    SettingsNetworkNameHint => (
+        "Everyone in the network sees it, and new invites use it.",
+        "Lo ven todos los miembros y aparece en las invitaciones nuevas."
+    ),
+    NetworkNameRule => (
+        "Between 1 and 32 characters.",
+        "Entre 1 y 32 caracteres."
+    ),
+    NetworkRenamed => ("Network renamed", "Red renombrada"),
     SettingsGeneral => ("General", "General"),
     SettingsTroubleshooting => ("Troubleshooting", "Soluci\u{f3}n de problemas"),
     RepairTitle => ("Repair network", "Reparar la red"),

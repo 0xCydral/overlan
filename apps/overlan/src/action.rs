@@ -17,6 +17,7 @@ pub(crate) enum Purpose {
     Disconnect,
     Leave,
     SetName,
+    RenameNetwork,
     SetHosting,
     Chat,
     Repair,

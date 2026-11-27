@@ -37,6 +37,19 @@ pub(crate) fn display_name(input: &str) -> Result<String, Key> {
 
 /// A normalized invite code: surrounding and embedded whitespace (chat apps
 /// love to wrap long codes) removed, and the `OVL1-` prefix present.
+/// Longest network name, in bytes (the protocol limit).
+pub(crate) const MAX_NETWORK_NAME_BYTES: usize = 32;
+
+/// A trimmed network name: not blank, at most 32 bytes, no control
+/// characters.
+pub(crate) fn network_name(input: &str) -> Result<String, Key> {
+    let name = input.trim();
+    if name.is_empty() || name.len() > MAX_NETWORK_NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(Key::NetworkNameRule);
+    }
+    Ok(name.to_owned())
+}
+
 pub(crate) fn invite_code(input: &str) -> Result<String, Key> {
     let code: String = input.chars().filter(|c| !c.is_whitespace()).collect();
     if code.is_empty() {

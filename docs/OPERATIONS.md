@@ -84,6 +84,9 @@ codes can be revoked. Members install the app (section 2), paste the code and
 choose a name. Nothing else is needed on their side: no port forwarding, no
 other software.
 
+The owner can rename the network at any time in Settings → Network; every
+member sees the new name and new invites use it.
+
 Removing a member (Owner tools → Members) disconnects them immediately and
 their device can no longer authenticate. Invite them again with a new code if
 needed.

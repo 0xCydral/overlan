@@ -209,6 +209,7 @@ Server → client:
 | `AdminResult { id: u32, result: AdminResponse }` | answer to an admin request |
 | `Removed` | the member was removed; the client must forget the network |
 | `Pong(u32)` | answer to `Ping` |
+| `NetworkRenamed(String)` | the owner renamed the network |
 
 Peer ↔ peer:
 

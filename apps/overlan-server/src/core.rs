@@ -456,9 +456,14 @@ impl ServerCore {
             ClientMessage::Ping(id) => self.send(node, &ServerMessage::Pong(id), now, out),
             ClientMessage::Admin { id, request } => {
                 let publishes_move = matches!(request, AdminRequest::PublishMove(_));
+                let renames = matches!(request, AdminRequest::RenameNetwork { .. });
                 let result = self.admin(node, request, now, out);
                 let done = result == AdminResponse::Done;
                 self.send(node, &ServerMessage::AdminResult { id, result }, now, out);
+                if renames && done {
+                    let name = self.state.network_name.clone();
+                    self.broadcast(&ServerMessage::NetworkRenamed(name), None, now, out);
+                }
                 // Answer first: the owner reconnects as soon as it sees the
                 // move and would miss an answer sent after it.
                 if publishes_move
@@ -653,7 +658,19 @@ impl ServerCore {
                 self.dirty = true;
                 AdminResponse::Done
             }
+            AdminRequest::RenameNetwork { name } => self.rename_network(&name),
         }
+    }
+
+    fn rename_network(&mut self, name: &str) -> AdminResponse {
+        let name = name.trim();
+        if overlan_proto::control::validate_network_name(name).is_err() {
+            return AdminResponse::Error(AdminError::Invalid);
+        }
+        info!(network = %name, "network renamed");
+        name.clone_into(&mut self.state.network_name);
+        self.dirty = true;
+        AdminResponse::Done
     }
 
     fn remove_member(&mut self, node: NodeId, now: Instant, out: &mut Vec<Outgoing>) {
