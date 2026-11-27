@@ -1,0 +1,84 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+authors = ["Jean Christopher"]
+license = "LicenseRef-Proprietary"
+publish = false
+repository = "https://github.com/Jchnc/overlan"
+
+[workspace.dependencies]
+# internal
+overlan-proto = { path = "crates/overlan-proto" }
+overlan-crypto = { path = "crates/overlan-crypto" }
+overlan-core = { path = "crates/overlan-core" }
+overlan-tun = { path = "crates/overlan-tun" }
+overlan-sys = { path = "crates/overlan-sys" }
+overlan-ipc = { path = "crates/overlan-ipc" }
+overlan-ui = { path = "crates/overlan-ui" }
+
+# async and runtime
+tokio = { version = "1.54", default-features = false }
+tokio-util = "0.7"
+futures = "0.3"
+bytes = "1"
+
+# encoding
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+
+# crypto
+snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+blake2 = "0.10"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+
+# errors and diagnostics
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# apps
+clap = { version = "4.5", features = ["derive"] }
+directories = "6"
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "svg", "advanced", "x11", "wayland", "linux-theme-detection"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

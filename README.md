@@ -1,0 +1,41 @@
+# Overlan
+
+A self-hosted virtual LAN for playing games with friends over the internet.
+
+- **Always connects** — direct peer-to-peer when possible, relayed otherwise,
+  TCP/443 as a last resort. No port forwarding.
+- **One app** — a single installer; no third-party VPN clients or services.
+- **Your server** — a tiny coordination/relay server on your own VPS,
+  installed and managed from the app.
+- **Fast and native** — Rust end to end, including the UI ([iced]).
+
+[iced]: https://iced.rs
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `crates/overlan-proto` | Wire types and encoding |
+| `crates/overlan-crypto` | Noise sessions, replay protection, identities, invites |
+| `crates/overlan-core` | Client network engine |
+| `crates/overlan-tun` | Platform virtual network devices |
+| `crates/overlan-sys` | Platform network configuration |
+| `crates/overlan-ipc` | GUI ↔ service protocol |
+| `crates/overlan-ui` | Reusable iced components and theme |
+| `apps/overlan` | Desktop application |
+| `apps/overlan-service` | Background service |
+| `apps/overlan-server` | Coordination and relay server |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), [roadmap](docs/ROADMAP.md) |
+
+## Development
+
+Requirements: the Rust stable toolchain (pinned by `rust-toolchain.toml`).
+
+```sh
+cargo check --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for conventions.

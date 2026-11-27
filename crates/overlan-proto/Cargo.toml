@@ -1,0 +1,18 @@
+[package]
+name = "overlan-proto"
+description = "Wire types, framing and encoding for the Overlan protocol. No I/O, no crypto state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true

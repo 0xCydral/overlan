@@ -1,0 +1,24 @@
+[package]
+name = "overlan-service"
+description = "Overlan background service: owns the virtual adapter and runs the network engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+overlan-core.workspace = true
+overlan-tun.workspace = true
+overlan-sys.workspace = true
+overlan-ipc.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "overlan-crypto"
+description = "Noise sessions, transport keys, replay protection, identities, invites and signatures."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+overlan-proto.workspace = true
+snow.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+blake2.workspace = true
+chacha20poly1305.workspace = true
+argon2.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+serde.workspace = true
+thiserror.workspace = true
