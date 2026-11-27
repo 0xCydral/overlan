@@ -455,8 +455,18 @@ impl ServerCore {
             }
             ClientMessage::Ping(id) => self.send(node, &ServerMessage::Pong(id), now, out),
             ClientMessage::Admin { id, request } => {
+                let publishes_move = matches!(request, AdminRequest::PublishMove(_));
                 let result = self.admin(node, request, now, out);
+                let done = result == AdminResponse::Done;
                 self.send(node, &ServerMessage::AdminResult { id, result }, now, out);
+                // Answer first: the owner reconnects as soon as it sees the
+                // move and would miss an answer sent after it.
+                if publishes_move
+                    && done
+                    && let Some(notice) = self.state.last_move.clone()
+                {
+                    self.broadcast(&ServerMessage::Move(notice), None, now, out);
+                }
             }
         }
     }
@@ -639,9 +649,8 @@ impl ServerCore {
                 if verify_move(&owner_key, &signed).is_err() || !newer {
                     return AdminResponse::Error(AdminError::Invalid);
                 }
-                self.state.last_move = Some(signed.clone());
+                self.state.last_move = Some(signed);
                 self.dirty = true;
-                self.broadcast(&ServerMessage::Move(signed), None, now, out);
                 AdminResponse::Done
             }
         }

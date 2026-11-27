@@ -465,6 +465,28 @@ fn move_notices_require_the_owner_signature_and_a_newer_sequence() {
 }
 
 #[test]
+fn the_owner_gets_the_move_answer_before_the_move_itself() {
+    let (mut h, owner, owner_key) = setup_owner();
+    let notice = MoveNotice {
+        server_key: h.server_public.0,
+        endpoints: vec!["203.0.113.50:443".parse().unwrap_or_else(|_| unreachable!())],
+        sequence: 1,
+        issued_at: 1,
+    };
+    let request = AdminRequest::PublishMove(owner_key.sign(notice));
+    let out = owner.send(&mut h, &ClientMessage::Admin { id: 9, request });
+    let inbox = owner.inbox(&h, &out);
+    let answer = inbox
+        .iter()
+        .position(|m| matches!(m, ServerMessage::AdminResult { id: 9, .. }));
+    let moved = inbox.iter().position(|m| matches!(m, ServerMessage::Move(_)));
+    assert!(
+        matches!((answer, moved), (Some(a), Some(m)) if a < m),
+        "expected the answer before the move: {inbox:?}"
+    );
+}
+
+#[test]
 fn silent_members_go_offline() {
     let (mut h, owner, _) = setup_owner();
     assert_eq!(h.core.online(), 1);
