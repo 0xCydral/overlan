@@ -63,6 +63,12 @@ pub enum RequestKind {
         /// The operation.
         request: AdminCommand,
     },
+    /// Look for a new release now. Answered with [`Response::Update`] once
+    /// the release list was read (before the download finishes).
+    CheckForUpdates,
+    /// Install the downloaded update now. The service restarts and the app
+    /// is reopened.
+    ApplyUpdate,
 }
 
 /// A hosted game.
@@ -133,6 +139,12 @@ pub enum Response {
     },
     /// Server statistics.
     Stats(ServerStats),
+    /// Result of [`RequestKind::CheckForUpdates`]: the newer release, or
+    /// `None` when this one is the latest.
+    Update {
+        /// The release on offer, if any.
+        update: Option<UpdateInfo>,
+    },
     /// The request failed.
     Error(Failure),
 }
@@ -168,6 +180,14 @@ pub enum FailureCode {
     InvalidInput,
     /// The virtual adapter could not be created.
     AdapterFailed,
+    /// The release list could not be read or its signature is not valid.
+    UpdateCheckFailed,
+    /// There is no downloaded update to install.
+    NoUpdate,
+    /// The update could not be started.
+    UpdateFailed,
+    /// The service is busy (joining a network); try again shortly.
+    Busy,
     /// Anything else.
     Internal,
 }
@@ -181,6 +201,17 @@ pub struct InviteInfo {
     pub label: String,
     /// Unix seconds.
     pub expires_at: u64,
+}
+
+/// A newer release the service found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    /// Version, `MAJOR.MINOR.PATCH`.
+    pub version: String,
+    /// Release notes (plain text, may be empty).
+    pub notes: String,
+    /// Downloaded and verified: [`RequestKind::ApplyUpdate`] can start it.
+    pub ready: bool,
 }
 
 /// Server resource usage.
@@ -329,6 +360,9 @@ pub struct Snapshot {
     pub chat: Vec<ChatMessage>,
     /// Last problem worth showing (stable code), if any.
     pub problem: Option<FailureCode>,
+    /// A newer release, once found.
+    #[serde(default)]
+    pub update: Option<UpdateInfo>,
 }
 
 /// Something the service pushes to the GUI.
@@ -380,6 +414,8 @@ mod tests {
                     port: Some(5520),
                 }),
             },
+            RequestKind::CheckForUpdates,
+            RequestKind::ApplyUpdate,
             RequestKind::Admin {
                 request: AdminCommand::CreateInvite { label: "luis".into() },
             },
@@ -413,6 +449,11 @@ mod tests {
             hosting: None,
             chat: Vec::new(),
             problem: None,
+            update: Some(UpdateInfo {
+                version: "0.2.0".into(),
+                notes: "Fixes".into(),
+                ready: true,
+            }),
         };
         let responses = [
             Response::Ok,
@@ -434,6 +475,14 @@ mod tests {
                 online: 2,
                 relayed_bytes: 3,
             }),
+            Response::Update { update: None },
+            Response::Update {
+                update: Some(UpdateInfo {
+                    version: "0.2.0".into(),
+                    notes: String::new(),
+                    ready: false,
+                }),
+            },
             Response::Error(Failure {
                 code: FailureCode::Internal,
                 detail: "x".into(),
@@ -473,5 +522,32 @@ mod tests {
         });
         let json = serde_json::to_string(&failure).unwrap_or_else(|e| panic!("{e}"));
         assert!(json.contains(r#""code":"code_rejected""#), "{json}");
+
+        let json = serde_json::to_string(&RequestKind::CheckForUpdates).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(json, r#"{"type":"check_for_updates"}"#);
+        let json = serde_json::to_string(&RequestKind::ApplyUpdate).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(json, r#"{"type":"apply_update"}"#);
+        let update = Response::Update {
+            update: Some(UpdateInfo {
+                version: "0.2.0".into(),
+                notes: "n".into(),
+                ready: true,
+            }),
+        };
+        let json = serde_json::to_string(&update).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            json,
+            r#"{"type":"update","update":{"version":"0.2.0","notes":"n","ready":true}}"#
+        );
+    }
+
+    #[test]
+    fn a_snapshot_without_update_still_parses() {
+        // Services from before updates existed do not send the field.
+        let json = r#"{"service_version":"0.1.0","status":"connected","network_name":null,"me":null,
+            "transport":null,"server_quality":{"rtt_ms":null,"loss_pct":null,"jitter_ms":null},
+            "members":[],"hosting":null,"chat":[],"problem":null}"#;
+        let snapshot: Snapshot = serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(snapshot.update, None);
     }
 }
