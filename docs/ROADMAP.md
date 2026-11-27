@@ -30,20 +30,25 @@ Windows is the primary platform, Linux second, macOS last.
 - [x] `overlan-sys`: address, metric, firewall rules, network profile (Windows), equivalents on Linux
 - [x] `overlan-ipc`: GUI-service protocol over a restricted named pipe / Unix socket
 - [x] `overlan-service`: Windows service, systemd unit, IPC server
-- [ ] Privileged verification on real hardware (Wintun + firewall + routes, Linux TUN + ufw)
+- [x] Verified on real hardware: Windows PC (Wintun, metric, broadcast routes, firewall, Private profile) and a Linux VPS member (TUN, routes), direct path by hole punching, broadcast both ways, blocked SMB/RDP from the overlay, restarts and a server move
+- [ ] Linux `ufw` rules on a host where ufw is active
 
 ## Phase 5 — Application
 - [x] `overlan-ui`: theme, tokens and reusable widgets
-- [ ] `overlan` GUI: onboarding, group list, hosting, chat, help, settings, i18n (en/es)
+- [x] `overlan` GUI: onboarding, group list, hosting, chat, owner tools, settings, i18n (en/es)
+- [ ] Help screen, app icon
 - [ ] Tray, autostart, notifications
 
 ## Phase 6 — Administration
+- [x] Server installer script (`packaging/linux/overlan-server.sh`): install, update, restore, backup
+- [x] Invites, member management, server statistics, signed server moves
 - [ ] Server install/repair/move over SSH from the app
-- [ ] Invites, member management, server statistics
-- [ ] Encrypted admin backup and restore
+- [ ] Encrypted owner backup (owner key) and restore
+- [ ] Move codes: a signed notice members can paste when the old server is already gone
 
 ## Phase 7 — Distribution
 - [x] Windows installer bundling Wintun and the service (`apps/overlan-setup`: one `Overlan-Setup.exe` that installs, updates and uninstalls)
-- [ ] Verify the installer on a clean Windows PC (elevated: service, shortcut, Apps & features, uninstall)
+- [x] Installer verified elevated: update over an existing install, uninstall keeping data, reinstall
+- [ ] Code signing (Windows SmartScreen warns about unsigned downloads)
 - [ ] Signed auto-updates
 - [ ] Linux packages; macOS later
