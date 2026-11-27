@@ -97,6 +97,10 @@ enum NetEvent {
     TcpClosed,
     Tun(Vec<u8>),
     TunStopped,
+    /// The adapter was created and its reader and writer are running.
+    TunReady(Box<TunLink>),
+    /// Creating the adapter failed; it is retried later.
+    TunFailed(String),
     Configured(Result<Vec<String>, String>),
 }
 
@@ -107,6 +111,7 @@ struct Tagged {
 }
 
 /// The adapter while it is open.
+#[derive(Debug)]
 struct TunLink {
     address: Ipv4Addr,
     prefix_len: u8,
@@ -131,8 +136,32 @@ struct Link {
     udp_task: JoinHandle<()>,
     tcp: Option<(mpsc::Sender<Vec<u8>>, JoinHandle<()>)>,
     tun: Option<TunLink>,
+    adapter: AdapterState,
     locals: Vec<SocketAddr>,
     next_locals: Instant,
+}
+
+/// Creation of the adapter, which runs off the actor: on Windows it can take
+/// over a minute and fail for a while (for example right after an update,
+/// while Windows still removes the previous adapter), and the actor must keep
+/// answering the server and the GUI meanwhile.
+#[derive(Debug, Default)]
+struct AdapterState {
+    /// Address and prefix the adapter must have.
+    target: Option<(Ipv4Addr, u8)>,
+    /// A creation is running.
+    opening: bool,
+    /// Failed attempts in a row.
+    failures: u32,
+    /// When to try again after a failure.
+    retry_at: Option<Instant>,
+}
+
+/// Wait before retrying the adapter after `failures` failed attempts:
+/// 5 s, doubling, at most a minute.
+fn adapter_retry_delay(failures: u32) -> Duration {
+    let exponent = failures.saturating_sub(1).min(4);
+    Duration::from_secs(5 << exponent).min(Duration::from_secs(60))
 }
 
 impl Drop for Link {
@@ -210,9 +239,9 @@ pub async fn run<P: Platform>(
         tokio::select! {
             () = &mut shutdown => break,
             Some(input) = inputs.recv() => service.on_input(input).await,
-            Some(tagged) = net_rx.recv() => service.on_net(tagged).await,
+            Some(tagged) = net_rx.recv() => service.on_net(tagged),
             Some(event) = update_rx.recv() => service.on_update(event),
-            _ = tick.tick() => service.on_tick().await,
+            _ = tick.tick() => service.on_tick(),
         }
     }
     info!("service stopping");
@@ -323,11 +352,12 @@ impl<P: Platform> Service<P> {
             udp_task,
             tcp: None,
             tun: None,
+            adapter: AdapterState::default(),
             locals,
             next_locals: now + LOCALS_EVERY,
         });
         self.dirty = true;
-        self.pump().await;
+        self.pump();
         Ok(())
     }
 
@@ -340,7 +370,7 @@ impl<P: Platform> Service<P> {
     }
 
     /// Acts on everything the engine produced.
-    async fn pump(&mut self) {
+    fn pump(&mut self) {
         loop {
             let Some(link) = self.link.as_mut() else {
                 return;
@@ -365,7 +395,7 @@ impl<P: Platform> Service<P> {
                     }
                 }
                 Output::UseTransport(transport) => self.use_transport(transport),
-                Output::Event(event) => self.on_engine_event(event).await,
+                Output::Event(event) => self.on_engine_event(event),
             }
         }
     }
@@ -384,18 +414,18 @@ impl<P: Platform> Service<P> {
         }
     }
 
-    async fn on_engine_event(&mut self, event: Event) {
+    fn on_engine_event(&mut self, event: Event) {
         match event {
             Event::Connected(hello) => {
                 info!(address = %hello.address, "connected");
                 if self.problem == Some(FailureCode::Unreachable) {
                     self.problem = None;
                 }
-                self.ensure_tun(&hello).await;
+                self.ensure_tun(&hello);
             }
             Event::Joined(hello) => {
                 self.complete_join(&hello);
-                self.ensure_tun(&hello).await;
+                self.ensure_tun(&hello);
             }
             Event::Chat(entry) => {
                 let message = convert::chat(&entry, |n| self.name_of(n));
@@ -451,54 +481,70 @@ impl<P: Platform> Service<P> {
         }
     }
 
-    /// Opens (or reopens, if the address changed) the adapter.
-    async fn ensure_tun(&mut self, hello: &ServerHello) {
+    /// Makes sure the adapter exists with the address the server assigned,
+    /// starting its creation in the background when needed.
+    fn ensure_tun(&mut self, hello: &ServerHello) {
         let Some(link) = self.link.as_mut() else {
             return;
         };
+        let target = (hello.address, hello.prefix_len);
+        link.adapter.target = Some(target);
         if link
             .tun
             .as_ref()
-            .is_some_and(|t| t.address == hello.address && t.prefix_len == hello.prefix_len)
+            .is_some_and(|t| (t.address, t.prefix_len) == target)
         {
             return;
         }
         link.tun = None;
+        if link.adapter.opening {
+            return;
+        }
+        link.adapter.failures = 0;
+        self.open_adapter();
+    }
+
+    /// Creates the adapter on a separate task; the result arrives as
+    /// [`NetEvent::TunReady`] or [`NetEvent::TunFailed`].
+    fn open_adapter(&mut self) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        let Some((address, prefix_len)) = link.adapter.target else {
+            return;
+        };
+        link.adapter.opening = true;
+        link.adapter.retry_at = None;
         let generation = link.generation;
-        let config = TunConfig::new(hello.address, hello.prefix_len);
-        let tun = match self.platform.open_tun(config).await {
-            Ok(tun) => Arc::new(tun),
-            Err(e) => {
-                warn!("could not create the virtual adapter: {e}");
-                self.problem = Some(FailureCode::AdapterFailed);
-                return;
-            }
-        };
-        let interface = Interface {
-            index: tun.index(),
-            name: tun.name().to_owned(),
-            address: hello.address,
-            prefix_len: hello.prefix_len,
-        };
-        info!(name = %interface.name, address = %hello.address, "virtual adapter ready");
-        let (tx, rx) = mpsc::channel(TUN_QUEUE);
-        let tasks = vec![
-            tokio::spawn(tun_reader(Arc::clone(&tun), generation, self.net_tx.clone())),
-            tokio::spawn(tun_writer(tun, rx)),
-        ];
-        self.configure(generation, interface.clone());
-        if self.problem == Some(FailureCode::AdapterFailed) {
-            self.problem = None;
-        }
-        if let Some(link) = self.link.as_mut() {
-            link.tun = Some(TunLink {
-                address: hello.address,
-                prefix_len: hello.prefix_len,
-                interface,
-                tx,
-                tasks,
-            });
-        }
+        let platform = Arc::clone(&self.platform);
+        let net = self.net_tx.clone();
+        tokio::spawn(async move {
+            let event = match platform.open_tun(TunConfig::new(address, prefix_len)).await {
+                Ok(tun) => {
+                    let tun = Arc::new(tun);
+                    let interface = Interface {
+                        index: tun.index(),
+                        name: tun.name().to_owned(),
+                        address,
+                        prefix_len,
+                    };
+                    let (tx, rx) = mpsc::channel(TUN_QUEUE);
+                    let tasks = vec![
+                        tokio::spawn(tun_reader(Arc::clone(&tun), generation, net.clone())),
+                        tokio::spawn(tun_writer(tun, rx)),
+                    ];
+                    NetEvent::TunReady(Box::new(TunLink {
+                        address,
+                        prefix_len,
+                        interface,
+                        tx,
+                        tasks,
+                    }))
+                }
+                Err(e) => NetEvent::TunFailed(e.to_string()),
+            };
+            let _ = net.send(Tagged { generation, event }).await;
+        });
     }
 
     /// Applies the system configuration on a blocking thread.
@@ -520,7 +566,7 @@ impl<P: Platform> Service<P> {
 
     // ------------------------------------------------------------------ inputs
 
-    async fn on_net(&mut self, tagged: Tagged) {
+    fn on_net(&mut self, tagged: Tagged) {
         let now = Instant::now();
         let Some(link) = self.link.as_mut() else {
             return;
@@ -548,6 +594,39 @@ impl<P: Platform> Service<P> {
             NetEvent::TunStopped => {
                 warn!("the virtual adapter stopped");
                 link.tun = None;
+                link.adapter.failures += 1;
+                link.adapter.retry_at = Some(now + adapter_retry_delay(link.adapter.failures));
+                self.problem = Some(FailureCode::AdapterFailed);
+                self.dirty = true;
+            }
+            NetEvent::TunReady(tun) => {
+                link.adapter.opening = false;
+                // An adapter for an address that changed meanwhile is dropped
+                // (closing it) and the current one is created instead.
+                if link.adapter.target == Some((tun.address, tun.prefix_len)) {
+                    info!(name = %tun.interface.name, address = %tun.address, "virtual adapter ready");
+                    link.adapter.failures = 0;
+                    let generation = link.generation;
+                    let interface = tun.interface.clone();
+                    link.tun = Some(*tun);
+                    self.configure(generation, interface);
+                    if self.problem == Some(FailureCode::AdapterFailed) {
+                        self.problem = None;
+                    }
+                } else {
+                    link.adapter.retry_at = Some(now);
+                }
+                self.dirty = true;
+            }
+            NetEvent::TunFailed(error) => {
+                link.adapter.opening = false;
+                link.adapter.failures += 1;
+                let delay = adapter_retry_delay(link.adapter.failures);
+                link.adapter.retry_at = Some(now + delay);
+                warn!(
+                    retry_in_secs = delay.as_secs(),
+                    "could not create the virtual adapter: {error}"
+                );
                 self.problem = Some(FailureCode::AdapterFailed);
                 self.dirty = true;
             }
@@ -563,10 +642,10 @@ impl<P: Platform> Service<P> {
                 self.dirty = true;
             }
         }
-        self.pump().await;
+        self.pump();
     }
 
-    async fn on_tick(&mut self) {
+    fn on_tick(&mut self) {
         let now = Instant::now();
         if let Some(link) = self.link.as_mut() {
             link.engine.tick(now);
@@ -581,7 +660,12 @@ impl<P: Platform> Service<P> {
                 }
             }
         }
-        self.pump().await;
+        if self.link.as_ref().is_some_and(|link| {
+            link.tun.is_none() && !link.adapter.opening && link.adapter.retry_at.is_some_and(|at| now >= at)
+        }) {
+            self.open_adapter();
+        }
+        self.pump();
         self.expire(now);
         self.apply_update_when_idle(now);
         if self.dirty || (self.link.is_some() && now.duration_since(self.last_snapshot) >= SNAPSHOT_EVERY) {
@@ -642,7 +726,7 @@ impl<P: Platform> Service<P> {
                     self.respond(client, request.id, response);
                 }
                 self.dirty = true;
-                self.pump().await;
+                self.pump();
             }
         }
     }
@@ -1307,6 +1391,12 @@ fn unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_retries_back_off_to_a_minute() {
+        let delays: Vec<u64> = (1..=7).map(|n| adapter_retry_delay(n).as_secs()).collect();
+        assert_eq!(delays, vec![5, 10, 20, 40, 60, 60, 60]);
+    }
 
     #[test]
     fn local_endpoints_skip_unusable_addresses() {

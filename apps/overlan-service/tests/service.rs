@@ -37,6 +37,11 @@ fn unique(tag: &str) -> String {
 #[derive(Clone, Default)]
 struct MemoryPlatform {
     handle: Arc<Mutex<Option<MemoryTunHandle>>>,
+    /// Creating the adapter fails this many more times (like Windows right
+    /// after an update, while the previous adapter is still being removed).
+    failures_left: Arc<Mutex<u32>>,
+    /// How long each creation takes.
+    delay: Duration,
 }
 
 impl MemoryPlatform {
@@ -49,13 +54,29 @@ impl Platform for MemoryPlatform {
     type Tun = MemoryTun;
 
     fn open_tun(&self, config: TunConfig) -> impl Future<Output = Result<MemoryTun, TunError>> + Send {
-        let result = MemoryTun::new(&config).map(|(tun, handle)| {
-            if let Ok(mut slot) = self.handle.lock() {
-                *slot = Some(handle);
+        let handle = Arc::clone(&self.handle);
+        let failures_left = Arc::clone(&self.failures_left);
+        let delay = self.delay;
+        async move {
+            tokio::time::sleep(delay).await;
+            let fail = failures_left.lock().is_ok_and(|mut left| {
+                let fail = *left > 0;
+                *left = left.saturating_sub(1);
+                fail
+            });
+            if fail {
+                return Err(TunError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the previous adapter is still being removed",
+                )));
             }
-            tun
-        });
-        std::future::ready(result)
+            MemoryTun::new(&config).map(|(tun, tun_handle)| {
+                if let Ok(mut slot) = handle.lock() {
+                    *slot = Some(tun_handle);
+                }
+                tun
+            })
+        }
     }
 
     fn configure(&self, _interface: Interface) -> Result<Vec<String>, String> {
@@ -133,6 +154,10 @@ async fn start_device() -> Device {
 }
 
 async fn start_device_with(updates: Option<UpdateSetup>) -> Device {
+    start_device_on(updates, MemoryPlatform::default()).await
+}
+
+async fn start_device_on(updates: Option<UpdateSetup>, platform: MemoryPlatform) -> Device {
     let dir = std::env::temp_dir().join(unique("service"));
     #[cfg(windows)]
     let endpoint = Endpoint::at(format!(r"\\.\pipe\{}", unique("ipc")));
@@ -142,7 +167,6 @@ async fn start_device_with(updates: Option<UpdateSetup>) -> Device {
             .join(format!("{}.sock", unique("ipc")))
             .to_string_lossy(),
     );
-    let platform = MemoryPlatform::default();
     let options = Options {
         data_dir: dir.clone(),
         protection: Protection::Unchanged,
@@ -359,6 +383,45 @@ async fn an_update_is_found_downloaded_and_installed_on_request() {
     device.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_failing_adapter_never_stalls_the_service() {
+    let server = start_server().await;
+    let platform = MemoryPlatform {
+        failures_left: Arc::new(Mutex::new(2)),
+        delay: Duration::from_secs(2),
+        ..MemoryPlatform::default()
+    };
+    let mut owner = start_device_on(None, platform).await;
+    let joined = owner
+        .request(RequestKind::Join {
+            code: server.bootstrap_code.clone(),
+            name: "Ana".into(),
+            as_owner: true,
+        })
+        .await;
+    assert_eq!(joined, Response::Ok);
+
+    // While the adapter keeps failing, the service answers at once and
+    // stays connected to the server.
+    for _ in 0..10 {
+        let started = Instant::now();
+        let state = owner.state().await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the service stalled"
+        );
+        assert_eq!(state.status, Status::Connected);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Retries (5 s, then 10 s) end with a working adapter.
+    owner
+        .wait_for("the adapter after retries", |s| s.problem.is_none())
+        .await;
+    assert!(owner.platform.take_handle().is_some(), "no adapter was created");
+    owner.stop().await;
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_updates_configured_a_check_fails_cleanly() {
     let mut device = start_device().await;
@@ -480,6 +543,21 @@ async fn owner_invites_a_friend_and_traffic_flows() {
         let _ = friend.state().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    // The owner renames the network; everyone sees the new name.
+    let renamed = owner
+        .request(RequestKind::Admin {
+            request: AdminCommand::RenameNetwork {
+                name: "Saturday LAN".into(),
+            },
+        })
+        .await;
+    assert_eq!(renamed, Response::Ok);
+    friend
+        .wait_for("new network name", |s| {
+            s.network_name.as_deref() == Some("Saturday LAN")
+        })
+        .await;
 
     // Hosting is announced to the others.
     let hosting = overlan_ipc::Hosting {
