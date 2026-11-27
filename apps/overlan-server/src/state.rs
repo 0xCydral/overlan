@@ -343,11 +343,22 @@ mod tests {
         let mut s = fresh();
         s.owner_key = Some([7; 32]);
         s.add_member("Ana", [3; 32], Role::Member, 5);
+        // A server that published a move must still be able to restart.
+        s.last_move = Some(overlan_proto::control::SignedMoveNotice {
+            notice: overlan_proto::control::MoveNotice {
+                server_key: [1; 32],
+                endpoints: vec!["203.0.113.7:443".parse().unwrap_or_else(|_| unreachable!())],
+                sequence: 3,
+                issued_at: 9,
+            },
+            signature: overlan_proto::control::Signature([5; 64]),
+        });
         store.save(&s).unwrap_or_else(|e| panic!("{e}"));
         let loaded = store.load().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(loaded.members, s.members);
         assert_eq!(loaded.server_secret, s.server_secret);
         assert_eq!(loaded.owner_key, Some([7; 32]));
+        assert_eq!(loaded.last_move, s.last_move);
         let _ = fs::remove_dir_all(dir);
     }
 
