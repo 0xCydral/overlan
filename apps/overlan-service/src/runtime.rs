@@ -1028,6 +1028,10 @@ impl<P: Platform> Service<P> {
             found_at_startup: status.found_at_startup,
             joining: self.join.is_some(),
             idle_for: self.meter.idle_for(now),
+            others_online: self
+                .link
+                .as_ref()
+                .is_some_and(|link| link.engine.peers().iter().any(|peer| peer.info.online)),
             attempts: status.attempts,
         };
         if should_apply(&context) {
