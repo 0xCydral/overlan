@@ -109,6 +109,7 @@ pub struct ServerCore {
     by_endpoint: HashMap<Endpoint, NodeId>,
     handshakes: KeyedLimiter<IpAddr>,
     chat: VecDeque<ChatEntry>,
+    next_chat_id: u64,
     dirty: bool,
     started: Instant,
     relayed_bytes: u64,
@@ -136,6 +137,9 @@ impl ServerCore {
     /// Creates the core with a custom wall clock (tests).
     pub fn with_clock(state: State, now: Instant, clock: UnixClock) -> Self {
         let key = state.server_key();
+        // Seeding from the clock keeps ids increasing across restarts, so
+        // clients never confuse a new message with one from an older run.
+        let next_chat_id = clock();
         Self {
             state,
             key,
@@ -144,6 +148,7 @@ impl ServerCore {
             by_endpoint: HashMap::new(),
             handshakes: KeyedLimiter::new(0.5, 10.0, 4096),
             chat: VecDeque::new(),
+            next_chat_id,
             dirty: false,
             started: now,
             relayed_bytes: 0,
@@ -521,7 +526,10 @@ impl ServerCore {
         if !client.chat.take(1.0, now) {
             return;
         }
+        let id = self.next_chat_id;
+        self.next_chat_id += 1;
         let entry = ChatEntry {
+            id,
             from: node,
             text,
             at: (self.clock)(),
@@ -572,7 +580,11 @@ impl ServerCore {
                     expires_at: unix + ttl,
                 });
                 self.dirty = true;
-                AdminResponse::Invite { id, code }
+                AdminResponse::Invite {
+                    id,
+                    code,
+                    expires_at: unix + ttl,
+                }
             }
             AdminRequest::RevokeInvite { id } => {
                 let before = self.state.invites.len();

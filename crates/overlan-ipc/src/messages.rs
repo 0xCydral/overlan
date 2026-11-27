@@ -118,6 +118,8 @@ pub enum Response {
         id: u32,
         /// Code to share.
         code: String,
+        /// Unix seconds.
+        expires_at: u64,
     },
     /// Pending invites.
     Invites {
@@ -287,6 +289,8 @@ pub struct Member {
 /// One chat message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
+    /// Unique, increasing message id (use it to de-duplicate).
+    pub id: u64,
     /// Author id.
     pub from: u32,
     /// Author name at the time of display.
@@ -411,6 +415,7 @@ mod tests {
             Response::Invite {
                 id: 1,
                 code: "OVL1-X".into(),
+                expires_at: 9,
             },
             Response::Invites {
                 invites: vec![InviteInfo {
@@ -438,6 +443,7 @@ mod tests {
         let events = [
             Event::State(Box::new(snapshot)),
             Event::Chat(ChatMessage {
+                id: 4,
                 from: 1,
                 from_name: "Ana".into(),
                 text: "hi".into(),

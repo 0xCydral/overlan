@@ -279,6 +279,7 @@ impl Mock {
             return failure(FailureCode::NotJoined, "no identity");
         };
         self.push_chat(ChatMessage {
+            id: next_chat_id(),
             from: me.node_id,
             from_name: me.name,
             text,
@@ -290,6 +291,7 @@ impl Mock {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(4000)).await;
             mock.push_chat(ChatMessage {
+                id: next_chat_id(),
                 from: 2,
                 from_name: "Marta".into(),
                 text: "Dale, entra que ya estamos listos".into(),
@@ -321,6 +323,7 @@ impl Mock {
                 Response::Invite {
                     id,
                     code: fake_code(id),
+                    expires_at: now_secs() + INVITE_LIFETIME_SECS,
                 }
             }
             AdminCommand::ListInvites => Response::Invites {
@@ -498,8 +501,15 @@ fn sample_members(now: u64) -> Vec<Member> {
     ]
 }
 
+/// Unique, increasing chat ids, like the real server assigns.
+fn next_chat_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn sample_chat(now: u64) -> Vec<ChatMessage> {
     let line = |from, name: &str, text: &str, minutes_ago: u64| ChatMessage {
+        id: next_chat_id(),
         from,
         from_name: name.into(),
         text: text.into(),

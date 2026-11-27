@@ -358,11 +358,11 @@ impl App {
                 Task::none()
             }
             Response::Ok => self.on_ok(purpose),
-            Response::Invite { code, .. } => {
+            Response::Invite { id, code, expires_at } => {
                 if let Some(Purpose::CreateInvite(label)) = purpose {
-                    self.admin.invite_created(label, code);
+                    self.admin.invite_created(id, label, code, expires_at);
                 }
-                self.send(admin_command(AdminCommand::ListInvites), Purpose::ListInvites)
+                Task::none()
             }
             Response::Invites { invites } => self.set_invites(invites),
             Response::Stats(stats) => self.set_stats(stats),
@@ -447,7 +447,7 @@ impl App {
         let Some(snapshot) = &mut self.snapshot else {
             return;
         };
-        if snapshot.chat.contains(&message) {
+        if snapshot.chat.iter().any(|m| m.id == message.id) {
             return;
         }
         let mine = snapshot.me.as_ref().is_some_and(|me| me.node_id == message.from);

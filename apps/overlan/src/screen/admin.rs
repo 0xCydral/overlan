@@ -27,6 +27,7 @@ use crate::validate;
 struct Created {
     label: String,
     code: String,
+    expires_at: u64,
 }
 
 /// Owner tools state: the invite form and the data last fetched.
@@ -67,9 +68,21 @@ impl State {
     }
 
     /// Remembers a freshly created invite and clears the form.
-    pub(crate) fn invite_created(&mut self, label: String, code: String) {
+    pub(crate) fn invite_created(&mut self, id: u32, label: String, code: String, expires_at: u64) {
         self.label.clear();
-        self.created = Some(Created { label, code });
+        if let Some(invites) = self.invites.as_mut() {
+            invites.retain(|i| i.id != id);
+            invites.push(InviteInfo {
+                id,
+                label: label.clone(),
+                expires_at,
+            });
+        }
+        self.created = Some(Created {
+            label,
+            code,
+            expires_at,
+        });
     }
 
     pub(crate) fn update(&mut self, msg: Msg, lang: Lang) -> Option<Action> {
@@ -157,6 +170,7 @@ fn invite_section<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
                 column![
                     strong(lang.tf(Key::InviteReady, &[("label", &created.label)])),
                     code_box(created.code.as_str()),
+                    caption(expiry_text(lang, created.expires_at, format::unix_now())),
                     actions,
                 ]
                 .spacing(SPACE_SM),
@@ -188,13 +202,17 @@ fn pending_section<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
     section.into()
 }
 
-fn invite_item(invite: &InviteInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
-    let remaining = invite.expires_at.saturating_sub(now);
-    let expiry = if remaining == 0 {
+fn expiry_text(lang: Lang, expires_at: u64, now: u64) -> String {
+    let remaining = expires_at.saturating_sub(now);
+    if remaining == 0 {
         lang.t(Key::Expired).to_owned()
     } else {
         lang.tf(Key::ExpiresIn, &[("span", &format::span(remaining))])
-    };
+    }
+}
+
+fn invite_item(invite: &InviteInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
+    let expiry = expiry_text(lang, invite.expires_at, now);
     let revoke = tip(
         icon_button(Icon::Close).on_press(Msg::Revoke(invite.id)),
         lang.t(Key::RevokeTip),
@@ -308,7 +326,7 @@ mod tests {
     fn a_created_invite_clears_the_form_and_can_be_copied() {
         let mut state = State::default();
         state.update(Msg::Label("Luis".into()), Lang::En);
-        state.invite_created("Luis".into(), "OVL1-ABC".into());
+        state.invite_created(1, "Luis".into(), "OVL1-ABC".into(), 9);
         assert_eq!(state.label, "");
         assert_eq!(
             state.update(Msg::CopyCode, Lang::En),

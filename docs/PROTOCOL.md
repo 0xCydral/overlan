@@ -182,7 +182,7 @@ Server → client:
 | `PeerChanged(PeerInfo)` / `PeerRemoved(NodeId)` | incremental updates |
 | `Candidates { peer: NodeId, endpoints: Vec<SocketAddr> }` | punching candidates (reflexive first, then local) |
 | `Reflexive(SocketAddr)` | the client's public endpoint as seen by the server |
-| `Chat { from: NodeId, text: String, at: u64 }` | chat message |
+| `Chat { id: u64, from: NodeId, text: String, at: u64 }` | chat message; `id` is unique and increasing (seeded from the clock at server start) |
 | `ChatHistory(Vec<ChatEntry>)` | recent history for late joiners |
 | `Move(SignedMoveNotice)` | server move notice |
 | `AdminResult { id: u32, result: AdminResponse }` | answer to an admin request |

@@ -106,6 +106,9 @@ impl PeerInfo {
 /// One chat message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatEntry {
+    /// Server-assigned identifier, unique for the server's lifetime and
+    /// increasing (seeded from the wall clock at server start).
+    pub id: u64,
     /// Author.
     pub from: NodeId,
     /// Message text.
@@ -227,6 +230,8 @@ pub enum AdminResponse {
         id: u32,
         /// Encoded invite code (`OVL1-…`).
         code: String,
+        /// Unix time in seconds when it expires.
+        expires_at: u64,
     },
     /// Pending invites.
     Invites(Vec<InviteSummary>),
@@ -481,6 +486,7 @@ mod tests {
             ServerMessage::PeerRemoved(NodeId(9)),
             ServerMessage::Reflexive("198.51.100.4:6000".parse().unwrap_or_else(|_| unreachable!())),
             ServerMessage::Chat(ChatEntry {
+                id: 77,
                 from: NodeId(1),
                 text: "gg".into(),
                 at: 5,
@@ -491,6 +497,7 @@ mod tests {
                 result: AdminResponse::Invite {
                     id: 1,
                     code: "OVL1-X".into(),
+                    expires_at: 1_700_000_000,
                 },
             },
             ServerMessage::Removed,

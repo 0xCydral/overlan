@@ -63,6 +63,7 @@ pub(crate) fn member(peer: &PeerView) -> ipc::Member {
 
 pub(crate) fn chat(entry: &ChatEntry, name_of: impl Fn(NodeId) -> Option<String>) -> ipc::ChatMessage {
     ipc::ChatMessage {
+        id: entry.id,
         from: entry.from.0,
         from_name: name_of(entry.from).unwrap_or_else(|| format!("#{}", entry.from.0)),
         text: entry.text.clone(),
@@ -80,7 +81,7 @@ pub(crate) fn failure(code: ipc::FailureCode, detail: impl Into<String>) -> ipc:
 pub(crate) fn admin_response(response: AdminResponse) -> ipc::Response {
     match response {
         AdminResponse::Done => ipc::Response::Ok,
-        AdminResponse::Invite { id, code } => ipc::Response::Invite { id, code },
+        AdminResponse::Invite { id, code, expires_at } => ipc::Response::Invite { id, code, expires_at },
         AdminResponse::Invites(list) => ipc::Response::Invites {
             invites: list
                 .into_iter()
@@ -143,6 +144,7 @@ mod tests {
     #[test]
     fn unknown_chat_authors_get_a_placeholder_name() {
         let entry = ChatEntry {
+            id: 1,
             from: NodeId(9),
             text: "hi".into(),
             at: 5,
