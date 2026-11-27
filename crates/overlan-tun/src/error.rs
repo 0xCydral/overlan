@@ -80,9 +80,36 @@ pub enum TunError {
     Io(#[source] io::Error),
 }
 
+impl TunError {
+    /// Classifies an operating system error raised while creating or
+    /// configuring an interface.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) fn from_io(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            Self::PermissionDenied
+        } else {
+            Self::Io(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn permission_denied_is_classified() {
+        let error = TunError::from_io(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(matches!(error, TunError::PermissionDenied));
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn other_io_errors_are_kept() {
+        let error = TunError::from_io(io::Error::from(io::ErrorKind::NotFound));
+        assert!(matches!(&error, TunError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+    }
 
     #[test]
     fn messages_are_actionable() {
