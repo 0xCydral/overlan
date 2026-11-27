@@ -1,0 +1,58 @@
+//! What a screen asks the application to do.
+//!
+//! Screens never talk to the service or the clipboard themselves. Their
+//! `update` returns an [`Action`] and the application carries it out, which
+//! keeps every screen a plain state machine.
+
+use overlan_ipc::RequestKind;
+
+use crate::i18n::Lang;
+
+/// The purpose of a request in flight. The application uses it to decide
+/// what to do with the response, and screens use it to show progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Join,
+    Connect,
+    Disconnect,
+    Leave,
+    SetName,
+    SetHosting,
+    Chat,
+    Repair,
+    CreateInvite(String),
+    ListInvites,
+    RevokeInvite,
+    RemoveMember(String),
+    Stats,
+}
+
+/// A confirmation the user must give before something destructive happens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Dialog {
+    LeaveNetwork,
+    RemoveMember { node_id: u32, name: String },
+}
+
+/// The main sections of a joined network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Tab {
+    #[default]
+    Members,
+    Chat,
+    Manage,
+    Settings,
+}
+
+/// A request from a screen to the application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// Send a command to the service.
+    Send(RequestKind, Purpose),
+    /// Put text on the clipboard and confirm with a toast.
+    Copy(String),
+    /// Ask the user to confirm something first.
+    Ask(Dialog),
+    /// Change the interface language.
+    SetLanguage(Lang),
+}
