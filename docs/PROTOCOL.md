@@ -224,6 +224,9 @@ Peer ↔ peer:
 - Peers exchange an encrypted `Ping` every 2 s on the active path. These
   tiny probes keep NAT mappings open and measure the path.
 - The server marks a member offline after 45 s without traffic.
+- A client that hears nothing from the server for 10 s (it pings every 2 s)
+  considers the session lost and handshakes again, so a server restart is
+  recovered within seconds.
 - A direct path silent for 7 s is abandoned; traffic falls back to the relay
   immediately (the session is kept) and punching is retried every 30 s.
 

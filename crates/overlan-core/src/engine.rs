@@ -34,7 +34,10 @@ const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const UDP_ATTEMPTS_PER_ENDPOINT: u32 = 2;
 const TCP_ATTEMPTS: u32 = 2;
 const SERVER_KEEPALIVE: Duration = Duration::from_secs(15);
-const SERVER_DEAD_AFTER: Duration = Duration::from_secs(45);
+/// The server answers a ping every 2 s, so this much silence means the
+/// session is gone (for example the server restarted) and it is time to
+/// handshake again. Direct peer sessions are unaffected.
+const SERVER_DEAD_AFTER: Duration = Duration::from_secs(10);
 const SERVER_PING_EVERY: Duration = Duration::from_secs(2);
 const STATS_REPORT_EVERY: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);

@@ -476,6 +476,27 @@ fn replayed_peer_handshakes_do_not_break_the_session() {
 }
 
 #[test]
+fn clients_recover_quickly_when_the_server_restarts() {
+    let mut sim = Sim::pair();
+    sim.run(Duration::from_secs(3));
+    // The server process restarts from its saved state: every session is gone.
+    let state = sim.server.state().clone();
+    sim.server = ServerCore::new(state, sim.now);
+    sim.run(Duration::from_secs(15));
+    let now = sim.now;
+    sim.nodes[1].engine.command(Command::Chat("back".into()), now);
+    sim.pump();
+    sim.run(Duration::from_millis(200));
+    assert!(
+        sim.nodes[0]
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Chat(c) if c.text == "back")),
+        "the clients did not reconnect to the restarted server"
+    );
+}
+
+#[test]
 fn chat_is_delivered_and_removal_is_enforced() {
     let mut sim = Sim::pair();
     let now = sim.now;
