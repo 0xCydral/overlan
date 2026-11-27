@@ -37,6 +37,11 @@ pub(crate) enum Action {
         /// Who the invite is for.
         label: String,
     },
+    /// Owner: remove a member (see `status` for node ids).
+    Remove {
+        /// The member's node id.
+        node_id: u32,
+    },
     /// Owner: tell every member that the server moved.
     Move {
         /// New server endpoints (`IP:port`).
@@ -62,6 +67,9 @@ pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
             Action::Leave => RequestKind::Leave,
             Action::Invite { label } => RequestKind::Admin {
                 request: AdminCommand::CreateInvite { label },
+            },
+            Action::Remove { node_id } => RequestKind::Admin {
+                request: AdminCommand::RemoveMember { node_id },
             },
             Action::Move { endpoints } => RequestKind::Admin {
                 request: AdminCommand::PublishMove { endpoints },
