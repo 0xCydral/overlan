@@ -8,6 +8,7 @@
 
 mod format;
 mod i18n;
+mod ipc;
 mod prefs;
 mod roster;
 mod validate;
