@@ -1,0 +1,644 @@
+//! A stand-in for the background service, for developing the GUI.
+//!
+//! It listens on a custom endpoint, answers every request plausibly from an
+//! in-memory network ("Friday LAN") and keeps the numbers moving, so every
+//! screen of the app can be exercised without the real service.
+//!
+//! ```text
+//! cargo run -p overlan --example mock_service -- [--scenario NAME] [ENDPOINT]
+//! ```
+//!
+//! `ENDPOINT` is a pipe name (`\\.\pipe\overlan-mock`, the default on Windows)
+//! or a socket path (`/tmp/overlan-mock.sock`, the default elsewhere). The
+//! scenarios are `owner` (default), `member`, `disconnected`, `not-joined`,
+//! `removed` and `problem`. Join codes containing `REJECTED` or `UNREACHABLE` fail the
+//! way the real service would.
+
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use overlan_ipc::{
+    AdminCommand, ChatMessage, Endpoint, Event, Failure, FailureCode, Hosting, InviteInfo, IpcError,
+    Listener, Member, PathKind, Quality, Reader, Request, RequestKind, Response, Role, SelfInfo, ServerStats,
+    ServiceMessage, Snapshot, Status, Transport, Writer,
+};
+use tokio::sync::{broadcast, mpsc};
+
+const NETWORK_NAME: &str = "Friday LAN";
+const INVITE_LIFETIME_SECS: u64 = 7 * 24 * 3600;
+const CODE_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Owner,
+    Member,
+    Disconnected,
+    NotJoined,
+    Removed,
+    /// Connected, with a problem for the service to report.
+    Problem,
+}
+
+impl Scenario {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "owner" => Some(Self::Owner),
+            "member" => Some(Self::Member),
+            "disconnected" => Some(Self::Disconnected),
+            "not-joined" => Some(Self::NotJoined),
+            "removed" => Some(Self::Removed),
+            "problem" => Some(Self::Problem),
+            _ => None,
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// A tiny xorshift generator: the mock needs variety, not quality.
+#[derive(Debug)]
+struct Noise(u64);
+
+impl Noise {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A value in `-spread..=spread`.
+    fn jitter(&mut self, spread: i64) -> i64 {
+        let width = u64::try_from(spread * 2 + 1).unwrap_or(1);
+        i64::try_from(self.next() % width).unwrap_or(0) - spread
+    }
+}
+
+/// Everything the mock remembers.
+struct Model {
+    snapshot: Snapshot,
+    invites: Vec<InviteInfo>,
+    next_invite_id: u32,
+    relayed_bytes: u64,
+    noise: Noise,
+}
+
+struct Mock {
+    model: Mutex<Model>,
+    events: broadcast::Sender<Event>,
+    started: Instant,
+}
+
+impl Mock {
+    fn new(scenario: Scenario) -> Arc<Self> {
+        let mut snapshot = empty_snapshot();
+        let now = now_secs();
+        match scenario {
+            Scenario::Owner | Scenario::Member | Scenario::Disconnected | Scenario::Problem => {
+                let role = if scenario == Scenario::Member {
+                    Role::Member
+                } else {
+                    Role::Owner
+                };
+                populate(&mut snapshot, "Jean", role, now);
+                if scenario == Scenario::Disconnected {
+                    go_offline(&mut snapshot, now);
+                }
+                if scenario == Scenario::Problem {
+                    snapshot.problem = Some(FailureCode::AdapterFailed);
+                }
+            }
+            Scenario::Removed => {
+                snapshot.status = Status::Removed;
+                snapshot.network_name = Some(NETWORK_NAME.into());
+            }
+            Scenario::NotJoined => {}
+        }
+        let model = Model {
+            snapshot,
+            invites: vec![
+                InviteInfo {
+                    id: 1,
+                    label: "Sofia".into(),
+                    expires_at: now + 5 * 24 * 3600,
+                },
+                InviteInfo {
+                    id: 2,
+                    label: "Tio Pepe".into(),
+                    expires_at: now + 3 * 3600,
+                },
+            ],
+            next_invite_id: 3,
+            relayed_bytes: 412_000_000,
+            noise: Noise(0x9E37_79B9_7F4A_7C15),
+        };
+        Arc::new(Self {
+            model: Mutex::new(model),
+            events: broadcast::channel(64).0,
+            started: Instant::now(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Model> {
+        self.model.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the snapshot and tells every client about it.
+    fn mutate<R>(&self, change: impl FnOnce(&mut Model) -> R) -> R {
+        let mut model = self.lock();
+        let result = change(&mut model);
+        let snapshot = model.snapshot.clone();
+        drop(model);
+        // No client connected is fine.
+        let _ = self.events.send(Event::State(Box::new(snapshot)));
+        result
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.lock().snapshot.clone()
+    }
+
+    fn status(&self) -> Status {
+        self.lock().snapshot.status
+    }
+
+    /// Moves latency and traffic a little, as a live network would.
+    fn tick(&self) {
+        if self.status() != Status::Connected {
+            return;
+        }
+        self.mutate(|model| {
+            let noise = &mut model.noise;
+            for member in model.snapshot.members.iter_mut().filter(|m| m.online) {
+                let current = i64::from(member.quality.rtt_ms.unwrap_or(40));
+                let next = (current + noise.jitter(9)).clamp(8, 240);
+                member.quality.rtt_ms = u32::try_from(next).ok();
+            }
+            let server = i64::from(model.snapshot.server_quality.rtt_ms.unwrap_or(30));
+            model.snapshot.server_quality.rtt_ms =
+                u32::try_from((server + noise.jitter(4)).clamp(12, 80)).ok();
+            model.relayed_bytes += 40_000 + noise.next() % 400_000;
+        });
+    }
+
+    async fn handle(self: &Arc<Self>, command: RequestKind) -> Response {
+        match command {
+            RequestKind::GetState => Response::State(Box::new(self.snapshot())),
+            RequestKind::Join { code, name, as_owner } => self.join(&code, name, as_owner).await,
+            RequestKind::Connect => self.connect(),
+            RequestKind::Disconnect => {
+                self.mutate(|model| go_offline(&mut model.snapshot, now_secs()));
+                Response::Ok
+            }
+            RequestKind::Leave => {
+                self.mutate(|model| model.snapshot = empty_snapshot());
+                Response::Ok
+            }
+            RequestKind::SetName { name } => self.set_name(name),
+            RequestKind::SetHosting { hosting } => self.set_hosting(hosting),
+            RequestKind::Chat { text } => self.chat(text),
+            RequestKind::RepairNetwork => {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                Response::Ok
+            }
+            RequestKind::Admin { request } => self.admin(request),
+        }
+    }
+
+    async fn join(&self, code: &str, name: String, as_owner: bool) -> Response {
+        if self.status() != Status::NotJoined {
+            return failure(FailureCode::InvalidInput, "already joined");
+        }
+        self.mutate(|model| model.snapshot.status = Status::Joining);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+
+        let upper = code.to_uppercase();
+        let refusal = if upper.contains("REJECTED") {
+            Some(FailureCode::CodeRejected)
+        } else if upper.contains("UNREACHABLE") {
+            Some(FailureCode::Unreachable)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            self.mutate(|model| model.snapshot.status = Status::NotJoined);
+            return failure(refusal, "mock refusal");
+        }
+        let role = if as_owner { Role::Owner } else { Role::Member };
+        self.mutate(|model| populate(&mut model.snapshot, &name, role, now_secs()));
+        Response::Ok
+    }
+
+    fn connect(self: &Arc<Self>) -> Response {
+        if self.status() == Status::NotJoined {
+            return failure(FailureCode::NotJoined, "not joined");
+        }
+        self.mutate(|model| model.snapshot.status = Status::Connecting);
+        let mock = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            mock.mutate(|model| {
+                if model.snapshot.status == Status::Connecting {
+                    come_online(&mut model.snapshot, now_secs());
+                }
+            });
+        });
+        Response::Ok
+    }
+
+    fn set_name(&self, name: String) -> Response {
+        if name.trim().is_empty() || name.chars().count() > 32 {
+            return failure(FailureCode::InvalidInput, "bad name");
+        }
+        self.mutate(|model| {
+            if let Some(me) = &mut model.snapshot.me {
+                me.name = name;
+            }
+        });
+        Response::Ok
+    }
+
+    fn set_hosting(&self, hosting: Option<Hosting>) -> Response {
+        if self.status() != Status::Connected {
+            return failure(FailureCode::Offline, "not connected");
+        }
+        self.mutate(|model| model.snapshot.hosting = hosting);
+        Response::Ok
+    }
+
+    fn chat(self: &Arc<Self>, text: String) -> Response {
+        if self.status() != Status::Connected {
+            return failure(FailureCode::Offline, "not connected");
+        }
+        let Some(me) = self.snapshot().me else {
+            return failure(FailureCode::NotJoined, "no identity");
+        };
+        self.push_chat(ChatMessage {
+            from: me.node_id,
+            from_name: me.name,
+            text,
+            at: now_secs() * 1000,
+        });
+
+        // Somebody answers, so the unread badge can be seen.
+        let mock = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(4000)).await;
+            mock.push_chat(ChatMessage {
+                from: 2,
+                from_name: "Marta".into(),
+                text: "Dale, entra que ya estamos listos".into(),
+                at: now_secs() * 1000,
+            });
+        });
+        Response::Ok
+    }
+
+    fn push_chat(&self, message: ChatMessage) {
+        self.lock().snapshot.chat.push(message.clone());
+        let _ = self.events.send(Event::Chat(message));
+    }
+
+    fn admin(&self, command: AdminCommand) -> Response {
+        if self.snapshot().me.is_none_or(|me| me.role != Role::Owner) {
+            return failure(FailureCode::Forbidden, "owner only");
+        }
+        match command {
+            AdminCommand::CreateInvite { label } => {
+                let mut model = self.lock();
+                let id = model.next_invite_id;
+                model.next_invite_id += 1;
+                model.invites.push(InviteInfo {
+                    id,
+                    label,
+                    expires_at: now_secs() + INVITE_LIFETIME_SECS,
+                });
+                Response::Invite {
+                    id,
+                    code: fake_code(id),
+                }
+            }
+            AdminCommand::ListInvites => Response::Invites(self.lock().invites.clone()),
+            AdminCommand::RevokeInvite { id } => {
+                let mut model = self.lock();
+                let before = model.invites.len();
+                model.invites.retain(|invite| invite.id != id);
+                if model.invites.len() == before {
+                    failure(FailureCode::NotFound, "no such invite")
+                } else {
+                    Response::Ok
+                }
+            }
+            AdminCommand::RemoveMember { node_id } => {
+                let removed = self.mutate(|model| {
+                    let before = model.snapshot.members.len();
+                    model.snapshot.members.retain(|member| member.node_id != node_id);
+                    model.snapshot.members.len() != before
+                });
+                if removed {
+                    Response::Ok
+                } else {
+                    failure(FailureCode::NotFound, "no such member")
+                }
+            }
+            AdminCommand::Stats => {
+                let model = self.lock();
+                Response::Stats(ServerStats {
+                    uptime_secs: 3 * 24 * 3600 + 5 * 3600 + self.started.elapsed().as_secs(),
+                    online: u32::try_from(model.snapshot.members.iter().filter(|m| m.online).count() + 1)
+                        .unwrap_or(0),
+                    relayed_bytes: model.relayed_bytes,
+                })
+            }
+            AdminCommand::PublishMove { .. } => Response::Ok,
+        }
+    }
+}
+
+fn failure(code: FailureCode, detail: &str) -> Response {
+    Response::Error(Failure {
+        code,
+        detail: detail.into(),
+    })
+}
+
+fn empty_snapshot() -> Snapshot {
+    Snapshot {
+        service_version: format!("{}-mock", env!("CARGO_PKG_VERSION")),
+        status: Status::NotJoined,
+        network_name: None,
+        me: None,
+        transport: None,
+        server_quality: Quality::default(),
+        members: Vec::new(),
+        hosting: None,
+        chat: Vec::new(),
+        problem: None,
+    }
+}
+
+/// Fills in a joined and connected network.
+fn populate(snapshot: &mut Snapshot, name: &str, role: Role, now: u64) {
+    snapshot.network_name = Some(NETWORK_NAME.into());
+    snapshot.me = Some(SelfInfo {
+        node_id: 1,
+        name: name.into(),
+        address: Ipv4Addr::new(10, 88, 0, 2),
+        role,
+    });
+    snapshot.members = sample_members(now);
+    snapshot.chat = sample_chat(now);
+    come_online(snapshot, now);
+}
+
+fn come_online(snapshot: &mut Snapshot, now: u64) {
+    snapshot.status = Status::Connected;
+    snapshot.transport = Some(Transport::Udp);
+    snapshot.server_quality = Quality {
+        rtt_ms: Some(31),
+        loss_pct: Some(0),
+        jitter_ms: Some(3),
+    };
+    for member in &mut snapshot.members {
+        let sample = sample_members(now)
+            .into_iter()
+            .find(|m| m.node_id == member.node_id);
+        if let Some(sample) = sample {
+            member.online = sample.online;
+            member.path = sample.path;
+            member.quality = sample.quality;
+        }
+    }
+}
+
+fn go_offline(snapshot: &mut Snapshot, now: u64) {
+    snapshot.status = Status::Disconnected;
+    snapshot.transport = None;
+    snapshot.server_quality = Quality::default();
+    snapshot.hosting = None;
+    for member in &mut snapshot.members {
+        if member.online {
+            member.last_seen = now;
+        }
+        member.online = false;
+        member.hosting = None;
+        member.path = None;
+        member.quality = Quality::default();
+    }
+}
+
+fn member(node_id: u32, name: &str, last: u8, online: bool) -> Member {
+    Member {
+        node_id,
+        name: name.into(),
+        address: Ipv4Addr::new(10, 88, 0, last),
+        role: Role::Member,
+        online,
+        last_seen: 0,
+        hosting: None,
+        path: None,
+        quality: Quality::default(),
+        server_rtt_ms: None,
+    }
+}
+
+fn link(path: PathKind, rtt_ms: u32) -> (Option<PathKind>, Quality) {
+    (
+        Some(path),
+        Quality {
+            rtt_ms: Some(rtt_ms),
+            loss_pct: Some(0),
+            jitter_ms: Some(2),
+        },
+    )
+}
+
+fn sample_members(now: u64) -> Vec<Member> {
+    let online = |node_id, name, last, path, rtt| {
+        let (path, quality) = link(path, rtt);
+        Member {
+            path,
+            quality,
+            server_rtt_ms: Some(28),
+            ..member(node_id, name, last, true)
+        }
+    };
+    vec![
+        Member {
+            hosting: Some(Hosting {
+                game: "Hytale".into(),
+                port: Some(5520),
+            }),
+            ..online(2, "Marta", 3, PathKind::Direct, 24)
+        },
+        online(3, "Luis", 4, PathKind::Relay, 96),
+        Member {
+            hosting: Some(Hosting {
+                game: "Minecraft".into(),
+                port: None,
+            }),
+            ..online(4, "Carla", 5, PathKind::Direct, 41)
+        },
+        online(5, "Dani con un nombre largo", 6, PathKind::Relay, 188),
+        Member {
+            last_seen: now - 2 * 3600,
+            ..member(6, "Beto", 7, false)
+        },
+        Member {
+            last_seen: now - 3 * 24 * 3600,
+            ..member(7, "Elena", 8, false)
+        },
+    ]
+}
+
+fn sample_chat(now: u64) -> Vec<ChatMessage> {
+    let line = |from, name: &str, text: &str, minutes_ago: u64| ChatMessage {
+        from,
+        from_name: name.into(),
+        text: text.into(),
+        at: (now - minutes_ago * 60) * 1000,
+    };
+    vec![
+        line(2, "Marta", "Buenas, ya abri el servidor", 42),
+        line(3, "Luis", "Dame un minuto, estoy bajando el juego", 40),
+        line(1, "Jean", "Sin prisa, hosteo yo si quieren", 38),
+        line(4, "Carla", "Alguien tiene el mod de texturas?", 12),
+        line(2, "Marta", "Lo pase por el grupo, revisa abajo", 9),
+    ]
+}
+
+/// A fake invite code that looks like the real thing: `OVL1-` and base32.
+fn fake_code(seed: u32) -> String {
+    let mut noise = Noise(u64::from(seed).wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+    let body: String = (0..88)
+        .map(|_| char::from(CODE_ALPHABET[usize::try_from(noise.next() % 32).unwrap_or(0)]))
+        .collect();
+    format!("OVL1-{body}")
+}
+
+/// Serves one client until it disconnects.
+async fn serve(mock: Arc<Mock>, mut reader: Reader, mut writer: Writer) {
+    let (outbox, mut responses) = mpsc::unbounded_channel::<ServiceMessage>();
+    let mut events = mock.events.subscribe();
+
+    loop {
+        tokio::select! {
+            incoming = reader.read::<Request>() => match incoming {
+                Ok(Some(request)) => {
+                    let mock = Arc::clone(&mock);
+                    let outbox = outbox.clone();
+                    tokio::spawn(async move {
+                        let response = mock.handle(request.command).await;
+                        let _ = outbox.send(ServiceMessage::Response { id: request.id, response });
+                    });
+                }
+                Ok(None) | Err(_) => return,
+            },
+            Some(message) = responses.recv() => {
+                if send(&mut writer, message).await.is_err() {
+                    return;
+                }
+            }
+            event = events.recv() => {
+                let message = match event {
+                    Ok(event) => ServiceMessage::Event(event),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        ServiceMessage::Event(Event::State(Box::new(mock.snapshot())))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                if send(&mut writer, message).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Writes `message`. One that cannot be encoded is reported and, when it
+/// answers a request, replaced by an internal error so the client is not left
+/// waiting; only a broken connection ends the session.
+async fn send(writer: &mut Writer, message: ServiceMessage) -> Result<(), IpcError> {
+    match writer.write(&message).await {
+        Err(IpcError::Json(error)) => {
+            eprintln!("cannot encode {message:?}: {error}");
+            match message {
+                ServiceMessage::Response { id, .. } => {
+                    let response = failure(FailureCode::Internal, "response could not be encoded");
+                    writer.write(&ServiceMessage::Response { id, response }).await
+                }
+                _ => Ok(()),
+            }
+        }
+        other => other,
+    }
+}
+
+fn default_endpoint() -> String {
+    if cfg!(windows) {
+        r"\\.\pipe\overlan-mock".into()
+    } else {
+        "/tmp/overlan-mock.sock".into()
+    }
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: mock_service [--scenario owner|member|disconnected|not-joined|removed|problem] [ENDPOINT]"
+    );
+    std::process::exit(2);
+}
+
+#[tokio::main]
+async fn main() {
+    let mut scenario = Scenario::Owner;
+    let mut endpoint = std::env::var("OVERLAN_IPC_ENDPOINT").unwrap_or_else(|_| default_endpoint());
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--scenario" {
+            scenario = args
+                .next()
+                .as_deref()
+                .and_then(Scenario::parse)
+                .unwrap_or_else(|| usage());
+        } else if arg.starts_with('-') {
+            usage();
+        } else {
+            endpoint = arg;
+        }
+    }
+
+    let endpoint = Endpoint::at(endpoint);
+    let mut listener = match Listener::bind(&endpoint) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("cannot listen on {}: {error}", endpoint.path());
+            std::process::exit(1);
+        }
+    };
+    eprintln!("mock service ({scenario:?}) listening on {}", endpoint.path());
+
+    let mock = Mock::new(scenario);
+    let ticker = Arc::clone(&mock);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            ticker.tick();
+        }
+    });
+
+    loop {
+        match overlan_ipc::accept(&mut listener).await {
+            Ok((reader, writer)) => {
+                tokio::spawn(serve(Arc::clone(&mock), reader, writer));
+            }
+            Err(error) => eprintln!("accept failed: {error}"),
+        }
+    }
+}
