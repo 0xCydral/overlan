@@ -17,6 +17,7 @@ use overlan_ui::style::container as shapes;
 use overlan_ui::theme::{self, color, font};
 use overlan_ui::widget::badge::badge;
 use overlan_ui::widget::button::{Size as ButtonSize, Variant, button, icon_button, link};
+use overlan_ui::widget::copy::{code_box, copy_chip};
 use overlan_ui::widget::input;
 use overlan_ui::widget::member::member_row;
 use overlan_ui::widget::modal::{confirm, dialog, modal};
@@ -28,6 +29,7 @@ use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::spinner::spinner;
 use overlan_ui::widget::status::{Dot, status_dot};
+use overlan_ui::widget::tag::{Tone, tag};
 use overlan_ui::widget::text::{body, caption, muted, secondary};
 use overlan_ui::widget::toast::{self, toast, toast_layer};
 use overlan_ui::widget::toggle::{toggle, toggle_disabled};
@@ -417,13 +419,32 @@ impl Gallery {
         .spacing(18)
         .align_y(Alignment::Start);
 
-        section("Status dot and power button", [dots.into(), power.into()])
+        let tags = row![
+            tag("Neutral", Tone::Neutral),
+            tag("Accent", Tone::Accent),
+            tag("Success", Tone::Success),
+            tag("Warn", Tone::Warn),
+            tag("Danger", Tone::Danger),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let copy = column![
+            copy_chip("10.88.0.2", "Copy address", Message::Noop),
+            code_box("OVL1-7QJ3M0X9VBKD2T8WZR4HC6NPEFYGA51S-7QJ3M0X9VBKD2T8WZR4HC6NPEFYGA51S"),
+        ]
+        .spacing(8);
+
+        section(
+            "Status dot, tags and power button",
+            [dots.into(), tags.into(), power.into(), copy.into()],
+        )
     }
 
     fn members(&self) -> Element<'_, Message> {
         let rows: [Element<'_, Message>; 6] = [
             member_row("Jean")
-                .you(true)
+                .you("you")
                 .ip("10.8.0.1")
                 .ping(0)
                 .selected(self.selected == 0)
@@ -432,13 +453,16 @@ impl Gallery {
             member_row("Alice")
                 .ip("10.8.0.2")
                 .ping(34)
+                .path("Direct", "Connected peer to peer", Tone::Accent)
                 .game("Minecraft")
+                .port(25565)
                 .selected(self.selected == 1)
                 .on_press(Message::SelectMember(1))
                 .into(),
             member_row("Bob")
                 .ip("10.8.0.3")
                 .ping(112)
+                .path("Relay", "Routed through the server", Tone::Neutral)
                 .selected(self.selected == 2)
                 .on_press(Message::SelectMember(2))
                 .into(),
@@ -457,6 +481,7 @@ impl Gallery {
                 .into(),
             member_row("Eli")
                 .ip("10.8.0.6")
+                .note("seen 2 h ago")
                 .selected(self.selected == 5)
                 .on_press(Message::SelectMember(5))
                 .into(),

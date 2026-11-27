@@ -6,6 +6,7 @@
 
 pub mod badge;
 pub mod button;
+pub mod copy;
 pub mod input;
 pub mod member;
 pub mod modal;
@@ -17,6 +18,7 @@ pub mod segmented;
 pub mod skeleton;
 pub mod spinner;
 pub mod status;
+pub mod tag;
 pub mod text;
 pub mod toast;
 pub mod toggle;

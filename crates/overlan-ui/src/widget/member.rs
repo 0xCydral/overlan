@@ -12,7 +12,9 @@
 //! member_row("Alice")
 //!     .ip("10.8.0.2")
 //!     .ping(34)
+//!     .path("Direct", "Connected peer to peer", overlan_ui::widget::tag::Tone::Accent)
 //!     .game("Minecraft")
+//!     .port(25565)
 //!     .selected(true)
 //!     .on_press(Message::Select(1))
 //!     .into()
@@ -27,7 +29,9 @@ use crate::style::container as shapes;
 use crate::theme::metrics::{RADIUS, ROW_HEIGHT, TEXT_BASE, TEXT_CAPTION, TEXT_SMALL};
 use crate::theme::{color, font};
 use crate::widget::status::{Dot, Quality, status_dot};
+use crate::widget::tag::{Tone, tag};
 use crate::widget::text::ellipsize;
+use crate::widget::tooltip::{Position, tip};
 
 /// Maximum number of characters of the game name shown in the tag.
 pub const GAME_TAG_MAX_CHARS: usize = 14;
@@ -36,13 +40,25 @@ pub const GAME_TAG_MAX_CHARS: usize = 14;
 #[derive(Debug, Clone)]
 pub struct Member<Message> {
     name: String,
-    is_self: bool,
+    you_label: Option<String>,
     ip: Option<String>,
     ping_ms: Option<u32>,
     status: Dot,
     game: Option<String>,
+    port: Option<u16>,
+    note: Option<String>,
+    path: Option<PathTag>,
     selected: bool,
     on_press: Option<Message>,
+}
+
+/// A small pill describing how the member is reached, with an explanation
+/// shown in a tooltip.
+#[derive(Debug, Clone)]
+struct PathTag {
+    label: String,
+    tooltip: String,
+    tone: Tone,
 }
 
 /// Creates a member row for `name`, offline and without details.
@@ -50,21 +66,25 @@ pub struct Member<Message> {
 pub fn member_row<Message>(name: impl Into<String>) -> Member<Message> {
     Member {
         name: name.into(),
-        is_self: false,
+        you_label: None,
         ip: None,
         ping_ms: None,
         status: Dot::Offline,
         game: None,
+        port: None,
+        note: None,
+        path: None,
         selected: false,
         on_press: None,
     }
 }
 
 impl<Message> Member<Message> {
-    /// Marks the row as the local user, adding a small "you" tag.
+    /// Marks the row as the local user, adding a small muted `label` (a
+    /// translated "you") after the name.
     #[must_use]
-    pub fn you(mut self, is_self: bool) -> Self {
-        self.is_self = is_self;
+    pub fn you(mut self, label: impl Into<String>) -> Self {
+        self.you_label = Some(label.into());
         self
     }
 
@@ -99,6 +119,34 @@ impl<Message> Member<Message> {
         self
     }
 
+    /// Sets the port shown after the game name in the game tag.
+    #[must_use]
+    pub fn port(mut self, port: u16) -> Self {
+        self.port = Some(port);
+        self
+    }
+
+    /// Shows muted `note` text in the detail line, after the IP and ping.
+    /// Typically "seen 2 h ago" for an offline member.
+    #[must_use]
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    /// Shows a small pill after the IP and ping that tells how the member
+    /// is reached (for example "Direct" or "Relay"), with `tooltip`
+    /// explaining it.
+    #[must_use]
+    pub fn path(mut self, label: impl Into<String>, tooltip: impl Into<String>, tone: Tone) -> Self {
+        self.path = Some(PathTag {
+            label: label.into(),
+            tooltip: tooltip.into(),
+            tone,
+        });
+        self
+    }
+
     /// Draws the row with the selected background.
     #[must_use]
     pub fn selected(mut self, selected: bool) -> Self {
@@ -120,15 +168,21 @@ impl<Message> Member<Message> {
     where
         Message: Clone + 'a,
     {
+        let name_color = if self.status == Dot::Offline {
+            color::TEXT_2
+        } else {
+            color::TEXT
+        };
         let mut name_line = row![
             iced::widget::text(self.name)
                 .size(TEXT_BASE)
+                .color(name_color)
                 .wrapping(iced::widget::text::Wrapping::None)
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        if self.is_self {
-            name_line = name_line.push(iced::widget::text("you").size(TEXT_CAPTION).color(color::MUTED));
+        if let Some(label) = self.you_label {
+            name_line = name_line.push(iced::widget::text(label).size(TEXT_CAPTION).color(color::MUTED));
         }
 
         let mut has_detail = false;
@@ -154,6 +208,23 @@ impl<Message> Member<Message> {
             );
             has_detail = true;
         }
+        if let Some(note) = self.note {
+            if has_detail {
+                detail_line =
+                    detail_line.push(iced::widget::text("\u{b7}").size(TEXT_SMALL).color(color::MUTED));
+            }
+            detail_line = detail_line.push(
+                iced::widget::text(note)
+                    .size(TEXT_CAPTION)
+                    .color(color::MUTED)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            );
+            has_detail = true;
+        }
+        if let Some(path) = self.path {
+            has_detail = true;
+            detail_line = detail_line.push(tip(tag(path.label, path.tone), path.tooltip, Position::Top));
+        }
 
         // Long names are clipped at the tag instead of overlapping it.
         let name_line = container(name_line).width(Length::Fill).clip(true);
@@ -167,7 +238,7 @@ impl<Message> Member<Message> {
             .spacing(10)
             .align_y(Alignment::Center);
         if let Some(game) = self.game {
-            line = line.push(game_tag(&game));
+            line = line.push(game_tag(&game, self.port));
         }
 
         let selected = self.selected;
@@ -187,9 +258,13 @@ impl<'a, Message: Clone + 'a> From<Member<Message>> for Element<'a, Message> {
     }
 }
 
-/// Green pill with a play glyph and the (ellipsized) game name.
-fn game_tag<'a, Message: 'a>(game: &str) -> Element<'a, Message> {
-    let label = iced::widget::text(ellipsize(game, GAME_TAG_MAX_CHARS))
+/// Green pill with a play glyph, the (ellipsized) game name and the port.
+fn game_tag<'a, Message: 'a>(game: &str, port: Option<u16>) -> Element<'a, Message> {
+    let mut label = ellipsize(game, GAME_TAG_MAX_CHARS);
+    if let Some(port) = port {
+        label = format!("{label} :{port}");
+    }
+    let label = iced::widget::text(label)
         .size(TEXT_CAPTION)
         .wrapping(iced::widget::text::Wrapping::None);
 
