@@ -1,0 +1,150 @@
+//! Mapping between engine/protocol types and IPC types.
+
+use overlan_core::{PeerView, ServerTransport, stats::LinkQuality};
+use overlan_ipc as ipc;
+use overlan_proto::NodeId;
+use overlan_proto::control::{AdminError, AdminResponse, ChatEntry};
+use overlan_proto::types::{Hosting, Role};
+
+pub(crate) fn role(role: Role) -> ipc::Role {
+    match role {
+        Role::Member => ipc::Role::Member,
+        Role::Owner => ipc::Role::Owner,
+    }
+}
+
+pub(crate) fn quality(q: LinkQuality) -> ipc::Quality {
+    ipc::Quality {
+        rtt_ms: q.rtt_ms,
+        loss_pct: q.loss_pct,
+        jitter_ms: q.jitter_ms,
+    }
+}
+
+pub(crate) fn transport(t: ServerTransport) -> ipc::Transport {
+    match t {
+        ServerTransport::Udp(_) => ipc::Transport::Udp,
+        ServerTransport::Tcp(_) => ipc::Transport::Tcp,
+    }
+}
+
+pub(crate) fn hosting_to_ipc(h: &Hosting) -> ipc::Hosting {
+    ipc::Hosting {
+        game: h.game.clone(),
+        port: h.port,
+    }
+}
+
+pub(crate) fn hosting_from_ipc(h: ipc::Hosting) -> Hosting {
+    Hosting {
+        game: h.game,
+        port: h.port,
+    }
+}
+
+pub(crate) fn member(peer: &PeerView) -> ipc::Member {
+    let info = &peer.info;
+    ipc::Member {
+        node_id: info.node_id.0,
+        name: info.name.clone(),
+        address: info.address,
+        role: role(info.role),
+        online: info.online,
+        last_seen: info.last_seen,
+        hosting: info.hosting.as_ref().map(hosting_to_ipc),
+        path: peer.path.map(|p| match p {
+            overlan_core::Path::Direct(_) => ipc::PathKind::Direct,
+            overlan_core::Path::Relay => ipc::PathKind::Relay,
+        }),
+        quality: quality(peer.quality),
+        server_rtt_ms: info.server_rtt_ms,
+    }
+}
+
+pub(crate) fn chat(entry: &ChatEntry, name_of: impl Fn(NodeId) -> Option<String>) -> ipc::ChatMessage {
+    ipc::ChatMessage {
+        from: entry.from.0,
+        from_name: name_of(entry.from).unwrap_or_else(|| format!("#{}", entry.from.0)),
+        text: entry.text.clone(),
+        at: entry.at,
+    }
+}
+
+pub(crate) fn failure(code: ipc::FailureCode, detail: impl Into<String>) -> ipc::Response {
+    ipc::Response::Error(ipc::Failure {
+        code,
+        detail: detail.into(),
+    })
+}
+
+pub(crate) fn admin_response(response: AdminResponse) -> ipc::Response {
+    match response {
+        AdminResponse::Done => ipc::Response::Ok,
+        AdminResponse::Invite { id, code } => ipc::Response::Invite { id, code },
+        AdminResponse::Invites(list) => ipc::Response::Invites(
+            list.into_iter()
+                .map(|i| ipc::InviteInfo {
+                    id: i.id,
+                    label: i.label,
+                    expires_at: i.expires_at,
+                })
+                .collect(),
+        ),
+        AdminResponse::Stats(s) => ipc::Response::Stats(ipc::ServerStats {
+            uptime_secs: s.uptime_secs,
+            online: s.online,
+            relayed_bytes: s.relayed_bytes,
+        }),
+        AdminResponse::Error(e) => match e {
+            AdminError::Forbidden => failure(ipc::FailureCode::Forbidden, "the server refused the request"),
+            AdminError::NotFound => failure(ipc::FailureCode::NotFound, "no such member or invite"),
+            AdminError::Invalid => failure(ipc::FailureCode::InvalidInput, "the server rejected the request"),
+            AdminError::Full => failure(ipc::FailureCode::InvalidInput, "the network is full"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use overlan_proto::control::{InviteSummary, ServerStats};
+
+    use super::*;
+
+    #[test]
+    fn admin_responses_map_to_ipc() {
+        assert_eq!(admin_response(AdminResponse::Done), ipc::Response::Ok);
+        let invites = admin_response(AdminResponse::Invites(vec![InviteSummary {
+            id: 4,
+            label: "luis".into(),
+            expires_at: 99,
+        }]));
+        assert_eq!(
+            invites,
+            ipc::Response::Invites(vec![ipc::InviteInfo {
+                id: 4,
+                label: "luis".into(),
+                expires_at: 99
+            }])
+        );
+        let stats = admin_response(AdminResponse::Stats(ServerStats {
+            uptime_secs: 1,
+            online: 2,
+            relayed_bytes: 3,
+            relayed_packets: 4,
+        }));
+        assert!(matches!(stats, ipc::Response::Stats(s) if s.online == 2));
+        let error = admin_response(AdminResponse::Error(AdminError::Forbidden));
+        assert!(matches!(error, ipc::Response::Error(f) if f.code == ipc::FailureCode::Forbidden));
+    }
+
+    #[test]
+    fn unknown_chat_authors_get_a_placeholder_name() {
+        let entry = ChatEntry {
+            from: NodeId(9),
+            text: "hi".into(),
+            at: 5,
+        };
+        assert_eq!(chat(&entry, |_| None).from_name, "#9");
+        assert_eq!(chat(&entry, |_| Some("Ana".into())).from_name, "Ana");
+    }
+}

@@ -47,6 +47,8 @@ subtle = "2.6"
 tun-rs = { version = "2.8", features = ["async_tokio"] }
 windows = { version = "0.62", default-features = false }
 windows-sys = "0.61"
+windows-service = "0.8"
+if-addrs = "0.15"
 
 # errors and diagnostics
 thiserror = "2"

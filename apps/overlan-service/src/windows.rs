@@ -1,0 +1,5 @@
+//! Windows-specific pieces: data directory ACL and the service control
+//! manager integration.
+
+pub(crate) mod acl;
+pub mod service;

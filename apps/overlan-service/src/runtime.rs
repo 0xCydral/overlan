@@ -1,0 +1,1160 @@
+//! The service actor: one task owns the engine and all state; sockets, the
+//! adapter and IPC clients feed it through channels.
+//!
+//! Network tasks tag their events with the generation of the link that
+//! spawned them, so events from a link that was torn down (disconnect,
+//! leave, failed join) are ignored instead of reaching a newer engine.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use overlan_core::{
+    Command, Engine, EngineConfig, Event, JoinCredentials, Output, ServerTransport, Transmit,
+};
+use overlan_crypto::sign::OwnerKey;
+use overlan_crypto::{PublicKey, StaticKey};
+use overlan_ipc::{
+    self as ipc, AdminCommand, FailureCode, Request, RequestKind, Response, ServiceMessage, Status,
+};
+use overlan_proto::control::{AdminRequest, ChatEntry, MoveNotice};
+use overlan_proto::handshake::ServerHello;
+use overlan_proto::invite::Invite;
+use overlan_proto::limits::{
+    MAX_CANDIDATES, MAX_CHAT_CHARS, MAX_CHAT_HISTORY, MAX_DATAGRAM_LEN, MAX_SERVER_ENDPOINTS,
+};
+use overlan_proto::tcp::{FrameDecoder, encode_frame};
+use overlan_proto::types::{Role, validate_name};
+use overlan_tun::{TunConfig, TunDevice};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::convert::{self, failure};
+use crate::platform::{Interface, Platform};
+use crate::store::{Profile, Store, encode_hex};
+
+/// Identifies one connected GUI.
+pub type ClientId = u64;
+
+/// Something an IPC client did.
+#[derive(Debug)]
+pub enum Input {
+    /// A client connected; messages for it go to the sender.
+    Connected(ClientId, mpsc::Sender<ServiceMessage>),
+    /// A request from a client.
+    Request(ClientId, Request),
+    /// A client disconnected.
+    Gone(ClientId),
+}
+
+/// Tunables.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Reported to the server and the GUI.
+    pub app_version: String,
+    /// How long a join may take before it is reported as failed.
+    pub join_timeout: Duration,
+    /// How long an admin request may wait for the server.
+    pub admin_timeout: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            join_timeout: Duration::from_secs(25),
+            admin_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+const TICK: Duration = Duration::from_millis(100);
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(2);
+const LOCALS_EVERY: Duration = Duration::from_secs(30);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const INVITE_TTL_SECS: u32 = 7 * 24 * 3600;
+const NET_QUEUE: usize = 1024;
+const TUN_QUEUE: usize = 512;
+const TCP_QUEUE: usize = 256;
+
+#[derive(Debug)]
+enum NetEvent {
+    Udp(SocketAddr, Vec<u8>),
+    TcpConnected,
+    TcpFrame(Vec<u8>),
+    TcpClosed,
+    Tun(Vec<u8>),
+    TunStopped,
+    Configured(Result<Vec<String>, String>),
+}
+
+#[derive(Debug)]
+struct Tagged {
+    generation: u64,
+    event: NetEvent,
+}
+
+/// The adapter while it is open.
+struct TunLink {
+    address: Ipv4Addr,
+    prefix_len: u8,
+    interface: Interface,
+    tx: mpsc::Sender<Vec<u8>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for TunLink {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Everything that exists while the engine runs.
+struct Link {
+    generation: u64,
+    engine: Engine,
+    udp: Arc<UdpSocket>,
+    udp_task: JoinHandle<()>,
+    tcp: Option<(mpsc::Sender<Vec<u8>>, JoinHandle<()>)>,
+    tun: Option<TunLink>,
+    locals: Vec<SocketAddr>,
+    next_locals: Instant,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.udp_task.abort();
+        if let Some((_, task)) = &self.tcp {
+            task.abort();
+        }
+    }
+}
+
+struct PendingJoin {
+    client: ClientId,
+    request: u64,
+    profile: Profile,
+    owner_key: Option<OwnerKey>,
+    deadline: Instant,
+    reachable: bool,
+}
+
+struct PendingAdmin {
+    client: ClientId,
+    request: u64,
+    deadline: Instant,
+}
+
+/// Service state.
+pub(crate) struct Service<P: Platform> {
+    platform: Arc<P>,
+    config: Config,
+    store: Store,
+    device_key: StaticKey,
+    profile: Option<Profile>,
+    owner_key: Option<OwnerKey>,
+    link: Option<Link>,
+    join: Option<PendingJoin>,
+    removed: bool,
+    chat: VecDeque<ChatEntry>,
+    clients: HashMap<ClientId, mpsc::Sender<ServiceMessage>>,
+    admin: HashMap<u32, PendingAdmin>,
+    next_admin: u32,
+    problem: Option<FailureCode>,
+    dirty: bool,
+    last_snapshot: Instant,
+    generation: u64,
+    net_tx: mpsc::Sender<Tagged>,
+}
+
+/// Runs the service until `shutdown` resolves.
+///
+/// # Errors
+///
+/// The stored state cannot be loaded.
+pub async fn run<P: Platform>(
+    platform: P,
+    store: Store,
+    config: Config,
+    mut inputs: mpsc::Receiver<Input>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let (net_tx, mut net_rx) = mpsc::channel(NET_QUEUE);
+    let mut service = Service::new(platform, store, config, net_tx)?;
+    service.resume().await;
+
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            Some(input) = inputs.recv() => service.on_input(input).await,
+            Some(tagged) = net_rx.recv() => service.on_net(tagged).await,
+            _ = tick.tick() => service.on_tick().await,
+        }
+    }
+    info!("service stopping");
+    service.link = None;
+    Ok(())
+}
+
+impl<P: Platform> std::fmt::Debug for Service<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Service")
+            .field("status", &self.status())
+            .field("clients", &self.clients.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: Platform> Service<P> {
+    fn new(platform: P, store: Store, config: Config, net_tx: mpsc::Sender<Tagged>) -> Result<Self> {
+        let device_key = store.device_key()?;
+        let profile = store.profile()?;
+        let owner_key = store.owner_key()?;
+        Ok(Self {
+            platform: Arc::new(platform),
+            config,
+            store,
+            device_key,
+            profile,
+            owner_key,
+            link: None,
+            join: None,
+            removed: false,
+            chat: VecDeque::new(),
+            clients: HashMap::new(),
+            admin: HashMap::new(),
+            next_admin: 1,
+            problem: None,
+            dirty: true,
+            last_snapshot: Instant::now(),
+            generation: 0,
+            net_tx,
+        })
+    }
+
+    /// Goes online at startup if the user left it online.
+    async fn resume(&mut self) {
+        if let Some(profile) = self.profile.clone()
+            && profile.online
+            && let Err(e) = self.start_link(&profile, None).await
+        {
+            warn!("could not go online: {e:#}");
+            self.problem = Some(FailureCode::Unreachable);
+        }
+    }
+
+    // ------------------------------------------------------------------ link
+
+    async fn start_link(&mut self, profile: &Profile, join: Option<JoinCredentials>) -> Result<()> {
+        self.link = None;
+        self.chat.clear();
+        let server_key = profile.server_key()?;
+        let udp = Arc::new(
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                .await
+                .context("opening the UDP socket")?,
+        );
+        self.generation += 1;
+        let generation = self.generation;
+        let udp_task = tokio::spawn(udp_reader(Arc::clone(&udp), generation, self.net_tx.clone()));
+
+        let now = Instant::now();
+        let mut engine = Engine::new(
+            EngineConfig {
+                device_key: self.device_key.clone(),
+                server_key: PublicKey(server_key),
+                server_endpoints: profile.endpoints.clone(),
+                device_name: profile.device_name.clone(),
+                app_version: self.config.app_version.clone(),
+                join,
+                move_sequence: profile.move_sequence,
+            },
+            now,
+        );
+        if profile.hosting.is_some() {
+            engine.command(Command::SetHosting(profile.hosting.clone()), now);
+        }
+        let locals = local_endpoints(udp.local_addr().map_or(0, |a| a.port()), None);
+        engine.command(Command::SetLocalEndpoints(locals.clone()), now);
+        engine.tick(now);
+        self.link = Some(Link {
+            generation,
+            engine,
+            udp,
+            udp_task,
+            tcp: None,
+            tun: None,
+            locals,
+            next_locals: now + LOCALS_EVERY,
+        });
+        self.dirty = true;
+        self.pump().await;
+        Ok(())
+    }
+
+    fn stop_link(&mut self) {
+        if self.link.take().is_some() {
+            info!("offline");
+        }
+        self.chat.clear();
+        self.dirty = true;
+    }
+
+    /// Acts on everything the engine produced.
+    async fn pump(&mut self) {
+        loop {
+            let Some(link) = self.link.as_mut() else {
+                return;
+            };
+            let Some(output) = link.engine.poll_output() else {
+                return;
+            };
+            match output {
+                Output::Transmit(Transmit::Udp { to, datagram }) => {
+                    // UDP is lossy anyway: never block the actor on a full buffer.
+                    let _ = link.udp.try_send_to(&datagram, to);
+                }
+                Output::Transmit(Transmit::ServerTcp(datagram)) => {
+                    if let Some((tx, _)) = &link.tcp {
+                        let _ = tx.try_send(datagram);
+                    }
+                }
+                Output::Tun(packet) => {
+                    if let Some(tun) = &link.tun {
+                        let _ = tun.tx.try_send(packet);
+                    }
+                }
+                Output::UseTransport(transport) => self.use_transport(transport),
+                Output::Event(event) => self.on_engine_event(event).await,
+            }
+        }
+    }
+
+    fn use_transport(&mut self, transport: ServerTransport) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        if let Some((_, task)) = link.tcp.take() {
+            task.abort();
+        }
+        if let ServerTransport::Tcp(addr) = transport {
+            let (tx, rx) = mpsc::channel(TCP_QUEUE);
+            let task = tokio::spawn(tcp_link(addr, link.generation, rx, self.net_tx.clone()));
+            link.tcp = Some((tx, task));
+        }
+    }
+
+    async fn on_engine_event(&mut self, event: Event) {
+        match event {
+            Event::Connected(hello) => {
+                info!(address = %hello.address, "connected");
+                if self.problem == Some(FailureCode::Unreachable) {
+                    self.problem = None;
+                }
+                self.ensure_tun(&hello).await;
+            }
+            Event::Joined(hello) => {
+                self.complete_join(&hello);
+                self.ensure_tun(&hello).await;
+            }
+            Event::Chat(entry) => {
+                let message = convert::chat(&entry, |n| self.name_of(n));
+                self.push_chat(entry);
+                self.broadcast(&ServiceMessage::Event(ipc::Event::Chat(message)));
+            }
+            Event::ChatHistory(list) => {
+                self.chat.clear();
+                for entry in list {
+                    self.push_chat(entry);
+                }
+            }
+            Event::AdminResult { id, result } => {
+                if let Some(pending) = self.admin.remove(&id) {
+                    self.respond(pending.client, pending.request, convert::admin_response(result));
+                }
+            }
+            Event::Moved(signed) => {
+                if let Some(profile) = self.profile.as_mut() {
+                    profile.endpoints = signed.notice.endpoints;
+                    profile.move_sequence = signed.notice.sequence;
+                    let profile = profile.clone();
+                    self.save_profile(&profile);
+                }
+            }
+            Event::Removed => {
+                info!("this device was removed from the network");
+                self.stop_link();
+                if let Err(e) = self.store.forget_network() {
+                    warn!("could not forget the network: {e:#}");
+                }
+                self.profile = None;
+                self.owner_key = None;
+                self.removed = true;
+            }
+            Event::Disconnected | Event::PeersChanged => {}
+        }
+        self.dirty = true;
+    }
+
+    fn push_chat(&mut self, entry: ChatEntry) {
+        self.chat.push_back(entry);
+        while self.chat.len() > MAX_CHAT_HISTORY {
+            self.chat.pop_front();
+        }
+    }
+
+    /// Opens (or reopens, if the address changed) the adapter.
+    async fn ensure_tun(&mut self, hello: &ServerHello) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        if link
+            .tun
+            .as_ref()
+            .is_some_and(|t| t.address == hello.address && t.prefix_len == hello.prefix_len)
+        {
+            return;
+        }
+        link.tun = None;
+        let generation = link.generation;
+        let config = TunConfig::new(hello.address, hello.prefix_len);
+        let tun = match self.platform.open_tun(config).await {
+            Ok(tun) => Arc::new(tun),
+            Err(e) => {
+                warn!("could not create the virtual adapter: {e}");
+                self.problem = Some(FailureCode::AdapterFailed);
+                return;
+            }
+        };
+        let interface = Interface {
+            index: tun.index(),
+            name: tun.name().to_owned(),
+            address: hello.address,
+            prefix_len: hello.prefix_len,
+        };
+        info!(name = %interface.name, address = %hello.address, "virtual adapter ready");
+        let (tx, rx) = mpsc::channel(TUN_QUEUE);
+        let tasks = vec![
+            tokio::spawn(tun_reader(Arc::clone(&tun), generation, self.net_tx.clone())),
+            tokio::spawn(tun_writer(tun, rx)),
+        ];
+        self.configure(generation, interface.clone());
+        if self.problem == Some(FailureCode::AdapterFailed) {
+            self.problem = None;
+        }
+        if let Some(link) = self.link.as_mut() {
+            link.tun = Some(TunLink {
+                address: hello.address,
+                prefix_len: hello.prefix_len,
+                interface,
+                tx,
+                tasks,
+            });
+        }
+    }
+
+    /// Applies the system configuration on a blocking thread.
+    fn configure(&self, generation: u64, interface: Interface) {
+        let platform = Arc::clone(&self.platform);
+        let net = self.net_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || platform.configure(interface))
+                .await
+                .unwrap_or_else(|e| Err(format!("configuration task failed: {e}")));
+            let _ = net
+                .send(Tagged {
+                    generation,
+                    event: NetEvent::Configured(result),
+                })
+                .await;
+        });
+    }
+
+    // ------------------------------------------------------------------ inputs
+
+    async fn on_net(&mut self, tagged: Tagged) {
+        let now = Instant::now();
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        if link.generation != tagged.generation {
+            return;
+        }
+        match tagged.event {
+            NetEvent::Udp(from, datagram) => link.engine.handle_udp(from, &datagram, now),
+            NetEvent::TcpConnected => {
+                link.engine.tcp_connected(now);
+                if let Some(join) = self.join.as_mut() {
+                    join.reachable = true;
+                }
+            }
+            NetEvent::TcpFrame(datagram) => link.engine.handle_tcp(&datagram, now),
+            NetEvent::TcpClosed => {
+                link.tcp = None;
+                link.engine.tcp_closed(now);
+            }
+            NetEvent::Tun(packet) => link.engine.handle_tun(&packet, now),
+            NetEvent::TunStopped => {
+                warn!("the virtual adapter stopped");
+                link.tun = None;
+                self.problem = Some(FailureCode::AdapterFailed);
+                self.dirty = true;
+            }
+            NetEvent::Configured(Ok(warnings)) => {
+                for warning in warnings {
+                    warn!("network configuration: {warning}");
+                }
+                info!("network configuration applied");
+            }
+            NetEvent::Configured(Err(e)) => {
+                warn!("network configuration failed: {e}");
+                self.problem = Some(FailureCode::AdapterFailed);
+                self.dirty = true;
+            }
+        }
+        self.pump().await;
+    }
+
+    async fn on_tick(&mut self) {
+        let now = Instant::now();
+        if let Some(link) = self.link.as_mut() {
+            link.engine.tick(now);
+            if now >= link.next_locals {
+                link.next_locals = now + LOCALS_EVERY;
+                let port = link.udp.local_addr().map_or(0, |a| a.port());
+                let overlay = link.tun.as_ref().map(|t| t.address);
+                let locals = local_endpoints(port, overlay);
+                if locals != link.locals {
+                    link.locals.clone_from(&locals);
+                    link.engine.command(Command::SetLocalEndpoints(locals), now);
+                }
+            }
+        }
+        self.pump().await;
+        self.expire(now);
+        if self.dirty || (self.link.is_some() && now.duration_since(self.last_snapshot) >= SNAPSHOT_EVERY) {
+            self.dirty = false;
+            self.last_snapshot = now;
+            let snapshot = self.snapshot();
+            self.broadcast(&ServiceMessage::Event(ipc::Event::State(Box::new(snapshot))));
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.join.as_ref().is_some_and(|j| now >= j.deadline)
+            && let Some(join) = self.join.take()
+        {
+            self.stop_link();
+            let (code, detail) = if join.reachable {
+                (FailureCode::CodeRejected, "the server did not accept the code")
+            } else {
+                (FailureCode::Unreachable, "the server did not answer")
+            };
+            info!(?code, "join failed");
+            self.respond(join.client, join.request, failure(code, detail));
+        }
+        let expired: Vec<u32> = self
+            .admin
+            .iter()
+            .filter(|(_, p)| now >= p.deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(p) = self.admin.remove(&id) {
+                self.respond(
+                    p.client,
+                    p.request,
+                    failure(FailureCode::Unreachable, "no answer from the server"),
+                );
+            }
+        }
+    }
+
+    async fn on_input(&mut self, input: Input) {
+        match input {
+            Input::Connected(client, tx) => {
+                debug!(client, "GUI connected");
+                self.clients.insert(client, tx);
+                let snapshot = self.snapshot();
+                self.send(
+                    client,
+                    ServiceMessage::Event(ipc::Event::State(Box::new(snapshot))),
+                );
+            }
+            Input::Gone(client) => {
+                debug!(client, "GUI disconnected");
+                self.clients.remove(&client);
+            }
+            Input::Request(client, request) => {
+                if let Some(response) = self.on_request(client, request.id, request.command).await {
+                    self.respond(client, request.id, response);
+                }
+                self.dirty = true;
+                self.pump().await;
+            }
+        }
+    }
+
+    /// Handles a request; `None` means the answer comes later.
+    async fn on_request(&mut self, client: ClientId, id: u64, command: RequestKind) -> Option<Response> {
+        let now = Instant::now();
+        match command {
+            RequestKind::GetState => Some(Response::State(Box::new(self.snapshot()))),
+            RequestKind::Join { code, name, as_owner } => self.join(client, id, &code, name, as_owner).await,
+            RequestKind::Connect => Some(self.connect().await),
+            RequestKind::Disconnect => Some(self.set_offline()),
+            RequestKind::Leave => Some(self.leave()),
+            RequestKind::SetName { name } => Some(self.set_name(&name, now)),
+            RequestKind::SetHosting { hosting } => Some(self.set_hosting(hosting, now)),
+            RequestKind::Chat { text } => Some(self.send_chat(&text, now)),
+            RequestKind::RepairNetwork => Some(self.repair()),
+            RequestKind::Admin { request } => self.admin(client, id, request, now),
+        }
+    }
+
+    async fn join(
+        &mut self,
+        client: ClientId,
+        id: u64,
+        code: &str,
+        name: String,
+        as_owner: bool,
+    ) -> Option<Response> {
+        if self.join.is_some() {
+            return Some(failure(
+                FailureCode::InvalidInput,
+                "a join is already in progress",
+            ));
+        }
+        if self.profile.is_some() {
+            return Some(failure(
+                FailureCode::InvalidInput,
+                "already in a network; leave it first",
+            ));
+        }
+        let name = name.trim().to_owned();
+        if validate_name(&name).is_err() {
+            return Some(failure(FailureCode::InvalidInput, "invalid display name"));
+        }
+        let Ok(invite) = Invite::from_code(code.trim()) else {
+            return Some(failure(FailureCode::InvalidCode, "malformed invite code"));
+        };
+        let owner_key = as_owner.then(OwnerKey::generate);
+        let profile = Profile {
+            server_key: encode_hex(&invite.server_key),
+            endpoints: invite.endpoints.clone(),
+            network_name: invite.network_name.clone(),
+            device_name: name,
+            move_sequence: 0,
+            hosting: None,
+            online: true,
+        };
+        let credentials = JoinCredentials {
+            token: invite.token,
+            owner_key: owner_key.as_ref().map(OwnerKey::public),
+        };
+        self.removed = false;
+        self.problem = None;
+        if let Err(e) = self.start_link(&profile, Some(credentials)).await {
+            return Some(failure(FailureCode::Internal, format!("{e:#}")));
+        }
+        info!(network = %invite.network_name, "joining");
+        self.join = Some(PendingJoin {
+            client,
+            request: id,
+            profile,
+            owner_key,
+            deadline: Instant::now() + self.config.join_timeout,
+            reachable: false,
+        });
+        None
+    }
+
+    fn complete_join(&mut self, hello: &ServerHello) {
+        let Some(join) = self.join.take() else {
+            return;
+        };
+        info!(network = %hello.network_name, role = ?hello.role, "joined");
+        let mut profile = join.profile;
+        hello.network_name.clone_into(&mut profile.network_name);
+        let mut result = self.store.save_profile(&profile);
+        if hello.role == Role::Owner
+            && let Some(key) = join.owner_key
+        {
+            result = result.and_then(|()| self.store.save_owner_key(&key));
+            self.owner_key = Some(key);
+        }
+        self.profile = Some(profile);
+        let response = match result {
+            Ok(()) => Response::Ok,
+            Err(e) => failure(
+                FailureCode::Internal,
+                format!("could not save the network: {e:#}"),
+            ),
+        };
+        self.respond(join.client, join.request, response);
+    }
+
+    async fn connect(&mut self) -> Response {
+        let Some(mut profile) = self.profile.clone() else {
+            return failure(FailureCode::NotJoined, "not in a network");
+        };
+        if self.link.is_some() {
+            return Response::Ok;
+        }
+        profile.online = true;
+        self.save_profile(&profile);
+        self.profile = Some(profile.clone());
+        match self.start_link(&profile, None).await {
+            Ok(()) => Response::Ok,
+            Err(e) => failure(FailureCode::Internal, format!("{e:#}")),
+        }
+    }
+
+    fn set_offline(&mut self) -> Response {
+        let Some(profile) = self.profile.as_mut() else {
+            return failure(FailureCode::NotJoined, "not in a network");
+        };
+        profile.online = false;
+        let profile = profile.clone();
+        self.save_profile(&profile);
+        self.stop_link();
+        Response::Ok
+    }
+
+    fn leave(&mut self) -> Response {
+        if let Some(join) = self.join.take() {
+            self.respond(
+                join.client,
+                join.request,
+                failure(FailureCode::Internal, "cancelled"),
+            );
+        }
+        self.stop_link();
+        let result = self
+            .store
+            .forget_network()
+            .and_then(|()| self.store.rotate_device_key());
+        self.profile = None;
+        self.owner_key = None;
+        self.removed = false;
+        self.problem = None;
+        match result {
+            Ok(key) => {
+                self.device_key = key;
+                info!("left the network");
+                Response::Ok
+            }
+            Err(e) => failure(FailureCode::Internal, format!("{e:#}")),
+        }
+    }
+
+    fn set_name(&mut self, name: &str, now: Instant) -> Response {
+        let name = name.trim().to_owned();
+        if validate_name(&name).is_err() {
+            return failure(FailureCode::InvalidInput, "invalid display name");
+        }
+        let Some(profile) = self.profile.as_mut() else {
+            return failure(FailureCode::NotJoined, "not in a network");
+        };
+        profile.device_name.clone_from(&name);
+        let profile = profile.clone();
+        self.save_profile(&profile);
+        if let Some(link) = self.link.as_mut() {
+            link.engine.command(Command::Reconnect { device_name: name }, now);
+        }
+        Response::Ok
+    }
+
+    fn set_hosting(&mut self, hosting: Option<ipc::Hosting>, now: Instant) -> Response {
+        let hosting = hosting.map(convert::hosting_from_ipc);
+        if hosting.as_ref().is_some_and(|h| h.validate().is_err()) {
+            return failure(FailureCode::InvalidInput, "invalid game name or port");
+        }
+        let Some(profile) = self.profile.as_mut() else {
+            return failure(FailureCode::NotJoined, "not in a network");
+        };
+        profile.hosting.clone_from(&hosting);
+        let profile = profile.clone();
+        self.save_profile(&profile);
+        if let Some(link) = self.link.as_mut() {
+            link.engine.command(Command::SetHosting(hosting), now);
+        }
+        Response::Ok
+    }
+
+    fn send_chat(&mut self, text: &str, now: Instant) -> Response {
+        let text = text.trim().to_owned();
+        let chars = text.chars().count();
+        if chars == 0 || chars > MAX_CHAT_CHARS {
+            return failure(FailureCode::InvalidInput, "empty or too long message");
+        }
+        match self.link.as_mut() {
+            Some(link) if link.engine.server().connected => {
+                link.engine.command(Command::Chat(text), now);
+                Response::Ok
+            }
+            _ => failure(FailureCode::Offline, "not connected"),
+        }
+    }
+
+    fn repair(&self) -> Response {
+        match self
+            .link
+            .as_ref()
+            .and_then(|l| l.tun.as_ref().map(|t| (l.generation, t)))
+        {
+            Some((generation, tun)) => {
+                self.configure(generation, tun.interface.clone());
+                Response::Ok
+            }
+            None => failure(FailureCode::Offline, "the virtual adapter is not active"),
+        }
+    }
+
+    fn admin(&mut self, client: ClientId, id: u64, command: AdminCommand, now: Instant) -> Option<Response> {
+        let Some(profile) = self.profile.as_ref() else {
+            return Some(failure(FailureCode::NotJoined, "not in a network"));
+        };
+        let Some(link) = self.link.as_mut().filter(|l| l.engine.server().connected) else {
+            return Some(failure(FailureCode::Offline, "not connected"));
+        };
+        if link.engine.me().is_none_or(|me| me.role != Role::Owner) {
+            return Some(failure(FailureCode::Forbidden, "only the owner can do this"));
+        }
+        let request = match command {
+            AdminCommand::CreateInvite { label } => AdminRequest::CreateInvite {
+                label: label.trim().to_owned(),
+                ttl_secs: INVITE_TTL_SECS,
+            },
+            AdminCommand::ListInvites => AdminRequest::ListInvites,
+            AdminCommand::RevokeInvite { id } => AdminRequest::RevokeInvite { id },
+            AdminCommand::RemoveMember { node_id } => AdminRequest::RemoveMember {
+                node_id: overlan_proto::NodeId(node_id),
+            },
+            AdminCommand::Stats => AdminRequest::Stats,
+            AdminCommand::PublishMove { endpoints } => {
+                if endpoints.is_empty() || endpoints.len() > MAX_SERVER_ENDPOINTS {
+                    return Some(failure(FailureCode::InvalidInput, "between 1 and 4 endpoints"));
+                }
+                let Some(owner_key) = self.owner_key.as_ref() else {
+                    return Some(failure(
+                        FailureCode::Forbidden,
+                        "the owner key is not on this device",
+                    ));
+                };
+                let Ok(server_key) = profile.server_key() else {
+                    return Some(failure(FailureCode::Internal, "invalid stored server key"));
+                };
+                AdminRequest::PublishMove(owner_key.sign(MoveNotice {
+                    server_key,
+                    endpoints,
+                    sequence: profile.move_sequence + 1,
+                    issued_at: unix_secs(),
+                }))
+            }
+        };
+        let admin_id = self.next_admin;
+        self.next_admin = self.next_admin.wrapping_add(1).max(1);
+        link.engine.command(
+            Command::Admin {
+                id: admin_id,
+                request,
+            },
+            now,
+        );
+        self.admin.insert(
+            admin_id,
+            PendingAdmin {
+                client,
+                request: id,
+                deadline: now + self.config.admin_timeout,
+            },
+        );
+        None
+    }
+
+    // ------------------------------------------------------------------ output
+
+    fn save_profile(&self, profile: &Profile) {
+        if let Err(e) = self.store.save_profile(profile) {
+            warn!("could not save the network settings: {e:#}");
+        }
+    }
+
+    fn respond(&mut self, client: ClientId, id: u64, response: Response) {
+        self.send(client, ServiceMessage::Response { id, response });
+    }
+
+    fn send(&mut self, client: ClientId, message: ServiceMessage) {
+        if let Some(tx) = self.clients.get(&client)
+            && tx.try_send(message).is_err()
+        {
+            // The GUI is not reading: drop it rather than stall the service.
+            self.clients.remove(&client);
+        }
+    }
+
+    fn broadcast(&mut self, message: &ServiceMessage) {
+        self.clients.retain(|_, tx| tx.try_send(message.clone()).is_ok());
+    }
+
+    fn name_of(&self, node: overlan_proto::NodeId) -> Option<String> {
+        let link = self.link.as_ref()?;
+        if link.engine.me().is_some_and(|me| me.node_id == node) {
+            return self.profile.as_ref().map(|p| p.device_name.clone());
+        }
+        link.engine
+            .peers()
+            .into_iter()
+            .find(|p| p.info.node_id == node)
+            .map(|p| p.info.name)
+    }
+
+    fn status(&self) -> Status {
+        if self.removed {
+            Status::Removed
+        } else if self.join.is_some() {
+            Status::Joining
+        } else if self.profile.is_none() {
+            Status::NotJoined
+        } else {
+            match &self.link {
+                None => Status::Disconnected,
+                Some(link) if link.engine.server().connected => Status::Connected,
+                Some(_) => Status::Connecting,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> ipc::Snapshot {
+        let profile = self.profile.as_ref().or(self.join.as_ref().map(|j| &j.profile));
+        let link = self.link.as_ref();
+        let server = link.map(|l| l.engine.server());
+        let connected = server.as_ref().is_some_and(|s| s.connected);
+        let me = link
+            .and_then(|l| l.engine.me())
+            .zip(profile)
+            .map(|(me, p)| ipc::SelfInfo {
+                node_id: me.node_id.0,
+                name: p.device_name.clone(),
+                address: me.address,
+                role: convert::role(me.role),
+            });
+        let peers = link.map(|l| l.engine.peers()).unwrap_or_default();
+        let names: HashMap<u32, String> = peers
+            .iter()
+            .map(|p| (p.info.node_id.0, p.info.name.clone()))
+            .collect();
+        ipc::Snapshot {
+            service_version: self.config.app_version.clone(),
+            status: self.status(),
+            network_name: profile.map(|p| p.network_name.clone()),
+            me: me.clone(),
+            transport: server
+                .as_ref()
+                .filter(|_| connected)
+                .map(|s| convert::transport(s.transport)),
+            server_quality: server.map(|s| convert::quality(s.quality)).unwrap_or_default(),
+            members: peers.iter().map(convert::member).collect(),
+            hosting: profile
+                .and_then(|p| p.hosting.as_ref())
+                .map(convert::hosting_to_ipc),
+            chat: self
+                .chat
+                .iter()
+                .map(|entry| {
+                    convert::chat(entry, |node| {
+                        if me.as_ref().is_some_and(|m| m.node_id == node.0) {
+                            me.as_ref().map(|m| m.name.clone())
+                        } else {
+                            names.get(&node.0).cloned()
+                        }
+                    })
+                })
+                .collect(),
+            problem: self.problem,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- tasks
+
+async fn udp_reader(socket: Arc<UdpSocket>, generation: u64, net: mpsc::Sender<Tagged>) {
+    let mut buf = vec![0u8; MAX_DATAGRAM_LEN];
+    loop {
+        match socket.recv_from(&mut buf).await {
+            Ok((len, from)) => {
+                let event = NetEvent::Udp(from, buf[..len].to_vec());
+                if net.send(Tagged { generation, event }).await.is_err() {
+                    return;
+                }
+            }
+            // Windows reports ICMP "port unreachable" from an earlier send as
+            // a receive error; it says nothing about this socket's health.
+            Err(e) => {
+                debug!("UDP receive error: {e}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+async fn tcp_link(
+    addr: SocketAddr,
+    generation: u64,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    net: mpsc::Sender<Tagged>,
+) {
+    let emit = |event| {
+        let net = net.clone();
+        async move { net.send(Tagged { generation, event }).await.is_ok() }
+    };
+    let stream = match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            debug!(%addr, "TCP connect failed: {e}");
+            emit(NetEvent::TcpClosed).await;
+            return;
+        }
+        Err(_) => {
+            debug!(%addr, "TCP connect timed out");
+            emit(NetEvent::TcpClosed).await;
+            return;
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    if !emit(NetEvent::TcpConnected).await {
+        return;
+    }
+    let (mut reader, mut writer) = stream.into_split();
+    let mut decoder = FrameDecoder::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut frame = Vec::with_capacity(MAX_DATAGRAM_LEN + 2);
+    loop {
+        tokio::select! {
+            outgoing = rx.recv() => {
+                let Some(datagram) = outgoing else { break };
+                frame.clear();
+                if encode_frame(&mut frame, &datagram).is_err() {
+                    continue;
+                }
+                if writer.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            read = reader.read(&mut buf) => {
+                let len = match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(len) => len,
+                };
+                decoder.extend(&buf[..len]);
+                loop {
+                    match decoder.next_frame() {
+                        Ok(Some(datagram)) => {
+                            if !emit(NetEvent::TcpFrame(datagram)).await {
+                                return;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            emit(NetEvent::TcpClosed).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    emit(NetEvent::TcpClosed).await;
+}
+
+async fn tun_reader<T: TunDevice>(tun: Arc<T>, generation: u64, net: mpsc::Sender<Tagged>) {
+    let mut buf = vec![0u8; usize::from(tun.mtu()).max(MAX_DATAGRAM_LEN)];
+    loop {
+        match tun.recv(&mut buf).await {
+            Ok(len) => {
+                let event = NetEvent::Tun(buf[..len].to_vec());
+                if net.send(Tagged { generation, event }).await.is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                warn!("reading from the virtual adapter failed: {e}");
+                let _ = net
+                    .send(Tagged {
+                        generation,
+                        event: NetEvent::TunStopped,
+                    })
+                    .await;
+                return;
+            }
+        }
+    }
+}
+
+async fn tun_writer<T: TunDevice>(tun: Arc<T>, mut rx: mpsc::Receiver<Vec<u8>>) {
+    while let Some(packet) = rx.recv().await {
+        if let Err(e) = tun.send(&packet).await {
+            debug!("writing to the virtual adapter failed: {e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- helpers
+
+/// LAN addresses of this machine with the engine's UDP port, for hole
+/// punching between members behind the same router.
+fn local_endpoints(port: u16, overlay: Option<Ipv4Addr>) -> Vec<SocketAddr> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut list: Vec<SocketAddr> = interfaces
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            IpAddr::V4(ip) if usable_local(ip) && Some(ip) != overlay => {
+                Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+            }
+            _ => None,
+        })
+        .collect();
+    list.sort_unstable();
+    list.dedup();
+    list.truncate(MAX_CANDIDATES / 2);
+    list
+}
+
+fn usable_local(ip: Ipv4Addr) -> bool {
+    !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_endpoints_skip_unusable_addresses() {
+        assert!(!usable_local(Ipv4Addr::LOCALHOST));
+        assert!(!usable_local(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(usable_local(Ipv4Addr::new(192, 168, 1, 20)));
+        let list = local_endpoints(4000, None);
+        assert!(list.iter().all(|a| a.port() == 4000));
+        assert!(list.len() <= MAX_CANDIDATES / 2);
+    }
+}
