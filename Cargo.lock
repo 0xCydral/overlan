@@ -2887,7 +2887,9 @@ dependencies = [
 name = "overlan-sys"
 version = "0.1.0"
 dependencies = [
+ "overlan-tun",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "windows 0.62.2",
 ]

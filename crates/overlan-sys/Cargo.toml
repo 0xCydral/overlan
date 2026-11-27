@@ -28,3 +28,7 @@ windows = { workspace = true, features = [
     "Win32_System_Ole",
     "Win32_System_Variant",
 ] }
+
+[dev-dependencies]
+overlan-tun.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
