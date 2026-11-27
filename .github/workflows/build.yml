@@ -36,14 +36,51 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      # Official Wintun release, pinned. The zip hash and the amd64 DLL hash
+      # are both checked, and the DLL must carry a valid WireGuard signature.
+      WINTUN_VERSION: "0.14.1"
+      WINTUN_ZIP_SHA256: 07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51
+      WINTUN_DLL_SHA256: E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p overlan-service -p overlan
+      - name: Download and verify Wintun
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "wintun-$env:WINTUN_VERSION.zip"
+          Invoke-WebRequest "https://www.wintun.net/builds/wintun-$env:WINTUN_VERSION.zip" -OutFile $zip
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($actual -ne $env:WINTUN_ZIP_SHA256) { throw "wintun zip SHA-256 is $actual, expected $env:WINTUN_ZIP_SHA256" }
+          $extracted = Join-Path $env:RUNNER_TEMP "wintun-$env:WINTUN_VERSION"
+          Expand-Archive $zip $extracted
+          $dll = Join-Path $extracted "wintun/bin/amd64/wintun.dll"
+          $actual = (Get-FileHash $dll -Algorithm SHA256).Hash
+          if ($actual -ne $env:WINTUN_DLL_SHA256) { throw "wintun.dll SHA-256 is $actual, expected $env:WINTUN_DLL_SHA256" }
+          $signature = Get-AuthenticodeSignature $dll
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike 'CN=WireGuard LLC,*') {
+            throw "wintun.dll is not signed by WireGuard LLC: $($signature.Status) $($signature.SignerCertificate.Subject)"
+          }
+          Copy-Item $dll target/release/wintun.dll
+      # The installer embeds overlan.exe, overlan-service.exe and wintun.dll
+      # from target/release, so it must be built after them, in its own
+      # invocation (apps/overlan-setup/README.md).
+      - name: Build the installer
+        run: cargo build --release --locked -p overlan-setup --features payload
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/overlan-setup.exe dist/Overlan-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
           name: overlan-client-windows-x86_64
           path: |
             target/release/overlan.exe
             target/release/overlan-service.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Overlan-Setup
+          path: dist/Overlan-Setup.exe
