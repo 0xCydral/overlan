@@ -1,7 +1,7 @@
 //! Placeholder shown between connecting to the service and receiving the
 //! first state.
 
-use iced::widget::{column, container, row};
+use iced::widget::{column, container, row, space};
 use iced::{Element, Length};
 use overlan_ui::style::container as shapes;
 use overlan_ui::widget::skeleton::skeleton;
@@ -17,7 +17,7 @@ pub(crate) fn view<'a, Message: 'a>(ctx: &Ctx<'_>) -> Element<'a, Message> {
 
     column![
         container(
-            row![skeleton(150, 18, t), skeleton(70, 14, t)]
+            row![skeleton(150, 18, t), space::horizontal(), skeleton(70, 14, t)]
                 .spacing(MARGIN)
                 .align_y(iced::Alignment::Center)
         )

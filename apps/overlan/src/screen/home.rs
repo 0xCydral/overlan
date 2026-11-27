@@ -1,14 +1,14 @@
 //! The main view: this device, hosting and the member list.
 
 use iced::widget::{column, container, row, space};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 use overlan_ipc::{Hosting, Member, PathKind, RequestKind, Role, Snapshot, Status, Transport};
 use overlan_ui::icon::Icon;
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
 use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, SPACE_XS};
 use overlan_ui::widget::button::{Size, Variant, button};
-use overlan_ui::widget::copy::copy_chip;
+use overlan_ui::widget::copy::{CHIP_PADDING_X, copy_chip};
 use overlan_ui::widget::input::field;
 use overlan_ui::widget::member::member_row;
 use overlan_ui::widget::power::{self, power_button};
@@ -119,7 +119,7 @@ fn self_card<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     let power = tip(
         power_button(state, ctx.seconds, Msg::Power),
         lang.t(label),
-        Position::Right,
+        Position::Bottom,
     );
 
     let identity: Element<'a, Msg> = match &snapshot.me {
@@ -131,7 +131,9 @@ fn self_card<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
                 name = name.push(tag(lang.t(Key::RoleOwner), Tone::Accent));
             }
             column![
-                container(name).clip(true),
+                container(name)
+                    .clip(true)
+                    .padding(Padding::ZERO.left(CHIP_PADDING_X)),
                 copy_chip(
                     me.address.to_string(),
                     lang.t(Key::CopyAddress),

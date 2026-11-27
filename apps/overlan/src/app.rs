@@ -484,42 +484,41 @@ impl App {
     }
 
     pub(crate) fn view(&self) -> Element<'_, Message> {
-        let page = self.page();
         let toast = self
             .toast
             .as_ref()
             .map(|toast| toast::toast(toast.kind, toast.text.clone()));
-        modal(
-            toast_layer(page, toast),
-            self.dialog_view(),
-            Some(Message::CloseDialog),
-        )
+        let base = match (self.route(), &self.snapshot) {
+            // The toast floats above the page but below the toolbar.
+            (Route::Main, Some(snapshot)) => self.main_view(&self.ctx(), snapshot, toast),
+            _ => toast_layer(self.standalone_screen(), toast),
+        };
+        modal(base, self.dialog_view(), Some(Message::CloseDialog))
     }
 
-    fn page(&self) -> Element<'_, Message> {
+    /// The screens that fill the whole window.
+    fn standalone_screen(&self) -> Element<'_, Message> {
         let ctx = self.ctx();
-        let Some(snapshot) = &self.snapshot else {
-            return match self.route() {
-                Route::Unavailable(issue) => screen::unavailable::view(&ctx, issue),
-                _ => screen::loading::view(&ctx),
-            };
-        };
-        match self.route() {
-            Route::Loading => screen::loading::view(&ctx),
-            Route::Unavailable(issue) => screen::unavailable::view(&ctx, issue),
-            Route::Onboarding => {
+        match (self.route(), &self.snapshot) {
+            (Route::Unavailable(issue), _) => screen::unavailable::view(&ctx, issue),
+            (Route::Onboarding, Some(snapshot)) => {
                 let joining = snapshot.status == Status::Joining || self.pending.any(|p| *p == Purpose::Join);
                 onboarding::view(&self.onboarding, &ctx, joining).map(Message::Onboarding)
             }
-            Route::Removed => {
+            (Route::Removed, _) => {
                 let leaving = ctx.loading(|p| *p == Purpose::Leave);
                 screen::removed::view(&ctx, leaving, Message::LeaveRemoved)
             }
-            Route::Main => self.main_view(&ctx, snapshot),
+            _ => screen::loading::view(&ctx),
         }
     }
 
-    fn main_view<'a>(&'a self, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Message> {
+    fn main_view<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+        snapshot: &'a Snapshot,
+        toast: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
         let tab = self.current_tab();
         let page: Element<'a, Message> = match tab {
             Tab::Members => home::view(&self.home, ctx, snapshot).map(Message::Home),
@@ -533,7 +532,12 @@ impl App {
             .map(|code| screen::shell::problem(ctx, code, Message::DismissProblem));
         let toolbar = screen::shell::toolbar(ctx, tab, self.is_owner(), self.unread_chat, Message::Navigate);
 
-        screen::shell::frame(screen::shell::header(ctx, snapshot), problem, page, toolbar)
+        screen::shell::frame(
+            screen::shell::header(ctx, snapshot),
+            problem,
+            toast_layer(page, toast),
+            toolbar,
+        )
     }
 
     fn dialog_view(&self) -> Option<Element<'_, Message>> {
