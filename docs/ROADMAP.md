@@ -18,12 +18,12 @@ Windows is the primary platform, Linux second, macOS last.
 - [x] TCP/443 fallback listener
 
 ## Phase 3 — Client engine
-- [ ] Engine with in-memory TUN for tests
-- [ ] Server session, peer sessions over relay
-- [ ] Routing, anti-spoofing, broadcast/multicast fan-out
-- [ ] Hole punching and direct paths with fallback
-- [ ] Latency and loss statistics
-- [ ] In-process integration tests (server + clients)
+- [x] Engine with in-memory TUN for tests
+- [x] Server session, peer sessions over relay
+- [x] Routing, anti-spoofing, broadcast/multicast fan-out
+- [x] Hole punching and direct paths with fallback
+- [x] Latency and loss statistics
+- [x] In-process integration tests (server + clients)
 
 ## Phase 4 — Platform
 - [x] `overlan-tun`: Wintun (Windows), TUN (Linux), utun (macOS)
