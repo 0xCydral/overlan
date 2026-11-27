@@ -1,0 +1,54 @@
+[package]
+name = "overlan-setup"
+description = "Overlan installer for Windows: one self-contained executable that installs, updates and removes the app and the service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "overlan-setup"
+path = "src/main.rs"
+# The manifest asks for administrator rights, so a unit-test harness of the
+# binary could not start unelevated. All logic and tests live in the library.
+test = false
+
+[features]
+# Embeds overlan.exe, overlan-service.exe and wintun.dll. Off by default so
+# `cargo check/clippy/test --workspace` work without the payload; the release
+# build of the installer turns it on (see README.md).
+payload = []
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+overlan-sys.workspace = true
+windows-registry.workspace = true
+windows-service.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# Embeds the manifest (requireAdministrator) and the version information.
+embed-resource.workspace = true
+# Checks the wintun.dll payload when the installer is built.
+sha2.workspace = true
