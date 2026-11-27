@@ -19,6 +19,8 @@ overlan-core.workspace = true
 overlan-tun.workspace = true
 overlan-sys.workspace = true
 overlan-ipc.workspace = true
+overlan-update = { workspace = true, features = ["http"] }
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
@@ -31,7 +33,16 @@ if-addrs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Environment",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 overlan-server = { path = "../overlan-server" }
+overlan-update = { workspace = true, features = ["http", "sign"] }
+ed25519-dalek.workspace = true

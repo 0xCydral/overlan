@@ -2953,6 +2953,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ed25519-dalek",
  "if-addrs",
  "overlan-core",
  "overlan-crypto",
@@ -2961,8 +2962,10 @@ dependencies = [
  "overlan-server",
  "overlan-sys",
  "overlan-tun",
+ "overlan-update",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

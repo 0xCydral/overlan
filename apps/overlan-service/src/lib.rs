@@ -9,6 +9,7 @@ mod ipc_server;
 pub mod platform;
 pub mod runtime;
 pub mod store;
+pub mod updater;
 #[cfg(windows)]
 pub mod windows;
 
@@ -21,6 +22,7 @@ use tokio::sync::mpsc;
 pub use platform::{Interface, Native, Platform};
 pub use runtime::Config;
 pub use store::{Protection, Store};
+pub use updater::UpdateSetup;
 
 /// Queue of GUI requests waiting for the actor.
 const INPUT_QUEUE: usize = 256;

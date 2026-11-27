@@ -53,6 +53,10 @@ pub(crate) enum Action {
         #[arg(required = true)]
         endpoints: Vec<std::net::SocketAddr>,
     },
+    /// Look for a new release now and print it (`null` when up to date).
+    CheckUpdate,
+    /// Install the downloaded update now (the service restarts).
+    Update,
 }
 
 pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
@@ -82,6 +86,8 @@ pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
             Action::Move { endpoints } => RequestKind::Admin {
                 request: AdminCommand::PublishMove { endpoints },
             },
+            Action::CheckUpdate => RequestKind::CheckForUpdates,
+            Action::Update => RequestKind::ApplyUpdate,
         };
         let response = request(endpoint, command).await?;
         print(response)
@@ -113,6 +119,7 @@ fn print(response: Response) -> Result<()> {
         Response::Invite { code, .. } => code,
         Response::Invites { invites } => serde_json::to_string_pretty(&invites)?,
         Response::Stats(stats) => serde_json::to_string_pretty(&stats)?,
+        Response::Update { update } => serde_json::to_string_pretty(&update)?,
         Response::Error(failure) => bail!("{:?}: {}", failure.code, failure.detail),
     };
     match writeln!(std::io::stdout().lock(), "{text}") {

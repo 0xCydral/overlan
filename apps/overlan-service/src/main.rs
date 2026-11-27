@@ -17,6 +17,8 @@ use std::sync::Mutex;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use overlan_ipc::Endpoint;
+#[cfg(windows)]
+use overlan_service::UpdateSetup;
 use overlan_service::{Native, Options};
 use tracing_subscriber::EnvFilter;
 
@@ -90,7 +92,10 @@ fn main() -> Result<()> {
         Command::Uninstall => overlan_service::windows::service::uninstall(),
         #[cfg(windows)]
         Command::Service => {
-            let options = Options::production();
+            let mut options = Options::production();
+            // Only the installed service updates itself; `run` in a
+            // terminal never downloads and starts installers.
+            options.config.updates = UpdateSetup::production();
             init_file_logging(&options.data_dir);
             overlan_service::windows::service::dispatch(options)
         }

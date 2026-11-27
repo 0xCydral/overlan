@@ -16,8 +16,10 @@ use overlan_proto::invite::Invite;
 use overlan_proto::ipv4::Ipv4Net;
 use overlan_server::net::{self, ListenConfig};
 use overlan_server::{ServerCore, State, StateStore};
-use overlan_service::{Config, Interface, Options, Platform, Protection};
+use overlan_service::updater::{Launcher, Source};
+use overlan_service::{Config, Interface, Options, Platform, Protection, UpdateSetup};
 use overlan_tun::{MemoryTun, MemoryTunHandle, TunConfig, TunError};
+use overlan_update::{INSTALLER_NAME, SignedManifest, VerifiedManifest, Version, encode_hex, installer_url};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -127,6 +129,10 @@ struct Device {
 }
 
 async fn start_device() -> Device {
+    start_device_with(None).await
+}
+
+async fn start_device_with(updates: Option<UpdateSetup>) -> Device {
     let dir = std::env::temp_dir().join(unique("service"));
     #[cfg(windows)]
     let endpoint = Endpoint::at(format!(r"\\.\pipe\{}", unique("ipc")));
@@ -143,6 +149,7 @@ async fn start_device() -> Device {
         endpoint: endpoint.clone(),
         config: Config {
             join_timeout: Duration::from_secs(10),
+            updates,
             ..Config::default()
         },
     };
@@ -249,6 +256,117 @@ fn udp_packet(source: Ipv4Addr, destination: Ipv4Addr, payload: &[u8]) -> Vec<u8
     p.extend_from_slice(&[0, 0]);
     p.extend_from_slice(payload);
     p
+}
+
+// ---------------------------------------------------------------- updates
+
+const INSTALLER: &[u8] = b"pretend this is Overlan-Setup.exe";
+
+#[derive(Debug)]
+struct Release(SignedManifest);
+
+impl Source for Release {
+    fn manifest(&self) -> Result<SignedManifest, overlan_update::Error> {
+        Ok(self.0.clone())
+    }
+
+    fn download(
+        &self,
+        _manifest: &VerifiedManifest,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), overlan_update::Error> {
+        out.write_all(INSTALLER)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct Installers(Mutex<Vec<PathBuf>>);
+
+impl Launcher for Installers {
+    fn launch_installer(&self, installer: &std::path::Path) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+            .push(installer.to_owned());
+        Ok(())
+    }
+
+    fn open_app(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_is_found_downloaded_and_installed_on_request() {
+    use sha2::Digest as _;
+
+    let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+    let version = Version::new(9, 0, 0);
+    let mut manifest = SignedManifest {
+        version: version.to_string(),
+        url: installer_url(version, INSTALLER_NAME),
+        sha256: encode_hex(&sha2::Sha256::digest(INSTALLER)),
+        size: INSTALLER.len() as u64,
+        notes: "A new release".into(),
+        signature: String::new(),
+    };
+    manifest.sign(&key);
+    let installers = Arc::new(Installers::default());
+    let setup = UpdateSetup {
+        current: Version::new(0, 1, 0),
+        public_key: key.verifying_key().to_bytes(),
+        source: Arc::new(Release(manifest)),
+        launcher: Arc::clone(&installers) as Arc<dyn Launcher>,
+        first_check: Duration::from_secs(3600),
+        check_every: Duration::from_secs(3600),
+        retry_after: Duration::from_secs(3600),
+        reopen_delay: Duration::from_secs(1),
+    };
+    let mut device = start_device_with(Some(setup)).await;
+
+    // Nothing is offered, so nothing can be installed yet.
+    assert!(device.state().await.update.is_none());
+    let early = device.request(RequestKind::ApplyUpdate).await;
+    assert!(matches!(early, Response::Error(f) if f.code == FailureCode::NoUpdate));
+
+    // The GUI asks; the answer names the release before it is downloaded.
+    let found = device.request(RequestKind::CheckForUpdates).await;
+    let Response::Update { update: Some(info) } = found else {
+        panic!("expected an update, got {found:?}");
+    };
+    assert_eq!(info.version, "9.0.0");
+    assert_eq!(info.notes, "A new release");
+
+    // Once downloaded and verified, the snapshot says it is ready.
+    let state = device
+        .wait_for("the update to be ready", |s| {
+            s.update.as_ref().is_some_and(|u| u.ready)
+        })
+        .await;
+    assert_eq!(state.update.map(|u| u.version), Some("9.0.0".to_owned()));
+
+    // Installing starts the installer from the updates folder.
+    assert_eq!(device.request(RequestKind::ApplyUpdate).await, Response::Ok);
+    let started = installers.0.lock().unwrap_or_else(|e| panic!("{e}")).clone();
+    assert_eq!(
+        started,
+        vec![device.dir.join("updates").join("Overlan-Setup-9.0.0.exe")]
+    );
+    // No second installer while the first is starting.
+    let again = device.request(RequestKind::ApplyUpdate).await;
+    assert!(matches!(again, Response::Error(f) if f.code == FailureCode::Busy));
+    device.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_updates_configured_a_check_fails_cleanly() {
+    let mut device = start_device().await;
+    let answer = device.request(RequestKind::CheckForUpdates).await;
+    assert!(matches!(answer, Response::Error(f) if f.code == FailureCode::UpdateCheckFailed));
+    let answer = device.request(RequestKind::ApplyUpdate).await;
+    assert!(matches!(answer, Response::Error(f) if f.code == FailureCode::NoUpdate));
+    device.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -28,6 +28,7 @@ use overlan_proto::limits::{
 use overlan_proto::tcp::{FrameDecoder, encode_frame};
 use overlan_proto::types::{Role, validate_name};
 use overlan_tun::{TunConfig, TunDevice};
+use overlan_update::policy::{ActivityMeter, ApplyContext, should_apply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -37,6 +38,7 @@ use tracing::{debug, info, warn};
 use crate::convert::{self, failure};
 use crate::platform::{Interface, Platform};
 use crate::store::{Profile, Store, encode_hex};
+use crate::updater::{self, UpdateSetup};
 
 /// Identifies one connected GUI.
 pub type ClientId = u64;
@@ -61,6 +63,9 @@ pub struct Config {
     pub join_timeout: Duration,
     /// How long an admin request may wait for the server.
     pub admin_timeout: Duration,
+    /// Automatic updates; `None` turns them off (tests, development runs,
+    /// systems without an installer).
+    pub updates: Option<UpdateSetup>,
 }
 
 impl Default for Config {
@@ -69,6 +74,7 @@ impl Default for Config {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             join_timeout: Duration::from_secs(25),
             admin_timeout: Duration::from_secs(10),
+            updates: None,
         }
     }
 }
@@ -81,6 +87,7 @@ const INVITE_TTL_SECS: u32 = 7 * 24 * 3600;
 const NET_QUEUE: usize = 1024;
 const TUN_QUEUE: usize = 512;
 const TCP_QUEUE: usize = 256;
+const UPDATE_QUEUE: usize = 16;
 
 #[derive(Debug)]
 enum NetEvent {
@@ -172,6 +179,11 @@ pub(crate) struct Service<P: Platform> {
     last_snapshot: Instant,
     generation: u64,
     net_tx: mpsc::Sender<Tagged>,
+    updater: Option<updater::Handle>,
+    update: Option<ipc::UpdateInfo>,
+    update_status: Option<updater::Status>,
+    applying: bool,
+    meter: ActivityMeter,
 }
 
 /// Runs the service until `shutdown` resolves.
@@ -187,7 +199,8 @@ pub async fn run<P: Platform>(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let (net_tx, mut net_rx) = mpsc::channel(NET_QUEUE);
-    let mut service = Service::new(platform, store, config, net_tx)?;
+    let (update_tx, mut update_rx) = mpsc::channel(UPDATE_QUEUE);
+    let mut service = Service::new(platform, store, config, net_tx, update_tx)?;
     service.resume().await;
 
     let mut tick = tokio::time::interval(TICK);
@@ -198,6 +211,7 @@ pub async fn run<P: Platform>(
             () = &mut shutdown => break,
             Some(input) = inputs.recv() => service.on_input(input).await,
             Some(tagged) = net_rx.recv() => service.on_net(tagged).await,
+            Some(event) = update_rx.recv() => service.on_update(event),
             _ = tick.tick() => service.on_tick().await,
         }
     }
@@ -216,10 +230,20 @@ impl<P: Platform> std::fmt::Debug for Service<P> {
 }
 
 impl<P: Platform> Service<P> {
-    fn new(platform: P, store: Store, config: Config, net_tx: mpsc::Sender<Tagged>) -> Result<Self> {
+    fn new(
+        platform: P,
+        store: Store,
+        config: Config,
+        net_tx: mpsc::Sender<Tagged>,
+        update_tx: mpsc::Sender<updater::Event>,
+    ) -> Result<Self> {
         let device_key = store.device_key()?;
         let profile = store.profile()?;
         let owner_key = store.owner_key()?;
+        let updater = config
+            .updates
+            .clone()
+            .map(|setup| updater::spawn(setup, store.dir().join("updates"), update_tx));
         Ok(Self {
             platform: Arc::new(platform),
             config,
@@ -239,6 +263,11 @@ impl<P: Platform> Service<P> {
             last_snapshot: Instant::now(),
             generation: 0,
             net_tx,
+            updater,
+            update: None,
+            update_status: None,
+            applying: false,
+            meter: ActivityMeter::new(Instant::now()),
         })
     }
 
@@ -330,6 +359,7 @@ impl<P: Platform> Service<P> {
                     }
                 }
                 Output::Tun(packet) => {
+                    self.meter.record(packet.len(), Instant::now());
                     if let Some(tun) = &link.tun {
                         let _ = tun.tx.try_send(packet);
                     }
@@ -511,7 +541,10 @@ impl<P: Platform> Service<P> {
                 link.tcp = None;
                 link.engine.tcp_closed(now);
             }
-            NetEvent::Tun(packet) => link.engine.handle_tun(&packet, now),
+            NetEvent::Tun(packet) => {
+                self.meter.record(packet.len(), now);
+                link.engine.handle_tun(&packet, now);
+            }
             NetEvent::TunStopped => {
                 warn!("the virtual adapter stopped");
                 link.tun = None;
@@ -550,6 +583,7 @@ impl<P: Platform> Service<P> {
         }
         self.pump().await;
         self.expire(now);
+        self.apply_update_when_idle(now);
         if self.dirty || (self.link.is_some() && now.duration_since(self.last_snapshot) >= SNAPSHOT_EVERY) {
             self.dirty = false;
             self.last_snapshot = now;
@@ -627,6 +661,8 @@ impl<P: Platform> Service<P> {
             RequestKind::Chat { text } => Some(self.send_chat(&text, now)),
             RequestKind::RepairNetwork => Some(self.repair()),
             RequestKind::Admin { request } => self.admin(client, id, request, now),
+            RequestKind::CheckForUpdates => self.check_for_updates(client, id),
+            RequestKind::ApplyUpdate => self.apply_update(client, id),
         }
     }
 
@@ -899,6 +935,110 @@ impl<P: Platform> Service<P> {
         None
     }
 
+    // ------------------------------------------------------------------ updates
+
+    fn check_for_updates(&mut self, client: ClientId, id: u64) -> Option<Response> {
+        let Some(updater) = &self.updater else {
+            return Some(failure(
+                FailureCode::UpdateCheckFailed,
+                "automatic updates are not available here",
+            ));
+        };
+        if updater.check(Some((client, id))) {
+            None
+        } else {
+            Some(failure(FailureCode::Internal, "the updater is not running"))
+        }
+    }
+
+    fn apply_update(&mut self, client: ClientId, id: u64) -> Option<Response> {
+        if self.join.is_some() || self.applying {
+            return Some(failure(FailureCode::Busy, "the service is busy"));
+        }
+        let ready = self.update.as_ref().is_some_and(|update| update.ready);
+        let updater = self.updater.as_ref().filter(|_| ready);
+        let Some(updater) = updater else {
+            return Some(failure(FailureCode::NoUpdate, "no update is ready to install"));
+        };
+        self.applying = true;
+        if updater.apply(Some((client, id)), !self.clients.is_empty()) {
+            None
+        } else {
+            self.applying = false;
+            Some(failure(FailureCode::Internal, "the updater is not running"))
+        }
+    }
+
+    fn on_update(&mut self, event: updater::Event) {
+        match event {
+            updater::Event::Status(status) => {
+                self.update.clone_from(&status.update);
+                self.update_status = Some(status);
+                self.dirty = true;
+            }
+            updater::Event::Checked {
+                reply_to: (client, id),
+                result,
+            } => {
+                let response = match result {
+                    Ok(update) => Response::Update { update },
+                    Err(detail) => failure(FailureCode::UpdateCheckFailed, detail),
+                };
+                self.respond(client, id, response);
+            }
+            updater::Event::Applied { reply_to, result } => {
+                let response = match result {
+                    Ok(()) => {
+                        // The installer is replacing this service; nothing
+                        // more to do but let the GUI know it started.
+                        info!("the installer was started");
+                        Response::Ok
+                    }
+                    Err(e) => {
+                        self.applying = false;
+                        warn!("the update was not started: {e:?}");
+                        match e {
+                            updater::ApplyFailure::NothingReady => {
+                                failure(FailureCode::NoUpdate, "no update is ready to install")
+                            }
+                            updater::ApplyFailure::Failed(detail) => {
+                                failure(FailureCode::UpdateFailed, detail)
+                            }
+                        }
+                    }
+                };
+                if let Some((client, id)) = reply_to {
+                    self.respond(client, id, response);
+                }
+            }
+        }
+    }
+
+    /// Starts a downloaded update by itself when it is safe to
+    /// ([`overlan_update::policy`]).
+    fn apply_update_when_idle(&mut self, now: Instant) {
+        if self.applying {
+            return;
+        }
+        let (Some(updater), Some(status)) = (&self.updater, &self.update_status) else {
+            return;
+        };
+        let context = ApplyContext {
+            ready: status.update.as_ref().is_some_and(|update| update.ready),
+            found_at_startup: status.found_at_startup,
+            joining: self.join.is_some(),
+            idle_for: self.meter.idle_for(now),
+            attempts: status.attempts,
+        };
+        if should_apply(&context) {
+            info!(
+                idle_secs = context.idle_for.as_secs(),
+                "installing the downloaded update"
+            );
+            self.applying = updater.apply(None, !self.clients.is_empty());
+        }
+    }
+
     // ------------------------------------------------------------------ output
 
     fn save_profile(&self, profile: &Profile) {
@@ -999,6 +1139,7 @@ impl<P: Platform> Service<P> {
                 })
                 .collect(),
             problem: self.problem,
+            update: self.update.clone(),
         }
     }
 }
