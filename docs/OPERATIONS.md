@@ -52,6 +52,8 @@ Logs: `journalctl -u overlan-server`.
 
 ## 2. Install the app on a PC
 
+### Windows
+
 Owners and members install the same way: send them the link to the latest
 installer,
 <https://github.com/Jchnc/overlan-releases/releases/latest/download/Overlan-Setup.exe>
@@ -74,6 +76,36 @@ needed.
   from an elevated shell; `Overlan-Setup.exe --uninstall --quiet [--purge]`
   removes it. The exit code is 0 on success. The setup log is
   `%ProgramData%\Overlan\logs\setup.log`.
+
+### Linux
+
+Any 64-bit x86 distribution with systemd: Ubuntu, Debian, Mint, Fedora,
+Arch, Bazzite and the like. In a terminal:
+
+```sh
+curl -fsSL https://github.com/Jchnc/overlan-releases/releases/latest/download/overlan-linux-x86_64.tar.gz | tar -xz -C /tmp
+sudo sh /tmp/overlan.sh install
+```
+
+This puts the app and the background service in `/usr/local/bin`, starts the
+`overlan` systemd unit and adds *Overlan* to the applications menu. The
+network membership lives in `/var/lib/overlan`.
+
+- **Update:** `sudo overlan-linux update` (checks the published SHA-256 and
+  keeps the membership). Linux installs do not update themselves.
+- **Uninstall:** `sudo overlan-linux uninstall`, or `--purge` to also delete
+  the membership.
+- **Status and log:** `overlan-linux status`, `journalctl -u overlan`.
+
+There is no AppImage or Flatpak on purpose: both run as the user, and
+Overlan needs a background service with network administrator rights (to
+create the virtual adapter and its routes) that runs before anyone opens the
+app.
+
+The service opens the overlay in `ufw` when it is active. With `firewalld`
+(Fedora and derivatives such as Bazzite) the desktop's default zone usually
+allows the high ports most games use; a game on a low port needs it opened
+by hand.
 
 ## 3. The owner joins
 

@@ -429,6 +429,10 @@ catalog! {
         "Overlan looks for updates by itself and installs them when nobody is playing.",
         "Overlan busca actualizaciones solo y las instala cuando nadie est\u{e1} jugando."
     ),
+    UpdatesManual => (
+        "On Linux, update Overlan from a terminal: sudo overlan-linux update",
+        "En Linux, actualiza Overlan desde una terminal: sudo overlan-linux update"
+    ),
     UpdatesDownloading => (
         "Downloading Overlan {version}\u{2026}",
         "Descargando Overlan {version}\u{2026}"

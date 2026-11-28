@@ -191,6 +191,16 @@ fn general_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
 
 fn updates_section<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, Msg> {
     let lang = ctx.lang;
+    // Only the Windows service updates itself (see `overlan-service`).
+    if !cfg!(windows) {
+        return column![
+            section_header(lang.t(Key::UpdatesSection), None),
+            key_value(lang.t(Key::UpdatesVersion), APP_VERSION),
+            caption(lang.t(Key::UpdatesManual)).width(Length::Fill),
+        ]
+        .spacing(SPACE_SM)
+        .into();
+    }
     let checking = ctx.loading(|p| *p == Purpose::CheckUpdate);
     let installing = ctx.loading(|p| *p == Purpose::ApplyUpdate);
     let status = update.map(|update| {

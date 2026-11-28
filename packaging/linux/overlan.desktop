@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Overlan
+GenericName=Virtual LAN
+Comment=Play LAN games with friends over the internet
+Exec=overlan
+Icon=network-workgroup
+Terminal=false
+Categories=Network;Game;
+Keywords=LAN;VPN;network;multiplayer;
+StartupWMClass=overlan

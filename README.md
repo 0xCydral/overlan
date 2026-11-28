@@ -4,7 +4,8 @@ A self-hosted virtual LAN for playing games with friends over the internet.
 
 - **Always connects** — direct peer-to-peer when possible, relayed otherwise,
   TCP/443 as a last resort. No port forwarding.
-- **One app** — a single installer; no third-party VPN clients or services.
+- **One app** — a single installer on Windows, one script on Linux; no
+  third-party VPN clients or services.
 - **Your server** — a tiny coordination/relay server on your own VPS,
   installed with one script (see [operations](docs/OPERATIONS.md)).
 - **Fast and native** — Rust end to end, including the UI ([iced]).
@@ -27,6 +28,7 @@ A self-hosted virtual LAN for playing games with friends over the internet.
 | `apps/overlan-service` | Background service |
 | `apps/overlan-setup` | Windows installer (`Overlan-Setup.exe`) |
 | `apps/overlan-server` | Coordination and relay server |
+| `packaging/linux` | Linux app installer (`overlan.sh`) and server installer |
 | `tools/overlan-sign` | Release tool: signs `latest.json` |
 | `scripts/` | `publish-release.ps1`: tag, build, sign and publish a release |
 | `docs/` | [Operations](docs/OPERATIONS.md), [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), [roadmap](docs/ROADMAP.md) |

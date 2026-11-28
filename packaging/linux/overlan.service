@@ -6,7 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/overlan-service run
+ExecStart=/usr/local/bin/overlan-service run
 Restart=on-failure
 RestartSec=5
 # Keys and network state.

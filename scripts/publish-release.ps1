@@ -8,11 +8,11 @@
     2. Raises [workspace.package] version in Cargo.toml (and Cargo.lock),
        commits "chore: release vX.Y.Z", tags vX.Y.Z and pushes both.
     3. Waits for the Build workflow of the tag and downloads its artifacts
-       (Overlan-Setup.exe and the Linux server tarball).
+       (Overlan-Setup.exe and the Linux server and app tarballs).
     4. Signs latest.json with the update signing key (tools/overlan-sign),
        which refuses a key that is not the one compiled into the clients.
     5. Creates the release in Jchnc/overlan-releases as a draft, uploads
-       Overlan-Setup.exe, latest.json, the server tarball and its checksum,
+       Overlan-Setup.exe, latest.json, the Linux tarballs and their checksums,
        publishes it, and checks the public latest.json verifies.
 
     Installed apps pick the release up from latest.json within hours.
@@ -38,7 +38,8 @@
     The key is only ever read by overlan-sign; this script never prints it.
 
 .PARAMETER ArtifactsDir
-    A folder holding Overlan-Setup.exe and overlan-server-linux-x86_64.tar.gz
+    A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz
+    and overlan-linux-x86_64.tar.gz
     to use instead of waiting for CI (dry runs and recovery after a CI
     failure; a real release then still needs the tag to exist).
 
@@ -70,6 +71,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Tag = "v$Version"
 $SetupName = 'Overlan-Setup.exe'
 $ServerName = 'overlan-server-linux-x86_64.tar.gz'
+$LinuxName = 'overlan-linux-x86_64.tar.gz'
 $MaxNotesBytes = 4096
 
 function Say([string]$Text) { Write-Host "==> $Text" }
@@ -197,10 +199,11 @@ try {
 
 $SetupPath = Join-Path $OutDir $SetupName
 $ServerPath = Join-Path $OutDir $ServerName
+$LinuxPath = Join-Path $OutDir $LinuxName
 
 if ($ArtifactsDir) {
     Say "Using the artifacts in $ArtifactsDir"
-    foreach ($name in @($SetupName, $ServerName)) {
+    foreach ($name in @($SetupName, $ServerName, $LinuxName)) {
         $source = Join-Path $ArtifactsDir $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "$source is missing." }
         Copy-Item -LiteralPath $source -Destination (Join-Path $OutDir $name) -Force
@@ -218,6 +221,12 @@ if ($ArtifactsDir) {
     $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
     if (-not (Test-Path -LiteralPath $tar)) { $tar = 'tar' }
     Run $tar -czf $ServerPath -C $stage .
+    Remove-Item -Recurse -Force $stage
+    $stage = Join-Path $OutDir 'linux-placeholder'
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    foreach ($name in 'overlan', 'overlan-service') { Set-Content -LiteralPath (Join-Path $stage $name) -Value 'placeholder' }
+    Copy-Item (Join-Path $Root 'packaging\linux\overlan.sh'), (Join-Path $Root 'packaging\linux\overlan.service'), (Join-Path $Root 'packaging\linux\overlan.desktop') $stage
+    Run $tar -czf $LinuxPath -C $stage .
     Remove-Item -Recurse -Force $stage
 } else {
     Say 'Waiting for the Build workflow of the tag'
@@ -238,8 +247,10 @@ if ($ArtifactsDir) {
     if (Test-Path $download) { Remove-Item -Recurse -Force $download }
     Run gh run download $runId --name Overlan-Setup --dir (Join-Path $download 'setup')
     Run gh run download $runId --name overlan-server-tarball --dir (Join-Path $download 'server')
+    Run gh run download $runId --name overlan-linux-tarball --dir (Join-Path $download 'linux')
     Copy-Item (Join-Path $download "setup\$SetupName") $SetupPath -Force
     Copy-Item (Join-Path $download "server\$ServerName") $ServerPath -Force
+    Copy-Item (Join-Path $download "linux\$LinuxName") $LinuxPath -Force
 }
 
 # A wrong build here would be signed and shipped to every PC.
@@ -256,11 +267,17 @@ $sign = @('run', '--quiet', '--manifest-path', $cargoToml, '-p', 'overlan-sign',
 Run cargo @sign manifest --version $Version --installer $SetupPath --notes-file $NotesPath --out $ManifestPath --key $KeyPath
 Run cargo @sign verify $ManifestPath --installer $SetupPath
 
-$hash = (Get-FileHash -LiteralPath $ServerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$ChecksumPath = "$ServerPath.sha256"
-[IO.File]::WriteAllText($ChecksumPath, "$hash  $ServerName`n", [Text.UTF8Encoding]::new($false))
+# `sha256sum -c` format, checked by the Linux scripts' `update` command.
+function Write-Checksum([string]$Path) {
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $name = Split-Path -Leaf $Path
+    [IO.File]::WriteAllText("$Path.sha256", "$hash  $name`n", [Text.UTF8Encoding]::new($false))
+    "$Path.sha256"
+}
+$ServerChecksum = Write-Checksum $ServerPath
+$LinuxChecksum = Write-Checksum $LinuxPath
 
-$assets = @($SetupPath, $ManifestPath, $ServerPath, $ChecksumPath)
+$assets = @($SetupPath, $ManifestPath, $ServerPath, $ServerChecksum, $LinuxPath, $LinuxChecksum)
 Say 'Release files:'
 $assets | ForEach-Object { '    {0}  ({1:N0} bytes)' -f $_, (Get-Item -LiteralPath $_).Length } | Out-Host
 
@@ -269,7 +286,7 @@ $assets | ForEach-Object { '    {0}  ({1:N0} bytes)' -f $_, (Get-Item -LiteralPa
 $title = "Overlan $Version"
 if ($DryRun) {
     Say 'Dry run: nothing was committed, tagged, pushed or released. The release would be created with:'
-    Write-Host "    gh release create $Tag --repo $ReleasesRepo --draft --title `"$title`" --notes-file `"$NotesPath`" <4 files>"
+    Write-Host "    gh release create $Tag --repo $ReleasesRepo --draft --title `"$title`" --notes-file `"$NotesPath`" <6 files>"
     Write-Host "    gh release edit $Tag --repo $ReleasesRepo --draft=false --latest"
     Write-Host "Files are in $OutDir"
     return
