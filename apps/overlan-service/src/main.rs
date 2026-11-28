@@ -123,7 +123,12 @@ fn filter() -> EnvFilter {
 }
 
 fn init_console_logging() {
-    tracing_subscriber::fmt().with_env_filter(filter()).init();
+    // No color codes when the output is the systemd journal or a file.
+    let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    tracing_subscriber::fmt()
+        .with_env_filter(filter())
+        .with_ansi(ansi)
+        .init();
 }
 
 /// Logs to `<data_dir>/logs/service.log`, keeping one rotated file.
