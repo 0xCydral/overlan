@@ -223,10 +223,11 @@ if ($ArtifactsDir) {
     Run $tar -czf $ServerPath -C $stage .
     Remove-Item -Recurse -Force $stage
     $stage = Join-Path $OutDir 'linux-placeholder'
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    foreach ($name in 'overlan', 'overlan-service') { Set-Content -LiteralPath (Join-Path $stage $name) -Value 'placeholder' }
-    Copy-Item (Join-Path $Root 'packaging\linux\overlan.sh'), (Join-Path $Root 'packaging\linux\overlan.service'), (Join-Path $Root 'packaging\linux\overlan.desktop') $stage
-    Run $tar -czf $LinuxPath -C $stage .
+    $files = Join-Path $stage 'overlan'
+    New-Item -ItemType Directory -Force -Path $files | Out-Null
+    foreach ($name in 'overlan', 'overlan-service') { Set-Content -LiteralPath (Join-Path $files $name) -Value 'placeholder' }
+    Copy-Item (Join-Path $Root 'packaging\linux\overlan.sh'), (Join-Path $Root 'packaging\linux\overlan.service'), (Join-Path $Root 'packaging\linux\overlan.desktop') $files
+    Run $tar -czf $LinuxPath -C $stage overlan
     Remove-Item -Recurse -Force $stage
 } else {
     Say 'Waiting for the Build workflow of the tag'

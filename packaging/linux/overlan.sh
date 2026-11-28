@@ -1,7 +1,7 @@
 #!/bin/sh
 # Overlan for Linux desktops (systemd).
 #
-#   sudo ./overlan.sh install          # from the folder of the release files
+#   sudo sh overlan/overlan.sh install # from the extracted release tarball
 #   sudo overlan-linux update          # install the latest public release
 #   sudo overlan-linux uninstall [--purge]
 #   overlan-linux status
@@ -83,7 +83,8 @@ cmd_update() {
     (cd "$work" && sha256sum -c "$TARBALL.sha256" >/dev/null) || die "checksum mismatch: not installing"
     mkdir "$work/files"
     tar -xzf "$work/$TARBALL" -C "$work/files"
-    sh "$work/files/overlan.sh" install
+    [ -f "$work/files/overlan/overlan.sh" ] || die "the release does not contain the installer"
+    sh "$work/files/overlan/overlan.sh" install
     echo "Close and reopen the Overlan app to use the new version."
 }
 

@@ -84,7 +84,7 @@ Arch, Bazzite and the like. In a terminal:
 
 ```sh
 curl -fsSL https://github.com/Jchnc/overlan-releases/releases/latest/download/overlan-linux-x86_64.tar.gz | tar -xz -C /tmp
-sudo sh /tmp/overlan.sh install
+sudo sh /tmp/overlan/overlan.sh install
 ```
 
 This puts the app and the background service in `/usr/local/bin`, starts the
