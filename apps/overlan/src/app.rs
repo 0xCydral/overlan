@@ -279,12 +279,21 @@ impl App {
                 self.set_language(lang);
                 Task::none()
             }
+            Action::SetAdvanced(on) => {
+                self.prefs.advanced = on;
+                self.save_prefs();
+                Task::none()
+            }
         }
     }
 
     fn set_language(&mut self, lang: Lang) {
         self.lang = lang;
         self.prefs.language = Some(lang);
+        self.save_prefs();
+    }
+
+    fn save_prefs(&self) {
         if let Some(path) = &self.prefs_path
             && let Err(error) = self.prefs.save_to(path)
         {
@@ -525,6 +534,7 @@ impl App {
         Ctx {
             lang: self.lang,
             seconds: self.clock.seconds(),
+            advanced: self.prefs.advanced,
             pending: &self.pending,
         }
     }

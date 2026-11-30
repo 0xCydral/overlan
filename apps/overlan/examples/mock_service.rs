@@ -19,9 +19,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlan_ipc::{
-    AdminCommand, ChatMessage, Endpoint, Event, Failure, FailureCode, Hosting, InviteInfo, IpcError,
-    Listener, Member, PathKind, Quality, Reader, Request, RequestKind, Response, Role, SelfInfo, ServerStats,
-    ServiceMessage, Snapshot, Status, Transport, UpdateInfo, Writer,
+    AdminCommand, ChatMessage, DirectState, Endpoint, Event, Failure, FailureCode, Hosting, InviteInfo,
+    IpcError, Listener, Member, PathInfo, PathKind, PathRole, Quality, Reader, Request, RequestKind,
+    Response, Role, RouteInfo, RouteReason, SelfInfo, ServerStats, ServiceMessage, Snapshot, Status,
+    Transport, UpdateInfo, Writer,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -411,6 +412,9 @@ fn empty_snapshot() -> Snapshot {
         me: None,
         transport: None,
         server_quality: Quality::default(),
+        server_address: None,
+        public_address: None,
+        nat_strict: None,
         members: Vec::new(),
         hosting: None,
         chat: Vec::new(),
@@ -441,6 +445,9 @@ fn come_online(snapshot: &mut Snapshot, now: u64) {
         loss_pct: Some(0),
         jitter_ms: Some(3),
     };
+    snapshot.server_address = "130.94.105.228:443".parse().ok();
+    snapshot.public_address = "38.236.225.127:49632".parse().ok();
+    snapshot.nat_strict = Some(false);
     for member in &mut snapshot.members {
         let sample = sample_members(now)
             .into_iter()
@@ -449,6 +456,12 @@ fn come_online(snapshot: &mut Snapshot, now: u64) {
             member.online = sample.online;
             member.path = sample.path;
             member.quality = sample.quality;
+            member.paths = sample.paths;
+            member.route = sample.route;
+            member.direct = sample.direct;
+            member.nat_strict = sample.nat_strict;
+            member.racing = sample.racing;
+            member.up_to_date = sample.up_to_date;
         }
     }
 }
@@ -466,6 +479,10 @@ fn go_offline(snapshot: &mut Snapshot, now: u64) {
         member.hosting = None;
         member.path = None;
         member.quality = Quality::default();
+        member.paths = Vec::new();
+        member.route = None;
+        member.direct = DirectState::Unavailable;
+        member.racing = false;
     }
 }
 
@@ -481,6 +498,37 @@ fn member(node_id: u32, name: &str, last: u8, online: bool) -> Member {
         path: None,
         quality: Quality::default(),
         server_rtt_ms: None,
+        paths: Vec::new(),
+        route: None,
+        direct: DirectState::Unavailable,
+        nat_strict: None,
+        racing: false,
+        up_to_date: Some(true),
+    }
+}
+
+/// A measured path.
+fn measured(kind: PathKind, role: PathRole, rtt_ms: u32, loss_pct: u8, detail: Option<&str>) -> PathInfo {
+    PathInfo {
+        kind,
+        detail: detail.map(str::to_owned),
+        role,
+        score_ms: Some(rtt_ms + u32::from(loss_pct) * 4 + 1),
+        quality: Quality {
+            rtt_ms: Some(rtt_ms),
+            loss_pct: Some(loss_pct),
+            jitter_ms: Some(2),
+        },
+        dead: false,
+    }
+}
+
+fn route(reason: RouteReason, hold_left_secs: u32, recent_switches: u8, since: Option<u32>) -> RouteInfo {
+    RouteInfo {
+        reason,
+        hold_left_secs,
+        recent_switches,
+        since_switch_secs: since,
     }
 }
 
@@ -506,22 +554,78 @@ fn sample_members(now: u64) -> Vec<Member> {
         }
     };
     vec![
+        // Direct and relay close together: direct carries, relay copies.
         Member {
             hosting: Some(Hosting {
                 game: "Hytale".into(),
                 port: Some(5520),
             }),
+            paths: vec![
+                measured(PathKind::Direct, PathRole::Main, 24, 0, Some("181.52.10.4:51820")),
+                measured(PathKind::Relay, PathRole::Copies, 33, 0, None),
+            ],
+            route: Some(route(RouteReason::Fastest, 0, 0, None)),
+            direct: DirectState::Open,
+            nat_strict: Some(false),
+            racing: true,
             ..online(2, "Marta", 3, PathKind::Direct, 24)
         },
-        online(3, "Luis", 4, PathKind::Relay, 96),
+        // Strict router: relay while "many doors" works on a direct path.
+        Member {
+            paths: vec![measured(PathKind::Relay, PathRole::Main, 96, 0, None)],
+            route: Some(route(RouteReason::Only, 0, 0, None)),
+            direct: DirectState::ManyDoors { attempt: 2 },
+            nat_strict: Some(true),
+            up_to_date: Some(false),
+            ..online(3, "Luis", 4, PathKind::Relay, 96)
+        },
+        // The relay is clearly faster than the direct route.
         Member {
             hosting: Some(Hosting {
                 game: "Minecraft".into(),
                 port: None,
             }),
-            ..online(4, "Carla", 5, PathKind::Direct, 41)
+            paths: vec![
+                measured(
+                    PathKind::Direct,
+                    PathRole::Standby,
+                    58,
+                    0,
+                    Some("156.255.186.232:59683"),
+                ),
+                measured(PathKind::Relay, PathRole::Main, 25, 0, None),
+            ],
+            route: Some(route(RouteReason::Switched, 21, 1, Some(9))),
+            direct: DirectState::Open,
+            nat_strict: Some(false),
+            ..online(4, "Carla", 5, PathKind::Relay, 25)
         },
-        online(5, "Dani con un nombre largo", 6, PathKind::Relay, 188),
+        // A faster path proving itself.
+        Member {
+            paths: vec![
+                measured(PathKind::Relay, PathRole::Main, 188, 3, None),
+                measured(
+                    PathKind::Direct,
+                    PathRole::Standby,
+                    140,
+                    0,
+                    Some("136.38.32.52:63644"),
+                ),
+            ],
+            route: Some(route(
+                RouteReason::Confirming {
+                    to: PathKind::Direct,
+                    count: 3,
+                    needed: 5,
+                },
+                0,
+                0,
+                None,
+            )),
+            direct: DirectState::Open,
+            nat_strict: Some(false),
+            ..online(5, "Dani con un nombre largo", 6, PathKind::Relay, 188)
+        },
         Member {
             last_seen: now - 2 * 3600,
             ..member(6, "Beto", 7, false)

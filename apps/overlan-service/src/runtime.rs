@@ -1256,7 +1256,15 @@ impl<P: Platform> Service<P> {
                 .as_ref()
                 .filter(|_| connected)
                 .map(|s| convert::transport(s.transport)),
-            server_quality: server.map(|s| convert::quality(s.quality)).unwrap_or_default(),
+            server_quality: server
+                .as_ref()
+                .map(|s| convert::quality(s.quality))
+                .unwrap_or_default(),
+            server_address: server.as_ref().filter(|_| connected).map(|s| match s.transport {
+                overlan_core::ServerTransport::Udp(addr) | overlan_core::ServerTransport::Tcp(addr) => addr,
+            }),
+            public_address: server.as_ref().and_then(|s| s.reflexive),
+            nat_strict: server.as_ref().and_then(|s| s.nat_hard),
             members: peers.iter().map(convert::member).collect(),
             hosting: profile
                 .and_then(|p| p.hosting.as_ref())

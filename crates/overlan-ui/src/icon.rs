@@ -58,6 +58,8 @@ pub enum Icon {
     Play,
     /// Right chevron.
     ChevronRight,
+    /// Chevron pointing down (an open disclosure).
+    ChevronDown,
     /// Paper plane.
     Send,
     /// Circular arrows.
@@ -84,7 +86,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon, in declaration order. Handy for galleries and tests.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Power,
         Self::Chat,
         Self::Help,
@@ -94,6 +96,7 @@ impl Icon {
         Self::Back,
         Self::Play,
         Self::ChevronRight,
+        Self::ChevronDown,
         Self::Send,
         Self::Refresh,
         Self::Check,
@@ -120,6 +123,7 @@ impl Icon {
             Self::Back => "back",
             Self::Play => "play",
             Self::ChevronRight => "chevron-right",
+            Self::ChevronDown => "chevron-down",
             Self::Send => "send",
             Self::Refresh => "refresh",
             Self::Check => "check",
@@ -158,6 +162,7 @@ impl Icon {
             Self::Back => stroke_svg!(r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#),
             Self::Play => stroke_svg!(r##"<polygon points="7 4 20 12 7 20 7 4" fill="#000"/>"##),
             Self::ChevronRight => stroke_svg!(r#"<path d="m9 18 6-6-6-6"/>"#),
+            Self::ChevronDown => stroke_svg!(r#"<path d="m6 9 6 6 6-6"/>"#),
             Self::Send => stroke_svg!(
                 r#"<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>"#
             ),

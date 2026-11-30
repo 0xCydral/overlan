@@ -19,6 +19,8 @@ const FILE_NAME: &str = "ui.json";
 pub(crate) struct Prefs {
     /// The language the user picked, if any.
     pub(crate) language: Option<Lang>,
+    /// Show route decisions, path scores, loss, jitter and NAT details.
+    pub(crate) advanced: bool,
 }
 
 impl Prefs {
@@ -80,6 +82,7 @@ mod tests {
         let path = dir.join(FILE_NAME);
         let prefs = Prefs {
             language: Some(Lang::Es),
+            advanced: true,
         };
         prefs.save_to(&path).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(Prefs::load_from(&path), prefs);
@@ -118,11 +121,13 @@ mod tests {
         let path = dir.join(FILE_NAME);
         Prefs {
             language: Some(Lang::En),
+            advanced: false,
         }
         .save_to(&path)
         .unwrap_or_else(|e| panic!("{e}"));
         Prefs {
             language: Some(Lang::Es),
+            advanced: false,
         }
         .save_to(&path)
         .unwrap_or_else(|e| panic!("{e}"));

@@ -276,6 +276,106 @@ pub enum PathKind {
     Shortcut,
 }
 
+/// The part a path plays for a member right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathRole {
+    /// Carries the traffic.
+    Main,
+    /// Carries a copy of each game packet.
+    Copies,
+    /// Measured and ready, not used.
+    Standby,
+}
+
+/// One way to reach a member and how it measures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathInfo {
+    /// Kind of path.
+    pub kind: PathKind,
+    /// The member's public address (direct) or the member in the middle
+    /// (shortcut, by node id).
+    pub detail: Option<String>,
+    /// What it is used for.
+    pub role: PathRole,
+    /// Comparable cost in ms (round trip plus loss and jitter penalties).
+    pub score_ms: Option<u32>,
+    /// Latency, loss and jitter.
+    pub quality: Quality,
+    /// Its last probes all went unanswered.
+    pub dead: bool,
+}
+
+/// Why traffic to a member uses its current path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RouteReason {
+    /// Not enough measurements yet.
+    Measuring,
+    /// The only path that works.
+    Only,
+    /// No other path is clearly faster.
+    Fastest,
+    /// Moved here recently because it was clearly faster.
+    Switched,
+    /// Moved here because the previous path stopped working.
+    Replaced,
+    /// Another path is faster and is proving it.
+    Confirming {
+        /// The faster path.
+        to: PathKind,
+        /// Evaluations won so far.
+        count: u8,
+        /// Evaluations needed.
+        needed: u8,
+    },
+    /// Another path proved faster; the switch waits for the hold to end.
+    Holding {
+        /// The faster path.
+        to: PathKind,
+    },
+}
+
+/// How the current path to a member was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteInfo {
+    /// Why this path.
+    pub reason: RouteReason,
+    /// Seconds before another (non-emergency) switch is allowed.
+    pub hold_left_secs: u32,
+    /// Path changes in the last 5 minutes.
+    pub recent_switches: u8,
+    /// Seconds since the path last changed.
+    pub since_switch_secs: Option<u32>,
+}
+
+/// State of the direct path to a member.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DirectState {
+    /// Open and verified.
+    Open,
+    /// Hole punching in progress.
+    Punching,
+    /// A "many doors" attempt is running.
+    ManyDoors {
+        /// Attempt number.
+        attempt: u32,
+    },
+    /// Not open; the next attempt is scheduled.
+    Retrying {
+        /// Attempts so far.
+        attempts: u32,
+        /// Seconds until the next one.
+        retry_in_secs: u32,
+    },
+    /// Both routers are strict.
+    BothStrict,
+    /// Not possible right now.
+    #[default]
+    Unavailable,
+}
+
 /// Member role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,6 +422,25 @@ pub struct Member {
     pub quality: Quality,
     /// Their own latency to the server.
     pub server_rtt_ms: Option<u32>,
+    /// Every path to them, measured (newer services only).
+    #[serde(default)]
+    pub paths: Vec<PathInfo>,
+    /// How the current path was chosen.
+    #[serde(default)]
+    pub route: Option<RouteInfo>,
+    /// The direct path.
+    #[serde(default)]
+    pub direct: DirectState,
+    /// Their NAT is strict, once known.
+    #[serde(default)]
+    pub nat_strict: Option<bool>,
+    /// A copy of each game packet also travels a second path.
+    #[serde(default)]
+    pub racing: bool,
+    /// They run a version with the fastest-path features (`None` when this
+    /// service is too old to tell).
+    #[serde(default)]
+    pub up_to_date: Option<bool>,
 }
 
 /// One chat message.
@@ -354,6 +473,15 @@ pub struct Snapshot {
     pub transport: Option<Transport>,
     /// Quality to the server.
     pub server_quality: Quality,
+    /// The server address in use.
+    #[serde(default)]
+    pub server_address: Option<std::net::SocketAddr>,
+    /// This device's public address as the server sees it.
+    #[serde(default)]
+    pub public_address: Option<std::net::SocketAddr>,
+    /// This device's NAT is strict, once checked.
+    #[serde(default)]
+    pub nat_strict: Option<bool>,
     /// Other members.
     pub members: Vec<Member>,
     /// What this device hosts.
@@ -438,6 +566,57 @@ mod tests {
         }
     }
 
+    fn sample_member() -> Member {
+        Member {
+            node_id: 3,
+            name: "Akira".into(),
+            address: Ipv4Addr::new(10, 88, 0, 3),
+            role: Role::Member,
+            online: true,
+            last_seen: 0,
+            hosting: None,
+            path: Some(PathKind::Relay),
+            quality: Quality::default(),
+            server_rtt_ms: Some(40),
+            paths: vec![PathInfo {
+                kind: PathKind::Direct,
+                detail: Some("38.250.148.170:1198".into()),
+                role: PathRole::Copies,
+                score_ms: Some(61),
+                quality: Quality::default(),
+                dead: false,
+            }],
+            route: Some(RouteInfo {
+                reason: RouteReason::Confirming {
+                    to: PathKind::Direct,
+                    count: 2,
+                    needed: 5,
+                },
+                hold_left_secs: 0,
+                recent_switches: 1,
+                since_switch_secs: None,
+            }),
+            direct: DirectState::Retrying {
+                attempts: 1,
+                retry_in_secs: 20,
+            },
+            nat_strict: Some(true),
+            racing: true,
+            up_to_date: Some(true),
+        }
+    }
+
+    #[test]
+    fn a_member_from_an_older_service_still_parses() {
+        let json = r#"{"node_id":3,"name":"Akira","address":"10.88.0.3","role":"member","online":true,
+            "last_seen":0,"hosting":null,"path":"relay","quality":{"rtt_ms":43,"loss_pct":0,"jitter_ms":1},
+            "server_rtt_ms":40}"#;
+        let member: Member = serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(member.paths, Vec::new());
+        assert_eq!(member.direct, DirectState::Unavailable);
+        assert_eq!(member.up_to_date, None);
+    }
+
     #[test]
     fn every_response_variant_serializes() {
         let snapshot = Snapshot {
@@ -447,7 +626,10 @@ mod tests {
             me: None,
             transport: Some(Transport::Udp),
             server_quality: Quality::default(),
-            members: Vec::new(),
+            server_address: Some("130.94.105.228:443".parse().unwrap_or_else(|e| panic!("{e}"))),
+            public_address: None,
+            nat_strict: Some(false),
+            members: vec![sample_member()],
             hosting: None,
             chat: Vec::new(),
             problem: None,

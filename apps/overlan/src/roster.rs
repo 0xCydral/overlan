@@ -39,6 +39,12 @@ mod tests {
             path: None,
             quality: Quality::default(),
             server_rtt_ms: None,
+            paths: Vec::new(),
+            route: None,
+            direct: overlan_ipc::DirectState::Unavailable,
+            nat_strict: None,
+            racing: false,
+            up_to_date: None,
         }
     }
 

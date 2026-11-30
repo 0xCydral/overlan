@@ -1,6 +1,8 @@
 //! Mapping between engine/protocol types and IPC types.
 
-use overlan_core::{PeerView, ServerTransport, stats::LinkQuality};
+use overlan_core::{
+    DirectStatus, Path, PathRole, PeerView, RouteReason, ServerTransport, stats::LinkQuality,
+};
 use overlan_ipc as ipc;
 use overlan_proto::NodeId;
 use overlan_proto::control::{AdminError, AdminResponse, ChatEntry};
@@ -52,14 +54,74 @@ pub(crate) fn member(peer: &PeerView) -> ipc::Member {
         online: info.online,
         last_seen: info.last_seen,
         hosting: info.hosting.as_ref().map(hosting_to_ipc),
-        path: peer.path.map(|p| match p {
-            overlan_core::Path::Direct(_) => ipc::PathKind::Direct,
-            overlan_core::Path::Relay => ipc::PathKind::Relay,
-            overlan_core::Path::Shortcut(_) => ipc::PathKind::Shortcut,
-        }),
+        path: peer.path.map(path_kind),
         quality: quality(peer.quality),
         server_rtt_ms: info.server_rtt_ms,
+        paths: peer
+            .paths
+            .iter()
+            .map(|p| ipc::PathInfo {
+                kind: path_kind(p.path),
+                detail: match p.path {
+                    Path::Direct(addr) => Some(addr.to_string()),
+                    Path::Relay => None,
+                    Path::Shortcut(node) => Some(node.0.to_string()),
+                },
+                role: match p.role {
+                    PathRole::Main => ipc::PathRole::Main,
+                    PathRole::Copies => ipc::PathRole::Copies,
+                    PathRole::Standby => ipc::PathRole::Standby,
+                },
+                score_ms: p.score_ms,
+                quality: quality(p.quality),
+                dead: p.dead,
+            })
+            .collect(),
+        route: peer.route.map(|r| ipc::RouteInfo {
+            reason: match r.reason {
+                RouteReason::Measuring => ipc::RouteReason::Measuring,
+                RouteReason::Only => ipc::RouteReason::Only,
+                RouteReason::Fastest => ipc::RouteReason::Fastest,
+                RouteReason::Switched => ipc::RouteReason::Switched,
+                RouteReason::Replaced => ipc::RouteReason::Replaced,
+                RouteReason::Confirming { to, count, needed } => ipc::RouteReason::Confirming {
+                    to: path_kind(to),
+                    count,
+                    needed,
+                },
+                RouteReason::Holding { to } => ipc::RouteReason::Holding { to: path_kind(to) },
+            },
+            hold_left_secs: secs(r.hold_left),
+            recent_switches: r.recent_switches,
+            since_switch_secs: r.since_switch.map(secs),
+        }),
+        direct: match peer.direct {
+            DirectStatus::Open => ipc::DirectState::Open,
+            DirectStatus::Punching => ipc::DirectState::Punching,
+            DirectStatus::ManyDoors { attempt } => ipc::DirectState::ManyDoors { attempt },
+            DirectStatus::Retrying { attempts, retry_in } => ipc::DirectState::Retrying {
+                attempts,
+                retry_in_secs: secs(retry_in),
+            },
+            DirectStatus::BothStrict => ipc::DirectState::BothStrict,
+            DirectStatus::Unavailable => ipc::DirectState::Unavailable,
+        },
+        nat_strict: peer.nat_hard,
+        racing: peer.racing,
+        up_to_date: Some(peer.modern),
     }
+}
+
+fn path_kind(path: Path) -> ipc::PathKind {
+    match path {
+        Path::Direct(_) => ipc::PathKind::Direct,
+        Path::Relay => ipc::PathKind::Relay,
+        Path::Shortcut(_) => ipc::PathKind::Shortcut,
+    }
+}
+
+fn secs(d: std::time::Duration) -> u32 {
+    u32::try_from(d.as_secs()).unwrap_or(u32::MAX)
 }
 
 pub(crate) fn chat(entry: &ChatEntry, name_of: impl Fn(NodeId) -> Option<String>) -> ipc::ChatMessage {

@@ -60,4 +60,6 @@ pub(crate) enum Action {
     Ask(Dialog),
     /// Change the interface language.
     SetLanguage(Lang),
+    /// Show or hide the advanced connection details.
+    SetAdvanced(bool),
 }

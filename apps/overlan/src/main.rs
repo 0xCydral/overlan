@@ -12,6 +12,7 @@ mod format;
 mod i18n;
 mod ipc;
 mod prefs;
+mod report;
 mod roster;
 mod screen;
 mod validate;

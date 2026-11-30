@@ -11,6 +11,7 @@ use overlan_ui::widget::input::field;
 use overlan_ui::widget::section::{key_value, section_header};
 use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::text::{caption, secondary, strong};
+use overlan_ui::widget::toggle::toggle;
 
 use super::{Ctx, page};
 use crate::action::{Action, Dialog, Purpose};
@@ -38,6 +39,8 @@ pub(crate) enum Msg {
     Leave,
     CheckUpdates,
     InstallUpdate,
+    Advanced(bool),
+    CopyReport,
 }
 
 impl State {
@@ -87,6 +90,8 @@ impl State {
             Msg::Leave => Some(Action::Ask(Dialog::LeaveNetwork)),
             Msg::CheckUpdates => Some(Action::Send(RequestKind::CheckForUpdates, Purpose::CheckUpdate)),
             Msg::InstallUpdate => Some(Action::Send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate)),
+            Msg::Advanced(on) => Some(Action::SetAdvanced(on)),
+            Msg::CopyReport => snapshot.map(|s| Action::Copy(crate::report::build(s, APP_VERSION))),
         }
     }
 }
@@ -97,6 +102,7 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
         network_section(state, ctx, snapshot),
         general_section(ctx),
         updates_section(ctx, snapshot.update.as_ref()),
+        diagnostics_section(ctx),
         troubleshooting_section(ctx),
         about_section(ctx, snapshot),
     ])
@@ -184,6 +190,28 @@ fn general_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
             segmented(Lang::ALL.map(|l| (l.native_name(), l)), &lang, Msg::Language),
         ]
         .align_y(Alignment::Center),
+        row![
+            column![
+                secondary(lang.t(Key::AdvancedTitle)),
+                caption(lang.t(Key::AdvancedText)).width(Length::Fill),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggle(ctx.advanced, Msg::Advanced),
+        ]
+        .spacing(SPACE_MD)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(SPACE_MD)
+    .into()
+}
+
+fn diagnostics_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    column![
+        section_header(lang.t(Key::DiagnosticsSection), None),
+        caption(lang.t(Key::DiagnosticsText)).width(Length::Fill),
+        container(button(lang.t(Key::DiagnosticsCopy)).on_press(Msg::CopyReport)).padding([SPACE_XS, 0.0]),
     ]
     .spacing(SPACE_SM)
     .into()
@@ -324,6 +352,9 @@ mod tests {
             }),
             transport: None,
             server_quality: Quality::default(),
+            server_address: None,
+            public_address: None,
+            nat_strict: None,
             members: Vec::new(),
             hosting: None,
             chat: Vec::new(),

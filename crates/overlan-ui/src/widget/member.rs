@@ -49,6 +49,7 @@ pub struct Member<Message> {
     note: Option<String>,
     path: Option<PathTag>,
     selected: bool,
+    disclosure: Option<bool>,
     on_press: Option<Message>,
 }
 
@@ -75,6 +76,7 @@ pub fn member_row<Message>(name: impl Into<String>) -> Member<Message> {
         note: None,
         path: None,
         selected: false,
+        disclosure: None,
         on_press: None,
     }
 }
@@ -151,6 +153,14 @@ impl<Message> Member<Message> {
     #[must_use]
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Shows a chevron at the end of the row: pointing down when `open`,
+    /// right otherwise. Use it when pressing the row reveals details.
+    #[must_use]
+    pub fn disclosure(mut self, open: bool) -> Self {
+        self.disclosure = Some(open);
         self
     }
 
@@ -239,6 +249,15 @@ impl<Message> Member<Message> {
             .align_y(Alignment::Center);
         if let Some(game) = self.game {
             line = line.push(game_tag(&game, self.port));
+        }
+        if let Some(open) = self.disclosure {
+            let icon = if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            let chevron: Element<'a, Message> = icon.view(14.0, color::MUTED).into();
+            line = line.push(chevron);
         }
 
         let selected = self.selected;
