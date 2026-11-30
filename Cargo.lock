@@ -2867,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "overlan"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "directories",
  "futures",
@@ -2884,7 +2884,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "overlan-crypto",
  "overlan-proto",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-crypto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "blake2",
@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-ipc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "postcard",
  "serde",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2950,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-service"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2977,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-setup"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-sign"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-sys"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "overlan-tun",
  "thiserror 2.0.21",
@@ -3013,7 +3013,7 @@ dependencies = [
 
 [[package]]
 name = "overlan-tun"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -3023,14 +3023,14 @@ dependencies = [
 
 [[package]]
 name = "overlan-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "iced",
 ]
 
 [[package]]
 name = "overlan-update"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ed25519-dalek",
  "overlan-update",
