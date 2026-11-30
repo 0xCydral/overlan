@@ -6,6 +6,7 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 
@@ -54,15 +55,29 @@ pub(crate) fn run(layout: &Layout, payload: &Payload, log: &Log) -> Result<()> {
         }
     }
 
+    let had_service = service::exists().unwrap_or(false);
     if let Err(error) = remove_old_service(layout, log, &staged) {
         files::discard(&staged);
         return Err(error);
     }
 
-    files::commit(&staged)?;
+    // From here on a failure must not leave the PC without the service: the
+    // previous one is registered again from whatever files are in place.
+    let replaced = files::commit(&staged, REPLACE_PATIENCE, || {
+        let _ = process::close_all(&layout.gui_exe(), process::GRACE);
+    });
+    if let Err(error) = replaced {
+        log.error(&format!("{error:#}"));
+        restore_service(layout, log, had_service);
+        return Err(error);
+    }
     log.info("program files in place");
 
-    service::install(layout, log).context("registering the service")?;
+    if let Err(error) = service::install(layout, log).context("registering the service") {
+        log.error(&format!("{error:#}"));
+        restore_service(layout, log, had_service);
+        return Err(error);
+    }
 
     shortcut::create(layout.shortcut(), &layout.gui_exe(), dir, SHORTCUT_DESCRIPTION)
         .context("creating the Start menu shortcut")?;
@@ -72,6 +87,21 @@ pub(crate) fn run(layout: &Layout, payload: &Payload, log: &Log) -> Result<()> {
     registry::register(&values)?;
     log.info("registered in Apps & features");
     Ok(())
+}
+
+/// How long a file in use may take to be released before it is moved aside.
+const REPLACE_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Registers and starts the service again after a failed update, so the PC
+/// keeps working with what is installed.
+fn restore_service(layout: &Layout, log: &Log, had_service: bool) {
+    if !had_service || service::exists().unwrap_or(true) {
+        return;
+    }
+    match service::install(layout, log) {
+        Ok(()) => log.info("the service is registered and running again"),
+        Err(error) => log.error(&format!("could not register the service again: {error:#}")),
+    }
 }
 
 /// Stops and deletes a service from a previous installation, running the

@@ -8,6 +8,7 @@
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 
@@ -93,21 +94,62 @@ pub fn stage_copy(from: &Path, dir: &Path, name: &str) -> Result<Staged> {
     stage_bytes(dir, name, &bytes)
 }
 
+/// Suffix of a replaced file that was still in use and was moved aside; it
+/// is deleted when possible (now, or by the next installation).
+const ASIDE_SUFFIX: &str = ".old";
+
 /// Renames every staged file over its target.
+///
+/// A target that is in use (a program that just closed can hold its file
+/// for a moment, and antivirus scans hold files too) is retried until
+/// `patience` runs out, calling `before_retry` first (to close what holds
+/// it). Then, since Windows lets a file in use be renamed but not replaced,
+/// it is moved aside and the new file takes its name.
 ///
 /// # Errors
 ///
 /// A target cannot be replaced; the message says which file and, when the
 /// cause is a file that is in use, that Overlan must be closed. The staged
 /// files that were not renamed are removed.
-pub fn commit(staged: &[Staged]) -> Result<()> {
+pub fn commit(staged: &[Staged], patience: Duration, mut before_retry: impl FnMut()) -> Result<()> {
+    let deadline = Instant::now() + patience;
     for (index, file) in staged.iter().enumerate() {
-        if let Err(error) = fs::rename(&file.temp, &file.target) {
-            discard(&staged[index..]);
-            return Err(replace_error(&file.target, &error));
+        let aside = aside_path(&file.target);
+        let _ = fs::remove_file(&aside);
+        loop {
+            match fs::rename(&file.temp, &file.target) {
+                Ok(()) => break,
+                Err(error) if is_in_use(&error) && Instant::now() < deadline => {
+                    std::thread::sleep(RETRY_EVERY);
+                    before_retry();
+                }
+                Err(error) if is_in_use(&error) && file.target.is_file() => {
+                    let moved =
+                        fs::rename(&file.target, &aside).and_then(|()| fs::rename(&file.temp, &file.target));
+                    if moved.is_ok() {
+                        let _ = fs::remove_file(&aside);
+                        break;
+                    }
+                    discard(&staged[index..]);
+                    return Err(replace_error(&file.target, &error));
+                }
+                Err(error) => {
+                    discard(&staged[index..]);
+                    return Err(replace_error(&file.target, &error));
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Pause between attempts to replace a file in use.
+const RETRY_EVERY: Duration = Duration::from_millis(500);
+
+fn aside_path(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_owned();
+    name.push(ASIDE_SUFFIX);
+    PathBuf::from(name)
 }
 
 /// Removes staged files that were not committed. Missing files are fine.
@@ -227,18 +269,45 @@ mod tests {
         let root = TempDir::new();
         fs::write(root.0.join("a.exe"), b"old").unwrap();
         fs::write(root.0.join("unrelated.txt"), b"keep").unwrap();
-        commit(&stage(&root.0, &FILES).unwrap()).unwrap();
+        commit(&stage(&root.0, &FILES).unwrap(), Duration::ZERO, || {}).unwrap();
         assert_eq!(names(&root.0), ["a.exe", "b.dll", "unrelated.txt"]);
         assert_eq!(fs::read(root.0.join("a.exe")).unwrap(), b"first");
         assert_eq!(fs::read(root.0.join("b.dll")).unwrap(), b"second");
         assert_eq!(fs::read(root.0.join("unrelated.txt")).unwrap(), b"keep");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_use_is_retried_until_it_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = TempDir::new();
+        fs::write(root.0.join("a.exe"), b"old").unwrap();
+        // Held open without delete sharing: it can be neither replaced nor
+        // renamed until released (like an image just after its process ended).
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(root.0.join("a.exe"))
+            .unwrap();
+        let mut held = Some(held);
+        let mut retries = 0;
+        commit(&stage(&root.0, &FILES).unwrap(), Duration::from_secs(10), || {
+            retries += 1;
+            if retries == 3 {
+                held = None;
+            }
+        })
+        .unwrap();
+        assert!(retries >= 3);
+        assert_eq!(fs::read(root.0.join("a.exe")).unwrap(), b"first");
+        assert_eq!(names(&root.0), ["a.exe", "b.dll"]);
+    }
+
     #[test]
     fn a_leftover_from_an_interrupted_run_is_overwritten() {
         let root = TempDir::new();
         fs::write(root.0.join("a.exe.new"), b"half-written garbage that is longer").unwrap();
-        commit(&stage(&root.0, &FILES).unwrap()).unwrap();
+        commit(&stage(&root.0, &FILES).unwrap(), Duration::ZERO, || {}).unwrap();
         assert_eq!(fs::read(root.0.join("a.exe")).unwrap(), b"first");
     }
 
@@ -248,7 +317,7 @@ mod tests {
         // A directory in the way makes the rename fail on every platform.
         fs::create_dir(root.0.join("b.dll")).unwrap();
         fs::write(root.0.join("b.dll").join("inside"), b"x").unwrap();
-        let error = commit(&stage(&root.0, &FILES).unwrap()).unwrap_err();
+        let error = commit(&stage(&root.0, &FILES).unwrap(), Duration::ZERO, || {}).unwrap_err();
         assert!(error.to_string().contains("b.dll"), "{error}");
         // The first file was already replaced; nothing temporary remains.
         assert_eq!(names(&root.0), ["a.exe", "b.dll"]);
@@ -262,7 +331,7 @@ mod tests {
         let dir = root.0.join("dest");
         fs::create_dir(&dir).unwrap();
         let staged = stage_copy(&source, &dir, "overlan-setup.exe").unwrap();
-        commit(&[staged]).unwrap();
+        commit(&[staged], Duration::ZERO, || {}).unwrap();
         assert_eq!(fs::read(dir.join("overlan-setup.exe")).unwrap(), b"self");
     }
 
