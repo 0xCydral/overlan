@@ -45,13 +45,17 @@ current_port() {
     fi
 }
 
+# The main port (UDP and TCP), plus the next port up on UDP: the NAT check
+# probe, which tells clients behind strict NATs how to reach each other.
 open_firewall() {
+    probe=$(($1 + 1))
     if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
         ufw allow "$1/udp" comment "Overlan" >/dev/null
         ufw allow "$1/tcp" comment "Overlan" >/dev/null
-        echo "firewall: opened $1/udp and $1/tcp in ufw"
+        ufw allow "$probe/udp" comment "Overlan NAT check" >/dev/null
+        echo "firewall: opened $1/udp, $1/tcp and $probe/udp in ufw"
     else
-        echo "firewall: ufw is not active; make sure UDP and TCP port $1 are reachable (also in the provider's panel)"
+        echo "firewall: ufw is not active; make sure UDP and TCP port $1 and UDP port $probe are reachable (also in the provider's panel)"
     fi
 }
 

@@ -77,6 +77,27 @@ The plaintext is empty (keepalive) or starts with a one-byte kind:
 |---|---|
 | `0x00` | one raw IPv4 packet (peer sessions only) |
 | `0x01` | one control message (see below) |
+| `0x02` | `u32 node_id` + a peer datagram to pass on to `node_id` (shortcut request, peer sessions only) |
+| `0x03` | `u32 node_id` + a peer datagram that `node_id` sent through the sender (shortcut delivery) |
+
+A member passes on only `Transport` datagrams, only over its direct path to
+the receiver, never forwarded traffic again, and within a rate budget per
+member. The inner datagram is end-to-end encrypted between the two ends.
+
+### NAT probe (`0x06`, server probe port only)
+
+```
+u8   type = 0x06
+u32  node_id
+[8]  token
+```
+
+Sent from the client's main socket to the server's probe port (main port + 1,
+announced with `ProbePort`), carrying the token from `ProbePort`, which only
+the client and the server know; other probes are ignored. The server answers
+only over the client's
+session (`ProbeSeen`), never to the probe's source, so the port cannot be used
+for reflection, and answers at most one probe per second per member.
 
 ### Relay (`0x04`)
 
@@ -194,6 +215,7 @@ Client → server:
 | `Stats { server_rtt_ms: u32, loss_pct: u8 }` | self-reported link quality |
 | `Admin { id: u32, request: AdminRequest }` | owner-only operations |
 | `Ping(u32)` | latency probe, answered with `Pong` |
+| `Nat { hard: bool }` | result of the NAT check (accepted only after a verified probe over UDP) |
 
 Server → client:
 
@@ -210,20 +232,27 @@ Server → client:
 | `Removed` | the member was removed; the client must forget the network |
 | `Pong(u32)` | answer to `Ping` |
 | `NetworkRenamed(String)` | the owner renamed the network |
+| `ProbePort { port: u16, token: [u8; 8] }` | the NAT probe port and the secret to echo in probes |
+| `ProbeSeen { token: [u8; 8], addr: SocketAddr }` | where a NAT probe came from |
+| `PeerNat { peer: NodeId, hard: bool, ports: Vec<u16> }` | a peer's NAT check result and the public ports seen from it (sent before `Candidates`) |
 
 Peer ↔ peer:
 
 | Message | Purpose |
 |---|---|
-| `Ping { id: u32 }` / `Pong { id: u32 }` | path latency |
+| `Ping { id: u32 }` / `Pong { id: u32 }` | path latency, answered on the path it came from |
 | `Move(SignedMoveNotice)` | gossip of the latest move notice |
+| `Hello { features: u32 }` | supported features (bit 0: shortcuts), sent on every new session |
+| `Routes(Vec<RouteReport>)` | the sender's direct round trips to other members (max 100) |
+| `OpenDoors` | the sender starts a "many doors" attempt now |
 
 ## Liveness
 
 - Clients send a keepalive to the server every 15 s when idle and a `Ping`
   every 2 s (latency, loss and jitter).
-- Peers exchange an encrypted `Ping` every 2 s on the active path. These
-  tiny probes keep NAT mappings open and measure the path.
+- Peers exchange an encrypted `Ping` every 2 s on every usable path (direct,
+  relay, shortcut). These tiny probes keep NAT mappings open and measure each
+  path; traffic follows the fastest (see ARCHITECTURE.md).
 - The server marks a member offline after 45 s without traffic.
 - A client that hears nothing from the server for 10 s (it pings every 2 s)
   considers the session lost and handshakes again, so a server restart is

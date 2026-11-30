@@ -33,3 +33,7 @@ pub const MAX_MEMBERS: usize = 250;
 
 /// Maximum number of chat entries sent as history.
 pub const MAX_CHAT_HISTORY: usize = 50;
+
+/// Maximum entries in one route report between peers (fits in
+/// [`MAX_CONTROL_LEN`] with room to spare).
+pub const MAX_ROUTE_REPORTS: usize = 100;

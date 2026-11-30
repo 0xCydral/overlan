@@ -246,13 +246,18 @@ catalog! {
     MembersOffline => ("Offline", "Desconectados"),
     PathDirect => ("Direct", "Directo"),
     PathDirectTip => (
-        "Connected straight to this player: the lowest latency.",
-        "Conectado directamente con este jugador: la menor latencia."
+        "Connected straight to this player: the fastest path right now.",
+        "Conectado directamente con este jugador: el camino m\u{e1}s r\u{e1}pido ahora."
     ),
     PathRelay => ("Relay", "Relay"),
     PathRelayTip => (
-        "No direct route is available, so traffic goes through the server. It works, with a bit more latency.",
-        "No hay una ruta directa, as\u{ed} que el tr\u{e1}fico pasa por el servidor. Funciona, con algo m\u{e1}s de latencia."
+        "Traffic goes through the server: it is the fastest path right now, or no direct one is available.",
+        "El tr\u{e1}fico pasa por el servidor: es el camino m\u{e1}s r\u{e1}pido ahora, o no hay uno directo."
+    ),
+    PathShortcut => ("Shortcut", "Atajo"),
+    PathShortcutTip => (
+        "Traffic goes through another member's connection, which reaches this player faster than the other paths.",
+        "El tr\u{e1}fico pasa por la conexi\u{f3}n de otro miembro, que llega a este jugador m\u{e1}s r\u{e1}pido que los otros caminos."
     ),
     LastSeen => ("seen {ago}", "visto {ago}"),
     AgoNow => ("just now", "hace un momento"),

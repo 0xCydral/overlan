@@ -356,6 +356,7 @@ fn member_item(member: &Member, lang: Lang, now: u64) -> Element<'_, Msg> {
             let (label, text, tone) = match kind {
                 PathKind::Direct => (Key::PathDirect, Key::PathDirectTip, Tone::Accent),
                 PathKind::Relay => (Key::PathRelay, Key::PathRelayTip, Tone::Neutral),
+                PathKind::Shortcut => (Key::PathShortcut, Key::PathShortcutTip, Tone::Accent),
             };
             row = row.path(lang.t(label), lang.t(text), tone);
         }

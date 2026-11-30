@@ -20,8 +20,10 @@ folder if that matters to you.
 
 Requirements: a Linux VPS with systemd and a public IPv4 address. One UDP and
 TCP port must be reachable from the internet (443 by default; the TCP
-listener is the fallback for networks that block UDP). Open it in the
-provider's firewall panel if there is one.
+listener is the fallback for networks that block UDP), plus the next port up
+on UDP only (444 by default) for the NAT check. Open them in the provider's
+firewall panel if there is one. Without the NAT check port everything still
+works, but members behind strict NATs stay on the relay more often.
 
 Copy the release files (`overlan-server`, `overlan-server.sh`,
 `overlan-server.service`) to the VPS, then as root:

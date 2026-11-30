@@ -63,13 +63,25 @@ pub enum Path {
     Direct(SocketAddr),
     /// Through the server relay.
     Relay,
+    /// Through another member, which has direct paths to both ends and is
+    /// faster than the other paths.
+    Shortcut(NodeId),
 }
+
+/// One of the host's UDP sockets. [`MAIN_SOCKET`] always exists; the engine
+/// asks for others with [`Output::OpenSockets`].
+pub type SocketId = u16;
+
+/// The socket the host opens at start and keeps.
+pub const MAIN_SOCKET: SocketId = 0;
 
 /// A datagram to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transmit {
-    /// Send over the UDP socket.
+    /// Send over a UDP socket.
     Udp {
+        /// The socket to send from (drop the datagram if it is not open).
+        socket: SocketId,
         /// Destination.
         to: SocketAddr,
         /// Complete datagram.
@@ -121,6 +133,12 @@ pub enum Output {
     UseTransport(ServerTransport),
     /// Report an event.
     Event(Event),
+    /// Open extra UDP sockets with these ids (any free local port) and pass
+    /// what they receive to [`crate::Engine::handle_udp_on`]. Used to open
+    /// many NAT mappings at once toward a peer behind a strict NAT.
+    OpenSockets(Vec<SocketId>),
+    /// Close these extra sockets.
+    CloseSockets(Vec<SocketId>),
 }
 
 /// Commands from the host.
@@ -153,8 +171,11 @@ pub struct PeerView {
     pub info: PeerInfo,
     /// Current path, when a session is established.
     pub path: Option<Path>,
-    /// Quality measured by this device to that peer.
+    /// Quality of the current path, measured by this device.
     pub quality: LinkQuality,
+    /// A copy of each packet also travels a second path, and the first
+    /// copy to arrive is used.
+    pub racing: bool,
 }
 
 /// Connection to the server as seen by this device.

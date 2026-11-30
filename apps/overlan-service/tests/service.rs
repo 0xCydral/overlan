@@ -113,6 +113,7 @@ async fn start_server() -> Server {
     let config = ListenConfig {
         udp: addr,
         tcp: Some(addr),
+        probe: None,
     };
     let task = tokio::spawn(net::run(core, StateStore::new(&dir), config, async move {
         let _ = stopped.await;

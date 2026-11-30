@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use overlan_core::{
-    Command, Engine, EngineConfig, Event, JoinCredentials, Output, ServerTransport, Transmit,
+    Command, Engine, EngineConfig, Event, JoinCredentials, MAIN_SOCKET, Output, ServerTransport, SocketId,
+    Transmit,
 };
 use overlan_crypto::sign::OwnerKey;
 use overlan_crypto::{PublicKey, StaticKey};
@@ -91,7 +92,7 @@ const UPDATE_QUEUE: usize = 16;
 
 #[derive(Debug)]
 enum NetEvent {
-    Udp(SocketAddr, Vec<u8>),
+    Udp(SocketId, SocketAddr, Vec<u8>),
     TcpConnected,
     TcpFrame(Vec<u8>),
     TcpClosed,
@@ -134,6 +135,8 @@ struct Link {
     engine: Engine,
     udp: Arc<UdpSocket>,
     udp_task: JoinHandle<()>,
+    /// Extra sockets the engine asked for, with their readers.
+    extra: HashMap<SocketId, (Arc<UdpSocket>, JoinHandle<()>)>,
     tcp: Option<(mpsc::Sender<Vec<u8>>, JoinHandle<()>)>,
     tun: Option<TunLink>,
     adapter: AdapterState,
@@ -167,6 +170,9 @@ fn adapter_retry_delay(failures: u32) -> Duration {
 impl Drop for Link {
     fn drop(&mut self) {
         self.udp_task.abort();
+        for (_, task) in self.extra.values() {
+            task.abort();
+        }
         if let Some((_, task)) = &self.tcp {
             task.abort();
         }
@@ -313,18 +319,21 @@ impl<P: Platform> Service<P> {
 
     // ------------------------------------------------------------------ link
 
+    // Kept async so its callers stay as they are (binding no longer awaits).
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn start_link(&mut self, profile: &Profile, join: Option<JoinCredentials>) -> Result<()> {
         self.link = None;
         self.chat.clear();
         let server_key = profile.server_key()?;
-        let udp = Arc::new(
-            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                .await
-                .context("opening the UDP socket")?,
-        );
+        let udp = Arc::new(bind_udp().context("opening the UDP socket")?);
         self.generation += 1;
         let generation = self.generation;
-        let udp_task = tokio::spawn(udp_reader(Arc::clone(&udp), generation, self.net_tx.clone()));
+        let udp_task = tokio::spawn(udp_reader(
+            Arc::clone(&udp),
+            MAIN_SOCKET,
+            generation,
+            self.net_tx.clone(),
+        ));
 
         let now = Instant::now();
         let mut engine = Engine::new(
@@ -350,6 +359,7 @@ impl<P: Platform> Service<P> {
             engine,
             udp,
             udp_task,
+            extra: HashMap::new(),
             tcp: None,
             tun: None,
             adapter: AdapterState::default(),
@@ -379,9 +389,47 @@ impl<P: Platform> Service<P> {
                 return;
             };
             match output {
-                Output::Transmit(Transmit::Udp { to, datagram }) => {
+                Output::Transmit(Transmit::Udp { socket, to, datagram }) => {
+                    let udp = if socket == MAIN_SOCKET {
+                        Some(&link.udp)
+                    } else {
+                        link.extra.get(&socket).map(|(udp, _)| udp)
+                    };
                     // UDP is lossy anyway: never block the actor on a full buffer.
-                    let _ = link.udp.try_send_to(&datagram, to);
+                    if let Some(udp) = udp {
+                        let _ = udp.try_send_to(&datagram, to);
+                    }
+                }
+                Output::OpenSockets(ids) => {
+                    let generation = link.generation;
+                    let mut failed = 0;
+                    for id in ids {
+                        match bind_udp() {
+                            Ok(udp) => {
+                                let udp = Arc::new(udp);
+                                let task = tokio::spawn(udp_reader(
+                                    Arc::clone(&udp),
+                                    id,
+                                    generation,
+                                    self.net_tx.clone(),
+                                ));
+                                if let Some((_, old)) = link.extra.insert(id, (udp, task)) {
+                                    old.abort();
+                                }
+                            }
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    if failed > 0 {
+                        warn!(failed, "could not open some extra UDP sockets");
+                    }
+                }
+                Output::CloseSockets(ids) => {
+                    for id in ids {
+                        if let Some((_, task)) = link.extra.remove(&id) {
+                            task.abort();
+                        }
+                    }
                 }
                 Output::Transmit(Transmit::ServerTcp(datagram)) => {
                     if let Some((tx, _)) = &link.tcp {
@@ -575,7 +623,7 @@ impl<P: Platform> Service<P> {
             return;
         }
         match tagged.event {
-            NetEvent::Udp(from, datagram) => link.engine.handle_udp(from, &datagram, now),
+            NetEvent::Udp(socket, from, datagram) => link.engine.handle_udp_on(socket, from, &datagram, now),
             NetEvent::TcpConnected => {
                 link.engine.tcp_connected(now);
                 if let Some(join) = self.join.as_mut() {
@@ -1234,12 +1282,23 @@ impl<P: Platform> Service<P> {
 
 // ---------------------------------------------------------------------- tasks
 
-async fn udp_reader(socket: Arc<UdpSocket>, generation: u64, net: mpsc::Sender<Tagged>) {
+/// Opens a UDP socket on any free port of every IPv4 address.
+fn bind_udp() -> std::io::Result<UdpSocket> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    #[cfg(windows)]
+    if let Err(e) = crate::windows::udp::ignore_unreachable(&socket) {
+        debug!("could not turn off UDP reset reports: {e}");
+    }
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket)
+}
+
+async fn udp_reader(socket: Arc<UdpSocket>, id: SocketId, generation: u64, net: mpsc::Sender<Tagged>) {
     let mut buf = vec![0u8; MAX_DATAGRAM_LEN];
     loop {
         match socket.recv_from(&mut buf).await {
             Ok((len, from)) => {
-                let event = NetEvent::Udp(from, buf[..len].to_vec());
+                let event = NetEvent::Udp(id, from, buf[..len].to_vec());
                 if net.send(Tagged { generation, event }).await.is_err() {
                     return;
                 }

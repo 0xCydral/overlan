@@ -272,6 +272,8 @@ pub enum PathKind {
     Direct,
     /// Through the server.
     Relay,
+    /// Through another member, which is faster than the other paths.
+    Shortcut,
 }
 
 /// Member role.

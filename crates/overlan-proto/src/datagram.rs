@@ -219,6 +219,39 @@ pub fn write_punch(out: &mut Vec<u8>, nonce: &[u8; PUNCH_NONCE_LEN]) {
     out.extend_from_slice(nonce);
 }
 
+/// First byte of a NAT probe. Probes go to the server's probe port only, never
+/// to the main port, so this type is not a [`Datagram`].
+pub const NAT_PROBE_TYPE: u8 = 0x06;
+/// Length of the random token in a NAT probe.
+pub const NAT_PROBE_TOKEN_LEN: usize = 8;
+/// Length of a NAT probe: type, node id, token.
+pub const NAT_PROBE_LEN: usize = 1 + 4 + NAT_PROBE_TOKEN_LEN;
+
+/// Writes a NAT probe: sent from a client's main socket to the server's
+/// probe port, which reports the source address it saw over the client's
+/// encrypted session. Comparing it with the address the main port sees
+/// tells whether the client's NAT maps each destination to a new port.
+#[must_use]
+pub fn nat_probe(node: NodeId, token: &[u8; NAT_PROBE_TOKEN_LEN]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NAT_PROBE_LEN);
+    out.push(NAT_PROBE_TYPE);
+    out.extend_from_slice(&node.0.to_le_bytes());
+    out.extend_from_slice(token);
+    out
+}
+
+/// Parses a NAT probe; anything else is `None`.
+#[must_use]
+pub fn parse_nat_probe(bytes: &[u8]) -> Option<(NodeId, [u8; NAT_PROBE_TOKEN_LEN])> {
+    let (&kind, rest) = bytes.split_first()?;
+    if kind != NAT_PROBE_TYPE || rest.len() != 4 + NAT_PROBE_TOKEN_LEN {
+        return None;
+    }
+    let (node, token) = split_u32(rest).ok()?;
+    let token = <[u8; NAT_PROBE_TOKEN_LEN]>::try_from(token).ok()?;
+    Some((NodeId(node), token))
+}
+
 fn split_u32(buf: &[u8]) -> Result<(u32, &[u8]), DecodeError> {
     let (head, rest) = buf.split_first_chunk::<4>().ok_or(DecodeError::Truncated)?;
     Ok((u32::from_le_bytes(*head), rest))
@@ -319,6 +352,25 @@ mod tests {
         let mut out = Vec::new();
         write_punch(&mut out, &[9; PUNCH_NONCE_LEN]);
         assert_eq!(Datagram::parse(&out), Ok(Datagram::Punch));
+    }
+
+    #[test]
+    fn nat_probes_round_trip_and_reject_anything_else() {
+        let probe = nat_probe(NodeId(7), &[3; NAT_PROBE_TOKEN_LEN]);
+        assert_eq!(probe.len(), NAT_PROBE_LEN);
+        assert_eq!(
+            parse_nat_probe(&probe),
+            Some((NodeId(7), [3; NAT_PROBE_TOKEN_LEN]))
+        );
+        assert_eq!(parse_nat_probe(&probe[..probe.len() - 1]), None);
+        let mut longer = probe.clone();
+        longer.push(0);
+        assert_eq!(parse_nat_probe(&longer), None);
+        let mut punch = Vec::new();
+        write_punch(&mut punch, &[9; PUNCH_NONCE_LEN]);
+        assert_eq!(parse_nat_probe(&punch), None);
+        // Never mistaken for a datagram of the main port.
+        assert!(Datagram::parse(&probe).is_err());
     }
 
     #[test]

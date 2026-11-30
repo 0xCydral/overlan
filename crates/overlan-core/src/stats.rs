@@ -71,6 +71,16 @@ impl LinkStats {
         }
     }
 
+    /// Answered probes in the recent history.
+    pub fn samples(&self) -> usize {
+        self.history.iter().flatten().count()
+    }
+
+    /// Probes lost since the last answered one.
+    pub fn lost_in_a_row(&self) -> usize {
+        self.history.iter().rev().take_while(|s| s.is_none()).count()
+    }
+
     /// Current quality summary.
     pub fn quality(&self) -> LinkQuality {
         let ok: Vec<u32> = self.history.iter().flatten().copied().collect();

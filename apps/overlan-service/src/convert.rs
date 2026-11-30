@@ -55,6 +55,7 @@ pub(crate) fn member(peer: &PeerView) -> ipc::Member {
         path: peer.path.map(|p| match p {
             overlan_core::Path::Direct(_) => ipc::PathKind::Direct,
             overlan_core::Path::Relay => ipc::PathKind::Relay,
+            overlan_core::Path::Shortcut(_) => ipc::PathKind::Shortcut,
         }),
         quality: quality(peer.quality),
         server_rtt_ms: info.server_rtt_ms,

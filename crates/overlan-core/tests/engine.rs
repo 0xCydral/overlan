@@ -150,7 +150,7 @@ impl Sim {
     fn handle_output(&mut self, i: usize, output: Output) {
         let now = self.now;
         match output {
-            Output::Transmit(Transmit::Udp { to, datagram }) => {
+            Output::Transmit(Transmit::Udp { to, datagram, .. }) => {
                 let from = self.nodes[i].addr;
                 if to == self.server_addr {
                     if self.block_udp_to_server.contains(&i) {
@@ -186,6 +186,7 @@ impl Sim {
             Output::UseTransport(ServerTransport::Udp(_)) => self.nodes[i].tcp_id = None,
             Output::Tun(packet) => self.nodes[i].tun.push(packet),
             Output::Event(event) => self.nodes[i].events.push(event),
+            Output::OpenSockets(_) | Output::CloseSockets(_) => {}
         }
     }
 

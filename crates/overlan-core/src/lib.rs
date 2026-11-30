@@ -14,13 +14,22 @@
 //!    authenticated pings; the first answered candidate becomes the direct
 //!    path. A silent direct path falls back to the relay without dropping
 //!    the session.
+//! 4. Find out whether this device's NAT gives each destination its own public
+//!    port ("hard" NAT). Between a hard and an easy NAT, the hard side opens
+//!    many sockets toward the peer while the easy side knocks on many ports
+//!    of the hard side's address; one match opens a direct path.
+//! 5. Measure every usable path all the time (direct, relay, and a shortcut
+//!    through another member that has direct paths to both ends), send
+//!    traffic on the fastest, and duplicate game packets on a second path
+//!    when that lowers latency or covers loss. See `routing`.
 
 mod api;
 mod engine;
+mod routing;
 pub mod stats;
 
 pub use api::{
-    Command, EngineConfig, Event, JoinCredentials, Output, Path, PeerView, ServerTransport, ServerView,
-    Transmit,
+    Command, EngineConfig, Event, JoinCredentials, MAIN_SOCKET, Output, Path, PeerView, ServerTransport,
+    ServerView, SocketId, Transmit,
 };
 pub use engine::Engine;

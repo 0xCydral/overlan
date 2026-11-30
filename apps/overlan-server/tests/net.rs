@@ -50,6 +50,7 @@ async fn start(tcp: bool) -> Running {
     let config = ListenConfig {
         udp: addr,
         tcp: tcp.then_some(addr),
+        probe: None,
     };
     let task = tokio::spawn(net::run(core, store, config, async move {
         let _ = stopped.await;

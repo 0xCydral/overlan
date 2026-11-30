@@ -19,7 +19,7 @@ use overlan_proto::control::{
     AdminError, AdminRequest, AdminResponse, ChatEntry, ClientMessage, InviteSummary, PeerInfo,
     ServerMessage, ServerStats,
 };
-use overlan_proto::datagram::{write_handshake_response, write_relay};
+use overlan_proto::datagram::{NAT_PROBE_TOKEN_LEN, parse_nat_probe, write_handshake_response, write_relay};
 use overlan_proto::handshake::{ClientHello, ServerHello};
 use overlan_proto::invite::Invite;
 use overlan_proto::limits::{MAX_CANDIDATES, MAX_CHAT_HISTORY, MAX_DATAGRAM_LEN};
@@ -89,6 +89,15 @@ struct Client {
     server_rtt_ms: Option<u32>,
     chat: TokenBucket,
     relay: TokenBucket,
+    /// NAT check result: the public port depends on the destination.
+    nat_hard: Option<bool>,
+    /// Secret the client echoes in its NAT probes (sent over the session),
+    /// so probes cannot be forged by anyone else.
+    probe_token: [u8; NAT_PROBE_TOKEN_LEN],
+    /// Last NAT probe answered (one per second at most).
+    last_probe: Option<Instant>,
+    /// Public port of the last NAT probe.
+    probe_seen: Option<u16>,
 }
 
 /// Wall-clock source in Unix milliseconds (injectable for tests).
@@ -116,6 +125,8 @@ pub struct ServerCore {
     relayed_packets: u64,
     clock: UnixClock,
     scratch: Vec<u8>,
+    /// The NAT probe port, announced to clients when set.
+    probe_port: Option<u16>,
 }
 
 impl fmt::Debug for ServerCore {
@@ -132,6 +143,37 @@ impl ServerCore {
     /// Creates the core from persisted state.
     pub fn new(state: State, now: Instant) -> Self {
         Self::with_clock(state, now, Box::new(system_unix_ms))
+    }
+
+    /// Announces a NAT probe port to clients (the host listens on it and
+    /// passes what arrives to [`ServerCore::handle_probe`]).
+    pub fn set_probe_port(&mut self, port: u16) {
+        self.probe_port = Some(port);
+    }
+
+    /// A datagram that arrived on the NAT probe port. A valid probe from a
+    /// connected client is answered over that client's encrypted session
+    /// with the source address seen here; nothing is ever sent back to the
+    /// source address itself, so the port cannot be used for reflection.
+    pub fn handle_probe(&mut self, from: SocketAddr, datagram: &[u8], now: Instant, out: &mut Vec<Outgoing>) {
+        let Some((node, token)) = parse_nat_probe(datagram) else {
+            return;
+        };
+        let Some(client) = self.clients.get_mut(&node) else {
+            return;
+        };
+        if token != client.probe_token || client.endpoint.udp().is_none() {
+            return;
+        }
+        if client
+            .last_probe
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
+        {
+            return;
+        }
+        client.last_probe = Some(now);
+        client.probe_seen = Some(from.port());
+        self.send(node, &ServerMessage::ProbeSeen { token, addr: from }, now, out);
     }
 
     /// Creates the core with a custom wall clock (tests).
@@ -155,6 +197,7 @@ impl ServerCore {
             relayed_packets: 0,
             clock,
             scratch: vec![0; MAX_DATAGRAM_LEN],
+            probe_port: None,
         }
     }
 
@@ -318,6 +361,10 @@ impl ServerCore {
             // A restarted client needs the peer list, chat and moves again.
             if fresh {
                 client.welcomed = false;
+                // The client may be on another network now: check again.
+                client.nat_hard = None;
+                client.probe_seen = None;
+                client.last_probe = None;
             }
             if let Some((old, _)) = client.previous.take() {
                 self.sessions.remove(&old);
@@ -343,6 +390,10 @@ impl ServerCore {
                     server_rtt_ms: None,
                     chat: TokenBucket::new(0.5, 5.0, now),
                     relay: TokenBucket::new(4_000_000.0, 8_000_000.0, now),
+                    nat_hard: None,
+                    probe_token: random_probe_token(),
+                    last_probe: None,
+                    probe_seen: None,
                 },
             );
         }
@@ -390,7 +441,13 @@ impl ServerCore {
                     self.on_message(node, message, now, out);
                 }
             }
-            Ok(Payload::Keepalive | Payload::Ip(_)) | Err(_) => {}
+            Ok(
+                Payload::Keepalive
+                | Payload::Ip(_)
+                | Payload::ForwardTo { .. }
+                | Payload::ForwardedFrom { .. },
+            )
+            | Err(_) => {}
         }
     }
 
@@ -454,6 +511,19 @@ impl ServerCore {
                 self.broadcast_peer(node, now, out);
             }
             ClientMessage::Ping(id) => self.send(node, &ServerMessage::Pong(id), now, out),
+            // Accepted only after a verified probe over UDP: peers aim their
+            // "many doors" packets at this client's observed address.
+            ClientMessage::Nat { hard } => {
+                if let Some(c) = self.clients.get_mut(&node)
+                    && c.probe_seen.is_some()
+                    && c.endpoint.udp().is_some()
+                    && c.nat_hard != Some(hard)
+                {
+                    c.nat_hard = Some(hard);
+                    let name = self.state.members.get(&node.0).map_or("?", |m| m.name.as_str());
+                    info!(%node, name, nat = if hard { "hard" } else { "easy" }, "NAT check");
+                }
+            }
             ClientMessage::Admin { id, request } => {
                 let publishes_move = matches!(request, AdminRequest::PublishMove(_));
                 let renames = matches!(request, AdminRequest::RenameNetwork { .. });
@@ -479,6 +549,13 @@ impl ServerCore {
     fn welcome(&mut self, node: NodeId, now: Instant, out: &mut Vec<Outgoing>) {
         if let Some(addr) = self.clients.get(&node).and_then(|c| c.endpoint.udp()) {
             self.send(node, &ServerMessage::Reflexive(addr), now, out);
+            if let Some(port) = self.probe_port {
+                let token = random_probe_token();
+                if let Some(client) = self.clients.get_mut(&node) {
+                    client.probe_token = token;
+                }
+                self.send(node, &ServerMessage::ProbePort { port, token }, now, out);
+            }
         }
         let peers = self
             .state
@@ -517,7 +594,19 @@ impl ServerCore {
         let (Some(ca), Some(cb)) = (self.clients.get(&a), self.clients.get(&b)) else {
             return;
         };
+        let nat_info = |c: &Client| -> Option<(bool, Vec<u16>)> {
+            let ports = c.endpoint.udp().map(|a| a.port()).into_iter().chain(c.probe_seen);
+            c.nat_hard.map(|hard| (hard, ports.collect()))
+        };
         let (for_a, for_b) = (candidates(cb), candidates(ca));
+        // NAT kinds first: they decide how each side punches.
+        let (nat_a, nat_b) = (nat_info(ca), nat_info(cb));
+        if let Some((hard, ports)) = nat_b {
+            self.send(a, &ServerMessage::PeerNat { peer: b, hard, ports }, now, out);
+        }
+        if let Some((hard, ports)) = nat_a {
+            self.send(b, &ServerMessage::PeerNat { peer: a, hard, ports }, now, out);
+        }
         self.send(
             a,
             &ServerMessage::Candidates {
@@ -802,4 +891,10 @@ impl ServerCore {
             });
         }
     }
+}
+
+fn random_probe_token() -> [u8; NAT_PROBE_TOKEN_LEN] {
+    let mut token = [0u8; NAT_PROBE_TOKEN_LEN];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token);
+    token
 }

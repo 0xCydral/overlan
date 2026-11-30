@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::error::DecodeError;
 use crate::limits::{
     MAX_CANDIDATES, MAX_CHAT_CHARS, MAX_CHAT_HISTORY, MAX_CONTROL_LEN, MAX_MEMBERS, MAX_NETWORK_NAME_LEN,
-    MAX_SERVER_ENDPOINTS,
+    MAX_ROUTE_REPORTS, MAX_SERVER_ENDPOINTS,
 };
 use crate::types::{Hosting, NodeId, Role, validate_name};
 
@@ -314,6 +314,13 @@ pub enum ClientMessage {
     },
     /// Latency probe; the server answers with [`ServerMessage::Pong`].
     Ping(u32),
+    /// Result of the NAT check: whether this client's NAT gives each
+    /// destination its own public port ("hard" NAT). The server passes it on
+    /// to peers, which pick their part in hole punching from it.
+    Nat {
+        /// The public port depends on the destination.
+        hard: bool,
+    },
 }
 
 impl ClientMessage {
@@ -387,6 +394,33 @@ pub enum ServerMessage {
     Pong(u32),
     /// The owner renamed the network.
     NetworkRenamed(String),
+    /// The server's NAT probe port (same IP as the main port). Clients send a
+    /// probe there from their main socket, carrying `token`, which only the
+    /// client and the server know.
+    ProbePort {
+        /// The probe port.
+        port: u16,
+        /// Secret to echo in the probe.
+        token: [u8; 8],
+    },
+    /// The source address of a NAT probe, as the probe port saw it.
+    ProbeSeen {
+        /// The token from the probe.
+        token: [u8; 8],
+        /// Where the probe came from.
+        addr: SocketAddr,
+    },
+    /// A peer's NAT check result, sent with [`ServerMessage::Candidates`].
+    PeerNat {
+        /// The peer.
+        peer: NodeId,
+        /// The peer's public port depends on the destination.
+        hard: bool,
+        /// Public ports the server saw from the peer (main and probe port).
+        /// A hard NAT usually picks new ports near these, which narrows the
+        /// search when opening a direct path to it.
+        ports: Vec<u16>,
+    },
 }
 
 impl ServerMessage {
@@ -413,6 +447,9 @@ impl ServerMessage {
             }
             Self::Move(notice) => notice.validate()?,
             Self::NetworkRenamed(name) => validate_network_name(name)?,
+            Self::PeerNat { ports, .. } if ports.len() > MAX_CANDIDATES => {
+                return Err(DecodeError::Invalid("too many ports"));
+            }
             _ => {}
         }
         Ok(msg)
@@ -424,6 +461,19 @@ impl ServerMessage {
     }
 }
 
+/// [`PeerMessage::Hello`] feature: forwards traffic between two other members
+/// (shortcuts) and accepts traffic forwarded by one.
+pub const FEATURE_SHORTCUTS: u32 = 1;
+
+/// One measured direct path in a [`PeerMessage::Routes`] report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteReport {
+    /// The member at the other end.
+    pub node: NodeId,
+    /// Round trip of the direct path, in milliseconds.
+    pub rtt_ms: u16,
+}
+
 /// Messages exchanged directly between peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerMessage {
@@ -433,14 +483,30 @@ pub enum PeerMessage {
     Pong(u32),
     /// Gossip of the latest known move notice.
     Move(SignedMoveNotice),
+    /// What the sender supports (`FEATURE_*` bits), sent on every new session.
+    /// Older versions ignore it, so a missing hello means no features.
+    Hello {
+        /// Feature bits.
+        features: u32,
+    },
+    /// The sender's measured direct paths to other members, so the receiver
+    /// can find shortcuts through the sender.
+    Routes(Vec<RouteReport>),
+    /// The sender starts a "many doors" attempt toward the receiver now; the
+    /// receiver takes its part at once so both sides run it together.
+    OpenDoors,
 }
 
 impl PeerMessage {
     /// Decodes and validates an untrusted message.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let msg: Self = decode(bytes)?;
-        if let Self::Move(notice) = &msg {
-            notice.validate()?;
+        match &msg {
+            Self::Move(notice) => notice.validate()?,
+            Self::Routes(list) if list.len() > MAX_ROUTE_REPORTS => {
+                return Err(DecodeError::Invalid("too many routes"));
+            }
+            _ => {}
         }
         Ok(msg)
     }
@@ -502,6 +568,7 @@ mod tests {
                 loss_pct: 2,
             },
             ClientMessage::Ping(9),
+            ClientMessage::Nat { hard: true },
             ClientMessage::Admin {
                 id: 1,
                 request: AdminRequest::CreateInvite {
@@ -533,6 +600,19 @@ mod tests {
             }),
             ServerMessage::Move(notice()),
             ServerMessage::NetworkRenamed("Friday LAN".into()),
+            ServerMessage::ProbePort {
+                port: 5444,
+                token: [1; 8],
+            },
+            ServerMessage::ProbeSeen {
+                token: [7; 8],
+                addr: "198.51.100.1:4000".parse().unwrap_or_else(|_| unreachable!()),
+            },
+            ServerMessage::PeerNat {
+                peer: NodeId(3),
+                hard: false,
+                ports: vec![4197, 6752],
+            },
             ServerMessage::AdminResult {
                 id: 3,
                 result: AdminResponse::Invite {
@@ -554,6 +634,14 @@ mod tests {
             PeerMessage::Ping(1),
             PeerMessage::Pong(1),
             PeerMessage::Move(notice()),
+            PeerMessage::Hello {
+                features: FEATURE_SHORTCUTS,
+            },
+            PeerMessage::Routes(vec![RouteReport {
+                node: NodeId(4),
+                rtt_ms: 43,
+            }]),
+            PeerMessage::OpenDoors,
         ] {
             assert_eq!(PeerMessage::decode(&msg.encode()), Ok(msg));
         }

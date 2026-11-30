@@ -197,9 +197,15 @@ fn run(data_dir: &Path, listen: SocketAddr, no_tcp: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async move {
         let core = ServerCore::new(state, Instant::now());
+        // NAT probes arrive on the next port up, on the same address.
+        let probe = listen
+            .port()
+            .checked_add(1)
+            .map(|port| std::net::SocketAddr::new(listen.ip(), port));
         let config = ListenConfig {
             udp: listen,
             tcp: (!no_tcp).then_some(listen),
+            probe,
         };
         net::run(core, store, config, shutdown_signal()).await
     })

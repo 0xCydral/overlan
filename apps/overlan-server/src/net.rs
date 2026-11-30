@@ -46,10 +46,13 @@ pub struct ListenConfig {
     pub udp: SocketAddr,
     /// TCP fallback address, if enabled.
     pub tcp: Option<SocketAddr>,
+    /// NAT probe address (UDP), if enabled.
+    pub probe: Option<SocketAddr>,
 }
 
 enum Event {
     Datagram(Endpoint, Vec<u8>),
+    Probe(SocketAddr, Vec<u8>),
     TcpOpened {
         id: u64,
         peer: SocketAddr,
@@ -73,6 +76,18 @@ pub async fn run(
     let (events_tx, mut events) = mpsc::channel::<Event>(EVENT_QUEUE);
 
     tokio::spawn(udp_receiver(Arc::clone(&udp), events_tx.clone()));
+    if let Some(addr) = config.probe {
+        // A missing probe port only disables the NAT check; the network
+        // keeps working, so this is not fatal.
+        match UdpSocket::bind(addr).await {
+            Ok(probe) => {
+                info!(%addr, "listening on UDP (NAT probes)");
+                core.set_probe_port(addr.port());
+                tokio::spawn(probe_receiver(probe, events_tx.clone()));
+            }
+            Err(err) => warn!(%addr, %err, "NAT probe port unavailable; NAT checks are off"),
+        }
+    }
     if let Some(addr) = config.tcp {
         let listener = TcpListener::bind(addr).await?;
         info!(%addr, "listening on TCP (fallback)");
@@ -92,6 +107,7 @@ pub async fn run(
             _ = ticker.tick() => core.tick(Instant::now(), &mut out),
             event = events.recv() => match event {
                 Some(Event::Datagram(from, bytes)) => core.handle(from, &bytes, Instant::now(), &mut out),
+                Some(Event::Probe(from, bytes)) => core.handle_probe(from, &bytes, Instant::now(), &mut out),
                 Some(Event::TcpOpened { id, peer, writer }) => {
                     debug!(id, %peer, "TCP connection opened");
                     tcp_writers.insert(id, writer);
@@ -156,6 +172,25 @@ async fn udp_receiver(socket: Arc<UdpSocket>, events: mpsc::Sender<Event>) {
             Err(err) => {
                 error!(%err, "UDP socket failed");
                 return;
+            }
+        }
+    }
+}
+
+/// Receives NAT probes. Nothing is ever sent from this socket: answers go
+/// over the client's session on the main port.
+async fn probe_receiver(socket: UdpSocket, events: mpsc::Sender<Event>) {
+    let mut buf = vec![0u8; MAX_DATAGRAM_LEN];
+    loop {
+        match socket.recv_from(&mut buf).await {
+            Ok((len, from)) => {
+                let _ = events.try_send(Event::Probe(from, buf[..len].to_vec()));
+            }
+            // Whatever arrives here (oversized datagrams, ICMP reports on
+            // Windows) must not stop the NAT check for everyone.
+            Err(err) => {
+                debug!(%err, "NAT probe receive error");
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
     }

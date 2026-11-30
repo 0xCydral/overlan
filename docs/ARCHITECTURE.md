@@ -181,6 +181,46 @@ Connection establishment, in order of preference:
 The service upgrades from relay to direct transparently and falls back if a
 direct path goes silent.
 
+### Strict NATs ("many doors")
+
+Hole punching fails when one side's NAT gives every destination its own
+public port (common with mobile and CGNAT providers): the other side cannot
+know which port to answer. Each client checks its NAT when it connects: it
+sends one probe from its main socket to the server's second UDP port (main
+port + 1), and the server reports, over the encrypted session, which public
+address it saw. A different port than the main one means a "hard" NAT. The
+server passes each member's result to the other when it introduces two peers.
+
+Between a hard and an easy NAT, the hard side opens 256 extra sockets and
+sends an authenticated ping from each to the easy side, opening 256 mappings
+on its NAT. The easy side knocks with authenticated pings on random ports of
+the hard side's address (half of them near the ports the server saw, where
+such NATs usually allocate), about 1,300 in 10 s. A knock that lands on an
+open mapping gets through both NATs; the answer proves the path, and the
+unused sockets close. Both sides aim only at the address the server itself
+saw the other at, never at self-reported addresses. One attempt succeeds about 99 % of the time; attempts
+repeat after 30 s, then every 5 minutes. Two hard NATs stay on the relay or
+a shortcut.
+
+### Fastest path, shortcuts and racing
+
+Internet routes follow business agreements, not distance, so the direct path
+is not always the fastest. Every client measures, every 2 s and per peer,
+each usable path: direct, the server relay, and a shortcut through another
+member that has direct paths to both ends (members report their direct round
+trips to each other every 5 s, and a shortcut is tried when the numbers say
+it beats the current best by 15 ms). Traffic follows the fastest path; a
+path must be at least 10 ms faster in three measurements in a row to take
+over, so similar paths do not flap.
+
+When the second-best path is within 30 ms of the best (or within 150 ms while
+the best loses packets), each game packet also travels the second path. The
+receiver keeps whichever copy arrives first and drops the other as a replay,
+so latency spikes and loss on one path are hidden. Copies are limited to
+256 KB/s per peer, so bulk transfers are not doubled. A member forwards
+shortcut traffic only between authenticated members, one hop, end-to-end
+encrypted, and at most 2 MB/s per member.
+
 ## Server moves without a domain
 
 Invites carry IP endpoints, not hostnames, so Overlan depends on no DNS
