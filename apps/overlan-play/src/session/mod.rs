@@ -1,12 +1,14 @@
 //! How a game is played: alone, with rollback netplay, or over an emulated
 //! link cable.
 
-pub(crate) mod link;
+mod link;
 mod rollback;
 
 use std::net::SocketAddr;
 
 use anyhow::Result;
+use ggrs::UdpNonBlockingSocket;
+use overlan_lobby::Room;
 
 use crate::libretro::{Core, host};
 
@@ -20,8 +22,8 @@ pub(crate) enum Status {
     Solo,
     /// Reaching the other player (`done` of `total` handshake steps).
     Connecting { peer: SocketAddr, done: u32, total: u32 },
-    /// Waiting for the other player to join (link cable, host side).
-    Waiting { port: u16 },
+    /// The room is open; nobody has joined yet.
+    Waiting,
     /// Playing together.
     Playing { ping_ms: Option<u32> },
     /// No packets from the other player for a moment.
@@ -32,10 +34,34 @@ pub(crate) enum Status {
     Desynced,
 }
 
+/// A rollback host whose room is open: the game waits at its first frame,
+/// so both players start from the very same moment.
+pub(crate) struct Waiting {
+    room: Room,
+    socket: UdpNonBlockingSocket,
+    delay: usize,
+}
+
+impl std::fmt::Debug for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waiting")
+            .field("room", &self.room)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Waiting {
+    pub(crate) fn new(room: Room, socket: UdpNonBlockingSocket, delay: usize) -> Self {
+        Self { room, socket, delay }
+    }
+}
+
 /// One way of playing.
 #[derive(Debug)]
 pub(crate) enum Session {
     Solo,
+    /// Hosting rollback, waiting for the friend.
+    Waiting(Box<Waiting>),
     Rollback(Box<Rollback>),
     Link(Link),
     /// Determinism self-check of the core (no network).
@@ -54,6 +80,12 @@ impl Session {
                 core.run();
                 Ok(())
             }
+            Self::Waiting(waiting) => {
+                if let Some(guest) = waiting.room.guest() {
+                    self.seat_guest(guest.udp, core.av.timing.fps)?;
+                }
+                Ok(())
+            }
             Self::Rollback(rollback) => rollback.step(core, local),
             Self::SyncTest(test) => test.step(core, local),
             Self::Link(link) => {
@@ -63,9 +95,21 @@ impl Session {
         }
     }
 
+    /// A friend took the seat: start rollback with them as player 2.
+    fn seat_guest(&mut self, peer: SocketAddr, fps: f64) -> Result<()> {
+        if let Self::Waiting(waiting) = std::mem::replace(self, Self::Solo) {
+            let Waiting { room, socket, delay } = *waiting;
+            *self = Self::Rollback(Box::new(
+                Rollback::start(1, socket, peer, delay, fps)?.with_room(room),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn status(&self) -> Status {
         match self {
             Self::Solo => Status::Solo,
+            Self::Waiting(_) => Status::Waiting,
             Self::Rollback(rollback) => rollback.status(),
             Self::Link(link) => link.status(),
             Self::SyncTest(test) => test.status(),
@@ -77,13 +121,13 @@ impl Session {
     pub(crate) fn pace(&self) -> f64 {
         match self {
             Self::Rollback(rollback) => rollback.pace(),
-            Self::Solo | Self::Link(_) | Self::SyncTest(_) => 1.0,
+            Self::Solo | Self::Waiting(_) | Self::Link(_) | Self::SyncTest(_) => 1.0,
         }
     }
 
     /// Whether the cartridge save is kept: rollback needs both games to start
     /// identical, so it neither loads nor writes saves.
     pub(crate) fn keeps_saves(&self) -> bool {
-        !matches!(self, Self::Rollback(_) | Self::SyncTest(_))
+        !matches!(self, Self::Waiting(_) | Self::Rollback(_) | Self::SyncTest(_))
     }
 }

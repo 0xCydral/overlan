@@ -21,6 +21,7 @@ overlan-sys = { path = "crates/overlan-sys" }
 overlan-ipc = { path = "crates/overlan-ipc" }
 overlan-ui = { path = "crates/overlan-ui" }
 overlan-update = { path = "crates/overlan-update" }
+overlan-lobby = { path = "crates/overlan-lobby" }
 
 # async and runtime
 tokio = { version = "1.54", default-features = false }

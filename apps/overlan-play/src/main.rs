@@ -31,13 +31,17 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use winit::event_loop::EventLoop;
 
-use crate::cli::Args;
-use crate::libretro::{Core, host};
-use crate::session::{Link, Rollback, Session, SyncTest, link};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
 
-/// Default ports: UDP for rollback, TCP for the link cable.
-const ROLLBACK_PORT: u16 = 7310;
-const LINK_PORT: u16 = 7311;
+use overlan_lobby::{Mode, Room, Seat, Table};
+
+use crate::cli::Args;
+use crate::libretro::{Core, host, netpacket};
+use crate::session::{Link, Rollback, Session, SyncTest, Waiting};
+
+/// How long a joining player keeps trying to reach the room.
+const JOIN_PATIENCE: Duration = Duration::from_secs(30);
 
 fn main() -> Result<()> {
     let dropped = guide::dropped_game();
@@ -89,26 +93,29 @@ fn run(args: &Args) -> Result<()> {
         .unwrap_or_default();
     let system_dir = args.system_dir.clone().unwrap_or_else(|| game_dir.clone());
     let save_dir = args.save_dir.clone().unwrap_or_else(|| game_dir.clone());
-    host::reset(&system_dir, &save_dir, args.option_map());
+    let title = args
+        .game
+        .file_stem()
+        .map_or_else(|| "Overlan Play".to_owned(), |s| s.to_string_lossy().into_owned());
+
+    // Joining happens before the core starts: the host's options apply.
+    let joined = match args.join {
+        Some(room) => Some((room, take_seat(args, room)?)),
+        None => None,
+    };
+    let mut options = args.option_map();
+    if let Some((_, (seat, _))) = &joined {
+        options.extend(seat.options.clone());
+    }
+    host::reset(&system_dir, &save_dir, options);
     let core = Core::load(&args.core, &args.game)?;
 
-    let session = if let (Some(peer), Some(player)) = (args.peer, args.player) {
-        let port = args.port.unwrap_or(ROLLBACK_PORT);
-        Session::Rollback(Box::new(Rollback::start(
-            player,
-            port,
-            peer,
-            args.delay,
-            core.av.timing.fps,
-        )?))
-    } else if args.synctest {
+    let session = if args.synctest {
         Session::SyncTest(Box::new(SyncTest::start()?))
-    } else if args.link_host {
-        Session::Link(Link::start(link::Role::Host {
-            port: args.port.unwrap_or(LINK_PORT),
-        })?)
-    } else if let Some(host) = args.link_join {
-        Session::Link(Link::start(link::Role::Join { host })?)
+    } else if let Some((room, (seat, stream))) = joined {
+        guest_session(args, &core, room, &seat, stream)?
+    } else if args.host {
+        host_session(args, title.clone())?
     } else {
         Session::Solo
     };
@@ -118,13 +125,9 @@ fn run(args: &Args) -> Result<()> {
             .clone()
             .unwrap_or_else(|| save::default_path(&save_dir, &args.game))
     });
-    let game = args
-        .game
-        .file_stem()
-        .map_or_else(|| "Overlan Play".to_owned(), |s| s.to_string_lossy().into_owned());
 
     let event_loop = EventLoop::new().context("cannot open a window")?;
-    let mut app = app::App::new(session, core, game, save);
+    let mut app = app::App::new(session, core, title, save);
     event_loop
         .run_app(&mut app)
         .context("the window closed unexpectedly")?;
@@ -132,4 +135,74 @@ fn run(args: &Args) -> Result<()> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// Takes a seat in the friend's room.
+fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream)> {
+    let game = overlan_lobby::fingerprint(&args.game).context("cannot read the game")?;
+    let core = overlan_lobby::fingerprint(&args.core).context("cannot read the core")?;
+    tracing::info!(%room, "joining the game room");
+    let joined = overlan_lobby::join(room, &game, &core, args.udp_port, JOIN_PATIENCE)?;
+    tracing::info!(mode = ?joined.0.mode, player = joined.0.player, "seat taken");
+    Ok(joined)
+}
+
+fn guest_session(
+    args: &Args,
+    core: &Core,
+    room: SocketAddr,
+    seat: &Seat,
+    stream: TcpStream,
+) -> Result<Session> {
+    Ok(match seat.mode {
+        Mode::Rollback => {
+            drop(stream);
+            let socket = Rollback::bind(args.udp_port)?;
+            let peer = SocketAddr::new(room.ip(), seat.udp_port);
+            Session::Rollback(Box::new(Rollback::start(
+                seat.player,
+                socket,
+                peer,
+                seat.delay,
+                core.av.timing.fps,
+            )?))
+        }
+        Mode::Link => Session::Link(Link::join(stream)?),
+    })
+}
+
+fn host_session(args: &Args, title: String) -> Result<Session> {
+    let mode = args.mode.map_or_else(
+        || {
+            if netpacket::supported() {
+                Mode::Link
+            } else {
+                Mode::Rollback
+            }
+        },
+        Mode::from,
+    );
+    let table = Table {
+        title,
+        game: overlan_lobby::fingerprint(&args.game).context("cannot read the game")?,
+        core: overlan_lobby::fingerprint(&args.core).context("cannot read the core")?,
+        mode,
+        udp_port: args.udp_port,
+        delay: args.delay,
+        options: args.option_map(),
+    };
+    Ok(match mode {
+        Mode::Rollback => {
+            // Take the UDP port first: the room promises it to the guest.
+            let socket = Rollback::bind(args.udp_port)?;
+            let room = Room::open(args.room_port, table)
+                .with_context(|| format!("cannot open the game room on port {}", args.room_port))?;
+            Session::Waiting(Box::new(Waiting::new(room, socket, args.delay)))
+        }
+        Mode::Link => {
+            let room = Room::open(args.room_port, table)
+                .with_context(|| format!("cannot open the game room on port {}", args.room_port))?;
+            Session::Link(Link::host(room)?)
+        }
+    })
 }

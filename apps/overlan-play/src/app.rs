@@ -253,7 +253,7 @@ fn title(game: &str, status: &Status) -> String {
             format!("Conectando con {}… ({done}/{total}) · {game}", peer.ip())
         }
         Status::Connecting { peer, .. } => format!("Conectando con {}… · {game}", peer.ip()),
-        Status::Waiting { port } => format!("Esperando a tu amigo (puerto {port}) · {game}"),
+        Status::Waiting => format!("Esperando a tu amigo · {game}"),
         Status::Playing { ping_ms: Some(ms) } => format!("{game} · Jugando juntos · {ms} ms"),
         Status::Playing { ping_ms: None } => format!("{game} · Jugando juntos"),
         Status::Unstable => format!("{game} · Conexión inestable…"),

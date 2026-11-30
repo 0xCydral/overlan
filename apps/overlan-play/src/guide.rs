@@ -10,9 +10,6 @@ use anyhow::{Context, Result, bail};
 
 use crate::cli::Args;
 
-/// Ports the guided start uses (the defaults).
-const ROLLBACK_PORT: u16 = 7310;
-const LINK_PORT: u16 = 7311;
 /// Remembers the friend's address between runs, next to the program.
 const LAST_PEER_FILE: &str = "ultimo-amigo.txt";
 
@@ -64,16 +61,13 @@ pub(crate) fn ask(game: &Path) -> Result<Args> {
         if save.is_file() {
             args.save = Some(save);
         }
-        if hosting {
-            args.link_host = true;
-            say("");
-            say("  Dile a tu amigo que se una con tu IP de Overlan.");
-        } else {
-            args.link_join = Some(SocketAddr::new(ask_peer(&dir)?, LINK_PORT));
-        }
+    }
+    if hosting {
+        args.host = true;
+        say("");
+        say("  Dile a tu amigo que se una con tu IP de Overlan.");
     } else {
-        args.peer = Some(SocketAddr::new(ask_peer(&dir)?, ROLLBACK_PORT));
-        args.player = Some(if hosting { 1 } else { 2 });
+        args.join = Some(overlan_lobby::room_address(ask_peer(&dir)?));
     }
     say("");
     say("  Abriendo el juego. La ventana dirá «Jugando juntos» cuando estén conectados.");

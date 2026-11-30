@@ -2,17 +2,21 @@
 //! also handy for testing by hand.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Parser};
+use clap::{ArgGroup, Parser, ValueEnum};
+use overlan_lobby::{Mode, ROOM_PORT};
 
 use crate::session::DEFAULT_DELAY;
 
-/// Overlan Play: plays a game alone, with rollback netplay or over an
-/// emulated link cable.
+/// Default local UDP port for rollback.
+pub(crate) const UDP_PORT: u16 = 7310;
+
+/// Overlan Play: plays a game alone or with friends (rollback netplay or an
+/// emulated link cable).
 #[derive(Debug, Parser)]
-#[command(version, group(ArgGroup::new("mode").args(["peer", "link_host", "link_join", "synctest"])))]
+#[command(version, group(ArgGroup::new("together").args(["host", "join", "synctest"])))]
 pub(crate) struct Args {
     /// The emulator core (libretro .dll / .so).
     #[arg(long)]
@@ -38,35 +42,52 @@ pub(crate) struct Args {
     #[arg(long = "option", value_parser = parse_option)]
     pub(crate) options: Vec<(String, String)>,
 
-    /// Rollback netplay with the player at this address (`IP:port`).
-    #[arg(long, requires = "player")]
-    pub(crate) peer: Option<SocketAddr>,
+    /// Open a game room and wait for a friend to join.
+    #[arg(long)]
+    pub(crate) host: bool,
 
-    /// Which player this PC is in rollback netplay (1 or 2).
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
-    pub(crate) player: Option<u8>,
+    /// How to play together when hosting. Default: the link cable when the
+    /// core has one (GBA), otherwise rollback.
+    #[arg(long, value_enum, requires = "host")]
+    pub(crate) mode: Option<ModeArg>,
 
-    /// Frames of input delay in rollback netplay.
+    /// Join the game room of the friend at this Overlan address (`IP` or
+    /// `IP:port`).
+    #[arg(long, value_parser = parse_room)]
+    pub(crate) join: Option<SocketAddr>,
+
+    /// TCP port of the game room when hosting.
+    #[arg(long, default_value_t = ROOM_PORT)]
+    pub(crate) room_port: u16,
+
+    /// Local UDP port for rollback.
+    #[arg(long, default_value_t = UDP_PORT)]
+    pub(crate) udp_port: u16,
+
+    /// Frames of input delay in rollback netplay (the host's value is used).
     #[arg(long, default_value_t = DEFAULT_DELAY)]
     pub(crate) delay: usize,
-
-    /// Hold the link cable: wait for the other player to join.
-    #[arg(long)]
-    pub(crate) link_host: bool,
-
-    /// Join the link cable of the player at this address (`IP:port`).
-    #[arg(long)]
-    pub(crate) link_join: Option<SocketAddr>,
 
     /// Check that the core replays frames identically (needed for rollback
     /// netplay), with random buttons, instead of playing.
     #[arg(long)]
     pub(crate) synctest: bool,
+}
 
-    /// Local port: UDP for rollback (default 7310), TCP when holding the
-    /// link cable (default 7311).
-    #[arg(long)]
-    pub(crate) port: Option<u16>,
+/// `--mode` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ModeArg {
+    Rollback,
+    Link,
+}
+
+impl From<ModeArg> for Mode {
+    fn from(mode: ModeArg) -> Self {
+        match mode {
+            ModeArg::Rollback => Self::Rollback,
+            ModeArg::Link => Self::Link,
+        }
+    }
 }
 
 impl Args {
@@ -79,13 +100,13 @@ impl Args {
             save_dir: None,
             save: None,
             options: Vec::new(),
-            peer: None,
-            player: None,
+            host: false,
+            mode: None,
+            join: None,
+            room_port: ROOM_PORT,
+            udp_port: UDP_PORT,
             delay: DEFAULT_DELAY,
-            link_host: false,
-            link_join: None,
             synctest: false,
-            port: None,
         }
     }
 
@@ -102,6 +123,13 @@ fn parse_option(raw: &str) -> Result<(String, String), String> {
         return Err("the option name is empty".to_owned());
     }
     Ok((key.trim().to_owned(), value.trim().to_owned()))
+}
+
+/// A room address: `IP:port`, or a bare IP with the default room port.
+fn parse_room(raw: &str) -> Result<SocketAddr, String> {
+    raw.parse::<SocketAddr>()
+        .or_else(|_| raw.parse::<IpAddr>().map(overlan_lobby::room_address))
+        .map_err(|_| format!("not an IP address: {raw:?}"))
 }
 
 #[cfg(test)]
@@ -127,16 +155,24 @@ mod tests {
     }
 
     #[test]
-    fn rollback_needs_a_player_number() {
-        assert!(parse(&["--peer", "10.88.0.2:7310"]).is_err());
-        assert!(parse(&["--peer", "10.88.0.2:7310", "--player", "3"]).is_err());
-        assert!(parse(&["--peer", "10.88.0.2:7310", "--player", "2"]).is_ok());
+    fn a_room_is_an_ip_with_an_optional_port() {
+        assert_eq!(
+            parse_room("10.88.0.2"),
+            Ok("10.88.0.2:7312".parse().unwrap_or_else(|e| panic!("{e}")))
+        );
+        assert_eq!(
+            parse_room("10.88.0.2:9000"),
+            Ok("10.88.0.2:9000".parse().unwrap_or_else(|e| panic!("{e}")))
+        );
+        assert!(parse_room("friend").is_err());
     }
 
     #[test]
     fn only_one_way_of_playing_at_a_time() {
-        assert!(parse(&["--link-host", "--link-join", "10.88.0.2:7311"]).is_err());
-        assert!(parse(&["--link-host"]).is_ok());
+        assert!(parse(&["--host", "--join", "10.88.0.2"]).is_err());
+        assert!(parse(&["--host", "--synctest"]).is_err());
+        assert!(parse(&["--mode", "link"]).is_err());
+        assert!(parse(&["--host", "--mode", "link"]).is_ok());
         assert!(parse(&[]).is_ok());
     }
 }

@@ -38,7 +38,7 @@ Cores that emulate a link cable implement libretro's netpacket interface
 (`RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE`). Each PC runs its own game with
 its own save; the core hands the frontend the bytes that cross the cable and
 the frontend delivers them to the other player's core. Packets travel over
-one TCP connection (reliable and ordered, as the interface requires), framed
+the room's TCP connection (reliable and ordered, as the interface requires), framed
 as `u32 length | u16 sender id | payload`. The host is player 0 and the one
 who joins is player 1.
 
@@ -50,27 +50,43 @@ The first time a save file is used, a copy is kept next to it
 (`<save>.overlan-backup`), and saves are written through a temporary file, so
 a session can never cost anyone their save.
 
+## Game rooms
+
+The player who starts a game opens a room (`crates/overlan-lobby`): a TCP
+listener on port 7312 of their Overlan address. Friends can ask what it
+offers (title, fingerprints of the game and core, mode, free seat) and take
+the seat. The host checks that the game is the same file (SHA-256) and, for
+rollback, the same core build, then answers with the player number, its UDP
+port, the input delay and its core options (rollback needs identical
+settings). For the link cable the joined connection then carries the cable;
+for rollback the players switch to UDP (7310). A rollback host waits at the
+first frame until someone joins, so both games start from the same moment.
+
+The lobby crate is MIT/Apache: the proprietary app uses it to look into
+rooms, the GPL player to open and join them.
+
 ## Running it by hand
 
 ```text
-overlan-play --core snes9x_libretro.dll --game game.sfc                      # alone
-overlan-play --core … --game … --player 1 --peer 10.88.0.5:7310              # rollback, PC 1
-overlan-play --core … --game … --player 2 --peer 10.88.0.2:7310              # rollback, PC 2
-overlan-play --core gpsp_libretro.dll --game e.gba --link-host               # link cable, host
-overlan-play --core gpsp_libretro.dll --game e.gba --link-join 10.88.0.2:7311
-overlan-play --core … --game … --synctest                                    # determinism check
+overlan-play --core snes9x_libretro.dll --game game.sfc                 # alone
+overlan-play --core … --game … --host                                   # open a room
+overlan-play --core … --game … --join 10.88.0.2                         # join it
+overlan-play --core … --game … --host --mode rollback                   # force a mode
+overlan-play --core … --game … --synctest                               # determinism check
 ```
 
-Rollback uses UDP 7310 and the link cable TCP 7311 (`--port` changes them).
-`--option key=value` sets a core option, `--save` picks a save file,
-`--system-dir` the BIOS folder. Keys: arrows, Z/X/A/S, Q/W, Enter (Start),
-Backspace (Select); any gamepad works too. F11 toggles full screen.
+The mode defaults to the link cable when the core has one (GBA), otherwise
+rollback. `--room-port` and `--udp-port` change the ports (two players on one
+PC need different UDP ports). `--option key=value` sets a core option, `--save`
+picks a save file, `--system-dir` the BIOS folder. Keys: arrows, Z/X/A/S,
+Q/W, Enter (Start), Backspace (Select); any gamepad works too. F11 toggles
+full screen.
 
 ### Guided start (test builds)
 
 Dropping a game on `overlan-play.exe` (only argument: an existing file)
-starts a short console conversation instead: create or join, and the
-friend's Overlan IP (remembered in `ultimo-amigo.txt`). SNES games use rollback
+starts a short console conversation instead: create a room or join one at
+the friend's Overlan IP (remembered in `ultimo-amigo.txt`). SNES games use rollback
 with `cores/snes9x_libretro.dll`, GBA games the link cable with
 `cores/gpsp_libretro.dll` and the `.sav` next to the game. The log goes to
 `registro.txt` next to the program. Build it with the console kept:
@@ -86,7 +102,7 @@ Overlan itself will start the player with full arguments.
 | Module | Role |
 | --- | --- |
 | `libretro` | The only `unsafe` code: core loading, the C callbacks (thread-local state), the netpacket calls |
-| `session` | Solo, rollback (GGRS), link cable and the self-check |
+| `session` | Solo, waiting room, rollback (GGRS), link cable and the self-check |
 | `video` | Software scaling into the window (softbuffer), aspect-correct, sharp pixels |
 | `audio` | cpal output with linear resampling and dynamic rate control |
 | `input` | Keyboard and gamepads (gilrs) as a libretro joypad mask |

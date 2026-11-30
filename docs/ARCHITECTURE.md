@@ -88,6 +88,8 @@ crates/
   overlan-ui         reusable iced widgets, theme and design tokens.
   overlan-update     update manifests and their signature check, version and
                      apply rules, and the restricted HTTPS downloader.
+  overlan-lobby      Overlan Play game rooms: offer, query and join a game
+                     (MIT/Apache, shared by the app and the player).
 apps/
   overlan            GUI
   overlan-service    background service

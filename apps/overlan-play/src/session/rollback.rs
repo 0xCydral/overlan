@@ -11,6 +11,8 @@ use ggrs::{
     SessionBuilder, SessionState, SyncTestSession, UdpNonBlockingSocket,
 };
 
+use overlan_lobby::Room;
+
 use super::Status;
 use crate::libretro::{Core, host};
 
@@ -38,6 +40,8 @@ pub(crate) struct Rollback {
     /// Frames to sit out so the other game can catch up.
     wait: u32,
     stats: Stats,
+    /// The host keeps its room open so others see the seat is taken.
+    room: Option<Room>,
 }
 
 /// Rewind figures, logged every [`STATS_EVERY`] frames.
@@ -62,12 +66,21 @@ impl std::fmt::Debug for Rollback {
 }
 
 impl Rollback {
+    /// Takes the local UDP port for a session.
+    pub(crate) fn bind(port: u16) -> Result<UdpNonBlockingSocket> {
+        UdpNonBlockingSocket::bind_to_port(port).with_context(|| format!("cannot use UDP port {port}"))
+    }
+
     /// Starts a session: `player` is 1 or 2, `peer` the other player's
-    /// Overlan address and port.
-    pub(crate) fn start(player: u8, port: u16, peer: SocketAddr, delay: usize, fps: f64) -> Result<Self> {
+    /// Overlan address and UDP port.
+    pub(crate) fn start(
+        player: u8,
+        socket: UdpNonBlockingSocket,
+        peer: SocketAddr,
+        delay: usize,
+        fps: f64,
+    ) -> Result<Self> {
         let local = usize::from(player.saturating_sub(1).min(1));
-        let socket = UdpNonBlockingSocket::bind_to_port(port)
-            .with_context(|| format!("cannot use UDP port {port}"))?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // fps is ~50-60
         let fps = fps.round().max(1.0) as usize;
         let session = SessionBuilder::<Netplay>::new()
@@ -78,7 +91,7 @@ impl Rollback {
             .add_player(PlayerType::Local, local)?
             .add_player(PlayerType::Remote(peer), 1 - local)?
             .start_p2p_session(socket)?;
-        tracing::info!(player, %peer, port, delay, "rollback session started");
+        tracing::info!(player, %peer, delay, "rollback session started");
         Ok(Self {
             session,
             local,
@@ -90,7 +103,14 @@ impl Rollback {
             },
             wait: 0,
             stats: Stats::default(),
+            room: None,
         })
+    }
+
+    /// Keeps the host's room open for as long as the session runs.
+    pub(crate) fn with_room(mut self, room: Room) -> Self {
+        self.room = Some(room);
+        self
     }
 
     pub(crate) fn step(&mut self, core: &mut Core, local: u16) -> Result<()> {

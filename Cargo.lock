@@ -3243,6 +3243,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "overlan-lobby"
+version = "0.3.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "overlan-play"
 version = "0.3.2"
 dependencies = [
@@ -3252,6 +3263,7 @@ dependencies = [
  "ggrs",
  "gilrs",
  "libloading 0.9.1",
+ "overlan-lobby",
  "softbuffer",
  "tracing",
  "tracing-subscriber",

@@ -1,0 +1,21 @@
+[package]
+name = "overlan-lobby"
+description = "Overlan Play game rooms: how a player offers a game and another joins it over the Overlan network."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+# Shared by the proprietary app and the GPL player, so it is permissive.
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

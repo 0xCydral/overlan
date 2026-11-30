@@ -19,6 +19,7 @@ workspace = true
 console = []
 
 [dependencies]
+overlan-lobby.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true

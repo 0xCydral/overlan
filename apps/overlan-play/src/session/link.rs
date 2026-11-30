@@ -1,20 +1,20 @@
 //! Link-cable play: each PC runs its own game (its own save, its own
 //! Pokémon); the core emulates the cable and sends what goes through it.
-//! The packets travel over one TCP connection between the two players,
-//! which keeps them reliable and in order, as the core expects.
+//! The packets travel over the game room's TCP connection between the two
+//! players, which keeps them reliable and in order, as the core expects.
 //!
 //! Wire format of each packet: `u32` length of the payload, `u16` sender id
 //! (both little endian), then the payload.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
+use overlan_lobby::Room;
 
 use super::Status;
 use crate::libretro::host::{self, Packet};
@@ -27,20 +27,21 @@ const HOST_ID: u16 = 0;
 const GUEST_ID: u16 = 1;
 
 /// Which end of the cable this PC holds.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Role {
-    /// Waits for the other player on `port`.
-    Host { port: u16 },
-    /// Connects to the host.
-    Join { host: SocketAddr },
+#[derive(Debug)]
+enum End {
+    /// Holds the room; the cable connects when a friend takes the seat.
+    Host(Room),
+    /// Joined a room; the connection is plugged in on the first frame.
+    Guest(Option<TcpStream>),
 }
 
 /// A link-cable session.
 #[derive(Debug)]
 pub(crate) struct Link {
-    role: Role,
-    incoming: Receiver<TcpStream>,
+    end: End,
     connection: Option<Connection>,
+    /// The other player was connected and left.
+    left: bool,
 }
 
 #[derive(Debug)]
@@ -50,28 +51,25 @@ struct Connection {
 }
 
 impl Link {
-    /// Starts the session; fails if the core has no link-cable support.
-    pub(crate) fn start(role: Role) -> Result<Self> {
-        if !netpacket::supported() {
-            bail!("this game's core cannot play over a link cable");
-        }
-        let (found, incoming) = mpsc::channel();
-        match role {
-            Role::Host { port } => {
-                let listener = TcpListener::bind(("0.0.0.0", port))
-                    .with_context(|| format!("cannot use TCP port {port}"))?;
-                thread::spawn(move || accept(&listener, &found));
-                netpacket::start(HOST_ID);
-            }
-            Role::Join { host } => {
-                thread::spawn(move || dial(host, &found));
-            }
-        }
-        tracing::info!(?role, "link cable session started");
+    /// Holds the cable in `room`; fails if the core has no link cable.
+    pub(crate) fn host(room: Room) -> Result<Self> {
+        ensure_supported()?;
+        netpacket::start(HOST_ID);
+        tracing::info!("link cable: waiting for the other player");
         Ok(Self {
-            role,
-            incoming,
+            end: End::Host(room),
             connection: None,
+            left: false,
+        })
+    }
+
+    /// Plugs into the host's cable over `stream` (from joining its room).
+    pub(crate) fn join(stream: TcpStream) -> Result<Self> {
+        ensure_supported()?;
+        Ok(Self {
+            end: End::Guest(Some(stream)),
+            connection: None,
+            left: false,
         })
     }
 
@@ -94,29 +92,35 @@ impl Link {
             .is_some_and(|c| !c.alive.load(Ordering::Relaxed))
         {
             self.connection = None;
+            self.left = true;
             host::set_inbox(None);
-            match self.role {
-                Role::Host { .. } => netpacket::disconnected(GUEST_ID),
-                Role::Join { .. } => netpacket::stop(),
+            match self.end {
+                End::Host(_) => netpacket::disconnected(GUEST_ID),
+                End::Guest(_) => netpacket::stop(),
             }
             tracing::info!("the other player left");
         }
         if self.connection.is_some() {
             return;
         }
-        let Ok(stream) = self.incoming.try_recv() else {
-            return;
+        let stream = match &mut self.end {
+            End::Host(room) => match room.guest() {
+                Some(guest) if netpacket::connected(GUEST_ID) => guest.stream,
+                _ => return,
+            },
+            End::Guest(pending) => match pending.take() {
+                Some(stream) => stream,
+                None => return,
+            },
         };
-        if matches!(self.role, Role::Host { .. }) && !netpacket::connected(GUEST_ID) {
-            return; // the game refused a second player
-        }
         match Connection::open(stream) {
             Ok((connection, inbox)) => {
                 host::set_inbox(Some(inbox));
-                if matches!(self.role, Role::Join { .. }) {
+                if matches!(self.end, End::Guest(_)) {
                     netpacket::start(GUEST_ID);
                 }
                 self.connection = Some(connection);
+                self.left = false;
                 tracing::info!("cable connected");
             }
             Err(error) => tracing::warn!(%error, "cannot use the connection"),
@@ -129,9 +133,9 @@ impl Link {
         let Some(connection) = &mut self.connection else {
             return;
         };
-        let from = match self.role {
-            Role::Host { .. } => HOST_ID,
-            Role::Join { .. } => GUEST_ID,
+        let from = match self.end {
+            End::Host(_) => HOST_ID,
+            End::Guest(_) => GUEST_ID,
         };
         for (_, data) in packets {
             if let Err(error) = write_packet(&mut connection.stream, from, &data) {
@@ -143,16 +147,20 @@ impl Link {
     }
 
     pub(crate) fn status(&self) -> Status {
-        match (self.connection.is_some(), self.role) {
-            (true, _) => Status::Playing { ping_ms: None },
-            (false, Role::Host { port }) => Status::Waiting { port },
-            (false, Role::Join { host }) => Status::Connecting {
-                peer: host,
-                done: 0,
-                total: 0,
-            },
+        match (&self.connection, &self.end) {
+            (Some(_), _) => Status::Playing { ping_ms: None },
+            (None, _) if self.left => Status::Left,
+            (None, End::Host(_)) => Status::Waiting,
+            (None, End::Guest(_)) => Status::Left,
         }
     }
+}
+
+fn ensure_supported() -> Result<()> {
+    if !netpacket::supported() {
+        bail!("this game's core cannot play over a link cable");
+    }
+    Ok(())
 }
 
 impl Connection {
@@ -179,33 +187,6 @@ impl Drop for Link {
         }
         netpacket::stop();
         host::set_inbox(None);
-    }
-}
-
-/// Accepts the first player who connects (one guest per session).
-fn accept(listener: &TcpListener, found: &Sender<TcpStream>) {
-    match listener.accept() {
-        Ok((stream, from)) => {
-            tracing::info!(%from, "a player joined");
-            let _ = found.send(stream);
-        }
-        Err(error) => tracing::warn!(%error, "cannot accept the other player"),
-    }
-}
-
-/// Keeps trying to reach the host until it answers.
-fn dial(host: SocketAddr, found: &Sender<TcpStream>) {
-    loop {
-        match TcpStream::connect_timeout(&host, Duration::from_secs(3)) {
-            Ok(stream) => {
-                let _ = found.send(stream);
-                return;
-            }
-            Err(error) => {
-                tracing::debug!(%error, %host, "host not reachable yet");
-                thread::sleep(Duration::from_secs(1));
-            }
-        }
     }
 }
 
