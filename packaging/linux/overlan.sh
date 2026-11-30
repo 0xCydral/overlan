@@ -16,6 +16,7 @@ PREFIX=/usr/local
 BIN="$PREFIX/bin"
 SELF="$BIN/overlan-linux"
 DESKTOP="$PREFIX/share/applications/overlan.desktop"
+ICON="$PREFIX/share/icons/hicolor/256x256/apps/overlan.png"
 UNIT=/etc/systemd/system/overlan.service
 DATA=/var/lib/overlan
 RELEASES=https://github.com/Jchnc/overlan-releases/releases/latest/download
@@ -53,6 +54,12 @@ cmd_install() {
     install -m 0755 "$SELF_DIR/overlan.sh" "$SELF"
     install -m 0644 "$SELF_DIR/overlan.service" "$UNIT"
     install -D -m 0644 "$SELF_DIR/overlan.desktop" "$DESKTOP"
+    if [ -f "$SELF_DIR/overlan.png" ]; then
+        install -D -m 0644 "$SELF_DIR/overlan.png" "$ICON"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
+        fi
+    fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$PREFIX/share/applications" 2>/dev/null || true
     fi
@@ -91,7 +98,7 @@ cmd_update() {
 cmd_uninstall() {
     need_root
     systemctl disable --now overlan 2>/dev/null || true
-    rm -f "$UNIT" "$DESKTOP" "$BIN/overlan" "$BIN/overlan-service"
+    rm -f "$UNIT" "$DESKTOP" "$ICON" "$BIN/overlan" "$BIN/overlan-service"
     systemctl daemon-reload
     if [ "${1:-}" = "--purge" ]; then
         rm -rf "$DATA"

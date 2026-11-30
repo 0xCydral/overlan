@@ -24,3 +24,7 @@ directories.workspace = true
 sys-locale.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+# Embeds the icon and the version information (Windows).
+embed-resource.workspace = true

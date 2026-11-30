@@ -1,7 +1,7 @@
 //! Build script of the installer.
 //!
-//! - Embeds the application manifest (`requireAdministrator`) and the version
-//!   information into the executable.
+//! - Embeds the application manifest (`requireAdministrator`), the icon and
+//!   the version information into the executable.
 //! - With the `payload` feature, locates the files the installer carries
 //!   (`overlan.exe`, `overlan-service.exe`, `wintun.dll`), fails the build with
 //!   a clear message when one is missing, and checks `wintun.dll` against the
@@ -38,17 +38,24 @@ fn main() {
     }
 }
 
-/// Compiles the manifest and the version information into the executable.
+/// Compiles the manifest, the icon and the version information into the executable.
 fn embed_resources() -> Result<(), String> {
     let manifest_dir = PathBuf::from(var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(var("OUT_DIR")?);
     let manifest = manifest_dir.join("resources").join("overlan-setup.manifest");
+    let icon = manifest_dir
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("icon")
+        .join("overlan.ico");
+    println!("cargo::rerun-if-changed={}", icon.display());
     let version = [
         var("CARGO_PKG_VERSION_MAJOR")?,
         var("CARGO_PKG_VERSION_MINOR")?,
         var("CARGO_PKG_VERSION_PATCH")?,
     ];
-    let script = resource_script(&manifest, &version, &var("CARGO_PKG_VERSION")?);
+    let script = resource_script(&manifest, &icon, &version, &var("CARGO_PKG_VERSION")?);
     let path = out_dir.join("overlan-setup.rc");
     fs::write(&path, script).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     embed_resource::compile(&path, embed_resource::NONE)
@@ -56,10 +63,12 @@ fn embed_resources() -> Result<(), String> {
         .map_err(|e| format!("cannot embed the manifest and version information: {e}"))
 }
 
-/// The resource script: manifest (resource type 24, id 1) and version info.
-fn resource_script(manifest: &Path, version: &[String; 3], full_version: &str) -> String {
+/// The resource script: manifest (resource type 24, id 1), icon (id 1, the
+/// one Explorer shows) and version info.
+fn resource_script(manifest: &Path, icon: &Path, version: &[String; 3], full_version: &str) -> String {
     // `rc` treats backslashes in strings as escapes; forward slashes work.
     let manifest = manifest.to_string_lossy().replace('\\', "/");
+    let icon = icon.to_string_lossy().replace('\\', "/");
     let [major, minor, patch] = version;
     let numeric = format!("{major},{minor},{patch},0");
     let mut script = String::new();
@@ -67,6 +76,8 @@ fn resource_script(manifest: &Path, version: &[String; 3], full_version: &str) -
     let _ = write!(
         script,
         r#"1 24 "{manifest}"
+
+1 ICON "{icon}"
 
 1 VERSIONINFO
 FILEVERSION {numeric}

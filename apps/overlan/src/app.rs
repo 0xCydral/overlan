@@ -33,6 +33,7 @@ pub(crate) fn run() -> iced::Result {
         .window(window::Settings {
             size: Size::new(440.0, 700.0),
             min_size: Some(Size::new(420.0, 640.0)),
+            icon: overlan_ui::brand::window_icon(),
             // Matches `StartupWMClass` of the Linux menu entry.
             #[cfg(target_os = "linux")]
             platform_specific: window::settings::PlatformSpecific {

@@ -13,6 +13,7 @@
 //! | [`widget`] | Composed, stateless components |
 //! | [`icon`] | The inline SVG icon set |
 //! | [`anim`] | The animation clock and easing functions |
+//! | [`brand`] | The app icon |
 //!
 //! A runnable visual reference of every component lives in
 //! `examples/gallery.rs`:
@@ -111,6 +112,7 @@
 #![warn(missing_docs)]
 
 pub mod anim;
+pub mod brand;
 pub mod icon;
 pub mod style;
 pub mod theme;

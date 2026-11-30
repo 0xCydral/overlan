@@ -24,7 +24,7 @@ jobs:
           mkdir -p dist/server dist/overlan
           cp target/release/overlan-server packaging/linux/overlan-server.sh packaging/linux/overlan-server.service dist/server/
           cp target/release/overlan target/release/overlan-service dist/overlan/
-          cp packaging/linux/overlan.sh packaging/linux/overlan.service packaging/linux/overlan.desktop dist/overlan/
+          cp packaging/linux/overlan.sh packaging/linux/overlan.service packaging/linux/overlan.desktop assets/icon/overlan.png dist/overlan/
           chmod +x dist/server/overlan-server.sh dist/overlan/overlan.sh
           # A tarball keeps the executable bits that an artifact zip loses.
           # The release script publishes it so a VPS can be updated from a
