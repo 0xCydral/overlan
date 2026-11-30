@@ -134,8 +134,27 @@ impl Client {
     /// The transfer failed, writing failed, or the bytes are not the signed
     /// installer ([`Error::Mismatch`]).
     pub fn download(&self, manifest: &VerifiedManifest, out: &mut impl Write) -> Result<(), Error> {
-        let body = self.open(manifest.url(), DOWNLOAD_TIMEOUT)?;
-        let mut reader = body.into_reader().take(manifest.size().saturating_add(1));
+        self.download_pinned(manifest.url(), manifest.size(), manifest.sha256(), out)
+    }
+
+    /// Streams the file at `url` into `out`, refusing more than `size`
+    /// bytes, and checks the size and SHA-256 at the end. For files whose
+    /// pins ship inside the app itself (such as Overlan Play's emulator
+    /// cores). The caller must discard what was written when this fails.
+    ///
+    /// # Errors
+    ///
+    /// The transfer failed, writing failed, or the bytes do not match the
+    /// pins ([`Error::Mismatch`]).
+    pub fn download_pinned(
+        &self,
+        url: &str,
+        size: u64,
+        sha256: &[u8],
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        let body = self.open(url, DOWNLOAD_TIMEOUT)?;
+        let mut reader = body.into_reader().take(size.saturating_add(1));
         let mut hasher = Sha256::new();
         let mut total = 0u64;
         let mut buffer = vec![0u8; 64 * 1024];
@@ -147,14 +166,14 @@ impl Client {
                 break;
             }
             total += read as u64;
-            if total > manifest.size() {
+            if total > size {
                 return Err(Error::Mismatch);
             }
             hasher.update(&buffer[..read]);
             out.write_all(&buffer[..read])?;
         }
         out.flush()?;
-        if total == manifest.size() && hasher.finalize().as_slice() == manifest.sha256() {
+        if total == size && hasher.finalize().as_slice() == sha256 {
             Ok(())
         } else {
             Err(Error::Mismatch)
