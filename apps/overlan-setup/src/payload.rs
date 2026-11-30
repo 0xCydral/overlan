@@ -8,22 +8,24 @@
 //! refuses to install.
 
 use crate::files::PayloadFile;
-use crate::layout::{GUI_EXE, SERVICE_EXE, WINTUN_DLL};
+use crate::layout::{GUI_EXE, PLAY_EXE, SERVICE_EXE, WINTUN_DLL};
 
-/// The three files of an installation.
+/// The files of an installation.
 #[derive(Debug, Clone, Copy)]
 pub struct Payload {
     /// `overlan.exe`: the desktop application.
     pub gui: &'static [u8],
     /// `overlan-service.exe`: the background service.
     pub service: &'static [u8],
+    /// `overlan-play.exe`: the game player.
+    pub play: &'static [u8],
     /// `wintun.dll`: the official signed Wintun library.
     pub wintun: &'static [u8],
 }
 
 impl Payload {
     /// The files with their installed names.
-    pub fn files(&self) -> [PayloadFile; 3] {
+    pub fn files(&self) -> [PayloadFile; 4] {
         [
             PayloadFile {
                 name: GUI_EXE,
@@ -34,13 +36,17 @@ impl Payload {
                 bytes: self.service,
             },
             PayloadFile {
+                name: PLAY_EXE,
+                bytes: self.play,
+            },
+            PayloadFile {
                 name: WINTUN_DLL,
                 bytes: self.wintun,
             },
         ]
     }
 
-    /// Total size of the three files.
+    /// Total size of the files.
     pub fn total_bytes(&self) -> u64 {
         self.files().iter().map(|file| file.bytes.len() as u64).sum()
     }
@@ -57,6 +63,10 @@ pub const EMBEDDED: Option<Payload> = Some(Payload {
     service: include_bytes!(concat!(
         env!("OVERLAN_SETUP_PAYLOAD_DIR_RESOLVED"),
         "/overlan-service.exe"
+    )),
+    play: include_bytes!(concat!(
+        env!("OVERLAN_SETUP_PAYLOAD_DIR_RESOLVED"),
+        "/overlan-play.exe"
     )),
     wintun: include_bytes!(concat!(env!("OVERLAN_SETUP_PAYLOAD_DIR_RESOLVED"), "/wintun.dll")),
 });
@@ -75,14 +85,20 @@ mod tests {
         let payload = Payload {
             gui: b"gui",
             service: b"service",
+            play: b"play",
             wintun: b"wintun",
         };
         let files = payload.files();
         assert_eq!(
             files.map(|f| f.name),
-            ["overlan.exe", "overlan-service.exe", "wintun.dll"]
+            [
+                "overlan.exe",
+                "overlan-service.exe",
+                "overlan-play.exe",
+                "wintun.dll"
+            ]
         );
         assert_eq!(files[1].bytes, b"service");
-        assert_eq!(payload.total_bytes(), 3 + 7 + 6);
+        assert_eq!(payload.total_bytes(), 3 + 7 + 4 + 6);
     }
 }

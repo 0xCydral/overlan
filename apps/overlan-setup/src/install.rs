@@ -39,6 +39,9 @@ pub(crate) fn run(layout: &Layout, payload: &Payload, log: &Log) -> Result<()> {
     // The GUI is the user's; the service is replaced further down.
     let closed = process::close_all(&layout.gui_exe(), process::GRACE).context("closing Overlan")?;
     log.info(&format!("closed {closed} running instance(s) of the app"));
+    // A game in progress is closed too: its file is replaced.
+    let closed = process::close_all(&layout.play_exe(), process::GRACE).context("closing Overlan Play")?;
+    log.info(&format!("closed {closed} running game(s)"));
 
     // Everything is written under temporary names first: the old files stay
     // usable until the moment they are replaced.

@@ -51,6 +51,9 @@ cmd_install() {
     fi
     install -m 0755 "$SELF_DIR/overlan" "$BIN/overlan"
     install -m 0755 "$SELF_DIR/overlan-service" "$BIN/overlan-service"
+    if [ -f "$SELF_DIR/overlan-play" ]; then
+        install -m 0755 "$SELF_DIR/overlan-play" "$BIN/overlan-play"
+    fi
     install -m 0755 "$SELF_DIR/overlan.sh" "$SELF"
     install -m 0644 "$SELF_DIR/overlan.service" "$UNIT"
     install -D -m 0644 "$SELF_DIR/overlan.desktop" "$DESKTOP"
@@ -65,7 +68,7 @@ cmd_install() {
     fi
     # Files copied from a download keep its SELinux label (Fedora, Bazzite).
     if command -v restorecon >/dev/null 2>&1; then
-        restorecon "$BIN/overlan" "$BIN/overlan-service" "$SELF" "$UNIT" 2>/dev/null || true
+        restorecon "$BIN/overlan" "$BIN/overlan-service" "$BIN/overlan-play" "$SELF" "$UNIT" 2>/dev/null || true
     fi
 
     systemctl daemon-reload
@@ -98,7 +101,7 @@ cmd_update() {
 cmd_uninstall() {
     need_root
     systemctl disable --now overlan 2>/dev/null || true
-    rm -f "$UNIT" "$DESKTOP" "$ICON" "$BIN/overlan" "$BIN/overlan-service"
+    rm -f "$UNIT" "$DESKTOP" "$ICON" "$BIN/overlan" "$BIN/overlan-service" "$BIN/overlan-play"
     systemctl daemon-reload
     if [ "${1:-}" = "--purge" ]; then
         rm -rf "$DATA"

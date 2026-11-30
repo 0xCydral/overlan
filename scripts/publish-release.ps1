@@ -225,7 +225,7 @@ if ($ArtifactsDir) {
     $stage = Join-Path $OutDir 'linux-placeholder'
     $files = Join-Path $stage 'overlan'
     New-Item -ItemType Directory -Force -Path $files | Out-Null
-    foreach ($name in 'overlan', 'overlan-service') { Set-Content -LiteralPath (Join-Path $files $name) -Value 'placeholder' }
+    foreach ($name in 'overlan', 'overlan-service', 'overlan-play') { Set-Content -LiteralPath (Join-Path $files $name) -Value 'placeholder' }
     Copy-Item (Join-Path $Root 'packaging\linux\overlan.sh'), (Join-Path $Root 'packaging\linux\overlan.service'), (Join-Path $Root 'packaging\linux\overlan.desktop'), (Join-Path $Root 'assets\icon\overlan.png') $files
     Run $tar -czf $LinuxPath -C $stage overlan
     Remove-Item -Recurse -Force $stage

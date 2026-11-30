@@ -21,6 +21,7 @@ to also delete the network data; the default is to keep it.
 |---|---|
 | `overlan.exe` (the app, runs as the user) | `%ProgramFiles%\Overlan` |
 | `overlan-service.exe` (the service, `LocalSystem`) | `%ProgramFiles%\Overlan` |
+| `overlan-play.exe` (Overlan Play, the game player the app starts) | `%ProgramFiles%\Overlan` |
 | `wintun.dll` (official signed WireGuard build 0.14.1 amd64) | `%ProgramFiles%\Overlan` |
 | `overlan-setup.exe` (a copy of the installer, used to uninstall) | `%ProgramFiles%\Overlan` |
 | Start menu shortcut | `%ProgramData%\Microsoft\Windows\Start Menu\Programs\Overlan.lnk` |

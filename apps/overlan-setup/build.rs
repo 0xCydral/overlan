@@ -3,7 +3,7 @@
 //! - Embeds the application manifest (`requireAdministrator`), the icon and
 //!   the version information into the executable.
 //! - With the `payload` feature, locates the files the installer carries
-//!   (`overlan.exe`, `overlan-service.exe`, `wintun.dll`), fails the build with
+//!   (`overlan.exe`, `overlan-service.exe`, `overlan-play.exe`, `wintun.dll`), fails the build with
 //!   a clear message when one is missing, and checks `wintun.dll` against the
 //!   pinned hash.
 //!
@@ -19,7 +19,12 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 /// The files the installer carries.
-const PAYLOAD: [&str; 3] = ["overlan.exe", "overlan-service.exe", "wintun.dll"];
+const PAYLOAD: [&str; 4] = [
+    "overlan.exe",
+    "overlan-service.exe",
+    "overlan-play.exe",
+    "wintun.dll",
+];
 
 /// Environment variable naming the directory that holds the payload files.
 const PAYLOAD_DIR_VAR: &str = "OVERLAN_SETUP_PAYLOAD_DIR";
@@ -130,9 +135,9 @@ fn payload() -> Result<(), String> {
     if !missing.is_empty() {
         return Err(format!(
             "the `payload` feature needs these files, which do not exist: {}. \
-             Build the app first (`cargo build --release -p overlan -p overlan-service`), \
+             Build the app first (`cargo build --release -p overlan -p overlan-service -p overlan-play`), \
              put the official wintun.dll next to them, or point {PAYLOAD_DIR_VAR} at the \
-             directory that holds all three (see apps/overlan-setup/README.md).",
+             directory that holds all of them (see apps/overlan-setup/README.md).",
             missing.join(", ")
         ));
     }

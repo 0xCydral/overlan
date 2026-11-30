@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, anyhow};
 
 use crate::files::{self, delayed_removal_arguments, is_in_use};
-use crate::layout::{GUI_EXE, Layout, SERVICE_EXE, WINTUN_DLL};
+use crate::layout::{GUI_EXE, Layout, PLAY_EXE, SERVICE_EXE, WINTUN_DLL};
 use crate::log::Log;
 use crate::payload::Payload;
 use crate::win32::{folders, process};
@@ -32,6 +32,7 @@ pub(crate) fn run(layout: &Layout, payload: Option<&Payload>, log: &Log, purge: 
     log.info(&format!("uninstalling Overlan from {}", dir.display()));
 
     let closed = process::close_all(&layout.gui_exe(), process::GRACE).context("closing Overlan")?;
+    let _ = process::close_all(&layout.play_exe(), process::GRACE);
     log.info(&format!("closed {closed} running instance(s) of the app"));
 
     if service::exists()? {
@@ -84,7 +85,7 @@ fn remove_service(layout: &Layout, payload: Option<&Payload>, log: &Log) -> Resu
 /// this one exits.
 fn remove_files(layout: &Layout, log: &Log) -> Result<()> {
     let dir = layout.install_dir();
-    for name in [GUI_EXE, SERVICE_EXE, WINTUN_DLL] {
+    for name in [GUI_EXE, SERVICE_EXE, PLAY_EXE, WINTUN_DLL] {
         remove_if_present(&dir.join(name))?;
         // Leftover of an interrupted update.
         let _ = fs::remove_file(dir.join(format!("{name}.new")));

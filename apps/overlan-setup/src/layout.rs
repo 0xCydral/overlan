@@ -8,6 +8,8 @@ pub const FOLDER: &str = "Overlan";
 pub const GUI_EXE: &str = "overlan.exe";
 /// File name of the background service.
 pub const SERVICE_EXE: &str = "overlan-service.exe";
+/// File name of Overlan Play, the game player the app starts.
+pub const PLAY_EXE: &str = "overlan-play.exe";
 /// File name of the Wintun library (loaded from the service's directory only).
 pub const WINTUN_DLL: &str = "wintun.dll";
 /// File name of the installer's copy of itself, used to uninstall.
@@ -66,6 +68,10 @@ impl Layout {
     }
 
     /// The Wintun library.
+    pub fn play_exe(&self) -> PathBuf {
+        self.install_dir.join(PLAY_EXE)
+    }
+
     pub fn wintun_dll(&self) -> PathBuf {
         self.install_dir.join(WINTUN_DLL)
     }
