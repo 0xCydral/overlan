@@ -209,9 +209,29 @@ is not always the fastest. Every client measures, every 2 s and per peer,
 each usable path: direct, the server relay, and a shortcut through another
 member that has direct paths to both ends (members report their direct round
 trips to each other every 5 s, and a shortcut is tried when the numbers say
-it beats the current best by 15 ms). Traffic follows the fastest path; a
-path must be at least 10 ms faster in three measurements in a row to take
-over, so similar paths do not flap.
+it beats the current best by 15 ms). Each path's score is its median round
+trip over the last five probes, plus 4 ms per percent of loss and half its
+jitter, so a steady path beats a jumpy one with the same median.
+
+Traffic follows the fastest path and stays put unless another one is clearly
+and steadily faster:
+
+| Rule | Value |
+|---|---|
+| A path takes over when it is faster by | 10 ms **and** 15 % of the current score |
+| ...in evaluations in a row (one every 2 s) | 5 (10 s) |
+| After a switch the new path is kept at least | 30 s |
+| Each further switch within 5 minutes | doubles that hold, up to 5 minutes |
+| After a switch the old path carries copies for | 10 s (the move costs nothing) |
+| A path whose last three probes went unanswered | is left at once, hold or not |
+
+A new direct path replaces the relay at once only while the relay has no
+numbers yet; afterwards it has to win like any other path. The app shows,
+per member, every measured path, the reason for the current one (fastest,
+only path, confirming a faster one, holding) and the state of the direct
+connection; *Settings → Advanced details* adds loss, jitter, scores, router
+types and switch counts, and *Settings → Diagnostics* copies all of it as a
+text report.
 
 When the second-best path is within 30 ms of the best (or within 150 ms while
 the best loses packets), each game packet also travels the second path. The

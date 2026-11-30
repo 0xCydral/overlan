@@ -3,25 +3,46 @@
 //!
 //! Every usable path to a peer is measured all the time with tiny probes:
 //! the direct path, the server relay, and a shortcut through another member
-//! when one looks faster. Traffic follows the fastest path; a clearly better
-//! path must win a few measurements in a row before traffic moves, so it
-//! does not flap between two similar paths. When the second-best path is
-//! almost as fast, or the best one loses packets, each game packet also
-//! travels the second path and whichever copy arrives first is used (the
-//! receiver drops the later copy as a replay).
+//! when one looks faster. Traffic follows the fastest path, and stays put
+//! unless another one is clearly and steadily faster:
+//!
+//! - it must beat the current path by [`SWITCH_MARGIN_MS`] *and*
+//!   [`SWITCH_MARGIN_PCT`] percent, in [`SWITCH_CONFIRM`] evaluations in a
+//!   row (one every 2 s);
+//! - after a switch the new path is held for [`HOLD_MIN`]; each further
+//!   switch within [`FLAP_WINDOW`] doubles the hold, up to [`HOLD_MAX`];
+//! - for [`HANDOVER`] after a switch the old path keeps carrying copies, so
+//!   the move itself costs nothing;
+//! - only a path that stopped working is left at once.
+//!
+//! When the second-best path is almost as fast, or the best one loses
+//! packets, each game packet also travels the second path and whichever
+//! copy arrives first is used (the receiver drops the later copy as a
+//! replay).
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use overlan_proto::NodeId;
 use rand::Rng;
 
 use crate::stats::LinkStats;
 
-/// A path must be this much faster (ms) to take over.
+/// A path must be this much faster (ms) to take over...
 pub(crate) const SWITCH_MARGIN_MS: u32 = 10;
+/// ...and this much faster in percent of the current path's score...
+pub(crate) const SWITCH_MARGIN_PCT: u32 = 15;
 /// ...in this many evaluations in a row (one every 2 s).
-pub(crate) const SWITCH_CONFIRM: u8 = 3;
+pub(crate) const SWITCH_CONFIRM: u8 = 5;
+/// A new path is kept at least this long (unless it stops working).
+pub(crate) const HOLD_MIN: Duration = Duration::from_secs(30);
+/// Longest hold after repeated switching.
+pub(crate) const HOLD_MAX: Duration = Duration::from_secs(300);
+/// Switches within this window count as flapping and lengthen the hold.
+pub(crate) const FLAP_WINDOW: Duration = Duration::from_secs(300);
+/// After a switch the old path carries copies this long.
+pub(crate) const HANDOVER: Duration = Duration::from_secs(10);
 /// A second path at most this much slower (ms) also carries a copy.
 pub(crate) const RACE_MARGIN_MS: u32 = 30;
 /// When the best path loses packets, a copy also travels a second path up
@@ -31,6 +52,9 @@ pub(crate) const RACE_LOSSY_MARGIN_MS: u32 = 150;
 pub(crate) const RACE_LOSSY_PCT: u8 = 2;
 /// Each percent of loss counts as this many ms of latency.
 const LOSS_WEIGHT_MS: u32 = 4;
+/// Jitter counts at 1/this of its value: a steady path beats a jumpy one
+/// with the same median.
+const JITTER_DIVISOR: u32 = 2;
 /// Answered probes needed before a path's numbers count.
 const MIN_SAMPLES: usize = 3;
 /// Cost of forwarding through a member's device, in ms (both directions).
@@ -51,7 +75,8 @@ pub(crate) enum Route {
 /// answers beats it.
 pub(crate) const UNREACHABLE: u32 = 60_000;
 
-/// The comparable cost of a path: median round trip plus a loss penalty.
+/// The comparable cost of a path: median round trip plus loss and jitter
+/// penalties.
 /// `None` until enough probes were answered; [`UNREACHABLE`] when the last
 /// few were all lost (a path that stopped carrying traffic, even if the
 /// other side's packets still arrive on it).
@@ -64,9 +89,15 @@ pub(crate) fn score(stats: &LinkStats) -> Option<u32> {
     }
     let quality = stats.quality();
     let loss = u32::from(quality.loss_pct.unwrap_or(0));
+    let jitter = quality.jitter_ms.unwrap_or(0) / JITTER_DIVISOR;
     quality
         .rtt_ms
-        .map(|rtt| rtt.saturating_add(loss * LOSS_WEIGHT_MS))
+        .map(|rtt| rtt.saturating_add(loss * LOSS_WEIGHT_MS).saturating_add(jitter))
+}
+
+/// How much faster than `current` (ms) a path must be to take over.
+pub(crate) fn switch_margin(current: u32) -> u32 {
+    SWITCH_MARGIN_MS.max(current.saturating_mul(SWITCH_MARGIN_PCT) / 100)
 }
 
 /// A usable path and how it measures.
@@ -75,6 +106,90 @@ pub(crate) struct Candidate {
     pub route: Route,
     pub score: Option<u32>,
     pub loss_pct: u8,
+}
+
+/// Why traffic travels the way it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reason {
+    /// Not enough probes answered yet to compare paths.
+    Measuring,
+    /// The only path that works.
+    Only,
+    /// No other path is clearly faster.
+    Fastest,
+    /// Moved here recently because it was clearly faster.
+    Switched,
+    /// Moved here because the previous path stopped working.
+    Replaced,
+    /// Another path is faster and is proving it (`count` of
+    /// [`SWITCH_CONFIRM`] evaluations so far).
+    Confirming { to: Route, count: u8 },
+    /// Another path proved faster but the hold after the last switch is
+    /// not over.
+    Holding { to: Route },
+}
+
+/// Switch history of one peer: what keeps its route from flapping.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Stability {
+    /// A faster route and how many evaluations in a row it won.
+    pending: Option<(Route, u8)>,
+    /// When the route last changed.
+    switched_at: Option<Instant>,
+    /// Recent switches (within [`FLAP_WINDOW`]).
+    recent: VecDeque<Instant>,
+    /// The previous route, carrying copies until then.
+    handover: Option<(Route, Instant)>,
+    /// Why the route is what it is.
+    reason: Option<Reason>,
+}
+
+impl Stability {
+    /// Hold after the latest switch: doubles with each recent switch.
+    fn hold(&self) -> Duration {
+        let Some(extra) = self.recent.len().checked_sub(1) else {
+            return Duration::ZERO;
+        };
+        let factor = 1u32 << u32::try_from(extra).unwrap_or(u32::MAX).min(8);
+        HOLD_MIN.saturating_mul(factor).min(HOLD_MAX)
+    }
+
+    /// Time left before another (non-emergency) switch is allowed.
+    pub(crate) fn hold_left(&self, now: Instant) -> Duration {
+        self.switched_at.map_or(Duration::ZERO, |at| {
+            (at + self.hold()).saturating_duration_since(now)
+        })
+    }
+
+    /// Switches within [`FLAP_WINDOW`].
+    pub(crate) fn recent_switches(&self) -> usize {
+        self.recent.len()
+    }
+
+    /// When the route last changed.
+    pub(crate) fn switched_at(&self) -> Option<Instant> {
+        self.switched_at
+    }
+
+    /// The reason of the last evaluation.
+    pub(crate) fn reason(&self) -> Option<Reason> {
+        self.reason
+    }
+
+    /// Records a route change made outside [`choose`] (for example a new
+    /// direct path replacing an unmeasured relay).
+    pub(crate) fn moved(&mut self, now: Instant) {
+        self.pending = None;
+        self.handover = None;
+        self.switched_at = Some(now);
+        self.recent.push_back(now);
+    }
+
+    fn switch(&mut self, from: Route, smooth: bool, reason: Reason, now: Instant) {
+        self.moved(now);
+        self.handover = smooth.then_some((from, now + HANDOVER));
+        self.reason = Some(reason);
+    }
 }
 
 /// Result of an evaluation.
@@ -88,62 +203,123 @@ pub(crate) struct Choice {
 
 /// Picks the route for the next period. `usable` lists the paths that work
 /// right now, in order of preference when nothing is measured yet (direct,
-/// relay, shortcut). `pending` carries the switch confirmation between calls.
+/// relay, shortcut). `stability` carries the switch history between calls.
 pub(crate) fn choose(
     current: Route,
     usable: &[Candidate],
-    pending: &mut Option<(Route, u8)>,
+    stability: &mut Stability,
+    now: Instant,
 ) -> Option<Choice> {
     let first = usable.first()?;
+    while stability
+        .recent
+        .front()
+        .is_some_and(|at| now.saturating_duration_since(*at) >= FLAP_WINDOW)
+    {
+        stability.recent.pop_front();
+    }
+    if stability.handover.is_some_and(|(_, until)| now >= until) {
+        stability.handover = None;
+    }
+    let alive = |c: &&Candidate| c.score.is_some_and(|s| s < UNREACHABLE);
     let fastest = usable
         .iter()
+        .filter(alive)
         .filter_map(|c| c.score.map(|s| (c.route, s)))
         .min_by_key(|(_, s)| *s);
-    let best = match usable.iter().find(|c| c.route == current) {
-        // The current path stopped working: move at once.
-        None => {
-            *pending = None;
-            fastest.map_or(first.route, |(route, _)| route)
+    let measured = usable.iter().filter(alive).count();
+    let cur = usable.iter().find(|c| c.route == current);
+    let dead = cur.is_none_or(|c| c.score == Some(UNREACHABLE));
+
+    let best = if dead {
+        // The current path stopped working: move at once, no hold.
+        stability.pending = None;
+        let target = fastest.map_or_else(
+            || {
+                if cur.is_some() { current } else { first.route }
+            },
+            |(route, _)| route,
+        );
+        if target == current {
+            stability.reason = Some(Reason::Only);
+        } else {
+            stability.switch(current, false, Reason::Replaced, now);
         }
-        Some(cur) => match (fastest, cur.score) {
-            (Some((route, s)), Some(cs)) if route != current && s.saturating_add(SWITCH_MARGIN_MS) <= cs => {
-                let count = match *pending {
-                    Some((r, n)) if r == route => n.saturating_add(1),
+        target
+    } else {
+        match (fastest, cur.and_then(|c| c.score)) {
+            (_, None) => {
+                stability.pending = None;
+                stability.reason = Some(Reason::Measuring);
+                current
+            }
+            (Some((route, s)), Some(cs)) if route != current && s.saturating_add(switch_margin(cs)) <= cs => {
+                let count = match stability.pending {
+                    Some((r, n)) if r == route => n.saturating_add(1).min(SWITCH_CONFIRM),
                     _ => 1,
                 };
-                if count >= SWITCH_CONFIRM {
-                    *pending = None;
-                    route
-                } else {
-                    *pending = Some((route, count));
+                stability.pending = Some((route, count));
+                if count < SWITCH_CONFIRM {
+                    stability.reason = Some(Reason::Confirming { to: route, count });
                     current
+                } else if stability.hold_left(now) > Duration::ZERO {
+                    stability.reason = Some(Reason::Holding { to: route });
+                    current
+                } else {
+                    stability.switch(current, true, Reason::Switched, now);
+                    route
                 }
             }
             _ => {
-                *pending = None;
+                stability.pending = None;
+                let recent = stability
+                    .switched_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < HOLD_MIN);
+                let kept = matches!(stability.reason, Some(Reason::Switched | Reason::Replaced));
+                stability.reason = Some(if recent && kept {
+                    stability.reason.unwrap_or(Reason::Fastest)
+                } else if measured <= 1 {
+                    Reason::Only
+                } else {
+                    Reason::Fastest
+                });
                 current
             }
-        },
+        }
     };
-    let race = usable
+
+    Some(Choice {
+        best,
+        race: race_for(best, usable, stability),
+    })
+}
+
+/// The path that carries copies next to `best`: the old one right after a
+/// smooth switch, otherwise the second-fastest when it is close enough (or
+/// the best one loses packets).
+fn race_for(best: Route, usable: &[Candidate], stability: &Stability) -> Option<Route> {
+    let alive = |c: &&Candidate| c.score.is_some_and(|s| s < UNREACHABLE);
+    if let Some((old, _)) = stability.handover
+        && old != best
+        && usable.iter().any(|c| c.route == old && alive(&c))
+    {
+        return Some(old);
+    }
+    let chosen = usable.iter().find(|c| c.route == best)?;
+    let best_score = chosen.score?;
+    let margin = if chosen.loss_pct >= RACE_LOSSY_PCT {
+        RACE_LOSSY_MARGIN_MS
+    } else {
+        RACE_MARGIN_MS
+    };
+    usable
         .iter()
-        .find(|c| c.route == best)
-        .and_then(|chosen| chosen.score.map(|s| (s, chosen.loss_pct)))
-        .and_then(|(best_score, loss)| {
-            let margin = if loss >= RACE_LOSSY_PCT {
-                RACE_LOSSY_MARGIN_MS
-            } else {
-                RACE_MARGIN_MS
-            };
-            usable
-                .iter()
-                .filter(|c| c.route != best)
-                .filter_map(|c| c.score.map(|s| (c.route, s)))
-                .filter(|(_, s)| *s <= best_score.saturating_add(margin))
-                .min_by_key(|(_, s)| *s)
-                .map(|(route, _)| route)
-        });
-    Some(Choice { best, race })
+        .filter(|c| c.route != best)
+        .filter(alive)
+        .filter_map(|c| c.score.map(|s| (c.route, s)))
+        .filter(|(_, s)| *s <= best_score.saturating_add(margin))
+        .min_by_key(|(_, s)| *s)
+        .map(|(route, _)| route)
 }
 
 /// Whether an address can be reached across the internet (not private,
@@ -236,84 +412,186 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_clearly_faster_path_takes_over_after_confirmation() {
-        let usable = [c(Route::Direct, Some(125)), c(Route::Relay, Some(100))];
-        let mut pending = None;
-        for _ in 1..SWITCH_CONFIRM {
-            let choice = choose(Route::Direct, &usable, &mut pending);
-            assert_eq!(choice.map(|c| c.best), Some(Route::Direct));
+    /// Runs `rounds` evaluations, 2 s apart, starting at `t`.
+    fn run(
+        current: &mut Route,
+        usable: &[Candidate],
+        st: &mut Stability,
+        t: &mut Instant,
+        rounds: usize,
+    ) -> Option<Choice> {
+        let mut last = None;
+        for _ in 0..rounds {
+            last = choose(*current, usable, st, *t);
+            if let Some(choice) = last {
+                *current = choice.best;
+            }
+            *t += Duration::from_secs(2);
         }
-        let choice = choose(Route::Direct, &usable, &mut pending);
-        assert_eq!(choice.map(|c| c.best), Some(Route::Relay));
-        assert_eq!(pending, None);
+        last
     }
 
     #[test]
-    fn similar_paths_do_not_flap_but_race() {
-        let usable = [c(Route::Direct, Some(125)), c(Route::Relay, Some(118))];
-        let mut pending = None;
-        for _ in 0..10 {
-            let choice = choose(Route::Direct, &usable, &mut pending);
-            assert_eq!(
-                choice,
-                Some(Choice {
-                    best: Route::Direct,
-                    race: Some(Route::Relay)
-                })
-            );
-        }
+    fn a_clearly_faster_path_takes_over_after_five_rounds() {
+        let usable = [c(Route::Direct, Some(58)), c(Route::Relay, Some(25))];
+        let mut st = Stability::default();
+        let (mut t, mut route) = (Instant::now(), Route::Direct);
+        run(
+            &mut route,
+            &usable,
+            &mut st,
+            &mut t,
+            usize::from(SWITCH_CONFIRM) - 1,
+        );
+        assert_eq!(route, Route::Direct);
+        assert_eq!(
+            st.reason(),
+            Some(Reason::Confirming {
+                to: Route::Relay,
+                count: SWITCH_CONFIRM - 1
+            })
+        );
+        let choice = run(&mut route, &usable, &mut st, &mut t, 1);
+        assert_eq!(route, Route::Relay);
+        assert_eq!(st.reason(), Some(Reason::Switched));
+        // The old path carries copies during the handover.
+        assert_eq!(choice.and_then(|c| c.race), Some(Route::Direct));
     }
 
     #[test]
-    fn a_far_slower_second_path_only_races_when_the_best_loses_packets() {
-        let mut usable = [c(Route::Direct, Some(40)), c(Route::Relay, Some(150))];
-        let mut pending = None;
-        let choice = choose(Route::Direct, &usable, &mut pending);
-        assert_eq!(choice.and_then(|c| c.race), None);
-        usable[0].loss_pct = 5;
-        let choice = choose(Route::Direct, &usable, &mut pending);
+    fn the_margin_is_ten_ms_and_fifteen_percent() {
+        assert_eq!(switch_margin(40), 10);
+        assert_eq!(switch_margin(200), 30);
+        // 124 vs 110: 14 ms better, but under 15 % (18 ms): no switch.
+        let usable = [c(Route::Direct, Some(124)), c(Route::Relay, Some(110))];
+        let mut st = Stability::default();
+        let (mut t, mut route) = (Instant::now(), Route::Direct);
+        let choice = run(&mut route, &usable, &mut st, &mut t, 20);
+        assert_eq!(route, Route::Direct);
+        assert_eq!(st.reason(), Some(Reason::Fastest));
+        // ...but close enough to carry copies.
         assert_eq!(choice.and_then(|c| c.race), Some(Route::Relay));
+    }
+
+    #[test]
+    fn the_hold_stops_an_immediate_switch_back() {
+        let relay_wins = [c(Route::Direct, Some(80)), c(Route::Relay, Some(40))];
+        let direct_wins = [c(Route::Direct, Some(40)), c(Route::Relay, Some(80))];
+        let mut st = Stability::default();
+        let (mut t, mut route) = (Instant::now(), Route::Direct);
+        run(&mut route, &relay_wins, &mut st, &mut t, 5);
+        assert_eq!(route, Route::Relay);
+        let switched = t.checked_sub(Duration::from_secs(2)).unwrap_or(t);
+        // Direct is faster again right away: it proves itself, then waits.
+        run(&mut route, &direct_wins, &mut st, &mut t, 5);
+        assert_eq!(route, Route::Relay);
+        assert_eq!(st.reason(), Some(Reason::Holding { to: Route::Direct }));
+        while t < switched + HOLD_MIN {
+            run(&mut route, &direct_wins, &mut st, &mut t, 1);
+        }
+        run(&mut route, &direct_wins, &mut st, &mut t, 1);
+        assert_eq!(route, Route::Direct);
+    }
+
+    #[test]
+    fn flapping_doubles_the_hold_up_to_five_minutes() {
+        let a = [c(Route::Direct, Some(80)), c(Route::Relay, Some(40))];
+        let b = [c(Route::Direct, Some(40)), c(Route::Relay, Some(80))];
+        let mut st = Stability::default();
+        let (mut t, mut route) = (Instant::now(), Route::Direct);
+        let mut switches = Vec::new();
+        for round in 0..400 {
+            let before = route;
+            run(
+                &mut route,
+                if (round / 3) % 2 == 0 { &a } else { &b },
+                &mut st,
+                &mut t,
+                1,
+            );
+            if route != before {
+                switches.push(t);
+            }
+        }
+        // Paths trading places every 6 s for 13 minutes: a handful of
+        // switches, ever further apart.
+        assert!(switches.len() <= 6, "{}", switches.len());
+        let gaps: Vec<u64> = switches.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert!(gaps.windows(2).all(|g| g[1] + 6 >= g[0]), "{gaps:?}");
+        assert!(gaps.iter().all(|g| *g >= HOLD_MIN.as_secs()), "{gaps:?}");
+    }
+
+    #[test]
+    fn a_dead_path_is_left_at_once_even_during_the_hold() {
+        let relay_wins = [c(Route::Direct, Some(80)), c(Route::Relay, Some(40))];
+        let mut st = Stability::default();
+        let (mut t, mut route) = (Instant::now(), Route::Direct);
+        run(&mut route, &relay_wins, &mut st, &mut t, 5);
+        assert_eq!(route, Route::Relay);
+        let relay_dead = [c(Route::Direct, Some(80)), c(Route::Relay, Some(UNREACHABLE))];
+        let choice = run(&mut route, &relay_dead, &mut st, &mut t, 1);
+        assert_eq!(route, Route::Direct);
+        assert_eq!(st.reason(), Some(Reason::Replaced));
+        // No copies on a dead path.
+        assert_eq!(choice.and_then(|c| c.race), None);
     }
 
     #[test]
     fn a_lost_path_is_replaced_at_once() {
         let usable = [c(Route::Relay, Some(100)), c(Route::Through(NodeId(3)), Some(60))];
-        let mut pending = None;
-        let choice = choose(Route::Direct, &usable, &mut pending);
+        let mut st = Stability::default();
+        let now = Instant::now();
+        let choice = choose(Route::Direct, &usable, &mut st, now);
         assert_eq!(choice.map(|c| c.best), Some(Route::Through(NodeId(3))));
         // Nothing measured yet: the first (preferred) one.
         let usable = [c(Route::Relay, None)];
         assert_eq!(
-            choose(Route::Direct, &usable, &mut pending).map(|c| c.best),
+            choose(Route::Direct, &usable, &mut st, now).map(|c| c.best),
             Some(Route::Relay)
         );
-        assert_eq!(choose(Route::Direct, &[], &mut pending), None);
+        assert_eq!(choose(Route::Direct, &[], &mut st, now), None);
     }
 
     #[test]
     fn an_unmeasured_current_path_is_kept() {
         let usable = [c(Route::Direct, None), c(Route::Relay, Some(10))];
-        let mut pending = None;
-        for _ in 0..5 {
-            assert_eq!(
-                choose(Route::Direct, &usable, &mut pending).map(|c| c.best),
-                Some(Route::Direct)
-            );
-        }
+        let mut st = Stability::default();
+        let (mut t, mut route) = (Instant::now(), Route::Direct);
+        run(&mut route, &usable, &mut st, &mut t, 10);
+        assert_eq!(route, Route::Direct);
+        assert_eq!(st.reason(), Some(Reason::Measuring));
     }
 
     #[test]
     fn interrupted_confirmation_starts_over() {
         let faster = [c(Route::Direct, Some(100)), c(Route::Relay, Some(50))];
         let equal = [c(Route::Direct, Some(100)), c(Route::Relay, Some(95))];
-        let mut pending = None;
-        choose(Route::Direct, &faster, &mut pending);
-        choose(Route::Direct, &faster, &mut pending);
-        choose(Route::Direct, &equal, &mut pending);
-        assert_eq!(pending, None);
-        choose(Route::Direct, &faster, &mut pending);
-        assert_eq!(pending, Some((Route::Relay, 1)));
+        let mut st = Stability::default();
+        let (mut t, mut route) = (Instant::now(), Route::Direct);
+        run(&mut route, &faster, &mut st, &mut t, 4);
+        run(&mut route, &equal, &mut st, &mut t, 1);
+        assert_eq!(st.reason(), Some(Reason::Fastest));
+        run(&mut route, &faster, &mut st, &mut t, 1);
+        assert_eq!(
+            st.reason(),
+            Some(Reason::Confirming {
+                to: Route::Relay,
+                count: 1
+            })
+        );
+        assert_eq!(route, Route::Direct);
+    }
+
+    #[test]
+    fn a_far_slower_second_path_only_races_when_the_best_loses_packets() {
+        let mut usable = [c(Route::Direct, Some(40)), c(Route::Relay, Some(150))];
+        let mut st = Stability::default();
+        let now = Instant::now();
+        let choice = choose(Route::Direct, &usable, &mut st, now);
+        assert_eq!(choice.and_then(|c| c.race), None);
+        usable[0].loss_pct = 5;
+        let choice = choose(Route::Direct, &usable, &mut st, now);
+        assert_eq!(choice.and_then(|c| c.race), Some(Route::Relay));
     }
 
     #[test]
@@ -356,12 +634,9 @@ mod tests {
             },
             c(Route::Relay, Some(120)),
         ];
-        let mut pending = None;
-        let mut best = Route::Direct;
-        for _ in 0..SWITCH_CONFIRM {
-            best = choose(best, &usable, &mut pending).map_or(best, |c| c.best);
-        }
-        assert_eq!(best, Route::Relay);
+        let mut st = Stability::default();
+        let choice = choose(Route::Direct, &usable, &mut st, t0);
+        assert_eq!(choice.map(|c| c.best), Some(Route::Relay));
     }
 
     #[test]

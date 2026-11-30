@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use overlan_crypto::{PublicKey, StaticKey};
 use overlan_proto::NodeId;
@@ -176,6 +177,110 @@ pub struct PeerView {
     /// A copy of each packet also travels a second path, and the first
     /// copy to arrive is used.
     pub racing: bool,
+    /// Every path to the peer, measured.
+    pub paths: Vec<PathView>,
+    /// How the current path was chosen.
+    pub route: Option<RouteView>,
+    /// The direct path.
+    pub direct: DirectStatus,
+    /// The peer's NAT is strict, once known.
+    pub nat_hard: Option<bool>,
+    /// The peer runs a version with fastest-path features (shortcuts).
+    pub modern: bool,
+}
+
+/// The part a path plays for a peer right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathRole {
+    /// Carries the traffic.
+    Main,
+    /// Carries a copy of each game packet (racing or a handover).
+    Copies,
+    /// Measured and ready, not used.
+    Standby,
+}
+
+/// One way to reach a peer and how it measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathView {
+    /// The path.
+    pub path: Path,
+    /// What it is used for.
+    pub role: PathRole,
+    /// Comparable cost in ms (round trip plus loss and jitter penalties);
+    /// `None` until enough probes were answered.
+    pub score_ms: Option<u32>,
+    /// Latency, loss and jitter.
+    pub quality: LinkQuality,
+    /// Its last probes all went unanswered.
+    pub dead: bool,
+}
+
+/// Why traffic to a peer uses its current path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteReason {
+    /// Not enough measurements yet.
+    Measuring,
+    /// The only path that works.
+    Only,
+    /// No other path is clearly faster.
+    Fastest,
+    /// Moved here recently because it was clearly faster.
+    Switched,
+    /// Moved here because the previous path stopped working.
+    Replaced,
+    /// Another path is faster and is proving it.
+    Confirming {
+        /// The faster path.
+        to: Path,
+        /// Evaluations won so far.
+        count: u8,
+        /// Evaluations needed.
+        needed: u8,
+    },
+    /// Another path proved faster; the switch waits for the hold to end.
+    Holding {
+        /// The faster path.
+        to: Path,
+    },
+}
+
+/// How the current path was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteView {
+    /// Why this path.
+    pub reason: RouteReason,
+    /// Time before another (non-emergency) switch is allowed.
+    pub hold_left: Duration,
+    /// Path changes in the last 5 minutes.
+    pub recent_switches: u8,
+    /// Time since the path last changed.
+    pub since_switch: Option<Duration>,
+}
+
+/// State of the direct path to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectStatus {
+    /// Open and verified.
+    Open,
+    /// Hole punching in progress.
+    Punching,
+    /// A "many doors" attempt is running (one side has a strict NAT).
+    ManyDoors {
+        /// Attempt number.
+        attempt: u32,
+    },
+    /// Not open; the next attempt is scheduled.
+    Retrying {
+        /// Attempts so far.
+        attempts: u32,
+        /// Time until the next one.
+        retry_in: Duration,
+    },
+    /// Both routers are strict: only the relay or a shortcut work.
+    BothStrict,
+    /// No session yet, or this device reaches the server over TCP.
+    Unavailable,
 }
 
 /// Connection to the server as seen by this device.
@@ -189,6 +294,9 @@ pub struct ServerView {
     pub quality: LinkQuality,
     /// Our public endpoint as seen by the server.
     pub reflexive: Option<SocketAddr>,
+    /// This device's NAT is strict (a new public port per destination),
+    /// once checked.
+    pub nat_hard: Option<bool>,
 }
 
 /// Identifies who owns a session index.

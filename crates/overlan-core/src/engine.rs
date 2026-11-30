@@ -31,10 +31,13 @@ use rand::rngs::OsRng;
 use tracing::{debug, info};
 
 use crate::api::{
-    Command, EngineConfig, Event, IndexOwner, MAIN_SOCKET, Output, Path, PeerView, ServerTransport,
-    ServerView, SocketId, Transmit,
+    Command, DirectStatus, EngineConfig, Event, IndexOwner, MAIN_SOCKET, Output, Path, PathRole, PathView,
+    PeerView, RouteReason, RouteView, ServerTransport, ServerView, SocketId, Transmit,
 };
-use crate::routing::{self, Budget, Candidate, FORWARD_COST_MS, RACE_MARGIN_MS, Route, SWITCH_MARGIN_MS};
+use crate::routing::{
+    self, Budget, Candidate, FORWARD_COST_MS, RACE_MARGIN_MS, Reason, Route, SWITCH_CONFIRM,
+    SWITCH_MARGIN_MS, Stability,
+};
 use crate::stats::{LinkQuality, LinkStats};
 
 // Server link timing.
@@ -219,8 +222,8 @@ struct Peer {
     shortcut: Option<Shortcut>,
     /// Where traffic goes (when that path works).
     route: Route,
-    /// A faster route waiting for confirmation.
-    pending: Option<(Route, u8)>,
+    /// Switch history: keeps the route from flapping.
+    stability: Stability,
     /// Where a copy of each packet also goes.
     race: Option<Route>,
     race_budget: Budget,
@@ -266,7 +269,7 @@ impl Peer {
             relay_stats: LinkStats::default(),
             shortcut: None,
             route: Route::Relay,
-            pending: None,
+            stability: Stability::default(),
             race: None,
             race_budget: Budget::new(RACE_RATE, RACE_BURST, now),
             forward_budget: Budget::new(FORWARD_RATE, FORWARD_BURST, now),
@@ -299,7 +302,7 @@ impl Peer {
         self.relay_stats.reset();
         self.shortcut = None;
         self.route = Route::Relay;
-        self.pending = None;
+        self.stability = Stability::default();
         self.race = None;
         self.features = 0;
         self.doors = None;
@@ -378,6 +381,8 @@ pub struct Engine {
     sockets: HashSet<SocketId>,
     next_socket: SocketId,
     next_routes: Instant,
+    /// Time of the latest tick (for durations in views).
+    clock: Instant,
 }
 
 impl std::fmt::Debug for Engine {
@@ -435,6 +440,7 @@ impl Engine {
             sockets: HashSet::new(),
             next_socket: MAIN_SOCKET,
             next_routes: now,
+            clock: now,
         }
     }
 
@@ -463,6 +469,7 @@ impl Engine {
             transport: self.link.transport,
             quality: self.link.stats.quality(),
             reflexive: self.link.reflexive,
+            nat_hard: self.nat.hard,
         }
     }
 
@@ -484,11 +491,127 @@ impl Engine {
                         .and_then(|via| p.stats_for(via))
                         .map_or_else(LinkQuality::default, LinkStats::quality),
                     racing: via.is_some() && self.race_via(p).is_some(),
+                    paths: self.path_views(p),
+                    route: p.session.as_ref().map(|_| self.route_view(p)),
+                    direct: self.direct_status(p),
+                    nat_hard: p.nat.as_ref().map(|(hard, _)| *hard),
+                    modern: p.supports(FEATURE_SHORTCUTS),
                 }
             })
             .collect();
         list.sort_by_key(|a| a.info.name.to_lowercase());
         list
+    }
+
+    fn route_path(peer: &Peer, route: Route) -> Path {
+        match route {
+            Route::Direct => peer.direct.map_or(Path::Relay, |(addr, _)| Path::Direct(addr)),
+            Route::Relay => Path::Relay,
+            Route::Through(node) => Path::Shortcut(node),
+        }
+    }
+
+    fn path_views(&self, peer: &Peer) -> Vec<PathView> {
+        if peer.session.is_none() {
+            return Vec::new();
+        }
+        let main = self.via_for(peer);
+        let race = self.race_via(peer);
+        let mut list = Vec::with_capacity(3);
+        let mut add = |via: Via, path: Path, stats: &LinkStats| {
+            let role = if via == main {
+                PathRole::Main
+            } else if Some(via) == race {
+                PathRole::Copies
+            } else {
+                PathRole::Standby
+            };
+            let score = routing::score(stats);
+            list.push(PathView {
+                path,
+                role,
+                score_ms: score.filter(|s| *s < routing::UNREACHABLE),
+                quality: stats.quality(),
+                dead: score == Some(routing::UNREACHABLE),
+            });
+        };
+        if let Some(direct) = peer.direct {
+            add(Via::direct(direct), Path::Direct(direct.0), &peer.direct_stats);
+        }
+        if self.link.confirmed {
+            add(Via::Relay, Path::Relay, &peer.relay_stats);
+        }
+        if let Some(shortcut) = &peer.shortcut
+            && self.shortcut_usable(peer, shortcut.via)
+        {
+            add(
+                Via::Through(shortcut.via),
+                Path::Shortcut(shortcut.via),
+                &shortcut.stats,
+            );
+        }
+        list
+    }
+
+    fn route_view(&self, peer: &Peer) -> RouteView {
+        let now = self.clock;
+        let st = &peer.stability;
+        let reason = match st.reason() {
+            None | Some(Reason::Measuring) => RouteReason::Measuring,
+            Some(Reason::Only) => RouteReason::Only,
+            Some(Reason::Fastest) => RouteReason::Fastest,
+            Some(Reason::Switched) => RouteReason::Switched,
+            Some(Reason::Replaced) => RouteReason::Replaced,
+            Some(Reason::Confirming { to, count }) => RouteReason::Confirming {
+                to: Self::route_path(peer, to),
+                count,
+                needed: SWITCH_CONFIRM,
+            },
+            Some(Reason::Holding { to }) => RouteReason::Holding {
+                to: Self::route_path(peer, to),
+            },
+        };
+        RouteView {
+            reason,
+            hold_left: st.hold_left(now),
+            recent_switches: u8::try_from(st.recent_switches()).unwrap_or(u8::MAX),
+            since_switch: st.switched_at().map(|at| now.saturating_duration_since(at)),
+        }
+    }
+
+    fn direct_status(&self, peer: &Peer) -> DirectStatus {
+        let now = self.clock;
+        if peer.direct.is_some() {
+            return DirectStatus::Open;
+        }
+        if peer.session.is_none() || !matches!(self.link.transport, ServerTransport::Udp(_)) {
+            return DirectStatus::Unavailable;
+        }
+        if let Some(doors) = &peer.doors
+            && now < doors.until
+        {
+            return DirectStatus::ManyDoors {
+                attempt: peer.doors_attempts,
+            };
+        }
+        if now < peer.probe_until {
+            return DirectStatus::Punching;
+        }
+        if let (Some(me), Some((them, _))) = (self.nat.hard, &peer.nat)
+            && me
+            && *them
+        {
+            return DirectStatus::BothStrict;
+        }
+        let next = if peer.doors_attempts > 0 {
+            peer.doors_next.max(peer.next_connect)
+        } else {
+            peer.next_connect
+        };
+        DirectStatus::Retrying {
+            attempts: peer.doors_attempts,
+            retry_in: next.saturating_duration_since(now),
+        }
     }
 
     /// The host opened the TCP connection requested by
@@ -653,6 +776,7 @@ impl Engine {
 
     /// Periodic work; call every 100–250 ms.
     pub fn tick(&mut self, now: Instant) {
+        self.clock = now;
         if self.removed {
             return;
         }
@@ -1466,12 +1590,10 @@ impl Engine {
             });
         }
         let current = peer.route;
-        let mut pending = peer.pending;
-        let choice = routing::choose(current, &usable, &mut pending);
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
-        peer.pending = pending;
+        let choice = routing::choose(current, &usable, &mut peer.stability, now);
         let Some(choice) = choice else {
             peer.race = None;
             return;
@@ -1484,6 +1606,8 @@ impl Engine {
                 to = ?choice.best,
                 from_ms = ?ms(current),
                 to_ms = ?ms(choice.best),
+                reason = ?peer.stability.reason(),
+                switches_5min = peer.stability.recent_switches(),
                 "path changed"
             );
             peer.route = choice.best;
@@ -1812,9 +1936,11 @@ impl Engine {
         }
         match via {
             Via::Direct(addr, socket) => {
-                if peer.direct.is_none() {
+                if peer.direct.is_none()
+                    && peer.route == Route::Relay
+                    && routing::score(&peer.relay_stats).is_none()
+                {
                     peer.route = Route::Direct;
-                    peer.pending = None;
                 }
                 peer.direct = Some((addr, socket));
                 peer.direct_rx = now;
@@ -1877,9 +2003,13 @@ impl Engine {
             if previous != Some((addr, socket)) {
                 info!(%node, %addr, socket, "direct path established");
                 peer.direct_stats.reset();
-                if previous.is_none() && peer.route == Route::Relay {
+                // Straight to the new path only while the relay has no
+                // numbers yet; otherwise it must prove itself first.
+                if previous.is_none()
+                    && peer.route == Route::Relay
+                    && routing::score(&peer.relay_stats).is_none()
+                {
                     peer.route = Route::Direct;
-                    peer.pending = None;
                 }
                 if peer.doors.take().is_some() {
                     info!(%node, "many doors: direct path opened");

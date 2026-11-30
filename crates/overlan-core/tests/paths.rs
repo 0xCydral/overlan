@@ -650,3 +650,30 @@ fn a_shortcut_through_a_member_beats_a_slow_direct_path() {
     assert!(back.is_some(), "a->b {:?}", net.path(a, b));
     assert_eq!(net.deliver_many(a, b, 10), 10);
 }
+
+#[test]
+fn a_faster_relay_wins_once_and_traffic_stays_there() {
+    // Two homes in neighbouring countries whose providers route poorly
+    // between them, both a few ms from the relay (the real Bogotá case:
+    // direct ~60 ms, relay ~30 ms).
+    let mut net = Net::new();
+    let a = net.join("A", NatKind::Easy, [198, 51, 100, 10], 5);
+    let b = net.join("B", NatKind::Easy, [203, 0, 113, 20], 10);
+    net.link(a, b, 30);
+    let mut changes = 0;
+    let mut last = None;
+    for _ in 0..300 {
+        net.run(Duration::from_secs(1));
+        let now = net.path(a, b).map(|p| matches!(p, Path::Relay));
+        if last.is_some() && now != last {
+            changes += 1;
+        }
+        last = now;
+    }
+    assert_eq!(net.path(a, b), Some(Path::Relay));
+    // At most: relay (while punching), direct (when it opens before the
+    // relay is measured), relay again once proven. Never back and forth.
+    assert!(changes <= 2, "{changes} path changes in 5 minutes");
+    let rtt = net.rtt(a, b).unwrap_or(u32::MAX);
+    assert!(rtt <= 40, "rtt {rtt}");
+}

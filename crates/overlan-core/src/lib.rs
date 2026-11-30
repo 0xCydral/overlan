@@ -29,7 +29,7 @@ mod routing;
 pub mod stats;
 
 pub use api::{
-    Command, EngineConfig, Event, JoinCredentials, MAIN_SOCKET, Output, Path, PeerView, ServerTransport,
-    ServerView, SocketId, Transmit,
+    Command, DirectStatus, EngineConfig, Event, JoinCredentials, MAIN_SOCKET, Output, Path, PathRole,
+    PathView, PeerView, RouteReason, RouteView, ServerTransport, ServerView, SocketId, Transmit,
 };
 pub use engine::Engine;
