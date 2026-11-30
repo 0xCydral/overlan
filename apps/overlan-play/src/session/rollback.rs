@@ -258,6 +258,15 @@ impl SyncTest {
     }
 
     pub(crate) fn step(&mut self, core: &mut Core, local: u16) -> Result<()> {
+        if self.failed {
+            // The verdict is in; keep the game running for a look.
+            host::with(|h| {
+                h.inputs = [0; host::MAX_PORTS];
+                h.inputs[0] = local;
+            });
+            core.run();
+            return Ok(());
+        }
         let (a, b) = (self.random(), self.random());
         self.session.add_local_input(0, local | a)?;
         self.session.add_local_input(1, b)?;

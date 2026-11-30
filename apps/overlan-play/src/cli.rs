@@ -42,6 +42,14 @@ pub(crate) struct Args {
     #[arg(long = "option", value_parser = parse_option)]
     pub(crate) options: Vec<(String, String)>,
 
+    /// The game's name shown to people (default: the file name).
+    #[arg(long)]
+    pub(crate) title: Option<String>,
+
+    /// The console's short id (such as `snes`), announced in the game room.
+    #[arg(long)]
+    pub(crate) console: Option<String>,
+
     /// Open a game room and wait for a friend to join.
     #[arg(long)]
     pub(crate) host: bool,
@@ -100,6 +108,8 @@ impl Args {
             save_dir: None,
             save: None,
             options: Vec::new(),
+            title: None,
+            console: None,
             host: false,
             mode: None,
             join: None,

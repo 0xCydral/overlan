@@ -58,8 +58,13 @@ pub enum Mode {
 pub struct Offer {
     /// The game's name, for people.
     pub title: String,
+    /// Which console the game is for (a short id such as `snes`), if known.
+    pub console: Option<String>,
     /// [`fingerprint`] of the game file.
     pub game: String,
+    /// Size of the game file in bytes: lets others find their copy without
+    /// fingerprinting every game they have.
+    pub size: u64,
     /// [`fingerprint`] of the emulator core.
     pub core: String,
     pub mode: Mode,
@@ -220,7 +225,9 @@ pub struct Room {
 #[derive(Debug, Clone)]
 pub struct Table {
     pub title: String,
+    pub console: Option<String>,
     pub game: String,
+    pub size: u64,
     pub core: String,
     pub mode: Mode,
     pub udp_port: u16,
@@ -294,7 +301,9 @@ fn serve(
     let answer = match request {
         Request::Query { .. } => Answer::Offer(Offer {
             title: table.title.clone(),
+            console: table.console.clone(),
             game: table.game.clone(),
+            size: table.size,
             core: table.core.clone(),
             mode: table.mode,
             open: !taken.load(Ordering::SeqCst),
@@ -376,7 +385,9 @@ mod tests {
     fn table(mode: Mode) -> Table {
         Table {
             title: "Pokemon Emerald".into(),
+            console: Some("gba".into()),
             game: "aa".into(),
+            size: 16 * 1024 * 1024,
             core: "cc".into(),
             mode,
             udp_port: 7310,
@@ -394,6 +405,8 @@ mod tests {
         let room = Room::open(0, table(Mode::Rollback))?;
         let offer = query(local(&room))?;
         assert_eq!(offer.title, "Pokemon Emerald");
+        assert_eq!(offer.console.as_deref(), Some("gba"));
+        assert_eq!(offer.size, 16 * 1024 * 1024);
         assert!(offer.open);
         assert!(query(local(&room))?.open);
         Ok(())

@@ -93,10 +93,11 @@ fn run(args: &Args) -> Result<()> {
         .unwrap_or_default();
     let system_dir = args.system_dir.clone().unwrap_or_else(|| game_dir.clone());
     let save_dir = args.save_dir.clone().unwrap_or_else(|| game_dir.clone());
-    let title = args
-        .game
-        .file_stem()
-        .map_or_else(|| "Overlan Play".to_owned(), |s| s.to_string_lossy().into_owned());
+    let title = args.title.clone().unwrap_or_else(|| {
+        args.game
+            .file_stem()
+            .map_or_else(|| "Overlan Play".to_owned(), |s| s.to_string_lossy().into_owned())
+    });
 
     // Joining happens before the core starts: the host's options apply.
     let joined = match args.join {
@@ -184,7 +185,11 @@ fn host_session(args: &Args, title: String) -> Result<Session> {
     );
     let table = Table {
         title,
+        console: args.console.clone(),
         game: overlan_lobby::fingerprint(&args.game).context("cannot read the game")?,
+        size: std::fs::metadata(&args.game)
+            .context("cannot read the game")?
+            .len(),
         core: overlan_lobby::fingerprint(&args.core).context("cannot read the core")?,
         mode,
         udp_port: args.udp_port,
