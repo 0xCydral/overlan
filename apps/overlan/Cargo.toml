@@ -15,6 +15,8 @@ workspace = true
 [dependencies]
 overlan-ipc.workspace = true
 overlan-ui.workspace = true
+overlan-lobby.workspace = true
+overlan-update = { workspace = true, features = ["http"] }
 iced.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 futures.workspace = true
@@ -24,6 +26,7 @@ directories.workspace = true
 sys-locale.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+rfd = "0.17.2"
 
 [build-dependencies]
 # Embeds the icon and the version information (Windows).

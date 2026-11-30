@@ -99,6 +99,7 @@ pub(crate) fn toolbar<'a, Message: Clone + 'a>(
 
     let mut items = row![
         button(Tab::Members, Icon::Users, Key::NavMembers, None),
+        button(Tab::Play, Icon::Gamepad, Key::NavPlay, None),
         button(Tab::Chat, Icon::Chat, Key::NavChat, Some(unread_chat)),
     ]
     .spacing(4);

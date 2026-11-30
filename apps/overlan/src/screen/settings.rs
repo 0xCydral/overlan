@@ -13,9 +13,16 @@ use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::text::{caption, secondary, strong};
 use overlan_ui::widget::toggle::toggle;
 
-use super::{Ctx, page};
+use std::path::Path;
+
+use overlan_ui::icon::Icon;
+use overlan_ui::widget::button::Size;
+
+use super::{Ctx, page, play};
 use crate::action::{Action, Dialog, Purpose};
 use crate::i18n::{Key, Lang};
+use crate::play::catalog::Console;
+use crate::screen::play::Request;
 use crate::validate;
 
 /// The version of this application.
@@ -41,6 +48,8 @@ pub(crate) enum Msg {
     InstallUpdate,
     Advanced(bool),
     CopyReport,
+    ChooseFolder,
+    Component(Console, bool),
 }
 
 impl State {
@@ -92,15 +101,25 @@ impl State {
             Msg::InstallUpdate => Some(Action::Send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate)),
             Msg::Advanced(on) => Some(Action::SetAdvanced(on)),
             Msg::CopyReport => snapshot.map(|s| Action::Copy(crate::report::build(s, APP_VERSION))),
+            Msg::ChooseFolder => Some(Action::Play(vec![Request::PickFolder])),
+            Msg::Component(console, true) => Some(Action::Play(vec![Request::Install(console)])),
+            Msg::Component(console, false) => Some(Action::Play(vec![Request::Remove(console)])),
         }
     }
 }
 
-pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
+pub(crate) fn view<'a>(
+    state: &'a State,
+    ctx: &Ctx<'_>,
+    snapshot: &'a Snapshot,
+    play: &'a play::State,
+    folder: Option<&'a Path>,
+) -> Element<'a, Msg> {
     page(vec![
         profile_section(state, ctx, snapshot),
         network_section(state, ctx, snapshot),
         general_section(ctx),
+        components_section(ctx, play, folder),
         updates_section(ctx, snapshot.update.as_ref()),
         diagnostics_section(ctx),
         troubleshooting_section(ctx),
@@ -204,6 +223,72 @@ fn general_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     ]
     .spacing(SPACE_MD)
     .into()
+}
+
+/// Overlan Play: the games folder and the console emulators.
+fn components_section<'a>(ctx: &Ctx<'_>, play: &play::State, folder: Option<&Path>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let folder_text = folder.map_or_else(
+        || lang.t(Key::GamesFolderNone).to_owned(),
+        |f| path_tail(&f.display().to_string(), 34),
+    );
+    let mut list = column![
+        section_header(lang.t(Key::SettingsComponents), None),
+        caption(lang.t(Key::SettingsComponentsText)).width(Length::Fill),
+        row![
+            column![secondary(lang.t(Key::GamesFolder)), caption(folder_text)]
+                .spacing(2)
+                .width(Length::Fill),
+            button(lang.t(Key::PlayChangeFolder))
+                .size(Size::Small)
+                .icon(Icon::Folder)
+                .on_press(Msg::ChooseFolder),
+        ]
+        .spacing(SPACE_MD)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(SPACE_MD);
+    for console in Console::ALL {
+        let core = console.core();
+        let detail = format!("{} \u{b7} {}", core.name, play::megabytes(core.file().size));
+        let action: Element<'a, Msg> = if play.installed.contains(&console) {
+            button(lang.t(Key::ComponentRemove))
+                .size(Size::Small)
+                .variant(Variant::Ghost)
+                .on_press(Msg::Component(console, false))
+                .into()
+        } else {
+            let installing = play.installing.contains(&console);
+            button(lang.t(Key::ComponentInstall))
+                .size(Size::Small)
+                .icon(Icon::Download)
+                .loading_maybe(installing.then_some(ctx.seconds))
+                .on_press_maybe((!installing).then_some(Msg::Component(console, true)))
+                .into()
+        };
+        list = list.push(
+            row![
+                column![secondary(console.name()), caption(detail)]
+                    .spacing(2)
+                    .width(Length::Fill),
+                action,
+            ]
+            .spacing(SPACE_MD)
+            .align_y(Alignment::Center),
+        );
+    }
+    list.into()
+}
+
+/// A long path shortened at the start, where it matters least:
+/// `…\Games\SNES`.
+fn path_tail(path: &str, max_chars: usize) -> String {
+    let count = path.chars().count();
+    if count <= max_chars {
+        return path.to_owned();
+    }
+    let tail: String = path.chars().skip(count - max_chars.saturating_sub(1)).collect();
+    format!("\u{2026}{tail}")
 }
 
 fn diagnostics_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
@@ -320,9 +405,21 @@ fn about_section<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Msg> {
         section_header(lang.t(Key::AboutSection), None),
         key_value(lang.t(Key::AboutApp), APP_VERSION),
         key_value(lang.t(Key::AboutService), &snapshot.service_version),
+        caption(lang.t(Key::CreditsPlay)).width(Length::Fill),
+        credits(),
     ]
     .spacing(SPACE_SM)
     .into()
+}
+
+/// The emulators Overlan Play downloads, with their licenses.
+fn credits<'a>() -> Element<'a, Msg> {
+    let mut list = column![key_value("Overlan Play", "GPL-3.0")].spacing(SPACE_XS);
+    for console in Console::ALL {
+        let core = console.core();
+        list = list.push(key_value(core.name, core.license));
+    }
+    list.into()
 }
 
 fn own_name(snapshot: Option<&Snapshot>) -> Option<&str> {
@@ -361,6 +458,15 @@ mod tests {
             problem: None,
             update: None,
         }
+    }
+
+    #[test]
+    fn long_paths_keep_their_end() {
+        assert_eq!(path_tail("C:\\Games", 34), "C:\\Games");
+        let long = "C:\\Users\\Someone\\AppData\\Local\\Overlan\\Games\\SNES";
+        let short = path_tail(long, 20);
+        assert_eq!(short.chars().count(), 20);
+        assert!(short.starts_with('\u{2026}') && short.ends_with("Games\\SNES"));
     }
 
     #[test]

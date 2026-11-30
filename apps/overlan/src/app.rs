@@ -1,5 +1,8 @@
 //! Application state, update loop and view dispatch.
 
+mod playing;
+
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -18,8 +21,13 @@ use overlan_ui::widget::toast::{self, toast_layer};
 use crate::action::{Action, Dialog, Purpose, Tab};
 use crate::i18n::{Key, Lang};
 use crate::ipc::{self, Handle, LinkIssue, Tracker};
+use crate::play::catalog::Console;
+use crate::play::components::InstallError;
+use crate::play::library::Game;
 use crate::prefs::{self, Prefs};
-use crate::screen::{self, Ctx, admin, chat, home, onboarding, settings};
+use crate::screen::{self, Ctx, admin, chat, home, onboarding, play, settings};
+
+use self::playing::{JoinError, Running};
 
 /// How long a toast stays visible.
 const TOAST_DURATION: Duration = Duration::from_millis(2500);
@@ -54,6 +62,13 @@ pub(crate) enum Message {
     Chat(chat::Msg),
     Admin(admin::Msg),
     Settings(settings::Msg),
+    Play(play::Msg),
+    /// The folder dialog closed.
+    FolderPicked(Option<PathBuf>),
+    PlayInstalled(Console, Result<(), InstallError>),
+    JoinResolved(IpAddr, Result<Game, JoinError>),
+    /// Checks whether the running game has closed.
+    PlayTick,
     Navigate(Tab),
     /// Forget a removed membership.
     LeaveRemoved,
@@ -118,6 +133,12 @@ pub(crate) struct App {
     chat: chat::State,
     admin: admin::State,
     settings: settings::State,
+    play: play::State,
+    /// Overlan Play's per-user data folder.
+    play_data: Option<PathBuf>,
+    running: Option<Running>,
+    /// A friend's game to join once its console is installed.
+    pending_join: Option<(Game, IpAddr)>,
     dialog: Option<Dialog>,
     toast: Option<Toast>,
     toast_seq: u64,
@@ -128,10 +149,10 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new() -> (Self, Task<Message>) {
         let prefs_path = prefs::default_path();
         let prefs = prefs_path.as_deref().map(Prefs::load_from).unwrap_or_default();
-        Self {
+        let mut app = Self {
             lang: prefs.language.unwrap_or_else(Lang::detect),
             prefs,
             prefs_path,
@@ -147,13 +168,19 @@ impl App {
             chat: chat::State::default(),
             admin: admin::State::default(),
             settings: settings::State::default(),
+            play: play::State::default(),
+            play_data: crate::play::data_dir(),
+            running: None,
+            pending_join: None,
             dialog: None,
             toast: None,
             toast_seq: 0,
             unread_chat: 0,
             dismissed_problem: None,
             dismissed_update: None,
-        }
+        };
+        let task = app.start_play();
+        (app, task)
     }
 
     fn theme(_state: &Self) -> Theme {
@@ -162,11 +189,14 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let service = ipc::subscription(&self.endpoint).map(Message::Ipc);
+        let mut subscriptions = vec![service];
         if self.animating() {
-            Subscription::batch([service, anim::frames().map(Message::Frame)])
-        } else {
-            service
+            subscriptions.push(anim::frames().map(Message::Frame));
         }
+        if self.running.is_some() {
+            subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PlayTick));
+        }
+        Subscription::batch(subscriptions)
     }
 
     /// Whether something visible is animated. Frames are only requested
@@ -174,7 +204,7 @@ impl App {
     fn animating(&self) -> bool {
         let busy_status = matches!(self.status(), Some(Status::Connecting | Status::Joining));
         let screen_animates = matches!(self.route(), Route::Loading | Route::Unavailable(_));
-        screen_animates || busy_status || self.pending.any(|_| true)
+        screen_animates || busy_status || self.pending.any(|_| true) || self.play.busy()
     }
 
     fn status(&self) -> Option<Status> {
@@ -231,6 +261,14 @@ impl App {
                 let action = self.settings.update(msg, self.snapshot.as_ref());
                 self.perform_all(action)
             }
+            Message::Play(msg) => {
+                let action = self.play.update(msg);
+                self.perform_all(action)
+            }
+            Message::FolderPicked(folder) => self.folder_picked(folder),
+            Message::PlayInstalled(console, result) => self.installed(console, result),
+            Message::JoinResolved(address, result) => self.join_resolved(address, result),
+            Message::PlayTick => self.play_tick(),
             Message::Navigate(tab) => self.navigate(tab),
             Message::LeaveRemoved => self.send(RequestKind::Leave, Purpose::Leave),
             Message::ConfirmDialog => self.confirm_dialog(),
@@ -285,6 +323,10 @@ impl App {
                 self.save_prefs();
                 Task::none()
             }
+            Action::Play(requests) => {
+                let tasks: Vec<_> = requests.into_iter().map(|r| self.play_request(r)).collect();
+                Task::batch(tasks)
+            }
         }
     }
 
@@ -314,7 +356,7 @@ impl App {
                 self.settings.sync(self.snapshot.as_ref());
                 Task::none()
             }
-            Tab::Members => Task::none(),
+            Tab::Members | Tab::Play => Task::none(),
         }
     }
 
@@ -376,10 +418,7 @@ impl App {
             // The greeting is consumed while connecting.
             ServiceMessage::Hello { .. } => Task::none(),
             ServiceMessage::Response { id, response } => self.on_response(id, response),
-            ServiceMessage::Event(ServiceEvent::State(snapshot)) => {
-                self.apply_snapshot(*snapshot);
-                Task::none()
-            }
+            ServiceMessage::Event(ServiceEvent::State(snapshot)) => self.apply_snapshot(*snapshot),
             ServiceMessage::Event(ServiceEvent::Chat(message)) => {
                 self.on_chat(message);
                 Task::none()
@@ -390,10 +429,7 @@ impl App {
     fn on_response(&mut self, id: u64, response: Response) -> Task<Message> {
         let purpose = self.pending.resolve(id);
         match response {
-            Response::State(snapshot) => {
-                self.apply_snapshot(*snapshot);
-                Task::none()
-            }
+            Response::State(snapshot) => self.apply_snapshot(*snapshot),
             Response::Ok => self.on_ok(purpose),
             Response::Invite { id, code, expires_at } => {
                 if let Some(Purpose::CreateInvite(label)) = purpose {
@@ -464,8 +500,9 @@ impl App {
 
     // ----- state from the service --------------------------------------
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot) {
+    fn apply_snapshot(&mut self, snapshot: Snapshot) -> Task<Message> {
         let previous = self.snapshot.take();
+        let first = previous.is_none();
         if previous.as_ref().map(|old| old.problem) != Some(snapshot.problem) {
             self.dismissed_problem = None;
         }
@@ -487,6 +524,11 @@ impl App {
         self.snapshot = Some(snapshot);
         if self.tab != Tab::Settings {
             self.settings.sync(self.snapshot.as_ref());
+        }
+        if first {
+            self.clear_stale_room()
+        } else {
+            Task::none()
         }
     }
 
@@ -579,9 +621,17 @@ impl App {
         let tab = self.current_tab();
         let page: Element<'a, Message> = match tab {
             Tab::Members => home::view(&self.home, ctx, snapshot).map(Message::Home),
+            Tab::Play => play::view(&self.play, ctx, snapshot, self.play_setup()).map(Message::Play),
             Tab::Chat => chat::view(&self.chat, ctx, snapshot).map(Message::Chat),
             Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
-            Tab::Settings => settings::view(&self.settings, ctx, snapshot).map(Message::Settings),
+            Tab::Settings => settings::view(
+                &self.settings,
+                ctx,
+                snapshot,
+                &self.play,
+                self.prefs.games_dir.as_deref(),
+            )
+            .map(Message::Settings),
         };
         let problem = snapshot
             .problem

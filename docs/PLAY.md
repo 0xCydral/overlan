@@ -50,6 +50,39 @@ The first time a save file is used, a copy is kept next to it
 (`<save>.overlan-backup`), and saves are written through a temporary file, so
 a session can never cost anyone their save.
 
+## In the app
+
+The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playing.rs`):
+
+- **Games folder.** Chosen once with the system folder dialog; scanned
+  (four levels deep) for known extensions and grouped by console. Titles drop
+  the usual dump tags.
+- **Consoles (components).** One emulator core per console, downloaded on
+  demand from the `components-1` release of the releases repository into the
+  user's data folder (`%LOCALAPPDATA%\Overlan\Overlan\data\play\components`,
+  `~/.local/share/overlan/play/components`). Sizes and SHA-256 hashes are
+  pinned in `src/play/catalog.rs`, so a core is trusted for its bytes; it is
+  written under a temporary name and renamed, so a broken download never
+  counts as installed. The first visit with games shows a picker with the
+  consoles that have games preselected; Settings lists every console with
+  Install/Remove, the games folder and the credits.
+- **Create game** starts the player with `--host` and announces the room as
+  this member "hosting" the game on port 7312 (the existing presence; no
+  protocol change). The announcement is withdrawn when the player closes (or,
+  after a crash of the app, at its next start).
+- **Join** (Play tab, or the member's details) looks into the room, finds the
+  local copy by size and fingerprint, installs the console if needed and
+  starts the player with `--join`. Problems become plain messages: no copy of
+  that game, room full, game gone, different version.
+
+| Console | Core | Together |
+| --- | --- | --- |
+| NES | FCEUmm | Rollback |
+| Super Nintendo | Snes9x | Rollback |
+| Genesis / Mega Drive | Genesis Plus GX | Rollback |
+| Game Boy / Color | Gambatte | Alone (fails the rollback self-check; link play later) |
+| Game Boy Advance | gpSP | Link cable (fails the rollback self-check; not needed) |
+
 ## Game rooms
 
 The player who starts a game opens a room (`crates/overlan-lobby`): a TCP

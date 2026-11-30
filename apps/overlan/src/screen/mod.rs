@@ -9,6 +9,7 @@ pub(crate) mod chat;
 pub(crate) mod home;
 pub(crate) mod loading;
 pub(crate) mod onboarding;
+pub(crate) mod play;
 pub(crate) mod removed;
 pub(crate) mod settings;
 pub(crate) mod shell;

@@ -1,0 +1,137 @@
+//! The user's games: found by scanning their games folder.
+//!
+//! A game is any file with a known extension (see [`Console`]). Titles come
+//! from the file name without the usual dump tags ("(USA)", "[!]"…).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::catalog::Console;
+
+/// How deep the scan goes into sub-folders.
+const MAX_DEPTH: usize = 4;
+/// Stop after this many games (a mistaken folder like the whole disk).
+const MAX_GAMES: usize = 5000;
+
+/// One game file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Game {
+    pub(crate) path: PathBuf,
+    pub(crate) title: String,
+    pub(crate) console: Console,
+    pub(crate) size: u64,
+}
+
+/// Finds the games under `root` (blocking: run it off the UI thread),
+/// sorted by console and title.
+pub(crate) fn scan(root: &Path) -> Vec<Game> {
+    let mut games = Vec::new();
+    visit(root, 0, &mut games);
+    games.sort_by_key(|g| (g.console, g.title.to_lowercase()));
+    games
+}
+
+fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if games.len() >= MAX_GAMES {
+            return;
+        }
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        let hidden = entry.file_name().to_string_lossy().starts_with('.');
+        if kind.is_dir() {
+            if depth < MAX_DEPTH && !hidden {
+                visit(&path, depth + 1, games);
+            }
+            continue;
+        }
+        let Some(console) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(Console::for_extension)
+        else {
+            continue;
+        };
+        let size = entry.metadata().map(|m| m.len()).unwrap_or_default();
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        games.push(Game {
+            title: clean_title(&stem),
+            path,
+            console,
+            size,
+        });
+    }
+}
+
+/// A game's name from its file name: no bracketed tags, no underscores.
+pub(crate) fn clean_title(stem: &str) -> String {
+    let mut title = String::with_capacity(stem.len());
+    let mut depth = 0usize;
+    for c in stem.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '_' if depth == 0 => title.push(' '),
+            _ if depth == 0 => title.push(c),
+            _ => {}
+        }
+    }
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() { stem.to_owned() } else { title }
+}
+
+/// The local copy of a game a friend offers: same console and size, then
+/// the same fingerprint (blocking: it reads the candidates).
+pub(crate) fn find_copy<'a>(
+    games: &'a [Game],
+    console: Option<Console>,
+    size: u64,
+    fingerprint: &str,
+) -> Option<&'a Game> {
+    games
+        .iter()
+        .filter(|g| g.size == size && console.is_none_or(|c| c == g.console))
+        .find(|g| overlan_lobby::fingerprint(&g.path).is_ok_and(|f| f == fingerprint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_lose_their_tags() {
+        assert_eq!(clean_title("Super Mario Kart (USA) [!]"), "Super Mario Kart");
+        assert_eq!(
+            clean_title("Pokemon_-_Emerald_Version_(U)"),
+            "Pokemon - Emerald Version"
+        );
+        assert_eq!(clean_title("(Unl)"), "(Unl)");
+    }
+
+    #[test]
+    fn scanning_finds_known_games_in_sub_folders() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("overlan-library-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("SNES"))?;
+        fs::create_dir_all(root.join(".hidden"))?;
+        fs::write(root.join("SNES").join("Zelda (USA).sfc"), b"zelda")?;
+        fs::write(root.join("Emerald.gba"), b"emerald")?;
+        fs::write(root.join("notes.txt"), b"x")?;
+        fs::write(root.join(".hidden").join("Secret.nes"), b"x")?;
+        let games = scan(&root);
+        let found: Vec<_> = games.iter().map(|g| (g.title.as_str(), g.console)).collect();
+        assert_eq!(found, vec![("Zelda", Console::Snes), ("Emerald", Console::Gba)]);
+
+        let print = overlan_lobby::fingerprint(&root.join("Emerald.gba"))?;
+        assert_eq!(
+            find_copy(&games, Some(Console::Gba), 7, &print).map(|g| g.title.as_str()),
+            Some("Emerald")
+        );
+        assert!(find_copy(&games, Some(Console::Gba), 8, &print).is_none());
+        assert!(find_copy(&games, Some(Console::Snes), 7, &print).is_none());
+        fs::remove_dir_all(&root)
+    }
+}

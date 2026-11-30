@@ -581,9 +581,10 @@ fn sample_members(now: u64) -> Vec<Member> {
         },
         // The relay is clearly faster than the direct route.
         Member {
+            // An Overlan Play game room.
             hosting: Some(Hosting {
-                game: "Minecraft".into(),
-                port: None,
+                game: "Super Mario Kart".into(),
+                port: Some(overlan_lobby::ROOM_PORT),
             }),
             paths: vec![
                 measured(

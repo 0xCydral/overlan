@@ -21,6 +21,10 @@ pub(crate) struct Prefs {
     pub(crate) language: Option<Lang>,
     /// Show route decisions, path scores, loss, jitter and NAT details.
     pub(crate) advanced: bool,
+    /// The folder Overlan Play scans for games.
+    pub(crate) games_dir: Option<std::path::PathBuf>,
+    /// The first-run console picker of Overlan Play was answered.
+    pub(crate) play_picked: bool,
 }
 
 impl Prefs {
@@ -83,6 +87,8 @@ mod tests {
         let prefs = Prefs {
             language: Some(Lang::Es),
             advanced: true,
+            games_dir: Some(PathBuf::from("games")),
+            play_picked: true,
         };
         prefs.save_to(&path).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(Prefs::load_from(&path), prefs);
@@ -122,12 +128,14 @@ mod tests {
         Prefs {
             language: Some(Lang::En),
             advanced: false,
+            ..Prefs::default()
         }
         .save_to(&path)
         .unwrap_or_else(|e| panic!("{e}"));
         Prefs {
             language: Some(Lang::Es),
             advanced: false,
+            ..Prefs::default()
         }
         .save_to(&path)
         .unwrap_or_else(|e| panic!("{e}"));

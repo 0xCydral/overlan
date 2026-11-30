@@ -1,0 +1,259 @@
+//! The consoles Overlan Play supports and the emulator core of each.
+//!
+//! Cores are downloaded on demand from Overlan's own releases. Their sizes
+//! and SHA-256 hashes are pinned here, inside the (signed, updated) app, so
+//! a download is trusted because of the bytes it has, not where it came
+//! from. Changing a core means a new app release.
+
+/// Where the cores are published.
+const RELEASE_URL: &str = "https://github.com/Jchnc/overlan-releases/releases/download/components-1";
+
+/// How a console's games are played together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Together {
+    /// Both PCs run the game, only buttons travel (consoles with two or more
+    /// controller ports).
+    Rollback,
+    /// Each PC runs its own game; the link cable's data travels.
+    Link,
+    /// Not yet: the game is played alone.
+    Alone,
+}
+
+/// A consoles Overlan Play supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Console {
+    Nes,
+    Snes,
+    Genesis,
+    GameBoy,
+    Gba,
+}
+
+/// One downloadable file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pinned {
+    /// File name, both on the release and on disk.
+    pub(crate) file: &'static str,
+    pub(crate) size: u64,
+    /// SHA-256, lowercase hex.
+    pub(crate) sha256: &'static str,
+}
+
+impl Pinned {
+    pub(crate) fn url(&self) -> String {
+        format!("{RELEASE_URL}/{}", self.file)
+    }
+
+    /// The SHA-256 as bytes.
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
+        let mut digest = [0u8; 32];
+        let hex = self.sha256.as_bytes();
+        if hex.len() != 64 {
+            return None;
+        }
+        for (byte, pair) in digest.iter_mut().zip(hex.as_chunks::<2>().0) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        }
+        Some(digest)
+    }
+}
+
+/// An emulator core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Core {
+    /// The emulator's name, for the credits.
+    pub(crate) name: &'static str,
+    /// Its license, for the credits.
+    pub(crate) license: &'static str,
+    windows: Pinned,
+    linux: Pinned,
+}
+
+impl Core {
+    /// The build for this operating system.
+    pub(crate) const fn file(&self) -> Pinned {
+        if cfg!(windows) { self.windows } else { self.linux }
+    }
+}
+
+impl Console {
+    pub(crate) const ALL: [Self; 5] = [Self::Nes, Self::Snes, Self::Genesis, Self::GameBoy, Self::Gba];
+
+    /// Short id used in game rooms and settings files.
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Nes => "nes",
+            Self::Snes => "snes",
+            Self::Genesis => "genesis",
+            Self::GameBoy => "gb",
+            Self::Gba => "gba",
+        }
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.id() == id)
+    }
+
+    /// The console's name (the same in every language).
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Nes => "NES",
+            Self::Snes => "Super Nintendo",
+            Self::Genesis => "Genesis / Mega Drive",
+            Self::GameBoy => "Game Boy / Color",
+            Self::Gba => "Game Boy Advance",
+        }
+    }
+
+    /// A two-to-four letter badge.
+    pub(crate) const fn badge(self) -> &'static str {
+        match self {
+            Self::Nes => "NES",
+            Self::Snes => "SNES",
+            Self::Genesis => "MD",
+            Self::GameBoy => "GB",
+            Self::Gba => "GBA",
+        }
+    }
+
+    /// File extensions of its games (lowercase).
+    pub(crate) const fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Nes => &["nes"],
+            Self::Snes => &["sfc", "smc"],
+            Self::Genesis => &["md", "gen", "smd"],
+            Self::GameBoy => &["gb", "gbc"],
+            Self::Gba => &["gba"],
+        }
+    }
+
+    /// The console a file extension belongs to.
+    pub(crate) fn for_extension(ext: &str) -> Option<Self> {
+        let ext = ext.to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|c| c.extensions().contains(&ext.as_str()))
+    }
+
+    pub(crate) const fn together(self) -> Together {
+        match self {
+            Self::Nes | Self::Snes | Self::Genesis => Together::Rollback,
+            Self::Gba => Together::Link,
+            Self::GameBoy => Together::Alone,
+        }
+    }
+
+    pub(crate) const fn core(self) -> Core {
+        match self {
+            Self::Nes => Core {
+                name: "FCEUmm",
+                license: "GPL-2.0",
+                windows: Pinned {
+                    file: "fceumm_libretro.dll",
+                    size: 4_179_456,
+                    sha256: "f5207aa4ba0e9ab5dfb1d2efe42ee7498a328fb3aff0999d30e8ad0d756f2623",
+                },
+                linux: Pinned {
+                    file: "fceumm_libretro.so",
+                    size: 4_482_968,
+                    sha256: "e70c02642f77ad62063da90dbe5767027ee0948a0d9a59e6348c6ec46cc51168",
+                },
+            },
+            Self::Snes => Core {
+                name: "Snes9x",
+                license: "Snes9x (non-commercial)",
+                windows: Pinned {
+                    file: "snes9x_libretro.dll",
+                    size: 3_955_712,
+                    sha256: "c238a89674e7a0f19a66108c296da283100bf40f55404e9ea967eaeb3429acf0",
+                },
+                linux: Pinned {
+                    file: "snes9x_libretro.so",
+                    size: 2_952_800,
+                    sha256: "8bb52159e8f0b4b2c5ab78c4d0ceeb3b308be4763b1277616d3218bd0f5c21ee",
+                },
+            },
+            Self::Genesis => Core {
+                name: "Genesis Plus GX",
+                license: "Genesis Plus GX (non-commercial)",
+                windows: Pinned {
+                    file: "genesis_plus_gx_libretro.dll",
+                    size: 8_942_011,
+                    sha256: "9c632ea099e9092897a245d3b74fa4f149ffb8ba2def0b458b3157cc883243b2",
+                },
+                linux: Pinned {
+                    file: "genesis_plus_gx_libretro.so",
+                    size: 12_845_240,
+                    sha256: "9e33e2056fad1896444bf9c6ade6ed9d5615d2d5e2e21ee9c332e053e992d654",
+                },
+            },
+            Self::GameBoy => Core {
+                name: "Gambatte",
+                license: "GPL-2.0",
+                windows: Pinned {
+                    file: "gambatte_libretro.dll",
+                    size: 4_137_001,
+                    sha256: "2a2061aed39f17c5701ffde35371e60e8ab779b8cb853d15d9066cc33185a2cd",
+                },
+                linux: Pinned {
+                    file: "gambatte_libretro.so",
+                    size: 4_802_872,
+                    sha256: "b4b6cc98a89fffd8eeab6608bdc77b6024256bb15c5b1e1e368e908590dde99f",
+                },
+            },
+            Self::Gba => Core {
+                name: "gpSP",
+                license: "GPL-2.0",
+                windows: Pinned {
+                    file: "gpsp_libretro.dll",
+                    size: 848_384,
+                    sha256: "26aa9d491ba402c734d243261f276e6d0e3f911cee1f8769a7eb9ce22f2a2a1c",
+                },
+                linux: Pinned {
+                    file: "gpsp_libretro.so",
+                    size: 864_952,
+                    sha256: "a00f440870471afffbe72a78536aaef1163816d6e16d6f740121296a262a7d13",
+                },
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_pin_is_a_valid_sha256() {
+        for console in Console::ALL {
+            let core = console.core();
+            for pin in [core.windows, core.linux] {
+                assert!(pin.digest().is_some(), "{}", pin.file);
+                assert!(pin.size > 0);
+                assert!(pin.url().ends_with(pin.file));
+            }
+        }
+    }
+
+    #[test]
+    fn extensions_map_to_one_console_each() {
+        assert_eq!(Console::for_extension("SFC"), Some(Console::Snes));
+        assert_eq!(Console::for_extension("gbc"), Some(Console::GameBoy));
+        assert_eq!(Console::for_extension("gba"), Some(Console::Gba));
+        assert_eq!(Console::for_extension("iso"), None);
+        let mut seen = std::collections::HashSet::new();
+        for console in Console::ALL {
+            for ext in console.extensions() {
+                assert!(seen.insert(*ext), "{ext} twice");
+            }
+        }
+    }
+
+    #[test]
+    fn ids_round_trip() {
+        for console in Console::ALL {
+            assert_eq!(Console::from_id(console.id()), Some(console));
+        }
+    }
+}

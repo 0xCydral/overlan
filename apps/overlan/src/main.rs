@@ -11,6 +11,7 @@ mod app;
 mod format;
 mod i18n;
 mod ipc;
+mod play;
 mod prefs;
 mod report;
 mod roster;

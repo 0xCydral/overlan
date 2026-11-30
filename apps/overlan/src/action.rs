@@ -44,6 +44,7 @@ pub(crate) enum Dialog {
 pub(crate) enum Tab {
     #[default]
     Members,
+    Play,
     Chat,
     Manage,
     Settings,
@@ -62,4 +63,6 @@ pub(crate) enum Action {
     SetLanguage(Lang),
     /// Show or hide the advanced connection details.
     SetAdvanced(bool),
+    /// Overlan Play work, in order.
+    Play(Vec<crate::screen::play::Request>),
 }

@@ -52,6 +52,8 @@ pub(crate) enum Msg {
     Announce,
     StopHosting,
     Toggle(u32),
+    /// Join the member's Overlan Play game.
+    Join(std::net::IpAddr),
 }
 
 impl State {
@@ -88,6 +90,7 @@ impl State {
                 }
             },
             Msg::StopHosting => Some(set_hosting(None)),
+            Msg::Join(address) => Some(Action::Play(vec![super::play::Request::Join { address }])),
             Msg::Toggle(node) => {
                 self.open = (self.open != Some(node)).then_some(node);
                 None
@@ -474,7 +477,8 @@ fn member_item(member: &Member, open: bool, lang: Lang, now: u64) -> Element<'_,
     }
     if let Some(hosting) = &member.hosting {
         row = row.game(hosting.game.as_str());
-        if let Some(port) = hosting.port {
+        // An Overlan Play room is joined with a button, not an address.
+        if let Some(port) = hosting.port.filter(|_| !super::play::has_room(member)) {
             row = row.port(port);
         }
     }
@@ -625,6 +629,17 @@ fn path_line<'a>(path: &PathInfo, members: &[Member], ctx: &Ctx<'_>) -> Element<
 fn member_detail<'a>(member: &'a Member, members: &'a [Member], ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let mut body = column![].spacing(SPACE_SM);
+
+    if super::play::has_room(member)
+        && let Some(hosting) = &member.hosting
+    {
+        body = body.push(
+            button(lang.tf(Key::PlayJoinGame, &[("game", &hosting.game)]))
+                .variant(Variant::Primary)
+                .icon(Icon::Gamepad)
+                .on_press(Msg::Join(std::net::IpAddr::V4(member.address))),
+        );
+    }
 
     if let Some(route) = &member.route {
         body = body.push(
