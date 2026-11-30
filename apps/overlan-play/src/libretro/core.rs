@@ -1,0 +1,252 @@
+//! A loaded libretro core with a game running in it.
+
+#![allow(unsafe_code)]
+
+use std::ffi::{CString, c_uint, c_void};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, Result, bail, ensure};
+use libloading::Library;
+
+use super::ffi::{self, GameInfo, SystemAvInfo, SystemInfo};
+use super::host::{self, MAX_PORTS};
+
+/// libretro cores keep global state: only one may be loaded per process.
+static LOADED: AtomicBool = AtomicBool::new(false);
+
+/// The entry points of a core.
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_field_names)] // named after the `retro_*` symbols
+struct Api {
+    set_environment: unsafe extern "C" fn(ffi::EnvironmentFn),
+    set_video_refresh: unsafe extern "C" fn(ffi::VideoRefreshFn),
+    set_audio_sample: unsafe extern "C" fn(ffi::AudioSampleFn),
+    set_audio_sample_batch: unsafe extern "C" fn(ffi::AudioSampleBatchFn),
+    set_input_poll: unsafe extern "C" fn(ffi::InputPollFn),
+    set_input_state: unsafe extern "C" fn(ffi::InputStateFn),
+    init: unsafe extern "C" fn(),
+    deinit: unsafe extern "C" fn(),
+    api_version: unsafe extern "C" fn() -> c_uint,
+    get_system_info: unsafe extern "C" fn(*mut SystemInfo),
+    get_system_av_info: unsafe extern "C" fn(*mut SystemAvInfo),
+    set_controller_port_device: unsafe extern "C" fn(c_uint, c_uint),
+    run: unsafe extern "C" fn(),
+    serialize_size: unsafe extern "C" fn() -> usize,
+    serialize: unsafe extern "C" fn(*mut c_void, usize) -> bool,
+    unserialize: unsafe extern "C" fn(*const c_void, usize) -> bool,
+    load_game: unsafe extern "C" fn(*const GameInfo) -> bool,
+    unload_game: unsafe extern "C" fn(),
+    get_memory_data: unsafe extern "C" fn(c_uint) -> *mut c_void,
+    get_memory_size: unsafe extern "C" fn(c_uint) -> usize,
+}
+
+/// What a core says about itself.
+#[derive(Debug, Clone)]
+pub(crate) struct CoreInfo {
+    pub(crate) name: String,
+    pub(crate) version: String,
+}
+
+/// A core with a game loaded.
+pub(crate) struct Core {
+    api: Api,
+    pub(crate) info: CoreInfo,
+    pub(crate) av: SystemAvInfo,
+    // Kept alive for the core: the game path and, when the core reads the
+    // game from memory, its bytes.
+    _path: CString,
+    _data: Vec<u8>,
+    // Last field: the library unloads after everything else is dropped.
+    _library: Library,
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core")
+            .field("info", &self.info)
+            .field("av", &self.av)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Core {
+    /// Loads the core at `core_path` and starts `game`.
+    ///
+    /// [`host::reset`] must have been called first.
+    pub(crate) fn load(core_path: &Path, game: &Path) -> Result<Self> {
+        if LOADED.swap(true, Ordering::SeqCst) {
+            bail!("a core is already loaded");
+        }
+        let loaded = Self::load_inner(core_path, game);
+        if loaded.is_err() {
+            LOADED.store(false, Ordering::SeqCst);
+        }
+        loaded
+    }
+
+    fn load_inner(core_path: &Path, game: &Path) -> Result<Self> {
+        // SAFETY: loading a core runs its initializers; cores are libraries
+        // Overlan ships (or the user chose) for exactly this purpose.
+        let library = unsafe { Library::new(core_path) }
+            .with_context(|| format!("cannot load the core {}", core_path.display()))?;
+        let api = Api::resolve(&library)?;
+
+        // SAFETY: the entry points come from the core and follow libretro.h;
+        // the callbacks are the frontend's `extern "C"` functions.
+        unsafe {
+            let version = (api.api_version)();
+            ensure!(
+                version == ffi::API_VERSION,
+                "the core speaks libretro API {version}"
+            );
+            (api.set_environment)(host::environment);
+            (api.init)();
+            (api.set_video_refresh)(host::video_refresh);
+            (api.set_audio_sample)(host::audio_sample);
+            (api.set_audio_sample_batch)(host::audio_sample_batch);
+            (api.set_input_poll)(host::input_poll);
+            (api.set_input_state)(host::input_state);
+        }
+
+        let mut system = SystemInfo {
+            library_name: std::ptr::null(),
+            library_version: std::ptr::null(),
+            valid_extensions: std::ptr::null(),
+            need_fullpath: false,
+            block_extract: false,
+        };
+        // SAFETY: the core fills the struct with static strings.
+        let info = unsafe {
+            (api.get_system_info)(&raw mut system);
+            CoreInfo {
+                name: host::string(system.library_name),
+                version: host::string(system.library_version),
+            }
+        };
+
+        let path =
+            CString::new(game.to_string_lossy().into_owned()).context("the game path contains a NUL byte")?;
+        let data = if system.need_fullpath {
+            Vec::new()
+        } else {
+            std::fs::read(game).with_context(|| format!("cannot read {}", game.display()))?
+        };
+        let game_info = GameInfo {
+            path: path.as_ptr(),
+            data: if data.is_empty() {
+                std::ptr::null()
+            } else {
+                data.as_ptr().cast()
+            },
+            size: data.len(),
+            meta: std::ptr::null(),
+        };
+        let mut av = SystemAvInfo::default();
+        // SAFETY: `game_info` and the buffers it points to outlive the call
+        // (they are stored in the returned `Core`).
+        unsafe {
+            if !(api.load_game)(&raw const game_info) {
+                (api.deinit)();
+                bail!("{} could not start {}", info.name, game.display());
+            }
+            (api.get_system_av_info)(&raw mut av);
+            for port in 0..MAX_PORTS {
+                #[allow(clippy::cast_possible_truncation)] // MAX_PORTS is small
+                (api.set_controller_port_device)(port as c_uint, ffi::input::DEVICE_JOYPAD);
+            }
+        }
+        tracing::info!(core = %info.name, version = %info.version, fps = av.timing.fps, rate = av.timing.sample_rate, "game started");
+        Ok(Self {
+            api,
+            info,
+            av,
+            _path: path,
+            _data: data,
+            _library: library,
+        })
+    }
+
+    /// Runs one video frame.
+    pub(crate) fn run(&mut self) {
+        // SAFETY: the game is loaded; callbacks are installed.
+        unsafe { (self.api.run)() };
+    }
+
+    /// The whole emulated machine, for rollback.
+    pub(crate) fn save_state(&mut self) -> Option<Vec<u8>> {
+        // SAFETY: the buffer has the size the core asked for.
+        unsafe {
+            let size = (self.api.serialize_size)();
+            let mut state = vec![0u8; size];
+            (self.api.serialize)(state.as_mut_ptr().cast(), size).then_some(state)
+        }
+    }
+
+    /// Restores a state from [`save_state`](Self::save_state).
+    pub(crate) fn load_state(&mut self, state: &[u8]) -> bool {
+        // SAFETY: the core only reads `state.len()` bytes.
+        unsafe { (self.api.unserialize)(state.as_ptr().cast(), state.len()) }
+    }
+
+    /// The battery-backed save memory of the cartridge, if it has one.
+    pub(crate) fn save_ram(&mut self) -> Option<&mut [u8]> {
+        // SAFETY: the core owns this memory for as long as the game runs; the
+        // borrow of `self` keeps it from being unloaded meanwhile.
+        unsafe {
+            let size = (self.api.get_memory_size)(ffi::MEMORY_SAVE_RAM);
+            let data = (self.api.get_memory_data)(ffi::MEMORY_SAVE_RAM);
+            if data.is_null() || size == 0 {
+                None
+            } else {
+                Some(std::slice::from_raw_parts_mut(data.cast::<u8>(), size))
+            }
+        }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // SAFETY: the game is loaded and nothing calls the core afterwards.
+        unsafe {
+            (self.api.unload_game)();
+            (self.api.deinit)();
+        }
+        LOADED.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Api {
+    fn resolve(library: &Library) -> Result<Self> {
+        macro_rules! symbol {
+            ($name:literal) => {
+                // SAFETY: the symbol has the signature libretro.h declares;
+                // the pointer is copied out and only used while `library` lives.
+                *unsafe { library.get(concat!($name, "\0").as_bytes()) }
+                    .with_context(|| format!("the core has no {}", $name))?
+            };
+        }
+        Ok(Self {
+            set_environment: symbol!("retro_set_environment"),
+            set_video_refresh: symbol!("retro_set_video_refresh"),
+            set_audio_sample: symbol!("retro_set_audio_sample"),
+            set_audio_sample_batch: symbol!("retro_set_audio_sample_batch"),
+            set_input_poll: symbol!("retro_set_input_poll"),
+            set_input_state: symbol!("retro_set_input_state"),
+            init: symbol!("retro_init"),
+            deinit: symbol!("retro_deinit"),
+            api_version: symbol!("retro_api_version"),
+            get_system_info: symbol!("retro_get_system_info"),
+            get_system_av_info: symbol!("retro_get_system_av_info"),
+            set_controller_port_device: symbol!("retro_set_controller_port_device"),
+            run: symbol!("retro_run"),
+            serialize_size: symbol!("retro_serialize_size"),
+            serialize: symbol!("retro_serialize"),
+            unserialize: symbol!("retro_unserialize"),
+            load_game: symbol!("retro_load_game"),
+            unload_game: symbol!("retro_unload_game"),
+            get_memory_data: symbol!("retro_get_memory_data"),
+            get_memory_size: symbol!("retro_get_memory_size"),
+        })
+    }
+}

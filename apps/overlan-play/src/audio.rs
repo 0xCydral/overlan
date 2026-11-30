@@ -1,0 +1,213 @@
+//! Sound output: resamples the core's audio to the device rate and keeps a
+//! short buffer, gently speeding up or slowing down the resampling so the
+//! buffer neither runs dry nor grows (dynamic rate control).
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+
+/// How much the resampling rate may bend to steer the buffer (0.5%).
+const MAX_RATE_BEND: f64 = 0.005;
+/// Buffered sound the controller aims for, in video frames.
+const TARGET_FRAMES: f64 = 3.0;
+/// Never buffer more than this, in seconds (older sound is dropped).
+const MAX_SECONDS: f64 = 0.2;
+
+type Shared = Arc<Mutex<VecDeque<f32>>>;
+
+/// The sound device and the resampler feeding it.
+pub(crate) struct Audio {
+    stream: Option<cpal::Stream>,
+    buffer: Shared,
+    out_rate: f64,
+    resampler: Resampler,
+    target: f64,
+    limit: usize,
+}
+
+impl std::fmt::Debug for Audio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Audio")
+            .field("out_rate", &self.out_rate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Audio {
+    /// Opens the default output device. Without one the game runs silent.
+    pub(crate) fn new(in_rate: f64, fps: f64) -> Self {
+        let buffer: Shared = Arc::new(Mutex::new(VecDeque::new()));
+        let (stream, out_rate) = match open(&buffer) {
+            Ok(opened) => (Some(opened.0), opened.1),
+            Err(error) => {
+                tracing::warn!(%error, "no sound output");
+                (None, 48_000.0)
+            }
+        };
+        let frame = out_rate / fps.max(1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // small positive values
+        let limit = (out_rate * MAX_SECONDS) as usize * 2;
+        Self {
+            stream,
+            buffer,
+            out_rate,
+            resampler: Resampler::new(in_rate, out_rate),
+            target: frame * TARGET_FRAMES,
+            limit,
+        }
+    }
+
+    /// The core changed its sample rate.
+    pub(crate) fn set_input_rate(&mut self, in_rate: f64) {
+        self.resampler = Resampler::new(in_rate, self.out_rate);
+    }
+
+    /// Queues interleaved stereo samples from the core.
+    pub(crate) fn push(&mut self, samples: &[i16]) {
+        if self.stream.is_none() || samples.is_empty() {
+            return;
+        }
+        let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        #[allow(clippy::cast_precision_loss)] // buffer sizes are tiny
+        let queued = (buffer.len() / 2) as f64;
+        let error = ((self.target - queued) / self.target).clamp(-1.0, 1.0);
+        self.resampler
+            .process(samples, 1.0 - MAX_RATE_BEND * error, &mut buffer);
+        let excess = buffer.len().saturating_sub(self.limit);
+        buffer.drain(..excess - excess % 2);
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        if let Some(stream) = &self.stream {
+            let _ = stream.pause();
+        }
+    }
+}
+
+fn open(buffer: &Shared) -> anyhow::Result<(cpal::Stream, f64)> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| anyhow::anyhow!("no output device"))?;
+    let supported = device.default_output_config()?;
+    let format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let rate = f64::from(config.sample_rate);
+    let stream = match format {
+        SampleFormat::F32 => build::<f32>(&device, config, buffer.clone())?,
+        SampleFormat::I16 => build::<i16>(&device, config, buffer.clone())?,
+        SampleFormat::U16 => build::<u16>(&device, config, buffer.clone())?,
+        SampleFormat::I32 => build::<i32>(&device, config, buffer.clone())?,
+        other => anyhow::bail!("unsupported sample format {other}"),
+    };
+    stream.play()?;
+    Ok((stream, rate))
+}
+
+fn build<T>(device: &cpal::Device, config: StreamConfig, buffer: Shared) -> anyhow::Result<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = usize::from(config.channels);
+    let stream = device.build_output_stream(
+        config,
+        move |data: &mut [T], _| {
+            let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            for frame in data.chunks_mut(channels) {
+                let (left, right) = match (buffer.pop_front(), buffer.pop_front()) {
+                    (Some(left), Some(right)) => (left, right),
+                    _ => (0.0, 0.0),
+                };
+                for (i, sample) in frame.iter_mut().enumerate() {
+                    let value = match i {
+                        0 => left,
+                        1 => right,
+                        _ => 0.0,
+                    };
+                    *sample = T::from_sample(value);
+                }
+            }
+        },
+        |error| tracing::warn!(%error, "sound output error"),
+        None,
+    )?;
+    Ok(stream)
+}
+
+/// Linear stereo resampler that carries its position across calls.
+#[derive(Debug)]
+struct Resampler {
+    step: f64,
+    position: f64,
+    last: [f32; 2],
+}
+
+impl Resampler {
+    fn new(in_rate: f64, out_rate: f64) -> Self {
+        Self {
+            step: in_rate.max(1.0) / out_rate.max(1.0),
+            position: 0.0,
+            last: [0.0; 2],
+        }
+    }
+
+    /// Resamples `samples` (interleaved stereo `i16`), stretching the output
+    /// by `1 / bend`, and appends the result to `out`.
+    fn process(&mut self, samples: &[i16], bend: f64, out: &mut VecDeque<f32>) {
+        let frames: Vec<[f32; 2]> = std::iter::once(self.last)
+            .chain(
+                samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| [f32::from(l) / 32768.0, f32::from(r) / 32768.0]),
+            )
+            .collect();
+        #[allow(clippy::cast_precision_loss)] // a few thousand frames at most
+        let end = (frames.len() - 1) as f64;
+        let step = self.step * bend;
+        while self.position < end {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 <= position < end
+            let index = self.position as usize;
+            #[allow(clippy::cast_possible_truncation)] // a fraction in 0..1
+            let t = (self.position - self.position.floor()) as f32;
+            let (a, b) = (frames[index], frames[index + 1]);
+            out.push_back(a[0] + (b[0] - a[0]) * t);
+            out.push_back(a[1] + (b[1] - a[1]) * t);
+            self.position += step;
+        }
+        self.position -= end;
+        if let Some(&last) = frames.last() {
+            self.last = last;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampling_keeps_the_duration() {
+        let mut resampler = Resampler::new(32_000.0, 48_000.0);
+        let mut out = VecDeque::new();
+        let second = vec![1000i16; 32_000 * 2];
+        resampler.process(&second, 1.0, &mut out);
+        let produced = out.len() / 2;
+        assert!((47_990..=48_010).contains(&produced), "{produced}");
+    }
+
+    #[test]
+    fn bending_changes_the_output_length() {
+        let mut slow = Resampler::new(48_000.0, 48_000.0);
+        let mut fast = Resampler::new(48_000.0, 48_000.0);
+        let (mut a, mut b) = (VecDeque::new(), VecDeque::new());
+        let chunk = vec![0i16; 4800 * 2];
+        slow.process(&chunk, 0.995, &mut a);
+        fast.process(&chunk, 1.005, &mut b);
+        assert!(a.len() > b.len());
+    }
+}

@@ -1,0 +1,10 @@
+//! A minimal libretro frontend: loads a core, feeds it input and collects its
+//! pictures and sound. All `unsafe` code of the player lives in this module.
+
+mod core;
+mod ffi;
+pub(crate) mod host;
+pub(crate) mod netpacket;
+
+pub(crate) use self::core::Core;
+pub(crate) use self::ffi::input as button;

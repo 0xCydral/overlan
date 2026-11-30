@@ -1,0 +1,27 @@
+[package]
+name = "overlan-play"
+description = "Overlan Play: the built-in game player (libretro frontend with rollback netplay and link-cable play)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+# Loads GPL emulator cores into its process, so it is GPL itself (the rest of
+# Overlan only starts it as a separate program).
+license = "GPL-3.0-or-later"
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libloading = "0.9"
+winit = "0.30"
+softbuffer = "0.4"
+cpal = "0.18"
+gilrs = "0.11"
+ggrs = "0.13"

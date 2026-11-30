@@ -1,0 +1,86 @@
+# Overlan Play
+
+Overlan Play is the built-in game player: a small libretro frontend
+(`apps/overlan-play`) that runs emulator cores and connects players over the
+Overlan network. Overlan starts it as a separate program; the network,
+service, server and protocol do not change for it.
+
+## Ways of playing
+
+| Mode | Who runs the game | What travels | Used for |
+| --- | --- | --- | --- |
+| Rollback | Every player | Button presses (2 bytes a frame) | NES, SNES, Genesis, GB/GBA, later N64/PS1 |
+| Lockstep | Every player | Button presses | GameCube/Wii (later; GGRS with no prediction) |
+| Link cable | Every player, each with their own save | The emulated cable's data | GBA trades and battles (gpSP) |
+| Screen share | The host only | Video and sound out, buttons in | PS2, Switch, anything (later) |
+
+### Rollback
+
+[GGRS](https://github.com/gschup/ggrs) runs a peer-to-peer session over UDP
+between the players' Overlan addresses. Each frame the local buttons go into
+the session; when a remote player's buttons arrive late, GGRS asks the
+frontend to load an older save state, replay the frames with the real
+buttons and continue, all within one frame. Replayed frames are silent and
+only the newest picture is shown.
+
+Both games must start identical: same core build, same game file, same core
+options and no cartridge save (rollback sessions neither load nor write
+saves). A 128-bit fingerprint of the save state is compared every second;
+a mismatch stops the session and says so.
+
+`--synctest` checks a core for this: every frame is rewound and replayed
+seven frames later with random buttons, and the replay must match. Cores
+that pass play rollback without desyncs.
+
+### Link cable
+
+Cores that emulate a link cable implement libretro's netpacket interface
+(`RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE`). Each PC runs its own game with
+its own save; the core hands the frontend the bytes that cross the cable and
+the frontend delivers them to the other player's core. Packets travel over
+one TCP connection (reliable and ordered, as the interface requires), framed
+as `u32 length | u16 sender id | payload`. The host is player 0 and the one
+who joins is player 1.
+
+gpSP's `gpsp_serial` option picks the cable protocol: `mul_poke` (Pokémon
+generation 3 cable), `rfu` (wireless adapter), `mul_aw1`/`mul_aw2` (Advance
+Wars), or `auto`.
+
+The first time a save file is used, a copy is kept next to it
+(`<save>.overlan-backup`), and saves are written through a temporary file, so
+a session can never cost anyone their save.
+
+## Running it by hand
+
+```text
+overlan-play --core snes9x_libretro.dll --game game.sfc                      # alone
+overlan-play --core … --game … --player 1 --peer 10.88.0.5:7310              # rollback, PC 1
+overlan-play --core … --game … --player 2 --peer 10.88.0.2:7310              # rollback, PC 2
+overlan-play --core gpsp_libretro.dll --game e.gba --link-host               # link cable, host
+overlan-play --core gpsp_libretro.dll --game e.gba --link-join 10.88.0.2:7311
+overlan-play --core … --game … --synctest                                    # determinism check
+```
+
+Rollback uses UDP 7310 and the link cable TCP 7311 (`--port` changes them).
+`--option key=value` sets a core option, `--save` picks a save file,
+`--system-dir` the BIOS folder. Keys: arrows, Z/X/A/S, Q/W, Enter (Start),
+Backspace (Select); any gamepad works too. F11 toggles full screen.
+
+## Code
+
+| Module | Role |
+| --- | --- |
+| `libretro` | The only `unsafe` code: core loading, the C callbacks (thread-local state), the netpacket calls |
+| `session` | Solo, rollback (GGRS), link cable and the self-check |
+| `video` | Software scaling into the window (softbuffer), aspect-correct, sharp pixels |
+| `audio` | cpal output with linear resampling and dynamic rate control |
+| `input` | Keyboard and gamepads (gilrs) as a libretro joypad mask |
+| `save` | Cartridge saves with a one-time backup |
+
+## License
+
+Overlan Play loads GPL emulator cores into its own process, so it is licensed
+under the GPL version 3 or later (`apps/overlan-play/LICENSE`); its source is
+published with it. The rest of Overlan is proprietary and only starts Overlan
+Play as a separate program. Each bundled core keeps its own license, listed in
+the app's About section.

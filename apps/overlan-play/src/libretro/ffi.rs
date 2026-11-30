@@ -1,0 +1,170 @@
+//! The C interface of a libretro core (`libretro.h`, API version 1).
+//!
+//! Only the parts this frontend uses are declared. Names follow the header
+//! with the `RETRO_` / `retro_` prefixes dropped.
+
+#![allow(non_camel_case_types, dead_code)]
+
+use std::ffi::{c_char, c_uint, c_void};
+
+/// The libretro API version the frontend speaks.
+pub(crate) const API_VERSION: c_uint = 1;
+
+/// Marks environment calls that may change without notice.
+pub(crate) const EXPERIMENTAL: c_uint = 0x10000;
+
+/// Environment commands.
+#[allow(clippy::decimal_bitwise_operands)] // numbered as in libretro.h
+pub(crate) mod env {
+    use super::EXPERIMENTAL;
+    use std::ffi::c_uint;
+
+    pub(crate) const SET_ROTATION: c_uint = 1;
+    pub(crate) const GET_CAN_DUPE: c_uint = 3;
+    pub(crate) const SET_MESSAGE: c_uint = 6;
+    pub(crate) const SHUTDOWN: c_uint = 7;
+    pub(crate) const SET_PERFORMANCE_LEVEL: c_uint = 8;
+    pub(crate) const GET_SYSTEM_DIRECTORY: c_uint = 9;
+    pub(crate) const SET_PIXEL_FORMAT: c_uint = 10;
+    pub(crate) const SET_INPUT_DESCRIPTORS: c_uint = 11;
+    pub(crate) const GET_VARIABLE: c_uint = 15;
+    pub(crate) const SET_VARIABLES: c_uint = 16;
+    pub(crate) const GET_VARIABLE_UPDATE: c_uint = 17;
+    pub(crate) const SET_SUPPORT_NO_GAME: c_uint = 18;
+    pub(crate) const GET_INPUT_DEVICE_CAPABILITIES: c_uint = 24;
+    pub(crate) const GET_SAVE_DIRECTORY: c_uint = 31;
+    pub(crate) const SET_SYSTEM_AV_INFO: c_uint = 32;
+    pub(crate) const SET_SUBSYSTEM_INFO: c_uint = 34;
+    pub(crate) const SET_CONTROLLER_INFO: c_uint = 35;
+    pub(crate) const SET_MEMORY_MAPS: c_uint = 36 | EXPERIMENTAL;
+    pub(crate) const SET_GEOMETRY: c_uint = 37;
+    pub(crate) const SET_SUPPORT_ACHIEVEMENTS: c_uint = 42 | EXPERIMENTAL;
+    pub(crate) const SET_SERIALIZATION_QUIRKS: c_uint = 44;
+    pub(crate) const GET_AUDIO_VIDEO_ENABLE: c_uint = 47 | EXPERIMENTAL;
+    pub(crate) const GET_FASTFORWARDING: c_uint = 49 | EXPERIMENTAL;
+    pub(crate) const GET_INPUT_BITMASKS: c_uint = 51 | EXPERIMENTAL;
+    pub(crate) const SET_CORE_OPTIONS_DISPLAY: c_uint = 55;
+    pub(crate) const GET_INPUT_MAX_USERS: c_uint = 61;
+    pub(crate) const SET_NETPACKET_INTERFACE: c_uint = 78;
+}
+
+/// `retro_pixel_format`.
+pub(crate) mod pixel {
+    pub(crate) const RGB1555: i32 = 0;
+    pub(crate) const XRGB8888: i32 = 1;
+    pub(crate) const RGB565: i32 = 2;
+}
+
+/// Input devices and joypad buttons.
+pub(crate) mod input {
+    use std::ffi::c_uint;
+
+    pub(crate) const DEVICE_JOYPAD: c_uint = 1;
+    pub(crate) const DEVICE_MASK: c_uint = 0xFF;
+    /// Asks for all 16 joypad buttons at once (with `GET_INPUT_BITMASKS`).
+    pub(crate) const JOYPAD_MASK: c_uint = 256;
+
+    pub(crate) const B: u16 = 0;
+    pub(crate) const Y: u16 = 1;
+    pub(crate) const SELECT: u16 = 2;
+    pub(crate) const START: u16 = 3;
+    pub(crate) const UP: u16 = 4;
+    pub(crate) const DOWN: u16 = 5;
+    pub(crate) const LEFT: u16 = 6;
+    pub(crate) const RIGHT: u16 = 7;
+    pub(crate) const A: u16 = 8;
+    pub(crate) const X: u16 = 9;
+    pub(crate) const L: u16 = 10;
+    pub(crate) const R: u16 = 11;
+    pub(crate) const L2: u16 = 12;
+    pub(crate) const R2: u16 = 13;
+    pub(crate) const L3: u16 = 14;
+    pub(crate) const R3: u16 = 15;
+}
+
+/// `RETRO_MEMORY_SAVE_RAM`.
+pub(crate) const MEMORY_SAVE_RAM: c_uint = 0;
+
+/// Netpacket flags and ids.
+pub(crate) mod netpacket {
+    pub(crate) const BROADCAST: u16 = 0xFFFF;
+}
+
+#[repr(C)]
+pub(crate) struct SystemInfo {
+    pub(crate) library_name: *const c_char,
+    pub(crate) library_version: *const c_char,
+    pub(crate) valid_extensions: *const c_char,
+    pub(crate) need_fullpath: bool,
+    pub(crate) block_extract: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct GameGeometry {
+    pub(crate) base_width: c_uint,
+    pub(crate) base_height: c_uint,
+    pub(crate) max_width: c_uint,
+    pub(crate) max_height: c_uint,
+    pub(crate) aspect_ratio: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SystemTiming {
+    pub(crate) fps: f64,
+    pub(crate) sample_rate: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SystemAvInfo {
+    pub(crate) geometry: GameGeometry,
+    pub(crate) timing: SystemTiming,
+}
+
+#[repr(C)]
+pub(crate) struct GameInfo {
+    pub(crate) path: *const c_char,
+    pub(crate) data: *const c_void,
+    pub(crate) size: usize,
+    pub(crate) meta: *const c_char,
+}
+
+#[repr(C)]
+pub(crate) struct Variable {
+    pub(crate) key: *const c_char,
+    pub(crate) value: *const c_char,
+}
+
+#[repr(C)]
+pub(crate) struct Message {
+    pub(crate) msg: *const c_char,
+    pub(crate) frames: c_uint,
+}
+
+pub(crate) type EnvironmentFn = unsafe extern "C" fn(cmd: c_uint, data: *mut c_void) -> bool;
+pub(crate) type VideoRefreshFn =
+    unsafe extern "C" fn(data: *const c_void, width: c_uint, height: c_uint, pitch: usize);
+pub(crate) type AudioSampleFn = unsafe extern "C" fn(left: i16, right: i16);
+pub(crate) type AudioSampleBatchFn = unsafe extern "C" fn(data: *const i16, frames: usize) -> usize;
+pub(crate) type InputPollFn = unsafe extern "C" fn();
+pub(crate) type InputStateFn =
+    unsafe extern "C" fn(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16;
+
+pub(crate) type NetpacketSendFn =
+    unsafe extern "C" fn(flags: i32, buf: *const c_void, len: usize, client_id: u16);
+pub(crate) type NetpacketPollReceiveFn = unsafe extern "C" fn();
+
+/// `struct retro_netpacket_callback`: the core's side of link-cable play.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NetpacketCallback {
+    pub(crate) start: Option<unsafe extern "C" fn(u16, NetpacketSendFn, NetpacketPollReceiveFn)>,
+    pub(crate) receive: Option<unsafe extern "C" fn(*const c_void, usize, u16)>,
+    pub(crate) stop: Option<unsafe extern "C" fn()>,
+    pub(crate) poll: Option<unsafe extern "C" fn()>,
+    pub(crate) connected: Option<unsafe extern "C" fn(u16) -> bool>,
+    pub(crate) disconnected: Option<unsafe extern "C" fn(u16)>,
+    pub(crate) protocol_version: *const c_char,
+}

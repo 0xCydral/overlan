@@ -1,0 +1,437 @@
+//! The frontend side of the libretro callbacks.
+//!
+//! libretro callbacks are plain C functions without a user pointer, so the
+//! state they touch lives in a thread-local [`Host`]. A core only calls them
+//! from inside its own entry points, which the frontend calls from one
+//! thread, so the thread-local is always the right one.
+//!
+//! Callbacks never panic: a re-entrant call (the core calling back while the
+//! frontend holds the state) is answered with a neutral value instead.
+
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString, c_char, c_uint, c_void};
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+
+use super::ffi::{self, GameGeometry, NetpacketCallback, SystemAvInfo, env, input, pixel};
+
+/// Controller ports the frontend serves.
+pub(crate) const MAX_PORTS: usize = 4;
+
+thread_local! {
+    static HOST: RefCell<Host> = RefCell::new(Host::default());
+}
+
+/// The last picture of the core, as `0x00RRGGBB` pixels.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Frame {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u32>,
+}
+
+/// A packet for (or from) another player in link-cable play: the player id
+/// and the bytes.
+pub(crate) type Packet = (u16, Vec<u8>);
+
+/// Everything the callbacks read and write.
+#[derive(Debug)]
+pub(crate) struct Host {
+    pixel_format: i32,
+    pub(crate) frame: Frame,
+    /// A new picture arrived since the flag was last cleared.
+    pub(crate) frame_ready: bool,
+    /// Interleaved stereo samples produced since the buffer was last drained.
+    pub(crate) audio: Vec<i16>,
+    /// Pressed joypad buttons per port (bit `n` = libretro button id `n`).
+    pub(crate) inputs: [u16; MAX_PORTS],
+    /// `GET_AUDIO_VIDEO_ENABLE` bits: 1 = video, 2 = audio.
+    pub(crate) av_enable: i32,
+    options: Options,
+    system_dir: CString,
+    save_dir: CString,
+    /// New timing or geometry announced by the core.
+    pub(crate) av_info: Option<SystemAvInfo>,
+    pub(crate) geometry: Option<GameGeometry>,
+    /// The core supports link-cable play.
+    pub(crate) netpacket: Option<NetpacketCallback>,
+    /// Packets the core wants to send.
+    pub(crate) outbox: Vec<Packet>,
+    inbox: Option<Receiver<Packet>>,
+    /// The core asked to quit.
+    pub(crate) shutdown: bool,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            pixel_format: pixel::RGB1555,
+            frame: Frame::default(),
+            frame_ready: false,
+            audio: Vec::new(),
+            inputs: [0; MAX_PORTS],
+            av_enable: 3,
+            options: Options::default(),
+            system_dir: CString::default(),
+            save_dir: CString::default(),
+            av_info: None,
+            geometry: None,
+            netpacket: None,
+            outbox: Vec::new(),
+            inbox: None,
+            shutdown: false,
+        }
+    }
+}
+
+/// Core options (`SET_VARIABLES` / `GET_VARIABLE`).
+#[derive(Debug, Default)]
+struct Options {
+    values: BTreeMap<String, CString>,
+    overrides: BTreeMap<String, String>,
+    updated: bool,
+}
+
+/// Resets the state for a new core.
+pub(crate) fn reset(system_dir: &Path, save_dir: &Path, overrides: BTreeMap<String, String>) {
+    let path = |p: &Path| CString::new(p.to_string_lossy().into_owned()).unwrap_or_default();
+    HOST.with_borrow_mut(|host| {
+        *host = Host {
+            system_dir: path(system_dir),
+            save_dir: path(save_dir),
+            options: Options {
+                overrides,
+                ..Options::default()
+            },
+            ..Host::default()
+        };
+    });
+}
+
+/// Runs `f` with the state. Never call it from inside a core entry point's
+/// callback chain (the callbacks themselves use the state).
+pub(crate) fn with<R>(f: impl FnOnce(&mut Host) -> R) -> R {
+    HOST.with_borrow_mut(f)
+}
+
+/// Where incoming link-cable packets come from.
+pub(crate) fn set_inbox(inbox: Option<Receiver<Packet>>) {
+    with(|host| host.inbox = inbox);
+}
+
+/// Hands every packet that arrived to the core.
+pub(crate) fn deliver_inbound() {
+    let Some((receive, packets)) = try_with(None, |host| {
+        let packets: Vec<Packet> = host
+            .inbox
+            .as_ref()
+            .map(|inbox| inbox.try_iter().collect())
+            .unwrap_or_default();
+        Some((host.netpacket.and_then(|n| n.receive)?, packets))
+    }) else {
+        return;
+    };
+    for (from, data) in packets {
+        // SAFETY: `receive` is the core's callback; the buffer outlives the call.
+        unsafe { receive(data.as_ptr().cast(), data.len(), from) };
+    }
+}
+
+fn try_with<R>(fallback: R, f: impl FnOnce(&mut Host) -> R) -> R {
+    HOST.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut host) => f(&mut host),
+        Err(_) => fallback,
+    })
+}
+
+/// Writes `value` through the core's out pointer, if it is not null.
+///
+/// # Safety
+/// `data` must be null or point to a writable `T`.
+unsafe fn put<T>(data: *mut c_void, value: T) {
+    if !data.is_null() {
+        // SAFETY: guaranteed by the caller.
+        unsafe { data.cast::<T>().write(value) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
+    try_with(false, |host| {
+        // SAFETY: each command's `data` has the type `libretro.h` documents for it.
+        unsafe { host.environment(cmd, data) }
+    })
+}
+
+impl Host {
+    /// # Safety
+    /// `data` must match the type `libretro.h` documents for `cmd`.
+    unsafe fn environment(&mut self, cmd: c_uint, data: *mut c_void) -> bool {
+        // SAFETY (whole block): see the function contract.
+        unsafe {
+            match cmd {
+                env::GET_CAN_DUPE => put(data, true),
+                env::SET_MESSAGE => {
+                    if let Some(message) = data.cast::<ffi::Message>().as_ref() {
+                        tracing::info!(target: "core", "{}", string(message.msg));
+                    }
+                }
+                env::SHUTDOWN => self.shutdown = true,
+                env::GET_SYSTEM_DIRECTORY => put(data, self.system_dir.as_ptr()),
+                env::GET_SAVE_DIRECTORY => put(data, self.save_dir.as_ptr()),
+                env::SET_PIXEL_FORMAT => {
+                    let Some(&format) = data.cast::<i32>().as_ref() else {
+                        return false;
+                    };
+                    if !matches!(format, pixel::RGB1555 | pixel::XRGB8888 | pixel::RGB565) {
+                        return false;
+                    }
+                    self.pixel_format = format;
+                }
+                env::SET_VARIABLES => self.set_variables(data.cast()),
+                env::GET_VARIABLE => return self.get_variable(data.cast()),
+                env::GET_VARIABLE_UPDATE => put(data, std::mem::take(&mut self.options.updated)),
+                env::GET_INPUT_DEVICE_CAPABILITIES => put(data, 1u64 << input::DEVICE_JOYPAD),
+                env::GET_AUDIO_VIDEO_ENABLE => put(data, self.av_enable),
+                env::GET_FASTFORWARDING => put(data, false),
+                env::GET_INPUT_MAX_USERS => {
+                    #[allow(clippy::cast_possible_truncation)] // a small constant
+                    put(data, MAX_PORTS as c_uint);
+                }
+                env::SET_SYSTEM_AV_INFO => {
+                    let Some(&info) = data.cast::<SystemAvInfo>().as_ref() else {
+                        return false;
+                    };
+                    self.av_info = Some(info);
+                }
+                env::SET_GEOMETRY => {
+                    let Some(&geometry) = data.cast::<GameGeometry>().as_ref() else {
+                        return false;
+                    };
+                    self.geometry = Some(geometry);
+                }
+                env::SET_NETPACKET_INTERFACE => {
+                    self.netpacket = data.cast::<NetpacketCallback>().as_ref().copied();
+                }
+                env::GET_INPUT_BITMASKS
+                | env::SET_ROTATION
+                | env::SET_PERFORMANCE_LEVEL
+                | env::SET_INPUT_DESCRIPTORS
+                | env::SET_SUPPORT_NO_GAME
+                | env::SET_SUBSYSTEM_INFO
+                | env::SET_CONTROLLER_INFO
+                | env::SET_MEMORY_MAPS
+                | env::SET_SUPPORT_ACHIEVEMENTS
+                | env::SET_SERIALIZATION_QUIRKS
+                | env::SET_CORE_OPTIONS_DISPLAY => {}
+                _ => {
+                    tracing::trace!(cmd, "environment call not supported");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// # Safety
+    /// `list` must be null or a `retro_variable` array ending in a null key.
+    unsafe fn set_variables(&mut self, mut list: *const ffi::Variable) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            while let Some(variable) = list.as_ref() {
+                if variable.key.is_null() {
+                    break;
+                }
+                let key = string(variable.key);
+                let spec = string(variable.value);
+                let value = self
+                    .options
+                    .overrides
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| default_choice(&spec).to_owned());
+                tracing::debug!(%key, %value, "core option");
+                self.options
+                    .values
+                    .insert(key, CString::new(value).unwrap_or_default());
+                list = list.add(1);
+            }
+        }
+        self.options.updated = true;
+    }
+
+    /// # Safety
+    /// `variable` must be null or point to a `retro_variable` with a valid key.
+    unsafe fn get_variable(&self, variable: *mut ffi::Variable) -> bool {
+        // SAFETY: guaranteed by the caller; the returned pointer stays valid
+        // until the options are set again.
+        unsafe {
+            let Some(variable) = variable.as_mut() else {
+                return false;
+            };
+            match self.options.values.get(&string(variable.key)) {
+                Some(value) => {
+                    variable.value = value.as_ptr();
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+}
+
+/// The default of a `"Description; first|second|..."` option: the first choice.
+fn default_choice(spec: &str) -> &str {
+    let choices = spec.split_once(';').map_or(spec, |(_, choices)| choices);
+    choices.trim_start().split('|').next().unwrap_or_default()
+}
+
+pub(crate) unsafe extern "C" fn video_refresh(
+    data: *const c_void,
+    width: c_uint,
+    height: c_uint,
+    pitch: usize,
+) {
+    // Null means "same picture as last time"; -1 is a hardware frame (unsupported).
+    if data.is_null() || data as usize == usize::MAX {
+        return;
+    }
+    try_with((), |host| {
+        // SAFETY: the core passes `height` rows of `pitch` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), pitch * height as usize) };
+        host.frame.width = width;
+        host.frame.height = height;
+        convert(
+            bytes,
+            width as usize,
+            height as usize,
+            pitch,
+            host.pixel_format,
+            &mut host.frame.pixels,
+        );
+        host.frame_ready = true;
+    });
+}
+
+/// Converts one picture to `0x00RRGGBB`.
+fn convert(bytes: &[u8], width: usize, height: usize, pitch: usize, format: i32, out: &mut Vec<u32>) {
+    let expand5 = |v: u16| u32::from((v << 3) | (v >> 2));
+    let expand6 = |v: u16| u32::from((v << 2) | (v >> 4));
+    out.clear();
+    out.reserve(width * height);
+    for row in bytes.chunks(pitch).take(height) {
+        if format == pixel::XRGB8888 {
+            out.extend(
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(width)
+                    .map(|&p| u32::from_ne_bytes(p) & 0x00FF_FFFF),
+            );
+        } else {
+            out.extend(row.as_chunks::<2>().0.iter().take(width).map(|&p| {
+                let v = u16::from_ne_bytes(p);
+                if format == pixel::RGB565 {
+                    (expand5(v >> 11) << 16) | (expand6((v >> 5) & 0x3F) << 8) | expand5(v & 0x1F)
+                } else {
+                    (expand5((v >> 10) & 0x1F) << 16) | (expand5((v >> 5) & 0x1F) << 8) | expand5(v & 0x1F)
+                }
+            }));
+        }
+    }
+}
+
+pub(crate) unsafe extern "C" fn audio_sample(left: i16, right: i16) {
+    try_with((), |host| host.audio.extend_from_slice(&[left, right]));
+}
+
+pub(crate) unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usize) -> usize {
+    if data.is_null() {
+        return 0;
+    }
+    try_with(0, |host| {
+        // SAFETY: the core passes `frames` stereo frames.
+        let samples = unsafe { std::slice::from_raw_parts(data, frames * 2) };
+        host.audio.extend_from_slice(samples);
+        frames
+    })
+}
+
+pub(crate) unsafe extern "C" fn input_poll() {}
+
+pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, _index: c_uint, id: c_uint) -> i16 {
+    if device & input::DEVICE_MASK != input::DEVICE_JOYPAD {
+        return 0;
+    }
+    try_with(0, |host| {
+        let Some(&mask) = host.inputs.get(port as usize) else {
+            return 0;
+        };
+        if id == input::JOYPAD_MASK {
+            i16::from_ne_bytes(mask.to_ne_bytes())
+        } else if id < 16 {
+            i16::from((mask >> id) & 1 == 1)
+        } else {
+            0
+        }
+    })
+}
+
+pub(crate) unsafe extern "C" fn netpacket_send(_flags: i32, buf: *const c_void, len: usize, client_id: u16) {
+    if buf.is_null() || len == 0 {
+        return; // only a flush request: packets always leave at once
+    }
+    // SAFETY: the core passes `len` readable bytes.
+    let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }.to_vec();
+    try_with((), |host| host.outbox.push((client_id, data)));
+}
+
+pub(crate) unsafe extern "C" fn netpacket_poll_receive() {
+    deliver_inbound();
+}
+
+/// Reads a C string the core owns.
+///
+/// # Safety
+/// `ptr` must be null or a valid NUL-terminated string.
+pub(crate) unsafe fn string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        String::new()
+    } else {
+        // SAFETY: guaranteed by the caller.
+        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_choice_is_the_default() {
+        assert_eq!(default_choice("Link Cable; auto|disabled|rfu"), "auto");
+        assert_eq!(default_choice("enabled|disabled"), "enabled");
+        assert_eq!(default_choice(""), "");
+    }
+
+    #[test]
+    fn pixels_become_xrgb() {
+        let mut out = Vec::new();
+        // RGB565 pure red and pure blue, then padding up to the pitch.
+        convert(
+            &[0x00, 0xF8, 0x1F, 0x00, 0xAA, 0xAA],
+            2,
+            1,
+            6,
+            pixel::RGB565,
+            &mut out,
+        );
+        assert_eq!(out, vec![0x00FF_0000, 0x0000_00FF]);
+        convert(&[0x00, 0x7C], 1, 1, 2, pixel::RGB1555, &mut out);
+        assert_eq!(out, vec![0x00FF_0000]);
+        convert(&[0x11, 0x22, 0x33, 0xFF], 1, 1, 4, pixel::XRGB8888, &mut out);
+        assert_eq!(out, vec![u32::from_ne_bytes([0x11, 0x22, 0x33, 0])]);
+    }
+}

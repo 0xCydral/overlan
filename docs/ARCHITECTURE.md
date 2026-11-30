@@ -93,8 +93,11 @@ apps/
   overlan-service    background service
   overlan-server     coordination + relay server
   overlan-setup      Windows installer
+  overlan-play       game player: libretro frontend with rollback netplay and
+                     link-cable play (GPL, a separate program; see PLAY.md)
 tools/
   overlan-sign       release tool: signs the update manifest
+  overlan-icon       renders the app icon (assets/icon) into .ico/.png/RGBA
 ```
 
 Dependency direction is strictly downward: `apps` → `core`/`ipc`/`ui`/`sys`/
