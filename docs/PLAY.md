@@ -66,6 +66,21 @@ Rollback uses UDP 7310 and the link cable TCP 7311 (`--port` changes them).
 `--system-dir` the BIOS folder. Keys: arrows, Z/X/A/S, Q/W, Enter (Start),
 Backspace (Select); any gamepad works too. F11 toggles full screen.
 
+### Guided start (test builds)
+
+Dropping a game on `overlan-play.exe` (only argument: an existing file)
+starts a short console conversation instead: create or join, and the
+friend's Overlan IP (remembered in `ultimo-amigo.txt`). SNES games use rollback
+with `cores/snes9x_libretro.dll`, GBA games the link cable with
+`cores/gpsp_libretro.dll` and the `.sav` next to the game. The log goes to
+`registro.txt` next to the program. Build it with the console kept:
+
+```text
+cargo build --release -p overlan-play --features console
+```
+
+Overlan itself will start the player with full arguments.
+
 ## Code
 
 | Module | Role |
@@ -76,6 +91,7 @@ Backspace (Select); any gamepad works too. F11 toggles full screen.
 | `audio` | cpal output with linear resampling and dynamic rate control |
 | `input` | Keyboard and gamepads (gilrs) as a libretro joypad mask |
 | `save` | Cartridge saves with a one-time backup |
+| `guide` | The guided console start for testers |
 
 ## License
 

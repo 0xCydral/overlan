@@ -10,11 +10,16 @@
 //! therefore licensed under the GPL (version 3 or later), unlike the rest of
 //! Overlan.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Test builds (`--features console`) keep the console for the guided start.
+#![cfg_attr(
+    all(not(debug_assertions), not(feature = "console")),
+    windows_subsystem = "windows"
+)]
 
 mod app;
 mod audio;
 mod cli;
+mod guide;
 mod input;
 mod libretro;
 mod save;
@@ -35,18 +40,45 @@ const ROLLBACK_PORT: u16 = 7310;
 const LINK_PORT: u16 = 7311;
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("overlan_play=info,core=info")),
-        )
-        .init();
+    let dropped = guide::dropped_game();
+    logging(dropped.is_some());
+    if let Some(game) = dropped {
+        let result = guide::ask(&game).and_then(|args| run(&args));
+        if let Err(error) = &result {
+            tracing::error!("{error:#}");
+        }
+        guide::finish(&result);
+        return result;
+    }
     let args = Args::parse();
     if let Err(error) = run(&args) {
         tracing::error!("{error:#}");
         return Err(error);
     }
     Ok(())
+}
+
+/// Logs go to the console, or to `registro.txt` next to the program in the
+/// guided start (the console is busy with the questions there).
+fn logging(to_file: bool) {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("overlan_play=info,core=info"));
+    let file = to_file
+        .then(|| guide::program_dir().ok())
+        .flatten()
+        .and_then(|dir| std::fs::File::create(dir.join("registro.txt")).ok());
+    match file {
+        Some(file) => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        None => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            // Plain text when the log goes to a file.
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .init(),
+    }
 }
 
 fn run(args: &Args) -> Result<()> {

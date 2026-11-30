@@ -70,6 +70,25 @@ pub(crate) struct Args {
 }
 
 impl Args {
+    /// Arguments with only the core and the game set: playing alone.
+    pub(crate) fn bare(core: PathBuf, game: PathBuf) -> Self {
+        Self {
+            core,
+            game,
+            system_dir: None,
+            save_dir: None,
+            save: None,
+            options: Vec::new(),
+            peer: None,
+            player: None,
+            delay: DEFAULT_DELAY,
+            link_host: false,
+            link_join: None,
+            synctest: false,
+            port: None,
+        }
+    }
+
     pub(crate) fn option_map(&self) -> BTreeMap<String, String> {
         self.options.iter().cloned().collect()
     }

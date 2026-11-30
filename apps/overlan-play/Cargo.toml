@@ -14,6 +14,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Keep the console window (test builds with the guided start).
+console = []
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
