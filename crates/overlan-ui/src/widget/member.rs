@@ -298,7 +298,7 @@ fn game_tag<'a, Message: 'a>(game: &str, port: Option<u16>) -> Element<'a, Messa
     .into()
 }
 
-fn row_style(selected: bool, status: button::Status) -> button::Style {
+pub(crate) fn row_style(selected: bool, status: button::Status) -> button::Style {
     let background = match (selected, status) {
         (true, _) => Some(color::SELECT),
         (false, button::Status::Hovered) => Some(color::HOVER),
