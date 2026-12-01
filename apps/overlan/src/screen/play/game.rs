@@ -176,7 +176,7 @@ pub(super) fn view<'a>(
         Stat {
             label: stat_label(lang.t(Key::PropStatus)),
             value: container(pill(tone, lang.t(status), true))
-                .padding([4.0, 0.0])
+                .padding([2.0, 0.0])
                 .into(),
         },
         Stat {

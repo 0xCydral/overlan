@@ -252,7 +252,7 @@ fn self_strip<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
                 lang.t(status_key(snapshot.status)),
                 true,
             ))
-            .padding([5.0, 0.0])
+            .padding([2.0, 0.0])
             .into(),
         },
         Stat {
@@ -460,17 +460,18 @@ fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
 
     let now = format::unix_now();
     let mut table = column![table_header(head.into())];
-    for member in members {
-        table = table.push(member_row(lang, cols, member, now));
+    let count = members.len();
+    for (position, member) in members.into_iter().enumerate() {
+        table = table.push(member_row(lang, cols, member, now, position + 1 == count));
     }
     bordered(table).into()
 }
 
 /// One member: avatar and name, status, activity, ping, route, address.
-fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64) -> Element<'a, Msg> {
+fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64, last: bool) -> Element<'a, Msg> {
     let node = member.node_id;
     let mut name = row![
-        avatar(&member.name, 28.0, Some(member.online), color::SURFACE),
+        avatar(&member.name, 26.0, Some(member.online), color::SURFACE),
         text(member.name.as_str())
             .size(TEXT_BASE)
             .font(font::SEMIBOLD)
@@ -561,7 +562,8 @@ fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64) -> El
     let chevron: Element<'a, Msg> = Icon::ChevronRight.view(16.0, color::MUTED).into();
     line = line.push(container(chevron).width(END_WIDTH));
     let item = list_row(line)
-        .height(54.0)
+        .divider(!last)
+        .height(50.0)
         .on_press(Msg::Select(Some(node)))
         .view();
     right_click(item, move |at| Msg::Menu(at, node)).into()

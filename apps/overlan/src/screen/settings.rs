@@ -273,11 +273,7 @@ pub(crate) fn view<'a>(
 
 /// The blocks of a settings page, stacked.
 fn page_blocks(blocks: Vec<Element<'_, Msg>>) -> Element<'_, Msg> {
-    column(blocks)
-        .spacing(24)
-        .width(Length::Fill)
-        .max_width(overlan_ui::theme::metrics::FORM_WIDTH)
-        .into()
+    column(blocks).spacing(22).width(Length::Fill).into()
 }
 
 /// The title and description of a settings page.
@@ -718,7 +714,7 @@ fn about_page<'a>(lang: Lang, snapshot: &Snapshot) -> Element<'a, Msg> {
         credits.push(setting(core.name, console.name(), license(core.license)));
     }
     credits.push(setting(
-        "Inter, JetBrains Mono",
+        "Geist, Geist Mono",
         lang.t(Key::CreditsFonts),
         license("OFL-1.1"),
     ));

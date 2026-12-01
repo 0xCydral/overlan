@@ -1,23 +1,23 @@
 //! Font tokens and the bundled font files.
 //!
-//! The interface uses Plus Jakarta Sans (text) and `JetBrains Mono`
-//! (addresses and other technical values), both under the SIL Open Font
-//! License and bundled so the app looks the same on every system. Load
-//! [`FILES`] into the application and make [`REGULAR`] its default font.
+//! The interface uses Geist (text) and Geist Mono (addresses and other
+//! technical values), both under the SIL Open Font License and bundled so
+//! the app looks the same on every system. Load [`FILES`] into the
+//! application and make [`REGULAR`] its default font.
 
 use iced::Font;
 use iced::font::{Family, Weight};
 
 /// The font files to load at start-up.
 pub const FILES: [&[u8]; 5] = [
-    include_bytes!("../../assets/fonts/PlusJakartaSans-Regular.ttf"),
-    include_bytes!("../../assets/fonts/PlusJakartaSans-Medium.ttf"),
-    include_bytes!("../../assets/fonts/PlusJakartaSans-SemiBold.ttf"),
-    include_bytes!("../../assets/fonts/PlusJakartaSans-Bold.ttf"),
-    include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Geist-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Geist-Medium.ttf"),
+    include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/Geist-Bold.ttf"),
+    include_bytes!("../../assets/fonts/GeistMono-Regular.ttf"),
 ];
 
-const SANS: Family = Family::Name("Plus Jakarta Sans");
+const SANS: Family = Family::Name("Geist");
 
 /// Regular UI font.
 pub const REGULAR: Font = Font {
@@ -48,6 +48,6 @@ pub const BOLD: Font = Font {
 
 /// Monospace font, for IP addresses and technical values.
 pub const MONO: Font = Font {
-    family: Family::Name("JetBrains Mono"),
+    family: Family::Name("Geist Mono"),
     ..Font::MONOSPACE
 };

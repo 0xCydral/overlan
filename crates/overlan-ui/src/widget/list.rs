@@ -121,6 +121,14 @@ impl<'a, Message: Clone + 'a> Row<'a, Message> {
         self
     }
 
+    /// Draws the divider below the row or not (the last row of a bordered
+    /// table has none: the border closes it).
+    #[must_use]
+    pub fn divider(mut self, divider: bool) -> Self {
+        self.divider = divider;
+        self
+    }
+
     /// Leaves out the divider below the row.
     #[must_use]
     pub fn no_divider(mut self) -> Self {

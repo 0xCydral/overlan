@@ -247,7 +247,8 @@ fn rooms<'a>(
         return None;
     }
     let mut list = column![];
-    for member in open {
+    let count = open.len();
+    for (position, member) in open.into_iter().enumerate() {
         let game_title = member.hosting.as_ref().map_or("", |h| h.game.as_str());
         let address = IpAddr::V4(member.address);
         let joining = state.joining == Some(address);
@@ -295,7 +296,7 @@ fn rooms<'a>(
         ]
         .spacing(SPACE_MD)
         .align_y(Alignment::Center);
-        list = list.push(list_row(line).height(60.0).view());
+        list = list.push(list_row(line).height(60.0).divider(position + 1 < count).view());
     }
     Some(
         column![section_title(lang.t(Key::PlayRooms)), bordered(list)]
@@ -307,6 +308,7 @@ fn rooms<'a>(
 /// The compact view: one row per game, the key facts at the right.
 fn compact<'a>(state: &'a State, lang: Lang, shown: &[usize]) -> Element<'a, Msg> {
     let mut list = column![];
+    let final_index = shown.last().copied();
     for &index in shown {
         let game = &state.games[index];
         let line = row![
@@ -344,7 +346,11 @@ fn compact<'a>(state: &'a State, lang: Lang, shown: &[usize]) -> Element<'a, Msg
         ]
         .spacing(SPACE_LG)
         .align_y(Alignment::Center);
-        let item = list_row(line).height(50.0).on_press(Msg::Open(index)).view();
+        let item = list_row(line)
+            .height(48.0)
+            .divider(Some(index) != final_index)
+            .on_press(Msg::Open(index))
+            .view();
         list = list.push(right_click(item, move |at| Msg::Menu(at, index)));
     }
     bordered(list).into()
@@ -368,6 +374,7 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
         head = head.push(container(column_name(lang.t(Key::PropSize))).width(70));
     }
     let mut list = column![table_header(head.into())];
+    let final_index = shown.last().copied();
     for &index in shown {
         let game = &state.games[index];
         let max = game.console.max_players();
@@ -412,7 +419,11 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
                 .width(70),
             );
         }
-        let item = list_row(line).height(56.0).on_press(Msg::Open(index)).view();
+        let item = list_row(line)
+            .height(52.0)
+            .divider(Some(index) != final_index)
+            .on_press(Msg::Open(index))
+            .view();
         list = list.push(right_click(item, move |at| Msg::Menu(at, index)));
     }
     bordered(list).into()

@@ -182,12 +182,16 @@ pub fn stat_label<'a, Message: 'a>(label: impl Into<String>) -> Element<'a, Mess
 /// A large value for a [`Stat`], in `tone`.
 pub fn stat_value<'a, Message: 'a>(value: impl Into<String>, tone: Color) -> Element<'a, Message> {
     text(value.into())
-        .size(TEXT_LARGE + 2.0)
+        .size(TEXT_LARGE + 1.0)
         .font(font::SEMIBOLD)
         .color(tone)
         .wrapping(text::Wrapping::None)
         .into()
 }
+
+/// Height of a [`stat_strip`]: cells and their dividers share it, so the
+/// dividers run from edge to edge.
+const STRIP_HEIGHT: f32 = 64.0;
 
 /// A bordered strip of values side by side, split by thin lines.
 pub fn stat_strip<'a, Message: 'a>(stats: Vec<Stat<'a, Message>>) -> Element<'a, Message> {
@@ -195,15 +199,17 @@ pub fn stat_strip<'a, Message: 'a>(stats: Vec<Stat<'a, Message>>) -> Element<'a,
     let mut strip = row![].height(Length::Shrink);
     for (index, stat) in stats.into_iter().enumerate() {
         strip = strip.push(
-            container(column![stat.label, stat.value].spacing(6))
-                .padding([12.0, 16.0])
+            container(column![stat.label, stat.value].spacing(4))
+                .padding([0.0, 16.0])
+                .height(STRIP_HEIGHT)
+                .align_y(Alignment::Center)
                 .width(Length::Fill),
         );
         if index + 1 < count {
             strip = strip.push(
                 container(space())
                     .width(1)
-                    .height(Length::Fixed(62.0))
+                    .height(STRIP_HEIGHT)
                     .style(|_theme| shapes::filled(color::BORDER, 0.0)),
             );
         }

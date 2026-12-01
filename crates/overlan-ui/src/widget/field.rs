@@ -128,7 +128,7 @@ where
     Message: Clone + 'a,
 {
     let list = pick_list(options, selected, on_select)
-        .width(Length::Shrink)
+        .width(Length::Fixed(150.0))
         .text_size(TEXT_SMALL)
         .font(font::MEDIUM)
         .padding(Padding::from([5.0, 8.0]))
