@@ -16,6 +16,7 @@ use overlan_ui::widget::toast;
 use super::{App, Message};
 use crate::action::Purpose;
 use crate::i18n::Key;
+use crate::play::bios::{self, BiosError};
 use crate::play::catalog::Console;
 use crate::play::components::{self, InstallError};
 use crate::play::launch::{self, Way};
@@ -62,6 +63,11 @@ impl App {
                 .into_iter()
                 .filter(|&c| components::is_installed(data, c))
                 .collect();
+            self.play.bios = Console::ALL
+                .into_iter()
+                .filter(|&c| c.bios_dir().is_some() && bios::is_ready(data, c))
+                .map(|c| (c, bios::describe(data, c).unwrap_or_default()))
+                .collect();
         }
         self.scan_games()
     }
@@ -79,6 +85,7 @@ impl App {
             ),
             Request::Rescan => self.scan_games(),
             Request::Install(console) => self.install(console),
+            Request::PickBios(console) => self.pick_bios(console),
             Request::Remove(console) => {
                 if let Some(data) = &self.play_data
                     && let Err(error) = components::remove(data, console)
@@ -162,6 +169,60 @@ impl App {
         }
     }
 
+    /// Asks for the console's BIOS file and adds it.
+    fn pick_bios(&mut self, console: Console) -> Task<Message> {
+        let Some(data) = self.play_data.clone() else {
+            return self.show_toast(toast::Kind::Err, Key::PlayInstallFailedDisk);
+        };
+        let title = self.lang.tf(Key::BiosPickTitle, &[("console", console.name())]);
+        Task::perform(
+            async move {
+                let file = rfd::AsyncFileDialog::new()
+                    .set_title(title)
+                    // Windows matches any case; GTK only the one listed.
+                    .add_filter(
+                        "BIOS",
+                        if cfg!(windows) {
+                            &["bin", "zip"]
+                        } else {
+                            &["bin", "BIN", "zip", "ZIP"]
+                        },
+                    )
+                    .pick_file()
+                    .await?;
+                let source = file.path().to_path_buf();
+                let added = blocking(move || {
+                    bios::import(&data, console, &source)
+                        .map(|_| bios::describe(&data, console).unwrap_or_default())
+                })
+                .await;
+                Some(added.unwrap_or(Err(BiosError::Disk)))
+            },
+            move |result| Message::BiosAdded(console, result),
+        )
+    }
+
+    pub(super) fn bios_added(
+        &mut self,
+        console: Console,
+        result: Option<Result<String, BiosError>>,
+    ) -> Task<Message> {
+        match result {
+            None => Task::none(),
+            Some(Ok(label)) => {
+                self.play
+                    .update(screen::Msg::Event(Event::BiosAdded(console, label)));
+                let text = self.lang.tf(Key::BiosAdded, &[("console", console.name())]);
+                self.show_text_toast(toast::Kind::Ok, text)
+            }
+            Some(Err(BiosError::NotBios)) => {
+                let text = self.lang.tf(Key::BiosNotBios, &[("console", console.name())]);
+                self.show_text_toast(toast::Kind::Err, text)
+            }
+            Some(Err(BiosError::Disk)) => self.show_toast(toast::Kind::Err, Key::PlayInstallFailedDisk),
+        }
+    }
+
     fn join(&mut self, address: IpAddr) -> Task<Message> {
         if self.prefs.games_dir.is_none() {
             return self.show_toast(toast::Kind::Err, Key::PlayJoinNoFolder);
@@ -212,6 +273,9 @@ impl App {
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
             return self.show_toast(toast::Kind::Err, Key::PlayMissingPlayer);
         };
+        if !bios::is_ready(&data, game.console) {
+            return self.show_toast(toast::Kind::Err, Key::BiosMissing);
+        }
         let child = match launch::start(&player, &data, game, way) {
             Ok(child) => child,
             Err(error) => {

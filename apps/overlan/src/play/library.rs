@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::catalog::Console;
+use super::disc;
 
 /// How deep the scan goes into sub-folders.
 const MAX_DEPTH: usize = 4;
@@ -48,12 +49,14 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             }
             continue;
         }
-        let Some(console) = path
+        let console = match path
             .extension()
             .and_then(|e| e.to_str())
             .and_then(Console::for_extension)
-        else {
-            continue;
+        {
+            Some(Console::Ps1) if disc::is_ps2(&path) => Console::Ps2,
+            Some(console) => console,
+            None => continue,
         };
         let size = std::fs::metadata(overlan_lobby::content_file(&path))
             .map(|m| m.len())

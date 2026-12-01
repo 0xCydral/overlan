@@ -5,7 +5,7 @@
 //! scanning, downloads, starting Overlan Play) and reports back through
 //! [`Event`]s.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,8 @@ pub(crate) enum Request {
     Rescan,
     Install(Console),
     Remove(Console),
+    /// Ask for the console's BIOS file.
+    PickBios(Console),
     Start(Box<Game>, Way),
     /// Join the game room of a member.
     Join {
@@ -64,6 +66,8 @@ pub(crate) enum Event {
     Installing(Console),
     Installed(Console, Result<(), InstallError>),
     Removed(Console),
+    /// The console's BIOS is in place (with a short description).
+    BiosAdded(Console, String),
     Joining(Option<IpAddr>),
 }
 
@@ -77,6 +81,7 @@ pub(crate) enum Msg {
     ConfirmPicker,
     SkipPicker,
     Install(Console),
+    PickBios(Console),
     Start(usize, Way),
     Join(IpAddr),
     Stop,
@@ -98,6 +103,8 @@ pub(crate) struct State {
     pub(crate) games: Vec<Game>,
     pub(crate) installed: BTreeSet<Console>,
     pub(crate) installing: BTreeSet<Console>,
+    /// Consoles that need the user's BIOS and have it (with a description).
+    pub(crate) bios: BTreeMap<Console, String>,
     scanning: bool,
     open: Option<usize>,
     query: String,
@@ -146,6 +153,7 @@ impl State {
             }
             Msg::SkipPicker => Request::FinishSetup,
             Msg::Install(console) => Request::Install(console),
+            Msg::PickBios(console) => Request::PickBios(console),
             Msg::Start(index, way) => {
                 let game = self.games.get(index)?.clone();
                 Request::Start(Box::new(game), way)
@@ -180,8 +188,16 @@ impl State {
             Event::Removed(console) => {
                 self.installed.remove(&console);
             }
+            Event::BiosAdded(console, label) => {
+                self.bios.insert(console, label);
+            }
             Event::Joining(address) => self.joining = address,
         }
+    }
+
+    /// The console needs the user's BIOS and does not have it yet.
+    pub(crate) fn needs_bios(&self, console: Console) -> bool {
+        console.bios_dir().is_some() && !self.bios.contains_key(&console)
     }
 
     /// Something is downloading or a game room is being looked into (the
@@ -469,12 +485,14 @@ fn game_detail<'a>(state: &State, ctx: &Ctx<'_>, index: usize, game: &Game, busy
     let console = game.console;
     let installed = state.installed.contains(&console);
     let mut body = column![].spacing(SPACE_XS);
-    body = body.push(if installed {
+    body = body.push(if !installed {
+        install_prompt(state, ctx, console)
+    } else if state.needs_bios(console) {
+        bios_prompt(lang, console)
+    } else {
         choices(lang, console.together(), |way| {
             (!busy).then_some(Msg::Start(index, way))
         })
-    } else {
-        install_prompt(state, ctx, console)
     });
     if busy && installed {
         body = body.push(caption(lang.t(Key::PlayBusy)));
@@ -514,6 +532,25 @@ fn choices<'a>(lang: Lang, together: Together, start: impl Fn(Way) -> Option<Msg
         choice(Icon::Play, lang.t(Key::PlaySolo), lang.t(Key::PlayChoiceSoloText))
             .on_press_maybe(start(Way::Alone)),
     )
+    .into()
+}
+
+/// The console is installed but needs the user's BIOS first.
+fn bios_prompt<'a>(lang: Lang, console: Console) -> Element<'a, Msg> {
+    container(
+        column![
+            strong(lang.t(Key::BiosNeededTitle)),
+            caption(lang.tf(Key::BiosNeededText, &[("console", console.name())]))
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            space::vertical().height(SPACE_XS),
+            button(lang.t(Key::BiosPick))
+                .variant(Variant::Primary)
+                .icon(Icon::Folder)
+                .on_press(Msg::PickBios(console)),
+        ]
+        .spacing(SPACE_XS),
+    )
+    .padding(SPACE_XS)
     .into()
 }
 
@@ -622,6 +659,19 @@ mod tests {
             )]))
         );
         assert_eq!(state.update(Msg::Start(5, Way::Host)), None);
+    }
+
+    #[test]
+    fn ps2_needs_its_bios_until_one_is_added() {
+        let mut state = State::default();
+        assert!(state.needs_bios(Console::Ps2));
+        assert!(!state.needs_bios(Console::Snes));
+        state.update(Msg::Event(Event::BiosAdded(Console::Ps2, "PAL v2.00".into())));
+        assert!(!state.needs_bios(Console::Ps2));
+        assert_eq!(
+            state.update(Msg::PickBios(Console::Ps2)),
+            Some(Action::Play(vec![Request::PickBios(Console::Ps2)]))
+        );
     }
 
     #[test]

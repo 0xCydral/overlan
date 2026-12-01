@@ -109,9 +109,23 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | PlayStation | PCSX ReARMed | Rollback (`.cue`, `.chd`, `.pbp`, `.iso`; a cue sheet is identified by its data track) |
 | Nintendo 64 | Mupen64Plus-Next (OpenGL) | Rollback with 3 frames of input delay (heavier to rewind) |
 | GameCube / Wii | Dolphin | Not yet: the core freezes in this frontend (needs shared OpenGL contexts) |
-| PlayStation 2 | LRPS2 | Not yet: needs the owner's BIOS to test |
+| PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share (rollback would rewind 32 MB of memory every frame) |
 
 Every console can also be shared (screen share) or played alone.
+
+PS1 and PS2 discs share extensions (`.iso`, `.cue`, `.chd`), so the library
+looks inside: a disc whose `SYSTEM.CNF` names a `BOOT2` program is a PS2
+game; a `.chd` says whether it holds a CD or a DVD. `.cso`/`.zso` are PS2
+only, `.pbp` PS1 only.
+
+### BIOS files
+
+Some consoles need the BIOS of the owner's console, which cannot ship with
+Overlan. The game detail asks for it (and Settings > Consoles can change
+it): the user picks the `.bin`, or a `.zip` holding it. Overlan keeps only
+files that really are one (PS2: 4 MiB with a `RESET`/`ROMDIR` module
+directory near the start), copies them to `<data>/system/pcsx2/bios` and
+shows the region and version from its `ROMVER` module ("PAL v2.00").
 
 ## Graphics and controls
 
@@ -125,6 +139,17 @@ when the core uses a top-left origin; when the screen is shared it is read
 back with `glReadPixels`. The core's `context_reset` runs once the window
 exists and `context_destroy` before it closes. Log and performance
 interfaces are provided because some cores use them unchecked.
+
+Core-profile contexts are asked for at the newest version first (4.6, 4.5,
+4.3, then what the core requested): some drivers give exactly the version
+asked for, and PS2's renderer needs 4.3 features its 3.3 request does not
+name. Between frames the core's framebuffer stays bound with a viewport of
+its size, because some cores (PS2) take the drawing size from that state.
+
+The core's log messages are formatted with their first four integer or
+string arguments (the variadic arguments travel like ordinary ones on the
+64-bit ABIs Overlan runs on); a message with floating-point arguments is
+logged as its format string.
 
 Each player's controls are a `Pad`: the 16 joypad buttons plus both analog
 sticks (-127..127 per axis), served to cores as `RETRO_DEVICE_ANALOG`. Keys:

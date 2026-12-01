@@ -50,6 +50,7 @@ pub(crate) enum Msg {
     CopyReport,
     ChooseFolder,
     Component(Console, bool),
+    PickBios(Console),
 }
 
 impl State {
@@ -104,6 +105,7 @@ impl State {
             Msg::ChooseFolder => Some(Action::Play(vec![Request::PickFolder])),
             Msg::Component(console, true) => Some(Action::Play(vec![Request::Install(console)])),
             Msg::Component(console, false) => Some(Action::Play(vec![Request::Remove(console)])),
+            Msg::PickBios(console) => Some(Action::Play(vec![Request::PickBios(console)])),
         }
     }
 }
@@ -250,13 +252,38 @@ fn components_section<'a>(ctx: &Ctx<'_>, play: &play::State, folder: Option<&Pat
     .spacing(SPACE_MD);
     for console in Console::ALL {
         let core = console.core();
-        let detail = format!("{} \u{b7} {}", core.name, play::megabytes(core.file().size));
-        let action: Element<'a, Msg> = if play.installed.contains(&console) {
-            button(lang.t(Key::ComponentRemove))
+        let mut detail = format!("{} \u{b7} {}", core.name, play::megabytes(core.file().size));
+        let installed = play.installed.contains(&console);
+        if installed && console.bios_dir().is_some() {
+            let bios = match play.bios.get(&console) {
+                Some(label) if !label.is_empty() => lang.tf(Key::BiosReady, &[("name", label)]),
+                Some(_) => lang.t(Key::BiosReadyPlain).to_owned(),
+                None => lang.t(Key::BiosMissing).to_owned(),
+            };
+            detail = format!("{detail} \u{b7} {bios}");
+        }
+        let action: Element<'a, Msg> = if installed {
+            let remove = button(lang.t(Key::ComponentRemove))
                 .size(Size::Small)
                 .variant(Variant::Ghost)
-                .on_press(Msg::Component(console, false))
+                .on_press(Msg::Component(console, false));
+            if console.bios_dir().is_some() {
+                row![
+                    button(lang.t(Key::BiosPickShort))
+                        .size(Size::Small)
+                        .variant(if play.needs_bios(console) {
+                            Variant::Primary
+                        } else {
+                            Variant::Ghost
+                        })
+                        .on_press(Msg::PickBios(console)),
+                    remove,
+                ]
+                .spacing(SPACE_XS)
                 .into()
+            } else {
+                remove.into()
+            }
         } else {
             let installing = play.installing.contains(&console);
             button(lang.t(Key::ComponentInstall))

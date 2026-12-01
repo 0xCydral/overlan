@@ -16,7 +16,7 @@ pub(crate) enum Together {
     Rollback,
     /// Each PC runs its own game; the link cable's data travels.
     Link,
-    /// Not yet: the game is played alone.
+    /// Only one PC can run the game: friends join by screen share.
     Alone,
 }
 
@@ -30,6 +30,7 @@ pub(crate) enum Console {
     Gba,
     Ps1,
     N64,
+    Ps2,
 }
 
 /// One downloadable file.
@@ -80,7 +81,7 @@ impl Core {
 }
 
 impl Console {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Nes,
         Self::Snes,
         Self::Genesis,
@@ -88,6 +89,7 @@ impl Console {
         Self::Gba,
         Self::Ps1,
         Self::N64,
+        Self::Ps2,
     ];
 
     /// Short id used in game rooms and settings files.
@@ -100,6 +102,7 @@ impl Console {
             Self::Gba => "gba",
             Self::Ps1 => "ps1",
             Self::N64 => "n64",
+            Self::Ps2 => "ps2",
         }
     }
 
@@ -117,6 +120,7 @@ impl Console {
             Self::Gba => "Game Boy Advance",
             Self::Ps1 => "PlayStation",
             Self::N64 => "Nintendo 64",
+            Self::Ps2 => "PlayStation 2",
         }
     }
 
@@ -130,10 +134,13 @@ impl Console {
             Self::Gba => "GBA",
             Self::Ps1 => "PS1",
             Self::N64 => "N64",
+            Self::Ps2 => "PS2",
         }
     }
 
-    /// File extensions of its games (lowercase).
+    /// File extensions of its games (lowercase). PS2 discs also come as
+    /// `.iso`, `.cue` and `.chd`: those are listed under PS1 and the library
+    /// looks inside them (see [`super::disc`]).
     pub(crate) const fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Nes => &["nes"],
@@ -144,6 +151,7 @@ impl Console {
             // Disc images; a `.bin` track is reached through its `.cue`.
             Self::Ps1 => &["cue", "chd", "pbp", "iso"],
             Self::N64 => &["n64", "z64", "v64"],
+            Self::Ps2 => &["cso", "zso"],
         }
     }
 
@@ -159,7 +167,7 @@ impl Console {
         match self {
             Self::Nes | Self::Snes | Self::Genesis | Self::Ps1 | Self::N64 => Together::Rollback,
             Self::Gba => Together::Link,
-            Self::GameBoy => Together::Alone,
+            Self::GameBoy | Self::Ps2 => Together::Alone,
         }
     }
 
@@ -172,6 +180,16 @@ impl Console {
         }
     }
 
+    /// The folder (inside the cores' system folder) where the console's
+    /// BIOS goes, for consoles that need the user's own.
+    pub(crate) const fn bios_dir(self) -> Option<&'static str> {
+        match self {
+            Self::Ps2 => Some("pcsx2/bios"),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one pinned pair per console
     pub(crate) const fn core(self) -> Core {
         match self {
             Self::Nes => Core {
@@ -256,6 +274,20 @@ impl Console {
                     file: "mupen64plus_next_libretro.so",
                     size: 7_554_344,
                     sha256: "f8cd37ebb40a614bb0a787dd9ab6e402ebe6966b44b45c936b71bbabbbdc7f41",
+                },
+            },
+            Self::Ps2 => Core {
+                name: "LRPS2 (PCSX2)",
+                license: "GPL-3.0",
+                windows: Pinned {
+                    file: "pcsx2_libretro.dll",
+                    size: 9_929_728,
+                    sha256: "599f6dedbd749ac243f5471741de8240f973868471f667697d975a0dce947e23",
+                },
+                linux: Pinned {
+                    file: "pcsx2_libretro.so",
+                    size: 10_788_352,
+                    sha256: "9e10e198dc3da73cfaa97dabbbda387a338a77c281986ebdd9d131955415c41b",
                 },
             },
             Self::Gba => Core {

@@ -21,6 +21,7 @@ use overlan_ui::widget::toast::{self, toast_layer};
 use crate::action::{Action, Dialog, Purpose, Tab};
 use crate::i18n::{Key, Lang};
 use crate::ipc::{self, Handle, LinkIssue, Tracker};
+use crate::play::bios::BiosError;
 use crate::play::catalog::Console;
 use crate::play::components::InstallError;
 use crate::play::library::Game;
@@ -66,6 +67,8 @@ pub(crate) enum Message {
     /// The folder dialog closed.
     FolderPicked(Option<PathBuf>),
     PlayInstalled(Console, Result<(), InstallError>),
+    /// The BIOS dialog closed (`None`) or the picked file was added.
+    BiosAdded(Console, Option<Result<String, BiosError>>),
     JoinResolved(IpAddr, Result<Joinable, JoinError>),
     /// Checks whether the running game has closed.
     PlayTick,
@@ -267,6 +270,7 @@ impl App {
             }
             Message::FolderPicked(folder) => self.folder_picked(folder),
             Message::PlayInstalled(console, result) => self.installed(console, result),
+            Message::BiosAdded(console, result) => self.bios_added(console, result),
             Message::JoinResolved(address, result) => self.join_resolved(address, result),
             Message::PlayTick => self.play_tick(),
             Message::Navigate(tab) => self.navigate(tab),
