@@ -28,6 +28,7 @@ pub(crate) enum Console {
     Genesis,
     GameBoy,
     Gba,
+    Ps1,
 }
 
 /// One downloadable file.
@@ -78,7 +79,14 @@ impl Core {
 }
 
 impl Console {
-    pub(crate) const ALL: [Self; 5] = [Self::Nes, Self::Snes, Self::Genesis, Self::GameBoy, Self::Gba];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Nes,
+        Self::Snes,
+        Self::Genesis,
+        Self::GameBoy,
+        Self::Gba,
+        Self::Ps1,
+    ];
 
     /// Short id used in game rooms and settings files.
     pub(crate) const fn id(self) -> &'static str {
@@ -88,6 +96,7 @@ impl Console {
             Self::Genesis => "genesis",
             Self::GameBoy => "gb",
             Self::Gba => "gba",
+            Self::Ps1 => "ps1",
         }
     }
 
@@ -103,6 +112,7 @@ impl Console {
             Self::Genesis => "Genesis / Mega Drive",
             Self::GameBoy => "Game Boy / Color",
             Self::Gba => "Game Boy Advance",
+            Self::Ps1 => "PlayStation",
         }
     }
 
@@ -114,6 +124,7 @@ impl Console {
             Self::Genesis => "MD",
             Self::GameBoy => "GB",
             Self::Gba => "GBA",
+            Self::Ps1 => "PS1",
         }
     }
 
@@ -125,6 +136,8 @@ impl Console {
             Self::Genesis => &["md", "gen", "smd"],
             Self::GameBoy => &["gb", "gbc"],
             Self::Gba => &["gba"],
+            // Disc images; a `.bin` track is reached through its `.cue`.
+            Self::Ps1 => &["cue", "chd", "pbp", "iso"],
         }
     }
 
@@ -138,7 +151,7 @@ impl Console {
 
     pub(crate) const fn together(self) -> Together {
         match self {
-            Self::Nes | Self::Snes | Self::Genesis => Together::Rollback,
+            Self::Nes | Self::Snes | Self::Genesis | Self::Ps1 => Together::Rollback,
             Self::Gba => Together::Link,
             Self::GameBoy => Together::Alone,
         }
@@ -202,6 +215,20 @@ impl Console {
                     sha256: "b4b6cc98a89fffd8eeab6608bdc77b6024256bb15c5b1e1e368e908590dde99f",
                 },
             },
+            Self::Ps1 => Core {
+                name: "PCSX ReARMed",
+                license: "GPL-2.0",
+                windows: Pinned {
+                    file: "pcsx_rearmed_libretro.dll",
+                    size: 7_056_384,
+                    sha256: "d05e7dc68493be1d893a64d6ead149ef61921093239230094cc294bf19b47f38",
+                },
+                linux: Pinned {
+                    file: "pcsx_rearmed_libretro.so",
+                    size: 2_254_376,
+                    sha256: "7f1ec5cf78f7ed77c2a989a10ae14cf685c0e7de0ee187f8fb53240f3db3cd2a",
+                },
+            },
             Self::Gba => Core {
                 name: "gpSP",
                 license: "GPL-2.0",
@@ -241,7 +268,8 @@ mod tests {
         assert_eq!(Console::for_extension("SFC"), Some(Console::Snes));
         assert_eq!(Console::for_extension("gbc"), Some(Console::GameBoy));
         assert_eq!(Console::for_extension("gba"), Some(Console::Gba));
-        assert_eq!(Console::for_extension("iso"), None);
+        assert_eq!(Console::for_extension("cue"), Some(Console::Ps1));
+        assert_eq!(Console::for_extension("zip"), None);
         let mut seen = std::collections::HashSet::new();
         for console in Console::ALL {
             for ext in console.extensions() {

@@ -228,6 +228,8 @@ pub(crate) struct SyncTest {
     session: SyncTestSession<Netplay>,
     seed: u64,
     failed: bool,
+    /// Frames still to run before checking (see [`WARM_UP_FRAMES`]).
+    warm_up: u32,
 }
 
 impl std::fmt::Debug for SyncTest {
@@ -236,6 +238,18 @@ impl std::fmt::Debug for SyncTest {
             .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
+}
+
+/// Frames every game runs with no buttons before rollback starts: some
+/// cores only save complete states once they have run a little, and both
+/// players run these frames the same way.
+pub(crate) const WARM_UP_FRAMES: u32 = 120;
+
+/// One warm-up frame: no buttons, no sound.
+fn warm_up(core: &mut Core) {
+    host::with(|h| h.inputs = [0; host::MAX_PORTS]);
+    core.run();
+    host::with(|h| h.audio.clear());
 }
 
 /// How far back the self-check rewinds.
@@ -254,10 +268,16 @@ impl SyncTest {
             session,
             seed: 0x2545_F491_4F6C_DD1D,
             failed: false,
+            warm_up: WARM_UP_FRAMES,
         })
     }
 
     pub(crate) fn step(&mut self, core: &mut Core, local: u16) -> Result<()> {
+        if self.warm_up > 0 {
+            self.warm_up -= 1;
+            warm_up(core);
+            return Ok(());
+        }
         if self.failed {
             // The verdict is in; keep the game running for a look.
             host::with(|h| {
@@ -325,7 +345,12 @@ fn run(core: &mut Core, request: GgrsRequest<Netplay>) {
     match request {
         GgrsRequest::SaveGameState { cell, frame } => {
             let state = core.save_state();
-            let checksum = state.as_deref().map(checksum);
+            // The console's memory tells whether two games still match; a
+            // save state can also hold bookkeeping that differs harmlessly.
+            let checksum = core
+                .system_ram()
+                .map(checksum)
+                .or_else(|| state.as_deref().map(checksum));
             cell.save(frame, state, checksum);
         }
         GgrsRequest::LoadGameState { cell, frame } => match cell.load() {

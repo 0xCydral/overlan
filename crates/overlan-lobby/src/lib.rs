@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -148,9 +148,34 @@ enum Answer {
     Refused { reason: Refusal },
 }
 
-/// SHA-256 of a file, as lowercase hex: identifies games and cores.
+/// The file that holds a game's data: for a `.cue` sheet (CD images), the
+/// first file it lists; otherwise the file itself. Cue sheets are small text
+/// files whose wording varies between dumps of the same disc.
+pub fn content_file(path: &Path) -> PathBuf {
+    let is_cue = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue"));
+    if !is_cue {
+        return path.to_path_buf();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|sheet| {
+            sheet.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("FILE")?.trim();
+                let name = match rest.strip_prefix('"') {
+                    Some(quoted) => quoted.split('"').next()?,
+                    None => rest.split_whitespace().next()?,
+                };
+                Some(path.with_file_name(name))
+            })
+        })
+        .filter(|file| file.is_file())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// SHA-256 of a game's data (see [`content_file`]) or of any file, as
+/// lowercase hex: identifies games and cores.
 pub fn fingerprint(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = File::open(content_file(path))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
@@ -522,6 +547,25 @@ mod tests {
         assert!(matches!(read_json::<Request>(&mut reader), Err(Error::Protocol)));
         let mut long = io::Cursor::new(vec![b'a'; MAX_LINE + 10]);
         assert!(matches!(read_json::<Request>(&mut long), Err(Error::Protocol)));
+    }
+
+    #[test]
+    fn a_cue_sheet_is_identified_by_its_data() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("overlan-lobby-cue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("Game (Track 1).bin"), b"abc")?;
+        std::fs::write(
+            dir.join("a.cue"),
+            "FILE \"Game (Track 1).bin\" BINARY\r\n  TRACK 01 MODE2/2352\r\n",
+        )?;
+        std::fs::write(
+            dir.join("b.cue"),
+            "REM other dump\nFILE \"Game (Track 1).bin\" BINARY\n",
+        )?;
+        assert_eq!(content_file(&dir.join("a.cue")), dir.join("Game (Track 1).bin"));
+        assert_eq!(fingerprint(&dir.join("a.cue"))?, fingerprint(&dir.join("b.cue"))?);
+        assert_eq!(content_file(&dir.join("x.chd")), dir.join("x.chd"));
+        std::fs::remove_dir_all(&dir)
     }
 
     #[test]

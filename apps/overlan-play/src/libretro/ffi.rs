@@ -84,6 +84,8 @@ pub(crate) mod input {
 
 /// `RETRO_MEMORY_SAVE_RAM`.
 pub(crate) const MEMORY_SAVE_RAM: c_uint = 0;
+/// `RETRO_MEMORY_SYSTEM_RAM`: the console's main memory.
+pub(crate) const MEMORY_SYSTEM_RAM: c_uint = 2;
 
 /// Netpacket flags and ids.
 pub(crate) mod netpacket {

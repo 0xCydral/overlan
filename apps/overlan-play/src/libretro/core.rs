@@ -189,13 +189,23 @@ impl Core {
         unsafe { (self.api.unserialize)(state.as_ptr().cast(), state.len()) }
     }
 
+    /// The console's main memory, when the core exposes it: what the game
+    /// actually computes, without the bookkeeping a save state also holds.
+    pub(crate) fn system_ram(&mut self) -> Option<&[u8]> {
+        self.memory(ffi::MEMORY_SYSTEM_RAM).map(|m| &*m)
+    }
+
     /// The battery-backed save memory of the cartridge, if it has one.
     pub(crate) fn save_ram(&mut self) -> Option<&mut [u8]> {
+        self.memory(ffi::MEMORY_SAVE_RAM)
+    }
+
+    fn memory(&mut self, id: c_uint) -> Option<&mut [u8]> {
         // SAFETY: the core owns this memory for as long as the game runs; the
         // borrow of `self` keeps it from being unloaded meanwhile.
         unsafe {
-            let size = (self.api.get_memory_size)(ffi::MEMORY_SAVE_RAM);
-            let data = (self.api.get_memory_data)(ffi::MEMORY_SAVE_RAM);
+            let size = (self.api.get_memory_size)(id);
+            let data = (self.api.get_memory_data)(id);
             if data.is_null() || size == 0 {
                 None
             } else {

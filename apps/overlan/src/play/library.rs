@@ -55,7 +55,9 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
         else {
             continue;
         };
-        let size = entry.metadata().map(|m| m.len()).unwrap_or_default();
+        let size = std::fs::metadata(overlan_lobby::content_file(&path))
+            .map(|m| m.len())
+            .unwrap_or_default();
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         games.push(Game {
             title: clean_title(&stem),

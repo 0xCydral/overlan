@@ -25,8 +25,12 @@ only the newest picture is shown.
 
 Both games must start identical: same core build, same game file, same core
 options and no cartridge save (rollback sessions neither load nor write
-saves). A 128-bit fingerprint of the save state is compared every second;
-a mismatch stops the session and says so.
+saves). A 128-bit fingerprint of the console's main memory
+(`RETRO_MEMORY_SYSTEM_RAM`, or the whole save state when a core does not
+expose it) is compared every second; a mismatch stops the session and says
+so. Save states are not compared directly: several cores (Gambatte, gpSP,
+PCSX ReARMed) write bookkeeping into them that differs between otherwise
+identical runs.
 
 `--synctest` checks a core for this: every frame is rewound and replayed
 seven frames later with random buttons, and the replay must match. Cores
@@ -100,8 +104,11 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | NES | FCEUmm | Rollback |
 | Super Nintendo | Snes9x | Rollback |
 | Genesis / Mega Drive | Genesis Plus GX | Rollback |
-| Game Boy / Color | Gambatte | Alone (fails the rollback self-check; link play later) |
-| Game Boy Advance | gpSP | Link cable (fails the rollback self-check; not needed) |
+| Game Boy / Color | Gambatte | Screen share (no two-controller games; link play later) |
+| Game Boy Advance | gpSP | Link cable |
+| PlayStation | PCSX ReARMed | Rollback (`.cue`, `.chd`, `.pbp`, `.iso`; a cue sheet is identified by its data track) |
+
+Every console can also be shared (screen share) or played alone.
 
 ## Game rooms
 
