@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::catalog::Console;
+use super::catalog::{Console, Together};
 use super::disc;
 
 /// How deep the scan goes into sub-folders.
@@ -21,6 +21,8 @@ pub(crate) struct Game {
     pub(crate) title: String,
     pub(crate) console: Console,
     pub(crate) size: u64,
+    /// How it is played together (most games: as their console is).
+    pub(crate) together: Together,
 }
 
 /// Finds the games under `root` (blocking: run it off the UI thread),
@@ -62,13 +64,29 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             .map(|m| m.len())
             .unwrap_or_default();
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let together = if console == Console::Gba {
+            gba_code(&path).map_or(Together::Rollback, Together::for_gba)
+        } else {
+            console.together()
+        };
         games.push(Game {
             title: clean_title(&stem),
             path,
             console,
             size,
+            together,
         });
     }
+}
+
+/// A GBA game's four-letter code, from its header.
+fn gba_code(path: &Path) -> Option<[u8; 4]> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(0xAC)).ok()?;
+    let mut code = [0u8; 4];
+    file.read_exact(&mut code).ok()?;
+    Some(code)
 }
 
 /// A game's name from its file name: no bracketed tags, no underscores.

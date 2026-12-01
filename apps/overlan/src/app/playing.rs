@@ -257,8 +257,9 @@ impl App {
                 return self.show_toast(toast::Kind::Err, key);
             }
         };
-        if self.play.installed.contains(&game.console) {
-            return self.start_game(&game, Way::Join(address));
+        let way = Way::Join(address);
+        if self.play.installed.contains(&game.console) || launch::uses_builtin(&game, way) {
+            return self.start_game(&game, way);
         }
         // Install the console first, then join (one press for the user).
         let console = game.console;

@@ -1,4 +1,5 @@
-//! A loaded libretro core with a game running in it.
+//! A loaded emulator with a game running in it: a libretro core, or the
+//! built-in linked GBAs (see [`crate::gba`]).
 
 #![allow(unsafe_code)]
 
@@ -11,6 +12,7 @@ use libloading::Library;
 
 use super::ffi::{self, GameInfo, SystemAvInfo, SystemInfo};
 use super::host::{self, MAX_PORTS};
+use crate::gba::{self, GbaLink};
 
 /// libretro cores keep global state: only one may be loaded per process.
 static LOADED: AtomicBool = AtomicBool::new(false);
@@ -50,9 +52,19 @@ pub(crate) struct CoreInfo {
 
 /// A core with a game loaded.
 pub(crate) struct Core {
-    api: Api,
+    engine: Engine,
     pub(crate) info: CoreInfo,
     pub(crate) av: SystemAvInfo,
+}
+
+enum Engine {
+    Libretro(Libretro),
+    Gba(Box<GbaLink>),
+}
+
+/// A libretro core library with its game.
+struct Libretro {
+    api: Api,
     // Kept alive for the core: the game path and, when the core reads the
     // game from memory, its bytes.
     _path: CString,
@@ -75,6 +87,16 @@ impl Core {
     ///
     /// [`host::reset`] must have been called first.
     pub(crate) fn load(core_path: &Path, game: &Path) -> Result<Self> {
+        if gba::is_builtin(core_path) {
+            return Ok(Self {
+                engine: Engine::Gba(Box::new(GbaLink::new(game, gba::PLAYERS)?)),
+                info: CoreInfo {
+                    name: "mGBA (linked GBAs)".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                },
+                av: GbaLink::av(),
+            });
+        }
         if LOADED.swap(true, Ordering::SeqCst) {
             bail!("a core is already loaded");
         }
@@ -159,40 +181,66 @@ impl Core {
         tracing::info!(core = %info.name, version = %info.version, fps = av.timing.fps, rate = av.timing.sample_rate, "game started");
         tracing::debug!(geometry = ?av.geometry, "the core's picture");
         Ok(Self {
-            api,
+            engine: Engine::Libretro(Libretro {
+                api,
+                _path: path,
+                _data: data,
+                _library: library,
+            }),
             info,
             av,
-            _path: path,
-            _data: data,
-            _library: library,
         })
+    }
+
+    /// Shows this PC's player (linked GBAs show one of several consoles;
+    /// other cores have one picture).
+    pub(crate) fn set_view(&mut self, player: usize) {
+        if let Engine::Gba(link) = &mut self.engine {
+            link.set_view(player);
+        }
     }
 
     /// Runs one video frame.
     pub(crate) fn run(&mut self) {
-        // SAFETY: the game is loaded; callbacks are installed.
-        unsafe { (self.api.run)() };
+        match &mut self.engine {
+            // SAFETY: the game is loaded; callbacks are installed.
+            Engine::Libretro(core) => unsafe { (core.api.run)() },
+            Engine::Gba(link) => link.run(),
+        }
     }
 
     /// The whole emulated machine, for rollback.
     pub(crate) fn save_state(&mut self) -> Option<Vec<u8>> {
+        let core = match &mut self.engine {
+            Engine::Libretro(core) => core,
+            Engine::Gba(link) => return link.save_state(),
+        };
         // SAFETY: the buffer has the size the core asked for.
         unsafe {
-            let size = (self.api.serialize_size)();
+            let size = (core.api.serialize_size)();
             let mut state = vec![0u8; size];
-            (self.api.serialize)(state.as_mut_ptr().cast(), size).then_some(state)
+            (core.api.serialize)(state.as_mut_ptr().cast(), size).then_some(state)
         }
     }
 
     /// Restores a state from [`save_state`](Self::save_state).
     pub(crate) fn load_state(&mut self, state: &[u8]) -> bool {
-        // SAFETY: the core only reads `state.len()` bytes.
-        unsafe { (self.api.unserialize)(state.as_ptr().cast(), state.len()) }
+        match &mut self.engine {
+            // SAFETY: the core only reads `state.len()` bytes.
+            Engine::Libretro(core) => unsafe { (core.api.unserialize)(state.as_ptr().cast(), state.len()) },
+            Engine::Gba(link) => link.load_state(state),
+        }
     }
 
     /// The console's main memory, when the core exposes it: what the game
     /// actually computes, without the bookkeeping a save state also holds.
     pub(crate) fn system_ram(&mut self) -> Option<&[u8]> {
+        if matches!(self.engine, Engine::Gba(_)) {
+            let Engine::Gba(link) = &mut self.engine else {
+                return None;
+            };
+            return Some(link.fingerprint());
+        }
         self.memory(ffi::MEMORY_SYSTEM_RAM).map(|m| &*m)
     }
 
@@ -202,11 +250,14 @@ impl Core {
     }
 
     fn memory(&mut self, id: c_uint) -> Option<&mut [u8]> {
+        let Engine::Libretro(core) = &mut self.engine else {
+            return None;
+        };
         // SAFETY: the core owns this memory for as long as the game runs; the
         // borrow of `self` keeps it from being unloaded meanwhile.
         unsafe {
-            let size = (self.api.get_memory_size)(id);
-            let data = (self.api.get_memory_data)(id);
+            let size = (core.api.get_memory_size)(id);
+            let data = (core.api.get_memory_data)(id);
             if data.is_null() || size == 0 {
                 None
             } else {
@@ -216,7 +267,7 @@ impl Core {
     }
 }
 
-impl Drop for Core {
+impl Drop for Libretro {
     fn drop(&mut self) {
         // SAFETY: the game is loaded and nothing calls the core afterwards.
         unsafe {

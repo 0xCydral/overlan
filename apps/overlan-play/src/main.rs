@@ -19,6 +19,7 @@
 mod app;
 mod audio;
 mod cli;
+mod gba;
 mod gl;
 mod guide;
 mod input;
@@ -130,7 +131,11 @@ fn run(args: &Args) -> Result<()> {
         options.extend(seat.options.clone());
     }
     host::reset(&system_dir, &save_dir, options);
-    let core = Core::load(core_path, game)?;
+    let mut core = Core::load(core_path, game)?;
+    if let Some((_, (seat, _))) = &joined {
+        // Linked GBAs: this PC shows its own player's console.
+        core.set_view(usize::from(seat.player.saturating_sub(1)));
+    }
 
     let session = if args.synctest {
         Session::SyncTest(Box::new(SyncTest::start()?))
@@ -178,7 +183,7 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream)> {
         None => overlan_lobby::NO_GAME.to_owned(),
     };
     let core = match &args.core {
-        Some(core) => overlan_lobby::fingerprint(core).context("cannot read the core")?,
+        Some(core) => core_identity(core)?,
         None => overlan_lobby::NO_GAME.to_owned(),
     };
     tracing::info!(%room, "joining the game room");
@@ -210,9 +215,21 @@ fn guest_session(
                 core.av.timing.fps,
             )?))
         }
+        Mode::Link if args.core.as_deref().is_some_and(gba::is_builtin) => {
+            bail!("this friend's Overlan is older: both need the same version to link GBAs")
+        }
         Mode::Link => Session::Link(Link::join(stream)?),
         Mode::Share => bail!("a shared screen is watched without a core"),
     })
+}
+
+/// What tells two emulators apart in a game room: the core file's
+/// fingerprint, or the built-in link's name and version.
+fn core_identity(core: &Path) -> Result<String> {
+    if gba::is_builtin(core) {
+        return Ok(gba::IDENTITY.to_owned());
+    }
+    overlan_lobby::fingerprint(core).context("cannot read the core")
 }
 
 /// Friends who can watch a shared screen at once (players 2 to 4).
@@ -234,7 +251,7 @@ fn host_session(args: &Args, core: &Path, game: &Path, title: String) -> Result<
         console: args.console.clone(),
         game: overlan_lobby::fingerprint(game).context("cannot read the game")?,
         size: std::fs::metadata(game).context("cannot read the game")?.len(),
-        core: overlan_lobby::fingerprint(core).context("cannot read the core")?,
+        core: core_identity(core)?,
         mode,
         udp_port: args.udp_port,
         delay: args.delay,

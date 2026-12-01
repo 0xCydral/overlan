@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          # third_party/mgba: Overlan Play's built-in GBAs.
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - name: Dependencies
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev pkg-config
@@ -57,6 +60,9 @@ jobs:
       WINTUN_DLL_SHA256: E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE
     steps:
       - uses: actions/checkout@v7
+        with:
+          # third_party/mgba: Overlan Play's built-in GBAs.
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p overlan-service -p overlan -p overlan-play

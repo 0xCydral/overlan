@@ -11,7 +11,8 @@ service, server and protocol do not change for it.
 | --- | --- | --- | --- |
 | Rollback | Every player | Button presses (2 bytes a frame) | NES, SNES, Genesis, GB/GBA, later N64/PS1 |
 | Lockstep | Every player | Button presses | GameCube/Wii (later; GGRS with no prediction) |
-| Link cable | Every player, each with their own save | The emulated cable's data | GBA trades and battles (gpSP) |
+| Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer: Kirby & The Amazing Mirror, Mario Kart, Four Swords… |
+| Link cable | Every player, each with their own save | The emulated cable's data | GBA trades and battles in Pokémon and Advance Wars (gpSP) |
 | Screen share | The host only | Video and sound out, buttons in | Every console; friends need no copy |
 
 ### Rollback
@@ -105,7 +106,7 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | Super Nintendo | Snes9x | Rollback |
 | Genesis / Mega Drive | Genesis Plus GX | Rollback |
 | Game Boy / Color | Gambatte | Screen share (no two-controller games; link play later) |
-| Game Boy Advance | gpSP | Link cable |
+| Game Boy Advance | mGBA, built in (together); gpSP (alone, shared) | Linked GBAs; Pokémon and Advance Wars: link cable |
 | PlayStation | PCSX ReARMed | Rollback (`.cue`, `.chd`, `.pbp`, `.iso`; a cue sheet is identified by its data track) |
 | Nintendo 64 | Mupen64Plus-Next (OpenGL) | Rollback with 3 frames of input delay (heavier to rewind) |
 | GameCube / Wii | Dolphin | Not yet: the core freezes in this frontend (needs shared OpenGL contexts) |
@@ -126,6 +127,39 @@ it): the user picks the `.bin`, or a `.zip` holding it. Overlan keeps only
 files that really are one (PS2: 4 MiB with a `RESET`/`ROMDIR` module
 directory near the start), copies them to `<data>/system/pcsx2/bios` and
 shows the region and version from its `ROMVER` module ("PAL v2.00").
+
+## Linked GBAs
+
+Most GBA multiplayer games talk over the link cable many times a frame and
+expect an answer within microseconds, so the cable itself cannot cross the
+internet. Instead every PC runs all the GBAs of the game, joined by a cable
+inside Overlan Play, and only button presses travel, with the same rollback
+as the other consoles. Each player sees and hears their own GBA.
+
+The GBAs are [mGBA](https://mgba.io) 0.10 (MPL-2.0, the `third_party/mgba`
+submodule, built as a static library by `apps/overlan-play/build.rs`; CMake
+and a C compiler are needed, and `CMAKE` may point at one off the PATH). The
+cable is `apps/overlan-play/native/ol_link.c`, a deterministic mGBA serial
+driver:
+
+- Everything runs on one thread. The first GBA (the one that clocks the
+  cable) runs at most 256 cycles ahead; the others then catch up to the
+  same cycle. A timing event every 256 cycles hands control back.
+- A transfer the first GBA starts at cycle T is latched by every GBA when
+  its own clock reaches T and ends for every GBA at T plus the transfer time
+  (mGBA's table per baud rate and player count), with the SIO interrupt.
+  Multiplayer (16-bit) and normal (8/32-bit) modes are supported.
+- Each GBA's clock is the link's own 64-bit count: mGBA's 32-bit one wraps
+  and can step back a few cycles inside an event.
+- A state is the cable, each GBA's mGBA state and its cartridge save memory
+  (games write it mid-play and mGBA's states leave it out). Cable events are
+  placed again after a state is loaded, at the same cycles, so a replay is
+  identical (checked by `--synctest`).
+
+Saves start blank on every PC, so they match. Pokémon and Advance Wars,
+which trade with each player's own save, keep the gpSP link cable (the app
+picks it from the game code in the ROM header). Rollback is two-player, so
+two GBAs are linked.
 
 ## Graphics and controls
 

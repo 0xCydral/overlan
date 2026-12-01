@@ -465,7 +465,7 @@ fn library<'a>(state: &'a State, ctx: &Ctx<'_>, busy: bool) -> Element<'a, Msg> 
             let open = state.open == Some(index);
             section = section.push(
                 game_row(game.title.clone(), console.badge())
-                    .caption(lang.t(together_caption(console.together())))
+                    .caption(lang.t(together_caption(game.together)))
                     .dimmed(!installed)
                     .disclosure(open)
                     .selected(open)
@@ -490,7 +490,7 @@ fn game_detail<'a>(state: &State, ctx: &Ctx<'_>, index: usize, game: &Game, busy
     } else if state.needs_bios(console) {
         bios_prompt(lang, console)
     } else {
-        choices(lang, console.together(), |way| {
+        choices(lang, game.together, |way| {
             (!busy).then_some(Msg::Start(index, way))
         })
     });
@@ -607,6 +607,7 @@ mod tests {
             title: title.into(),
             console,
             size: 1,
+            together: console.together(),
         }
     }
 

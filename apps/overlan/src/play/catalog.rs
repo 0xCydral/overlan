@@ -14,7 +14,9 @@ pub(crate) enum Together {
     /// Both PCs run the game, only buttons travel (consoles with two or more
     /// controller ports).
     Rollback,
-    /// Each PC runs its own game; the link cable's data travels.
+    /// Each PC runs its own game; the link cable's data travels. Kept for
+    /// GBA games whose link play needs each player's own save (Pokémon,
+    /// Advance Wars).
     Link,
     /// Only one PC can run the game: friends join by screen share.
     Alone,
@@ -77,6 +79,21 @@ impl Core {
     /// The build for this operating system.
     pub(crate) const fn file(&self) -> Pinned {
         if cfg!(windows) { self.windows } else { self.linux }
+    }
+}
+
+impl Together {
+    /// How a GBA game is played together, from its four-letter game code:
+    /// trading and battling games keep the link cable that carries each
+    /// player's own save; every other game plays on the linked GBAs.
+    pub(crate) fn for_gba(code: [u8; 4]) -> Self {
+        // Pokémon Ruby, Sapphire, Emerald, FireRed, LeafGreen; Advance Wars 1, 2.
+        const OWN_SAVES: [&[u8; 3]; 7] = [b"AXV", b"AXP", b"BPE", b"BPR", b"BPG", b"AWR", b"AW2"];
+        if OWN_SAVES.iter().any(|prefix| code.starts_with(*prefix)) {
+            Self::Link
+        } else {
+            Self::Rollback
+        }
     }
 }
 
@@ -165,8 +182,9 @@ impl Console {
 
     pub(crate) const fn together(self) -> Together {
         match self {
-            Self::Nes | Self::Snes | Self::Genesis | Self::Ps1 | Self::N64 => Together::Rollback,
-            Self::Gba => Together::Link,
+            // GBA: the linked GBAs built into Overlan Play (see
+            // `Together::for_gba`).
+            Self::Nes | Self::Snes | Self::Genesis | Self::Ps1 | Self::N64 | Self::Gba => Together::Rollback,
             Self::GameBoy | Self::Ps2 => Together::Alone,
         }
     }
@@ -337,6 +355,14 @@ mod tests {
                 assert!(seen.insert(*ext), "{ext} twice");
             }
         }
+    }
+
+    #[test]
+    fn gba_trading_games_keep_their_own_saves() {
+        assert_eq!(Together::for_gba(*b"BPEE"), Together::Link);
+        assert_eq!(Together::for_gba(*b"AXVS"), Together::Link);
+        assert_eq!(Together::for_gba(*b"B8KE"), Together::Rollback); // Kirby
+        assert_eq!(Console::Gba.together(), Together::Rollback);
     }
 
     #[test]

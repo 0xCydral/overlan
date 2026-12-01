@@ -11,8 +11,20 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use super::catalog::{Console, Together};
 use super::components;
 use super::library::Game;
+
+/// What Overlan Play calls its built-in linked GBAs (instead of a core file).
+const BUILTIN_GBA_LINK: &str = "builtin:gba-link";
+
+/// Whether this game, started `way`, plays on the linked GBAs built into
+/// Overlan Play (no download needed).
+pub(crate) fn uses_builtin(game: &Game, way: Way) -> bool {
+    game.console == Console::Gba
+        && game.together == Together::Rollback
+        && matches!(way, Way::Host | Way::Join(_))
+}
 
 /// How the game is started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,9 +55,14 @@ pub(crate) fn player() -> Option<PathBuf> {
 
 /// The arguments for `game` played `way`.
 pub(crate) fn arguments(data: &Path, game: &Game, way: Way) -> Vec<OsString> {
+    let core: OsString = if uses_builtin(game, way) {
+        BUILTIN_GBA_LINK.into()
+    } else {
+        components::core_path(data, game.console).into()
+    };
     let mut args: Vec<OsString> = vec![
         "--core".into(),
-        components::core_path(data, game.console).into(),
+        core,
         "--game".into(),
         game.path.clone().into(),
         "--title".into(),
@@ -111,7 +128,6 @@ fn spawn(player: &Path, data: &Path, args: Vec<OsString>) -> io::Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::play::catalog::Console;
 
     fn game() -> Game {
         Game {
@@ -119,6 +135,7 @@ mod tests {
             title: "Mario".into(),
             console: Console::Snes,
             size: 1,
+            together: Together::Rollback,
         }
     }
 
@@ -139,5 +156,23 @@ mod tests {
         assert_eq!(&join[join.len() - 2..], ["--join", "10.88.0.5"]);
         let share = text(&arguments(data, &game(), Way::Share));
         assert_eq!(&share[share.len() - 3..], ["--host", "--mode", "share"]);
+    }
+
+    #[test]
+    fn gba_games_play_together_on_the_builtin_link() {
+        let data = Path::new("data");
+        let kirby = Game {
+            console: Console::Gba,
+            ..game()
+        };
+        let core = |game: &Game, way| text(&arguments(data, game, way))[1].clone();
+        assert_eq!(core(&kirby, Way::Host), BUILTIN_GBA_LINK);
+        assert_eq!(core(&kirby, Way::Join([10, 88, 0, 5].into())), BUILTIN_GBA_LINK);
+        assert_ne!(core(&kirby, Way::Alone), BUILTIN_GBA_LINK);
+        let pokemon = Game {
+            together: Together::Link,
+            ..kirby
+        };
+        assert_ne!(core(&pokemon, Way::Host), BUILTIN_GBA_LINK);
     }
 }

@@ -1,5 +1,6 @@
 //! A minimal libretro frontend: loads a core, feeds it input and collects its
-//! pictures and sound. All `unsafe` code of the player lives in this module.
+//! pictures and sound. All `unsafe` code of the player lives in this module,
+//! apart from the calls into the built-in linked GBAs (`crate::gba`).
 
 mod core;
 mod ffi;

@@ -24,6 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # third_party/mgba: Overlan Play's built-in GBAs.
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -37,6 +40,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # third_party/mgba: Overlan Play's built-in GBAs.
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -52,6 +58,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # third_party/mgba: Overlan Play's built-in GBAs.
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

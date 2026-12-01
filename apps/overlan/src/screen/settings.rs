@@ -441,7 +441,12 @@ fn about_section<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Msg> {
 
 /// The emulators Overlan Play downloads, with their licenses.
 fn credits<'a>() -> Element<'a, Msg> {
-    let mut list = column![key_value("Overlan Play", "GPL-3.0")].spacing(SPACE_XS);
+    let mut list = column![
+        key_value("Overlan Play", "GPL-3.0"),
+        // Built into Overlan Play: the linked GBAs.
+        key_value("mGBA", "MPL-2.0"),
+    ]
+    .spacing(SPACE_XS);
     for console in Console::ALL {
         let core = console.core();
         list = list.push(key_value(core.name, core.license));

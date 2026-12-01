@@ -36,3 +36,8 @@ glutin = "0.32"
 glutin-winit = "0.5"
 glow = "0.16"
 raw-window-handle = "0.6"
+
+[build-dependencies]
+# Build mGBA and the GBA link cable (see build.rs).
+cc = "1"
+cmake = "0.1"
