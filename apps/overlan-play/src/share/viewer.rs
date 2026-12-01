@@ -6,6 +6,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use overlan_lobby::{Heard, Listener};
 
 use super::adpcm;
 use super::video::VideoDecoder;
@@ -13,7 +14,7 @@ use super::wire::{Packet, Reassembler};
 use crate::libretro::host;
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
 use crate::pad::Pad;
-use crate::session::Status;
+use crate::session::{PlayerView, Signal, Status};
 
 /// Announce ourselves this often (keeps the host's seat and NAT mapping).
 const HELLO_EVERY: Duration = Duration::from_secs(1);
@@ -23,6 +24,8 @@ const KEY_REQUEST_EVERY: Duration = Duration::from_millis(300);
 const QUIET_UNSTABLE: Duration = Duration::from_secs(2);
 /// No packet at all for this long: the host is gone.
 const QUIET_GONE: Duration = Duration::from_secs(10);
+/// How often the viewer measures its ping.
+const PING_EVERY: Duration = Duration::from_secs(1);
 
 /// Watching a shared game.
 #[derive(Debug)]
@@ -40,11 +43,20 @@ pub(crate) struct ShareViewer {
     seq: u32,
     rate: u32,
     status: Status,
+    last_ping: Option<Instant>,
+    ping_ms: Option<u32>,
+    epoch: Instant,
+    /// The seat in the host's room: closes when the host stops sharing.
+    seat: Option<Listener>,
+    host_gone: bool,
+    /// The host's name, this player's and their number.
+    names: (String, String, u8),
 }
 
 impl ShareViewer {
-    /// Watches the game shared from `host`, receiving on UDP `port`.
-    pub(crate) fn start(host: SocketAddr, port: u16) -> Result<Self> {
+    /// Watches the game shared from `host`, receiving on UDP `port`;
+    /// `seat` is the connection of the seat taken in the host's room.
+    pub(crate) fn start(host: SocketAddr, port: u16, seat: std::net::TcpStream) -> Result<Self> {
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
         socket.set_nonblocking(true)?;
@@ -61,12 +73,48 @@ impl ShareViewer {
             last_picture: None,
             seq: 0,
             rate: 0,
-            status: Status::Connecting {
-                peer: host,
-                done: 0,
-                total: 0,
-            },
+            status: Status::Connecting,
+            last_ping: None,
+            ping_ms: None,
+            epoch: Instant::now(),
+            seat: Listener::new(seat)
+                .map_err(|error| tracing::warn!(%error, "cannot keep the seat"))
+                .ok(),
+            host_gone: false,
+            names: (String::new(), String::new(), 2),
         })
+    }
+
+    /// Who shares the screen and who watches it here (player `number`).
+    pub(crate) fn with_players(mut self, host: &str, me: &str, number: u8) -> Self {
+        let host = if host.is_empty() { "Anfitrión" } else { host };
+        self.names = (host.to_owned(), me.to_owned(), number);
+        self
+    }
+
+    /// The host and this player.
+    pub(crate) fn players(&self) -> Vec<PlayerView> {
+        let (host, me, number) = &self.names;
+        vec![
+            PlayerView {
+                number: 1,
+                name: host.clone(),
+                me: false,
+                signal: if self.host_gone {
+                    Signal::Left
+                } else {
+                    Signal::Good {
+                        ping_ms: self.ping_ms,
+                    }
+                },
+            },
+            PlayerView {
+                number: usize::from(*number),
+                name: me.clone(),
+                me: true,
+                signal: Signal::Me,
+            },
+        ]
     }
 
     /// The timing a viewer starts with (the host's sound rate arrives with
@@ -101,6 +149,18 @@ impl ShareViewer {
             self.last_hello = Some(now);
             self.send(&Packet::Hello);
         }
+        if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
+            self.last_ping = Some(now);
+            let stamp = self.stamp(now);
+            self.send(&Packet::Ping { stamp });
+        }
+        if let Some(seat) = &self.seat
+            && std::iter::from_fn(|| seat.next()).any(|h| h == Heard::Gone)
+        {
+            tracing::info!("the host stopped sharing");
+            self.seat = None;
+            self.host_gone = true;
+        }
         self.receive(now);
         if self.need_key
             && self
@@ -110,18 +170,25 @@ impl ShareViewer {
             self.last_key_request = Some(now);
             self.send(&Packet::KeyRequest);
         }
-        self.status = if now.duration_since(self.last_packet) >= QUIET_GONE {
-            Status::Left
+        self.status = if self.host_gone || now.duration_since(self.last_packet) >= QUIET_GONE {
+            Status::HostLeft
         } else if self
             .last_picture
             .is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE)
         {
             Status::Unstable
         } else if self.last_picture.is_some() {
-            Status::Watching
+            Status::Watching {
+                ping_ms: self.ping_ms,
+            }
         } else {
             self.status.clone()
         };
+    }
+
+    /// Milliseconds since watching started (ping stamps).
+    fn stamp(&self, now: Instant) -> u32 {
+        u32::try_from(now.duration_since(self.epoch).as_millis()).unwrap_or(u32::MAX)
     }
 
     fn receive(&mut self, now: Instant) {
@@ -157,6 +224,10 @@ impl ShareViewer {
                     self.show(&assembled.bitstream, assembled.picture.aspect_milli, now);
                 }
                 Some(Packet::Audio { rate, data, .. }) => self.play(rate, data),
+                Some(Packet::Ping { stamp }) => self.send(&Packet::Pong { stamp }),
+                Some(Packet::Pong { stamp }) => {
+                    self.ping_ms = Some(self.stamp(now).wrapping_sub(stamp));
+                }
                 _ => {}
             }
         }

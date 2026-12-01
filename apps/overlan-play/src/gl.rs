@@ -25,6 +25,7 @@ use winit::window::{Window, WindowAttributes};
 
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{HwRenderCallback, hw_kind};
+use crate::overlay::Layer;
 
 /// Overlan's window background (`#111317`).
 const BACKGROUND: (f32, f32, f32) = (0.067, 0.075, 0.09);
@@ -43,6 +44,8 @@ pub(crate) struct GlPresenter {
     /// The core draws with OpenGL's usual bottom-left origin.
     bottom_left: bool,
     readback: Vec<u8>,
+    /// The overlay's own framebuffer, its size and the layer version in it.
+    overlay: Option<(glow::Framebuffer, glow::Texture, (i32, i32), u64)>,
 }
 
 impl std::fmt::Debug for GlPresenter {
@@ -131,6 +134,7 @@ impl GlPresenter {
                 size,
                 bottom_left: request.bottom_left_origin,
                 readback: Vec::new(),
+                overlay: None,
             },
         ))
     }
@@ -144,7 +148,13 @@ impl GlPresenter {
 
     /// Shows the core's last picture at `aspect`: the framebuffer, or the
     /// plain pixels in `frame` when the core handed over a software picture.
-    pub(crate) fn present(&self, window: &Window, frame: &Frame, aspect: f32) -> Result<()> {
+    pub(crate) fn present(
+        &mut self,
+        window: &Window,
+        frame: &Frame,
+        aspect: f32,
+        layer: &Layer,
+    ) -> Result<()> {
         let software = !frame.pixels.is_empty();
         if software {
             self.upload(frame);
@@ -187,6 +197,7 @@ impl GlPresenter {
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
             }
         }
+        self.draw_overlay(layer, out_w, out_h);
         window.pre_present_notify();
         let shown = self
             .surface
@@ -194,6 +205,90 @@ impl GlPresenter {
             .context("cannot show the picture");
         self.hand_over();
         shown
+    }
+
+    /// Copies the overlay's panels over the window (uploading the overlay
+    /// first when it changed).
+    fn draw_overlay(&mut self, layer: &Layer, out_w: i32, out_h: i32) {
+        let size = (
+            i32::try_from(layer.width).unwrap_or(0),
+            i32::try_from(layer.height).unwrap_or(0),
+        );
+        if layer.rects.is_empty() || size != (out_w, out_h) {
+            return;
+        }
+        if self.overlay.is_some_and(|(_, _, s, _)| s != size) {
+            self.drop_overlay();
+        }
+        if self.overlay.is_none() {
+            match create_framebuffer(&self.gl, size, false, false) {
+                Ok((framebuffer, texture)) => self.overlay = Some((framebuffer, texture, size, u64::MAX)),
+                Err(error) => {
+                    tracing::warn!(%error, "no overlay");
+                    return;
+                }
+            }
+        }
+        let Some((framebuffer, texture, _, version)) = &mut self.overlay else {
+            return;
+        };
+        let gl = &self.gl;
+        // SAFETY: the context is current; the names are this module's own and
+        // the pixels hold exactly the texture's size.
+        unsafe {
+            if *version != layer.version {
+                let bytes: Vec<u8> = layer.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+                let previous = gl.get_parameter_i32(glow::TEXTURE_BINDING_2D);
+                gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    size.0,
+                    size.1,
+                    glow::BGRA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&bytes)),
+                );
+                let previous = u32::try_from(previous)
+                    .ok()
+                    .and_then(std::num::NonZeroU32::new)
+                    .map(glow::NativeTexture);
+                gl.bind_texture(glow::TEXTURE_2D, previous);
+                *version = layer.version;
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(*framebuffer));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            for rect in &layer.rects {
+                // The texture's first row is the top; the window's the bottom.
+                gl.blit_framebuffer(
+                    rect.x,
+                    rect.y,
+                    rect.x + rect.w,
+                    rect.y + rect.h,
+                    rect.x,
+                    out_h - rect.y,
+                    rect.x + rect.w,
+                    out_h - rect.y - rect.h,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        }
+    }
+
+    fn drop_overlay(&mut self) {
+        if let Some((framebuffer, texture, _, _)) = self.overlay.take() {
+            // SAFETY: the context is current; the names are this module's own.
+            unsafe {
+                self.gl.delete_framebuffer(framebuffer);
+                self.gl.delete_texture(texture);
+            }
+        }
     }
 
     /// Leaves the core's framebuffer bound, with a viewport of its size:

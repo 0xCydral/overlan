@@ -1,0 +1,111 @@
+//! The player's own settings, kept between games: sound volume, the shared
+//! picture's quality and whether the ping is always shown.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::share::quality::Quality;
+
+/// Settings the player changes from the in-game menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Settings {
+    /// Sound volume, 0 to 100.
+    pub(crate) volume: u8,
+    /// Sound off (the volume is kept for when it comes back).
+    pub(crate) muted: bool,
+    /// The quality of a shared screen.
+    pub(crate) quality: Quality,
+    /// Players and their ping stay on screen while playing together.
+    pub(crate) show_players: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            muted: false,
+            quality: Quality::Auto,
+            show_players: true,
+        }
+    }
+}
+
+impl Settings {
+    /// The settings in `path`, or the defaults when there are none (or
+    /// they cannot be read).
+    pub(crate) fn load(path: Option<&Path>) -> Self {
+        let Some(path) = path else {
+            return Self::default();
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).map_or_else(
+                |error| {
+                    tracing::warn!(%error, "the settings are damaged: using the defaults");
+                    Self::default()
+                },
+                Self::clamped,
+            ),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn clamped(mut self) -> Self {
+        self.volume = self.volume.min(100);
+        self
+    }
+
+    /// Writes the settings to `path` (through a temporary file, so a crash
+    /// never leaves half a file).
+    pub(crate) fn store(&self, path: &Path) {
+        let result = (|| -> std::io::Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let temporary: PathBuf = path.with_extension("tmp");
+            std::fs::write(
+                &temporary,
+                serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?,
+            )?;
+            std::fs::rename(&temporary, path)
+        })();
+        if let Err(error) = result {
+            tracing::warn!(%error, "the settings could not be saved");
+        }
+    }
+
+    /// The volume as a gain, 0.0 to 1.0.
+    pub(crate) fn gain(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            f32::from(self.volume.min(100)) / 100.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip_and_damage() {
+        let dir = std::env::temp_dir().join(format!("overlan-play-settings-{}", std::process::id()));
+        let path = dir.join("play.json");
+        let settings = Settings {
+            volume: 40,
+            muted: true,
+            quality: Quality::Low,
+            show_players: false,
+        };
+        settings.store(&path);
+        assert_eq!(Settings::load(Some(&path)), settings);
+        std::fs::write(&path, b"{ not json").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(Settings::load(Some(&path)), Settings::default());
+        std::fs::write(&path, br#"{"volume": 250}"#).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(Settings::load(Some(&path)).volume, 100);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!((Settings::default().gain() - 1.0).abs() < f32::EPSILON);
+    }
+}

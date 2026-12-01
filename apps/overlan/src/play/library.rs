@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::archive::{self, Inside};
 use super::catalog::{Console, Together};
 use super::disc;
 
@@ -23,6 +24,20 @@ pub(crate) struct Game {
     pub(crate) size: u64,
     /// How it is played together (most games: as their console is).
     pub(crate) together: Together,
+    /// The game inside, when `path` is a `.zip` or `.7z` archive (unpacked
+    /// before playing, see [`archive`]).
+    pub(crate) archive: Option<Inside>,
+}
+
+impl Game {
+    /// The file to start: the game itself, or the one unpacked from its
+    /// archive (`None` until it is unpacked).
+    pub(crate) fn playable(&self, data: &Path) -> Option<PathBuf> {
+        match &self.archive {
+            None => Some(self.path.clone()),
+            Some(inside) => archive::unpacked(data, &self.path, inside),
+        }
+    }
 }
 
 /// Finds the games under `root` (blocking: run it off the UI thread),
@@ -51,6 +66,24 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             }
             continue;
         }
+        let stem = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if archive::is_archive(&path) {
+            if let Some(inside) = archive::inspect(&path) {
+                games.push(Game {
+                    title: clean_title(&stem),
+                    console: inside.console,
+                    size: inside.size,
+                    together: inside.console.together(),
+                    archive: Some(inside),
+                    path,
+                });
+            }
+            continue;
+        }
         let console = match path
             .extension()
             .and_then(|e| e.to_str())
@@ -63,30 +96,15 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
         let size = std::fs::metadata(overlan_lobby::content_file(&path))
             .map(|m| m.len())
             .unwrap_or_default();
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let together = if console == Console::Gba {
-            gba_code(&path).map_or(Together::Rollback, Together::for_gba)
-        } else {
-            console.together()
-        };
         games.push(Game {
             title: clean_title(&stem),
             path,
             console,
             size,
-            together,
+            together: console.together(),
+            archive: None,
         });
     }
-}
-
-/// A GBA game's four-letter code, from its header.
-fn gba_code(path: &Path) -> Option<[u8; 4]> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = fs::File::open(path).ok()?;
-    file.seek(SeekFrom::Start(0xAC)).ok()?;
-    let mut code = [0u8; 4];
-    file.read_exact(&mut code).ok()?;
-    Some(code)
 }
 
 /// A game's name from its file name: no bracketed tags, no underscores.
@@ -107,17 +125,25 @@ pub(crate) fn clean_title(stem: &str) -> String {
 }
 
 /// The local copy of a game a friend offers: same console and size, then
-/// the same fingerprint (blocking: it reads the candidates).
+/// the same fingerprint (blocking: it reads the candidates, and unpacks an
+/// archived one into `data` to look inside).
 pub(crate) fn find_copy<'a>(
     games: &'a [Game],
     console: Option<Console>,
     size: u64,
     fingerprint: &str,
+    data: &Path,
 ) -> Option<&'a Game> {
     games
         .iter()
         .filter(|g| g.size == size && console.is_none_or(|c| c == g.console))
-        .find(|g| overlan_lobby::fingerprint(&g.path).is_ok_and(|f| f == fingerprint))
+        .find(|g| {
+            let file = match &g.archive {
+                None => Some(g.path.clone()),
+                Some(inside) => archive::unpack(data, &g.path, inside).ok(),
+            };
+            file.is_some_and(|file| overlan_lobby::fingerprint(&file).is_ok_and(|f| f == fingerprint))
+        })
 }
 
 #[cfg(test)]
@@ -150,11 +176,11 @@ mod tests {
 
         let print = overlan_lobby::fingerprint(&root.join("Emerald.gba"))?;
         assert_eq!(
-            find_copy(&games, Some(Console::Gba), 7, &print).map(|g| g.title.as_str()),
+            find_copy(&games, Some(Console::Gba), 7, &print, &root).map(|g| g.title.as_str()),
             Some("Emerald")
         );
-        assert!(find_copy(&games, Some(Console::Gba), 8, &print).is_none());
-        assert!(find_copy(&games, Some(Console::Snes), 7, &print).is_none());
+        assert!(find_copy(&games, Some(Console::Gba), 8, &print, &root).is_none());
+        assert!(find_copy(&games, Some(Console::Snes), 7, &print, &root).is_none());
         fs::remove_dir_all(&root)
     }
 }

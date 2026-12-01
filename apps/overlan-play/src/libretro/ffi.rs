@@ -199,6 +199,20 @@ pub(crate) struct GameInfo {
     pub(crate) meta: *const c_char,
 }
 
+/// `struct retro_controller_description`.
+#[repr(C)]
+pub(crate) struct ControllerDescription {
+    pub(crate) desc: *const c_char,
+    pub(crate) id: c_uint,
+}
+
+/// `struct retro_controller_info`: the devices a port takes.
+#[repr(C)]
+pub(crate) struct ControllerInfo {
+    pub(crate) types: *const ControllerDescription,
+    pub(crate) num_types: c_uint,
+}
+
 #[repr(C)]
 pub(crate) struct Variable {
     pub(crate) key: *const c_char,

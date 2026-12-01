@@ -5,6 +5,7 @@
 //! only prepares and starts it, and looks into friends' game rooms through
 //! [`overlan_lobby`]. See `docs/PLAY.md`.
 
+pub(crate) mod archive;
 pub(crate) mod bios;
 pub(crate) mod catalog;
 pub(crate) mod components;

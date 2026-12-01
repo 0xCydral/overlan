@@ -18,6 +18,7 @@
 #include <mgba/gba/core.h>
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/io.h>
+#include <mgba/internal/gba/savedata.h>
 #include <mgba/internal/gba/sio.h>
 #include <mgba-util/vfs.h>
 
@@ -29,6 +30,8 @@
 #define OL_SLICE 256
 /* Largest cartridge save memory kept in a state (128 KiB flash). */
 #define OL_SAVEDATA_MAX (128 * 1024)
+/* The cartridge clock's start until the game says otherwise: 2026-01-01. */
+#define OL_DEFAULT_EPOCH_MS 1767225600000LL
 
 struct OlLink;
 
@@ -54,6 +57,10 @@ struct OlCable {
 	/* Each GBA's clock in cycles since power-on (mGBA's own one is 32-bit). */
 	uint64_t clock[OL_MAX];
 	uint32_t last[OL_MAX];
+	/* Each GBA's live SIOCNT and RCNT: the cable changes them behind the
+	 * CPU's back, and mGBA's state only keeps what the CPU last wrote. */
+	uint16_t siocnt[OL_MAX];
+	uint16_t rcnt[OL_MAX];
 };
 
 struct OlLink {
@@ -176,10 +183,24 @@ static void on_finish(struct mTiming* timing, void* context, uint32_t cyclesLate
 	finish(node->link, node->id);
 }
 
+/* Multiplayer status bits a game reads without writing first: whether it
+ * is the parent and whether every GBA on the cable is in multiplayer mode
+ * (the SD line). Kept current every slice. */
+static void refresh(struct OlLink* link, int id) {
+	struct GBASIO* sio = &gba_of(link, id)->sio;
+	if (sio->mode != SIO_MULTI) {
+		return;
+	}
+	bool ready = link->players > 1 && all_in_mode(link, SIO_MULTI);
+	sio->siocnt = GBASIOMultiplayerSetSlave(sio->siocnt, id > 0);
+	sio->siocnt = GBASIOMultiplayerSetReady(sio->siocnt, ready);
+}
+
 static void on_sync(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	(void) cyclesLate;
 	struct OlNode* node = context;
 	gba_of(node->link, node->id)->earlyExit = true;
+	refresh(node->link, node->id);
 	uint64_t now = now_of(node->link, node->id);
 	mTimingSchedule(timing, &node->sync, (int32_t) (OL_SLICE - now % OL_SLICE));
 }
@@ -237,7 +258,7 @@ static bool node_load(struct GBASIODriver* driver) {
 	struct OlNode* node = (struct OlNode*) driver;
 	struct GBASIO* sio = driver->p;
 	if (sio->mode == SIO_MULTI) {
-		sio->siocnt = GBASIOMultiplayerSetSlave(sio->siocnt, node->id > 0);
+		refresh(node->link, node->id);
 		if (node->id) {
 			sio->rcnt |= 4;
 		} else {
@@ -328,8 +349,12 @@ OlLink* ol_link_new(const char* rom, int players) {
 			ol_link_free(link);
 			return NULL;
 		}
-		/* No battery save file: every PC starts from the same blank save. */
+		/* No battery save file: every PC starts from the same blank save
+		 * (or the same saves handed over with ol_link_set_save). */
 		core->loadTemporarySave(core, VFileMemChunk(NULL, 0));
+		/* A cartridge clock that follows emulated time, not the PC's. */
+		core->rtc.override = RTC_FAKE_EPOCH;
+		core->rtc.value = OL_DEFAULT_EPOCH_MS;
 
 		struct OlNode* node = &link->nodes[i];
 		node->link = link;
@@ -343,6 +368,9 @@ OlLink* ol_link_new(const char* rom, int players) {
 	for (int i = 0; i < players; ++i) {
 		link->cores[i]->reset(link->cores[i]);
 		struct GBA* gba = gba_of(link, i);
+		/* mGBA skips loops it guesses are idle, with guesses a state does
+		 * not keep: a replay could take another path. Run every cycle. */
+		gba->idleOptimization = IDLE_LOOP_IGNORE;
 		if (players > 1) {
 			GBASIOSetDriver(&gba->sio, &link->nodes[i].d, SIO_MULTI);
 			GBASIOSetDriver(&gba->sio, &link->nodes[i].d, SIO_NORMAL_32);
@@ -440,6 +468,10 @@ size_t ol_link_state_size(OlLink* link) {
 }
 
 bool ol_link_save(OlLink* link, void* buffer) {
+	for (int i = 0; i < link->players; ++i) {
+		link->cable.siocnt[i] = gba_of(link, i)->sio.siocnt;
+		link->cable.rcnt[i] = gba_of(link, i)->sio.rcnt;
+	}
 	uint8_t* out = buffer;
 	memcpy(out, &link->cable, sizeof(struct OlCable));
 	out += sizeof(struct OlCable);
@@ -468,23 +500,70 @@ bool ol_link_load(OlLink* link, const void* buffer) {
 	in += sizeof(struct OlCable);
 	for (int i = 0; i < link->players; ++i) {
 		struct mCore* core = link->cores[i];
-		if (!core->loadState(core, in)) {
-			return false;
-		}
+		const uint8_t* state = in;
 		in += core->stateSize(core);
 		uint32_t stored;
 		memcpy(&stored, in, sizeof(stored));
-		if (stored) {
-			core->savedataRestore(core, in + sizeof(stored), stored, false);
-		}
+		const uint8_t* sram = in + sizeof(stored);
 		in += sizeof(stored) + OL_SAVEDATA_MAX;
+		if (!core->loadState(core, state)) {
+			return false;
+		}
+		if (!stored) {
+			continue;
+		}
+		/* Copy the save memory back in place: replacing it would reset the
+		 * flash chip's command state the mGBA state just restored. */
+		struct GBASavedata* savedata = &gba_of(link, i)->memory.savedata;
+		if (savedata->data && GBASavedataSize(savedata) == stored) {
+			memcpy(savedata->data, sram, stored);
+		} else {
+			core->savedataRestore(core, sram, stored, false);
+			if (!core->loadState(core, state)) {
+				return false;
+			}
+		}
 	}
 	if (link->players > 1) {
 		for (int i = 0; i < link->players; ++i) {
+			gba_of(link, i)->sio.siocnt = link->cable.siocnt[i];
+			gba_of(link, i)->sio.rcnt = link->cable.rcnt[i];
 			arm(link, i);
 		}
 	}
 	return true;
+}
+
+bool ol_link_set_save(OlLink* link, int player, const void* data, size_t size) {
+	if (player < 0 || player >= link->players || !data || !size || size > OL_SAVEDATA_MAX) {
+		return false;
+	}
+	struct mCore* core = link->cores[player];
+	return core->savedataRestore(core, data, size, true);
+}
+
+size_t ol_link_get_save(OlLink* link, int player, void* out, size_t max) {
+	if (player < 0 || player >= link->players) {
+		return 0;
+	}
+	struct mCore* core = link->cores[player];
+	void* sram = NULL;
+	size_t size = core->savedataClone(core, &sram);
+	if (size > max) {
+		size = 0;
+	}
+	if (size) {
+		memcpy(out, sram, size);
+	}
+	free(sram);
+	return size;
+}
+
+void ol_link_set_clock(OlLink* link, int64_t unix_ms) {
+	for (int i = 0; i < link->players; ++i) {
+		link->cores[i]->rtc.override = RTC_FAKE_EPOCH;
+		link->cores[i]->rtc.value = unix_ms;
+	}
 }
 
 uint64_t ol_link_hash(OlLink* link) {

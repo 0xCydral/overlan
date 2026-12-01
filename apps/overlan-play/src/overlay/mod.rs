@@ -1,0 +1,902 @@
+//! What Overlan Play draws over the game: who plays and their ping, short
+//! notices, the waiting room, connection messages and the menu.
+//!
+//! The overlay is a picture the size of the window with a few opaque
+//! panels (flat, Overlan's colours). It is drawn on the CPU only when
+//! something on it changes; the presenters then copy just the panels over
+//! the game picture (see [`Layer::rects`]).
+
+mod text;
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use self::text::{Fonts, Weight};
+use crate::session::{PlayerView, Signal, Status};
+use crate::settings::Settings;
+use crate::share::quality::Quality;
+
+/// Overlan's colours (`overlan-ui`'s theme).
+mod color {
+    pub(super) const PANEL: u32 = 0x16_191E;
+    pub(super) const RAISED: u32 = 0x1C_1F25;
+    pub(super) const BORDER: u32 = 0x25_2930;
+    pub(super) const SELECT: u32 = 0x1F_2B40;
+    pub(super) const TEXT: u32 = 0xE6_E8EB;
+    pub(super) const TEXT_2: u32 = 0xA9_AFB9;
+    pub(super) const MUTED: u32 = 0x73_7A85;
+    pub(super) const ACCENT: u32 = 0x3D_7EFF;
+    pub(super) const SUCCESS: u32 = 0x2F_B37A;
+    pub(super) const WARN: u32 = 0xD6_A23D;
+    pub(super) const DANGER: u32 = 0xE5_484D;
+}
+
+/// How long a notice stays.
+const TOAST_FOR: Duration = Duration::from_secs(4);
+/// Notices shown at once.
+const MAX_TOASTS: usize = 3;
+
+/// A rectangle in window pixels (top-left origin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rect {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+}
+
+/// The drawn overlay: window-sized pixels (`0x00RRGGBB`) of which only
+/// `rects` are meant to be shown.
+#[derive(Debug, Default)]
+pub(crate) struct Layer {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u32>,
+    pub(crate) rects: Vec<Rect>,
+    /// Changes every time the pixels do (presenters upload it again).
+    pub(crate) version: u64,
+}
+
+/// An entry of the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Item {
+    Resume,
+    Volume,
+    Mute,
+    Quality,
+    ShowPlayers,
+    Fullscreen,
+    Controls,
+    Quit,
+}
+
+/// The open menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Menu {
+    pub(crate) selected: usize,
+    /// The controls page is shown instead of the entries.
+    pub(crate) controls: bool,
+}
+
+/// Everything the overlay shows, gathered by the app every frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub(crate) title: String,
+    pub(crate) status: Status,
+    pub(crate) players: Vec<PlayerView>,
+    pub(crate) settings: Settings,
+    /// The menu's entries (they depend on the session).
+    pub(crate) items: Vec<Item>,
+    pub(crate) menu: Option<Menu>,
+    pub(crate) fullscreen: bool,
+    /// The game is paused (the menu is open while playing alone).
+    pub(crate) paused: bool,
+    /// The status changed only a moment ago (passing messages show only
+    /// then).
+    pub(crate) fresh: bool,
+}
+
+/// What was drawn last, to redraw only on change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scene {
+    size: (u32, u32),
+    scale_milli: u32,
+    facts: Facts,
+    toasts: Vec<String>,
+}
+
+/// The overlay.
+#[derive(Debug)]
+pub(crate) struct Overlay {
+    fonts: Fonts,
+    layer: Layer,
+    scene: Option<Scene>,
+    toasts: VecDeque<(String, Instant)>,
+}
+
+impl Overlay {
+    pub(crate) fn new() -> Self {
+        Self {
+            fonts: Fonts::new(),
+            layer: Layer::default(),
+            scene: None,
+            toasts: VecDeque::new(),
+        }
+    }
+
+    /// Shows a short notice.
+    pub(crate) fn toast(&mut self, text: String) {
+        self.toasts.push_back((text, Instant::now()));
+        while self.toasts.len() > MAX_TOASTS {
+            self.toasts.pop_front();
+        }
+    }
+
+    /// Redraws when anything changed; returns whether it did.
+    pub(crate) fn update(&mut self, facts: &Facts, size: (u32, u32), scale: f64, now: Instant) -> bool {
+        self.toasts
+            .retain(|(_, since)| now.duration_since(*since) < TOAST_FOR);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive factor
+        let scene = Scene {
+            size,
+            scale_milli: (scale.clamp(0.5, 4.0) * 1000.0) as u32,
+            facts: facts.clone(),
+            toasts: self.toasts.iter().map(|(t, _)| t.clone()).collect(),
+        };
+        if self.scene.as_ref() == Some(&scene) {
+            return false;
+        }
+        self.draw(&scene);
+        self.scene = Some(scene);
+        true
+    }
+
+    pub(crate) fn layer(&self) -> &Layer {
+        &self.layer
+    }
+
+    fn draw(&mut self, scene: &Scene) {
+        let (width, height) = scene.size;
+        let layer = &mut self.layer;
+        layer.width = width;
+        layer.height = height;
+        layer.pixels.clear();
+        layer.pixels.resize(width as usize * height as usize, 0);
+        layer.rects.clear();
+        layer.version = layer.version.wrapping_add(1);
+        if width < 64 || height < 64 {
+            return;
+        }
+        let mut painter = Painter {
+            fonts: &mut self.fonts,
+            layer,
+            scale: f64::from(scene.scale_milli) / 1000.0,
+        };
+        let facts = &scene.facts;
+        let lobby = matches!(facts.status, Status::Lobby { .. });
+        if let Some(menu) = facts.menu {
+            painter.menu(facts, menu);
+        } else if lobby {
+            painter.lobby(facts);
+        } else if let Some((title, message, tone)) = banner(&facts.status)
+            && (facts.fresh || !matches!(facts.status, Status::Left))
+        {
+            painter.banner(title, &message, tone);
+        }
+        if !lobby && facts.menu.is_none() && facts.settings.show_players && facts.players.len() > 1 {
+            painter.players(&facts.players);
+        }
+        painter.toasts(&scene.toasts);
+    }
+}
+
+/// The message for a status that needs one: title, text and colour.
+fn banner(status: &Status) -> Option<(&'static str, String, u32)> {
+    Some(match status {
+        Status::Connecting => ("Conectando", "Uniendo a los jugadores…".to_owned(), color::ACCENT),
+        Status::Waiting => (
+            "Esperando amigos",
+            "Tus amigos verán tu partida en Overlan y podrán unirse.".to_owned(),
+            color::ACCENT,
+        ),
+        Status::Unstable => (
+            "Conexión inestable",
+            "Esperando a que la conexión se recupere…".to_owned(),
+            color::WARN,
+        ),
+        Status::Left => (
+            "Todos salieron",
+            "Puedes seguir jugando o cerrar la ventana.".to_owned(),
+            color::MUTED,
+        ),
+        Status::Closed => (
+            "La sala se cerró",
+            "El anfitrión cerró la partida antes de empezar.".to_owned(),
+            color::DANGER,
+        ),
+        Status::HostLeft => (
+            "El anfitrión salió",
+            "La partida terminó: ya puedes cerrar la ventana.".to_owned(),
+            color::MUTED,
+        ),
+        Status::Desynced => (
+            "Las partidas dejaron de coincidir",
+            "Cierren y vuelvan a empezar la partida.".to_owned(),
+            color::DANGER,
+        ),
+        _ => return None,
+    })
+}
+
+/// The text of a menu entry: its name and its value.
+fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
+    let settings = &facts.settings;
+    match item {
+        Item::Resume => (
+            if facts.paused {
+                "Continuar"
+            } else {
+                "Volver al juego"
+            },
+            String::new(),
+        ),
+        Item::Volume => ("Volumen", format!("‹  {} %  ›", settings.volume)),
+        Item::Mute => (
+            "Sonido",
+            if settings.muted { "Silenciado" } else { "Activado" }.to_owned(),
+        ),
+        Item::Quality => (
+            "Calidad de transmisión",
+            format!("‹  {}  ›", settings.quality.label()),
+        ),
+        Item::ShowPlayers => (
+            "Mostrar jugadores y ping",
+            if settings.show_players { "Sí" } else { "No" }.to_owned(),
+        ),
+        Item::Fullscreen => (
+            "Pantalla completa",
+            if facts.fullscreen { "Sí" } else { "No" }.to_owned(),
+        ),
+        Item::Controls => ("Controles", String::new()),
+        Item::Quit => ("Salir del juego", String::new()),
+    }
+}
+
+/// The keyboard layout, for the controls page.
+const CONTROLS: [(&str, &str); 9] = [
+    ("Flechas", "Cruceta / stick izquierdo"),
+    ("X  ·  Z", "A  ·  B"),
+    ("S  ·  A", "X  ·  Y"),
+    ("Q  ·  W", "L  ·  R"),
+    ("E  ·  R", "L2  ·  R2"),
+    ("Enter  ·  Retroceso", "Start  ·  Select"),
+    ("I  J  K  L", "Stick derecho"),
+    ("F11", "Pantalla completa"),
+    ("Esc", "Menú (en el mando: Guide o Select + Start)"),
+];
+
+/// Draws panels and text onto the layer.
+struct Painter<'a> {
+    fonts: &'a mut Fonts,
+    layer: &'a mut Layer,
+    scale: f64,
+}
+
+impl Painter<'_> {
+    /// `value` logical pixels in window pixels.
+    #[allow(clippy::cast_possible_truncation)] // on-screen sizes
+    fn px(&self, value: f64) -> i32 {
+        (value * self.scale).round() as i32
+    }
+
+    fn font(&self, size: f64) -> u32 {
+        u32::try_from(self.px(size)).unwrap_or(12).max(8)
+    }
+
+    fn fill(&mut self, rect: Rect, colour: u32) {
+        let (w, h) = (
+            i32::try_from(self.layer.width).unwrap_or(0),
+            i32::try_from(self.layer.height).unwrap_or(0),
+        );
+        let (x0, y0) = (rect.x.clamp(0, w), rect.y.clamp(0, h));
+        let (x1, y1) = ((rect.x + rect.w).clamp(0, w), (rect.y + rect.h).clamp(0, h));
+        for y in y0..y1 {
+            #[allow(clippy::cast_sign_loss)] // clamped above
+            let row = (y * w) as usize;
+            #[allow(clippy::cast_sign_loss)]
+            self.layer.pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+        }
+    }
+
+    /// An opaque panel with a thin border, shown over the game.
+    fn panel(&mut self, rect: Rect) {
+        let (w, h) = (
+            i32::try_from(self.layer.width).unwrap_or(0),
+            i32::try_from(self.layer.height).unwrap_or(0),
+        );
+        let rect = Rect {
+            x: rect.x.max(0),
+            y: rect.y.max(0),
+            w: rect.w.min(w - rect.x.max(0)),
+            h: rect.h.min(h - rect.y.max(0)),
+        };
+        if rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        self.fill(rect, color::BORDER);
+        let border = self.px(1.0).max(1);
+        self.fill(
+            Rect {
+                x: rect.x + border,
+                y: rect.y + border,
+                w: rect.w - 2 * border,
+                h: rect.h - 2 * border,
+            },
+            color::PANEL,
+        );
+        self.layer.rects.push(rect);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text(&mut self, x: i32, baseline: i32, text: &str, size: f64, weight: Weight, colour: u32) {
+        let px = self.font(size);
+        let stride = self.layer.width as usize;
+        self.fonts.draw(
+            &mut self.layer.pixels,
+            stride,
+            x,
+            baseline,
+            text,
+            px,
+            weight,
+            colour,
+        );
+    }
+
+    fn width(&mut self, text: &str, size: f64, weight: Weight) -> i32 {
+        let px = self.font(size);
+        self.fonts.width(text, px, weight)
+    }
+
+    /// A filled dot of `colour` centred on (`cx`, `cy`).
+    fn dot(&mut self, cx: i32, cy: i32, radius: i32, colour: u32) {
+        let stride = i32::try_from(self.layer.width).unwrap_or(0);
+        let height = i32::try_from(self.layer.height).unwrap_or(0);
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let (x, y) = (cx + dx, cy + dy);
+                if dx * dx + dy * dy <= radius * radius
+                    && (0..stride).contains(&x)
+                    && (0..height).contains(&y)
+                {
+                    #[allow(clippy::cast_sign_loss)] // checked to be inside
+                    let at = (y * stride + x) as usize;
+                    self.layer.pixels[at] = colour;
+                }
+            }
+        }
+    }
+
+    fn window(&self) -> (i32, i32) {
+        (
+            i32::try_from(self.layer.width).unwrap_or(0),
+            i32::try_from(self.layer.height).unwrap_or(0),
+        )
+    }
+
+    /// The players and their ping, in the top-left corner.
+    fn players(&mut self, players: &[PlayerView]) {
+        let (pad, row, size) = (self.px(10.0), self.px(24.0), 13.0);
+        let lines: Vec<(String, String, u32)> = players.iter().map(player_line).collect();
+        let name_w = lines
+            .iter()
+            .map(|(name, _, _)| self.width(name, size, Weight::Regular))
+            .max()
+            .unwrap_or(0);
+        let ping_w = lines
+            .iter()
+            .map(|(_, ping, _)| self.width(ping, size, Weight::Regular))
+            .max()
+            .unwrap_or(0);
+        let dot = self.px(4.0);
+        let width = pad * 2 + dot * 2 + self.px(10.0) + name_w + self.px(16.0) + ping_w;
+        let rows = i32::try_from(lines.len()).unwrap_or(0);
+        let rect = Rect {
+            x: self.px(12.0),
+            y: self.px(12.0),
+            w: width,
+            h: pad * 2 + row * rows - self.px(4.0),
+        };
+        self.panel(rect);
+        for (index, (name, ping, colour)) in lines.iter().enumerate() {
+            let top = rect.y + pad + row * i32::try_from(index).unwrap_or(0);
+            let middle = top + self.px(9.0);
+            self.dot(rect.x + pad + dot, middle, dot, *colour);
+            let baseline = top + self.px(14.0);
+            let x = rect.x + pad + dot * 2 + self.px(10.0);
+            self.text(x, baseline, name, size, Weight::Regular, color::TEXT);
+            let ping_x = rect.x + rect.w - pad - self.width(ping, size, Weight::Regular);
+            self.text(ping_x, baseline, ping, size, Weight::Regular, color::TEXT_2);
+        }
+    }
+
+    /// Short notices, bottom centre.
+    fn toasts(&mut self, toasts: &[String]) {
+        let (w, h) = self.window();
+        let mut bottom = h - self.px(20.0);
+        for toast in toasts.iter().rev() {
+            let text_w = self.width(toast, 14.0, Weight::Regular);
+            let rect = Rect {
+                x: (w - text_w) / 2 - self.px(16.0),
+                y: bottom - self.px(36.0),
+                w: text_w + self.px(32.0),
+                h: self.px(36.0),
+            };
+            self.panel(rect);
+            self.text(
+                rect.x + self.px(16.0),
+                rect.y + self.px(23.0),
+                toast,
+                14.0,
+                Weight::Regular,
+                color::TEXT,
+            );
+            bottom = rect.y - self.px(8.0);
+        }
+    }
+
+    /// A centred message.
+    fn banner(&mut self, title: &str, message: &str, tone: u32) {
+        let (w, h) = self.window();
+        let text_w = self
+            .width(title, 17.0, Weight::Bold)
+            .max(self.width(message, 14.0, Weight::Regular));
+        let rect = Rect {
+            x: (w - text_w) / 2 - self.px(24.0),
+            y: h / 2 - self.px(44.0),
+            w: text_w + self.px(48.0),
+            h: self.px(88.0),
+        };
+        self.panel(rect);
+        self.fill(
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                w: self.px(3.0),
+                h: rect.h,
+            },
+            tone,
+        );
+        self.text(
+            rect.x + self.px(24.0),
+            rect.y + self.px(36.0),
+            title,
+            17.0,
+            Weight::Bold,
+            color::TEXT,
+        );
+        self.text(
+            rect.x + self.px(24.0),
+            rect.y + self.px(64.0),
+            message,
+            14.0,
+            Weight::Regular,
+            color::TEXT_2,
+        );
+    }
+
+    /// The waiting room.
+    #[allow(clippy::too_many_lines)] // one panel, drawn top to bottom
+    fn lobby(&mut self, facts: &Facts) {
+        let Status::Lobby {
+            players,
+            max,
+            hosting,
+        } = facts.status
+        else {
+            return;
+        };
+        let (w, h) = self.window();
+        let row = self.px(34.0);
+        let slots = i32::try_from(max.max(players)).unwrap_or(0);
+        let width = self.px(440.0).min(w - self.px(24.0));
+        let height = self.px(84.0) + row * slots + self.px(56.0);
+        let rect = Rect {
+            x: (w - width) / 2,
+            y: (h - height) / 2,
+            w: width,
+            h: height,
+        };
+        self.panel(rect);
+        let left = rect.x + self.px(24.0);
+        self.text(
+            left,
+            rect.y + self.px(38.0),
+            "Sala de espera",
+            18.0,
+            Weight::Bold,
+            color::TEXT,
+        );
+        let title = elide(&facts.title, 44);
+        self.text(
+            left,
+            rect.y + self.px(62.0),
+            &title,
+            13.0,
+            Weight::Regular,
+            color::TEXT_2,
+        );
+        let count = format!("{players}/{max}");
+        let count_w = self.width(&count, 15.0, Weight::Bold);
+        self.text(
+            rect.x + rect.w - self.px(24.0) - count_w,
+            rect.y + self.px(38.0),
+            &count,
+            15.0,
+            Weight::Bold,
+            color::TEXT_2,
+        );
+
+        let mut top = rect.y + self.px(84.0);
+        for slot in 0..max.max(players) {
+            let line = Rect {
+                x: left,
+                y: top,
+                w: rect.w - self.px(48.0),
+                h: row - self.px(6.0),
+            };
+            self.fill(line, color::RAISED);
+            let baseline = line.y + self.px(19.0);
+            let number = format!("{}", slot + 1);
+            self.text(
+                line.x + self.px(12.0),
+                baseline,
+                &number,
+                13.0,
+                Weight::Bold,
+                color::MUTED,
+            );
+            match facts.players.get(slot) {
+                Some(player) => {
+                    let mut name = elide(&player.name, 28);
+                    if player.me {
+                        name.push_str("  (tú)");
+                    }
+                    self.text(
+                        line.x + self.px(36.0),
+                        baseline,
+                        &name,
+                        14.0,
+                        Weight::Regular,
+                        color::TEXT,
+                    );
+                    if slot == 0 {
+                        let tag = "Anfitrión";
+                        let tag_w = self.width(tag, 12.0, Weight::Regular);
+                        self.text(
+                            line.x + line.w - self.px(12.0) - tag_w,
+                            baseline,
+                            tag,
+                            12.0,
+                            Weight::Regular,
+                            color::MUTED,
+                        );
+                    } else {
+                        self.dot(
+                            line.x + line.w - self.px(16.0),
+                            line.y + line.h / 2,
+                            self.px(4.0),
+                            color::SUCCESS,
+                        );
+                    }
+                }
+                None => {
+                    self.text(
+                        line.x + self.px(36.0),
+                        baseline,
+                        "Libre",
+                        14.0,
+                        Weight::Regular,
+                        color::MUTED,
+                    );
+                }
+            }
+            top += row;
+        }
+        let hint = match (hosting, players >= 2) {
+            (true, true) => "Pulsa Start (Enter) para empezar".to_owned(),
+            (true, false) => "Tus amigos pueden unirse desde Overlan".to_owned(),
+            (false, _) => {
+                let host = facts.players.first().map_or("el anfitrión", |p| p.name.as_str());
+                format!("Esperando a que {} empiece…", elide(host, 24))
+            }
+        };
+        let colour = if hosting && players >= 2 {
+            color::ACCENT
+        } else {
+            color::TEXT_2
+        };
+        self.text(left, top + self.px(24.0), &hint, 14.0, Weight::Bold, colour);
+    }
+
+    /// The menu (or its controls page).
+    #[allow(clippy::too_many_lines)] // one panel, drawn top to bottom
+    fn menu(&mut self, facts: &Facts, menu: Menu) {
+        let (w, h) = self.window();
+        let row = self.px(40.0);
+        let width = self.px(420.0).min(w - self.px(24.0));
+        if menu.controls {
+            let lines = i32::try_from(CONTROLS.len()).unwrap_or(0);
+            let height = self.px(96.0) + self.px(28.0) * lines;
+            let rect = Rect {
+                x: (w - width) / 2,
+                y: (h - height) / 2,
+                w: width,
+                h: height,
+            };
+            self.panel(rect);
+            let left = rect.x + self.px(24.0);
+            self.text(
+                left,
+                rect.y + self.px(38.0),
+                "Controles del teclado",
+                18.0,
+                Weight::Bold,
+                color::TEXT,
+            );
+            let mut baseline = rect.y + self.px(72.0);
+            for (keys, action) in CONTROLS {
+                self.text(left, baseline, keys, 13.0, Weight::Bold, color::TEXT);
+                self.text(
+                    left + self.px(150.0),
+                    baseline,
+                    action,
+                    13.0,
+                    Weight::Regular,
+                    color::TEXT_2,
+                );
+                baseline += self.px(28.0);
+            }
+            self.text(
+                left,
+                rect.y + rect.h - self.px(14.0),
+                "Esc o B para volver",
+                12.0,
+                Weight::Regular,
+                color::MUTED,
+            );
+            return;
+        }
+        let items = i32::try_from(facts.items.len()).unwrap_or(0);
+        let height = self.px(84.0) + row * items + self.px(36.0);
+        let rect = Rect {
+            x: (w - width) / 2,
+            y: (h - height) / 2,
+            w: width,
+            h: height,
+        };
+        self.panel(rect);
+        let left = rect.x + self.px(24.0);
+        let heading = if facts.paused { "Pausa" } else { "Menú" };
+        self.text(
+            left,
+            rect.y + self.px(38.0),
+            heading,
+            18.0,
+            Weight::Bold,
+            color::TEXT,
+        );
+        if !facts.paused {
+            let note = "El juego sigue para los demás";
+            let note_w = self.width(note, 12.0, Weight::Regular);
+            self.text(
+                rect.x + rect.w - self.px(24.0) - note_w,
+                rect.y + self.px(37.0),
+                note,
+                12.0,
+                Weight::Regular,
+                color::MUTED,
+            );
+        }
+        let mut top = rect.y + self.px(60.0);
+        for (index, &item) in facts.items.iter().enumerate() {
+            let line = Rect {
+                x: rect.x + self.px(12.0),
+                y: top,
+                w: rect.w - self.px(24.0),
+                h: row - self.px(4.0),
+            };
+            if index == menu.selected {
+                self.fill(line, color::SELECT);
+                self.fill(
+                    Rect {
+                        x: line.x,
+                        y: line.y,
+                        w: self.px(3.0),
+                        h: line.h,
+                    },
+                    color::ACCENT,
+                );
+            }
+            let (name, value) = item_text(item, facts);
+            let colour = if item == Item::Quit {
+                color::DANGER
+            } else {
+                color::TEXT
+            };
+            let baseline = line.y + self.px(23.0);
+            self.text(
+                line.x + self.px(14.0),
+                baseline,
+                name,
+                14.0,
+                Weight::Regular,
+                colour,
+            );
+            if !value.is_empty() {
+                let value_w = self.width(&value, 14.0, Weight::Regular);
+                self.text(
+                    line.x + line.w - self.px(14.0) - value_w,
+                    baseline,
+                    &value,
+                    14.0,
+                    Weight::Regular,
+                    color::TEXT_2,
+                );
+            }
+            top += row;
+        }
+        self.text(
+            left,
+            rect.y + rect.h - self.px(16.0),
+            "↑↓ elegir   ←→ cambiar   Enter aceptar   Esc cerrar",
+            12.0,
+            Weight::Regular,
+            color::MUTED,
+        );
+    }
+}
+
+/// A player's line: name, ping text and the colour of their dot.
+fn player_line(player: &PlayerView) -> (String, String, u32) {
+    let mut name = format!("{}  {}", player.number, elide(&player.name, 20));
+    if player.me {
+        name.push_str(" (tú)");
+    }
+    let (ping, colour) = match player.signal {
+        Signal::Me => (String::new(), color::ACCENT),
+        Signal::Waiting => ("en la sala".to_owned(), color::MUTED),
+        Signal::Connecting => ("conectando…".to_owned(), color::MUTED),
+        Signal::Good { ping_ms: Some(ms) } => (format!("{ms} ms"), ping_colour(ms)),
+        Signal::Good { ping_ms: None } => ("—".to_owned(), color::SUCCESS),
+        Signal::Unstable => ("inestable".to_owned(), color::WARN),
+        Signal::Left => ("salió".to_owned(), color::DANGER),
+    };
+    (name, ping, colour)
+}
+
+/// Green while the ping feels local, yellow when noticeable, red beyond.
+fn ping_colour(ms: u32) -> u32 {
+    match ms {
+        0..=80 => color::SUCCESS,
+        81..=150 => color::WARN,
+        _ => color::DANGER,
+    }
+}
+
+/// `text` cut to `max` characters with an ellipsis.
+fn elide(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// The menu entries for a session: the quality only when sharing.
+pub(crate) fn items(sharing: bool) -> Vec<Item> {
+    let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
+    if sharing {
+        items.push(Item::Quality);
+    }
+    items.extend([Item::ShowPlayers, Item::Fullscreen, Item::Controls, Item::Quit]);
+    items
+}
+
+/// The quality after `quality`, going `forward` or back (wrapping).
+pub(crate) fn next_quality(quality: Quality, forward: bool) -> Quality {
+    let all = Quality::ALL;
+    let index = all.iter().position(|q| *q == quality).unwrap_or(0);
+    let next = if forward {
+        (index + 1) % all.len()
+    } else {
+        (index + all.len() - 1) % all.len()
+    };
+    all[next]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(status: Status) -> Facts {
+        Facts {
+            title: "Super Bomberman 3".into(),
+            status,
+            players: vec![
+                PlayerView {
+                    number: 1,
+                    name: "Jean".into(),
+                    me: true,
+                    signal: Signal::Me,
+                },
+                PlayerView {
+                    number: 2,
+                    name: "AkiraRub".into(),
+                    me: false,
+                    signal: Signal::Good { ping_ms: Some(42) },
+                },
+            ],
+            settings: Settings::default(),
+            items: items(false),
+            menu: None,
+            fullscreen: false,
+            paused: false,
+            fresh: true,
+        }
+    }
+
+    #[test]
+    fn the_overlay_redraws_only_on_change() {
+        let mut overlay = Overlay::new();
+        let now = Instant::now();
+        let playing = facts(Status::Playing { ping_ms: Some(42) });
+        assert!(overlay.update(&playing, (800, 600), 1.0, now));
+        assert_eq!(overlay.layer().rects.len(), 1, "the players panel");
+        assert!(!overlay.update(&playing, (800, 600), 1.0, now));
+        assert!(overlay.update(&playing, (1024, 768), 1.0, now));
+        overlay.toast("AkiraRub entró".into());
+        assert!(overlay.update(&playing, (1024, 768), 1.0, now));
+        assert_eq!(overlay.layer().rects.len(), 2);
+        assert!(overlay.update(
+            &playing,
+            (1024, 768),
+            1.0,
+            now + TOAST_FOR + Duration::from_secs(1)
+        ));
+        assert_eq!(overlay.layer().rects.len(), 1, "the notice went away");
+    }
+
+    #[test]
+    fn the_waiting_room_and_menu_take_the_screen() {
+        let mut overlay = Overlay::new();
+        let now = Instant::now();
+        let lobby = facts(Status::Lobby {
+            players: 2,
+            max: 4,
+            hosting: true,
+        });
+        assert!(overlay.update(&lobby, (800, 600), 1.5, now));
+        assert_eq!(overlay.layer().rects.len(), 1);
+        let mut menu = facts(Status::Solo);
+        menu.menu = Some(Menu {
+            selected: 2,
+            controls: false,
+        });
+        menu.paused = true;
+        assert!(overlay.update(&menu, (800, 600), 1.0, now));
+        let rect = overlay.layer().rects[0];
+        assert!(rect.x > 0 && rect.y > 0 && rect.x + rect.w < 800);
+    }
+
+    #[test]
+    fn pings_have_colours_and_long_names_are_cut() {
+        assert_eq!(ping_colour(30), color::SUCCESS);
+        assert_eq!(ping_colour(120), color::WARN);
+        assert_eq!(ping_colour(400), color::DANGER);
+        assert_eq!(elide("Mario Kart Super Circuit", 10), "Mario Kar…");
+        assert_eq!(next_quality(Quality::Auto, false), Quality::Low);
+        assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
+    }
+}

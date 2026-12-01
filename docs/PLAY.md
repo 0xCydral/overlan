@@ -9,11 +9,41 @@ service, server and protocol do not change for it.
 
 | Mode | Who runs the game | What travels | Used for |
 | --- | --- | --- | --- |
-| Rollback | Every player | Button presses (2 bytes a frame) | NES, SNES, Genesis, GB/GBA, later N64/PS1 |
-| Lockstep | Every player | Button presses | GameCube/Wii (later; GGRS with no prediction) |
-| Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer: Kirby & The Amazing Mirror, Mario Kart, Four Swords… |
-| Link cable | Every player, each with their own save | The emulated cable's data | GBA trades and battles in Pokémon and Advance Wars (gpSP) |
-| Screen share | The host only | Video and sound out, buttons in | Every console; friends need no copy |
+| Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5) |
+| Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
+| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64 and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
+| Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
+
+A handheld (Game Boy, GBA) is one player's screen, so it is never shared;
+its multiplayer is the link cable. Consoles whose emulator cannot replay a
+frame exactly play together on a shared screen instead of rollback:
+Mupen64Plus-Next (N64) loads a state in the middle of the next frame, and
+Genesis Plus GX (and PicoDrive) and PCSX ReARMed keep timing out of their
+states, so the self-check fails within seconds (Gauntlet IV, Crash Team
+Racing); PCSX2 is far too heavy to rewind.
+
+### Waiting room
+
+A rollback game starts from a waiting room: the host's room takes up to the
+console's number of players (`--players`), every guest keeps its seat
+connection open, and the host's game shows who is in. The host presses
+Start (Enter) to begin, or the game begins by itself once the room is full.
+Nobody has run a frame until then, so every PC starts the same. A guest who
+leaves frees the seat; a host who leaves closes the room (guests are told).
+
+Seat connections carry `overlan_lobby::Notice`s as JSON lines: `alive`
+(both ways, every 2 s; 10 s of silence means gone), `roster`, `save` (a
+guest's game save, which also marks it ready), `start` (everyone's seat,
+UDP address, and for linked GBAs every save and the cartridge clock) and
+`left`. The start renumbers players by seat order.
+
+Every pair of players talks directly (GGRS with every remote player), so a
+four-player game needs no relay through the host. Once playing, a seat that
+closes (the player quit or crashed) drops that player at once, and the host
+tells the others; a player whose packets stop is shown as unstable after
+1 s and dropped after 8 s. The others play on: a dropped player's character
+stands still. Players never reached within 25 s are dropped so the rest can
+start.
 
 ### Rollback
 
@@ -24,9 +54,14 @@ frontend to load an older save state, replay the frames with the real
 buttons and continue, all within one frame. Replayed frames are silent and
 only the newest picture is shown.
 
-Both games must start identical: same core build, same game file, same core
-options and no cartridge save (rollback sessions neither load nor write
-saves). A 128-bit fingerprint of the console's main memory
+Every game must start identical: same core build, same game file, same
+core options and no cartridge save (rollback sessions neither load nor
+write saves, except the linked GBAs, which carry every player's save).
+Multiplayer adapters are plugged the same way on every PC before the first
+frame: the SNES Multitap in port 2, the NES Four Score (ports 3 and 4 as
+pads), the Genesis Team Player in port 2 and PCSX ReARMed's multitap in
+port 1 (`pcsx_rearmed_multitap`), found by name in the core's
+`SET_CONTROLLER_INFO` list. A 128-bit fingerprint of the console's main memory
 (`RETRO_MEMORY_SYSTEM_RAM`, or the whole save state when a core does not
 expose it) is compared every second; a mismatch stops the session and says
 so. Save states are not compared directly: several cores (Gambatte, gpSP,
@@ -39,8 +74,9 @@ that pass play rollback without desyncs.
 
 ### Screen share
 
-Only the host runs the game (`--host --mode share`); up to three friends
-join without a copy of the game or an emulator (`--join <ip>` alone). Each
+Only the host runs the game (`--host --mode share`); up to the console's
+players minus one join without a copy of the game or an emulator
+(`--join <ip>` alone). Each
 frame the host encodes the picture with OpenH264 (BSD, built from source:
 baseline profile, no frame skipping, key frames every 300 frames and on
 request) and the sound with IMA ADPCM, and sends both over UDP to every
@@ -49,13 +85,19 @@ seated viewer. Video frames are cut into datagrams of at most 1100 bytes
 missing piece is dropped and the viewer asks for a key frame. Viewers send
 their buttons every frame; the host feeds them into the game as players 2,
 3 and 4, so no virtual controller driver is involved. Bit rate follows the
-picture size: 1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
-Mbit/s above.
+picture size (1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
+Mbit/s above) times the host's quality: High 1.8x, Medium 1x, Low 0.5x and
+30 pictures a second, or Automatic, which backs off 25% when a viewer
+loses a picture and climbs 15% after 10 s without loss (0.4x to 1.8x).
+Controller ports follow the highest seat taken (multitaps plug in when a
+third player joins). Viewers leave as soon as their seat connection
+closes.
 
 Packets: `"OS" | version | kind`, then per kind: video (frame, index, count,
 key flag, width, height, aspect x1000, data), audio (seq, sample rate,
 ADPCM block), input (seq, buttons), key request, hello (every second),
-bye. The host only listens to the addresses that took a seat in its room.
+bye, ping and pong (a stamp echoed back: both sides show their ping). The
+host only listens to the addresses that took a seat in its room.
 
 ### Link cable
 
@@ -91,6 +133,11 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   counts as installed. The first visit with games shows a picker with the
   consoles that have games preselected; Settings lists every console with
   Install/Remove, the games folder and the credits.
+- **Archives.** `.zip` and `.7z` files are looked into (their index only)
+  and listed with the game they hold; the first time one is played it is
+  unpacked into `<data>/games/<name>-<id>/` (a marker file says it
+  finished), and the game starts from there. A friend's copy is matched by
+  the size of the game inside, then unpacked and fingerprinted.
 - **Create game** starts the player with `--host` and announces the room as
   this member "hosting" the game on port 7312 (the existing presence; no
   protocol change). The announcement is withdrawn when the player closes (or,
@@ -98,21 +145,27 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 - **Join** (Play tab, or the member's details) looks into the room, finds the
   local copy by size and fingerprint, installs the console if needed and
   starts the player with `--join`. Problems become plain messages: no copy of
-  that game, room full, game gone, different version.
+  that game, room full, game already started, game gone, different version.
+  The player's exit code says why it stopped (10 full, 11 different game,
+  12 different core, 13 different version, 14 started, 15 unreachable).
+- The player gets the user's network name (`--name`), the console's number
+  of players (`--players`) and its settings file (`--settings`).
 
 | Console | Core | Together |
 | --- | --- | --- |
-| NES | FCEUmm | Rollback |
-| Super Nintendo | Snes9x | Rollback |
-| Genesis / Mega Drive | Genesis Plus GX | Rollback |
-| Game Boy / Color | Gambatte | Screen share (no two-controller games; link play later) |
-| Game Boy Advance | mGBA, built in (together); gpSP (alone, shared) | Linked GBAs; Pokémon and Advance Wars: link cable |
-| PlayStation | PCSX ReARMed | Rollback (`.cue`, `.chd`, `.pbp`, `.iso`; a cue sheet is identified by its data track) |
-| Nintendo 64 | Mupen64Plus-Next (OpenGL) | Rollback with 3 frames of input delay (heavier to rewind) |
-| GameCube / Wii | Dolphin | Not yet: the core freezes in this frontend (needs shared OpenGL contexts) |
-| PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share (rollback would rewind 32 MB of memory every frame) |
+| Console | Core | Together | Players |
+| --- | --- | --- | --- |
+| NES | FCEUmm | Rollback; screen share | 4 (Four Score) |
+| Super Nintendo | Snes9x | Rollback; screen share | 5 (Multitap) |
+| Genesis / Mega Drive | Genesis Plus GX | Screen share | 4 (Team Player) |
+| Game Boy / Color | Gambatte | Alone (link play later) | 1 |
+| Game Boy Advance | mGBA, built in (together); gpSP (alone) | Linked GBAs | 4 |
+| PlayStation | PCSX ReARMed | Screen share (`.cue`, `.chd`, `.pbp`, `.iso`) | 4 (multitap) |
+| Nintendo 64 | Mupen64Plus-Next (OpenGL) | Screen share | 4 |
+| GameCube | Dolphin | Not yet: the core freezes in this frontend (needs shared OpenGL contexts) | |
+| PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share | 4 (multitap) |
 
-Every console can also be shared (screen share) or played alone.
+Every console can also be played alone.
 
 PS1 and PS2 discs share extensions (`.iso`, `.cue`, `.chd`), so the library
 looks inside: a disc whose `SYSTEM.CNF` names a `BOOT2` program is a PS2
@@ -151,15 +204,26 @@ driver:
   Multiplayer (16-bit) and normal (8/32-bit) modes are supported.
 - Each GBA's clock is the link's own 64-bit count: mGBA's 32-bit one wraps
   and can step back a few cycles inside an event.
-- A state is the cable, each GBA's mGBA state and its cartridge save memory
-  (games write it mid-play and mGBA's states leave it out). Cable events are
-  placed again after a state is loaded, at the same cycles, so a replay is
-  identical (checked by `--synctest`).
+- The multiplayer status bits a game reads without writing first (parent
+  or child, and SD: every GBA in multiplayer mode) are kept current every
+  slice; Mario Kart's Multi-Pak link waits for them.
+- A state is the cable, each GBA's mGBA state, its cartridge save memory
+  (games write it mid-play and mGBA's states leave it out) and each GBA's
+  live SIOCNT and RCNT (the cable changes them behind the CPU's back, and
+  mGBA restores them from what the CPU last wrote). The save memory is
+  copied back in place after the mGBA state, so the flash chip keeps its
+  command state. Cable events are placed again after a state is loaded, at
+  the same cycles, so a replay is identical (checked by `--synctest`).
+- Idle-loop skipping is off: mGBA guesses idle loops with state it does not
+  save, so a replay could take another path.
 
-Saves start blank on every PC, so they match. Pokémon and Advance Wars,
-which trade with each player's own save, keep the gpSP link cable (the app
-picks it from the game code in the ROM header). Rollback is two-player, so
-two GBAs are linked.
+Two to four GBAs are linked, one per player in the game. Each player's own
+save goes into their GBA: guests send it to the host when they take their
+seat (that also marks them ready), and the host hands every save out with
+the start, so every PC starts the same GBAs. When the game closes, each PC
+writes back only its own GBA's save (through the usual one-time backup and
+temporary file). Cartridge clocks (Pokémon's RTC) start at the host's time
+and then follow emulated time, so they match everywhere.
 
 ## Graphics and controls
 
@@ -193,13 +257,15 @@ arrows also move the left stick; I/J/K/L move the right stick.
 
 The player who starts a game opens a room (`crates/overlan-lobby`): a TCP
 listener on port 7312 of their Overlan address. Friends can ask what it
-offers (title, fingerprints of the game and core, mode, free seat) and take
-the seat. The host checks that the game is the same file (SHA-256) and, for
-rollback, the same core build, then answers with the player number, its UDP
-port, the input delay and its core options (rollback needs identical
-settings). For the link cable the joined connection then carries the cable;
-for rollback the players switch to UDP (7310). A rollback host waits at the
-first frame until someone joins, so both games start from the same moment.
+offers (title, fingerprints of the game and core, mode, protocol version,
+players in and at most, whether it started) and take a seat. The host
+checks that the game is the same file (SHA-256) and, for rollback, the same
+core build, then answers with the player number, its UDP port, the input
+delay, its core options (rollback needs identical settings) and its name.
+The seat connection then stays open (see "Waiting room"); for the link
+cable it carries the cable instead. Rooms refuse players of another
+protocol version (2 since rooms took more than two players), and new
+players once the game started.
 
 The lobby crate is MIT/Apache: the proprietary app uses it to look into
 rooms, the GPL player to open and join them.
@@ -208,20 +274,41 @@ rooms, the GPL player to open and join them.
 
 ```text
 overlan-play --core snes9x_libretro.dll --game game.sfc                 # alone
-overlan-play --core … --game … --host                                   # open a room
-overlan-play --core … --game … --join 10.88.0.2                         # join it
-overlan-play --core … --game … --host --mode rollback                   # force a mode
-overlan-play --core … --game … --host --mode share                      # share the screen
+overlan-play --core … --game … --host --mode rollback --players 4       # open a room for 4
+overlan-play --core … --game … --join 10.88.0.2 --name Akira            # join it
+overlan-play --core … --game … --host --mode share --players 4          # share the screen
 overlan-play --join 10.88.0.2                                           # watch and play
-overlan-play --core … --game … --synctest                               # determinism check
+overlan-play --core … --game … --synctest --players 4                   # determinism check
+overlan-play --core builtin:gba-link --game kirby.gba --host --mode rollback --players 4
 ```
 
 The mode defaults to the link cable when the core has one (GBA), otherwise
 rollback. `--room-port` and `--udp-port` change the ports (two players on one
 PC need different UDP ports). `--option key=value` sets a core option, `--save`
-picks a save file, `--system-dir` the BIOS folder. Keys: arrows, Z/X/A/S,
-Q/W, Enter (Start), Backspace (Select); any gamepad works too. F11 toggles
-full screen.
+picks a save file, `--system-dir` the BIOS folder, `--settings` the file
+for the player's own settings. Keys: arrows, Z/X/A/S, Q/W, Enter (Start),
+Backspace (Select); any gamepad works too. F11 toggles full screen; Esc (or
+a gamepad's Guide button, or Select and Start together) opens the menu.
+
+## In the game
+
+The overlay (`overlay/`) draws flat, opaque panels with Inter (SIL Open
+Font License, `assets/fonts`) on the CPU, only when something on it
+changes; the presenters copy just those panels over the picture (blits from
+an overlay framebuffer with OpenGL), so the cores' graphics state is left
+alone. It shows:
+
+- the players, their number and ping (green up to 80 ms, yellow to 150,
+  red beyond; unstable, left), which can be hidden;
+- the waiting room, connection messages (for a few seconds when everyone
+  left) and short notices (who joined or left);
+- the menu: resume, volume, sound on or off, shared picture quality (when
+  sharing), show players, full screen, the keyboard controls and quit.
+  Playing alone the menu pauses the game; playing together it cannot (the
+  others go on), so it only takes this player's controls while open.
+
+Settings are kept in the `--settings` file (written through a temporary
+file; a damaged one falls back to the defaults).
 
 ### Guided start (test builds)
 
@@ -244,6 +331,10 @@ Overlan itself will start the player with full arguments.
 | --- | --- |
 | `libretro` | The only `unsafe` code: core loading, the C callbacks (thread-local state), the netpacket calls |
 | `session` | Solo, waiting room, rollback (GGRS), link cable and the self-check |
+| `share` | Screen share: host, viewer, wire format, H.264, ADPCM, quality |
+| `overlay` | The panels drawn over the game, and its text |
+| `settings` | The player's own settings file |
+| `gba` + `native/ol_link.c` | The linked GBAs (mGBA) |
 | `video` | Software scaling into the window (softbuffer), aspect-correct, sharp pixels |
 | `audio` | cpal output with linear resampling and dynamic rate control |
 | `input` | Keyboard and gamepads (gilrs) as a libretro joypad mask |

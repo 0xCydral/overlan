@@ -19,6 +19,8 @@ const KIND_INPUT: u8 = 3;
 const KIND_KEY_REQUEST: u8 = 4;
 const KIND_HELLO: u8 = 5;
 const KIND_BYE: u8 = 6;
+const KIND_PING: u8 = 7;
+const KIND_PONG: u8 = 8;
 
 /// Size of the video fragment header after the common header.
 const VIDEO_HEADER: usize = 4 + 2 + 2 + 1 + 2 + 2 + 2;
@@ -59,6 +61,14 @@ pub(crate) enum Packet<'a> {
     Hello,
     /// The viewer leaves.
     Bye,
+    /// Asks for a [`Packet::Pong`] with the same stamp (both ways): the
+    /// round trip is the ping.
+    Ping {
+        stamp: u32,
+    },
+    Pong {
+        stamp: u32,
+    },
 }
 
 impl Packet<'_> {
@@ -100,6 +110,14 @@ impl Packet<'_> {
             Self::KeyRequest => out.push(KIND_KEY_REQUEST),
             Self::Hello => out.push(KIND_HELLO),
             Self::Bye => out.push(KIND_BYE),
+            Self::Ping { stamp } => {
+                out.push(KIND_PING);
+                out.extend_from_slice(&stamp.to_le_bytes());
+            }
+            Self::Pong { stamp } => {
+                out.push(KIND_PONG);
+                out.extend_from_slice(&stamp.to_le_bytes());
+            }
         }
         out
     }
@@ -152,6 +170,8 @@ impl Packet<'_> {
             KIND_KEY_REQUEST => Packet::KeyRequest,
             KIND_HELLO => Packet::Hello,
             KIND_BYE => Packet::Bye,
+            KIND_PING => Packet::Ping { stamp: u32_at(0)? },
+            KIND_PONG => Packet::Pong { stamp: u32_at(0)? },
             _ => return None,
         })
     }
@@ -274,6 +294,8 @@ mod tests {
             Packet::KeyRequest,
             Packet::Hello,
             Packet::Bye,
+            Packet::Ping { stamp: 77 },
+            Packet::Pong { stamp: u32::MAX },
             Packet::Audio {
                 seq: 3,
                 rate: 32040,

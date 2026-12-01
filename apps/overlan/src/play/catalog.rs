@@ -11,14 +11,13 @@ const RELEASE_URL: &str = "https://github.com/Jchnc/overlan-releases/releases/do
 /// How a console's games are played together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Together {
-    /// Both PCs run the game, only buttons travel (consoles with two or more
-    /// controller ports).
+    /// Every PC runs the game and only buttons travel: consoles with several
+    /// controller ports, and the GBAs linked inside Overlan Play.
     Rollback,
-    /// Each PC runs its own game; the link cable's data travels. Kept for
-    /// GBA games whose link play needs each player's own save (Pokémon,
-    /// Advance Wars).
-    Link,
-    /// Only one PC can run the game: friends join by screen share.
+    /// Only the host's PC runs the game; friends play on its shared screen
+    /// (consoles whose emulator cannot rewind exactly: N64, PS2).
+    Share,
+    /// Not yet: one player at a time.
     Alone,
 }
 
@@ -79,21 +78,6 @@ impl Core {
     /// The build for this operating system.
     pub(crate) const fn file(&self) -> Pinned {
         if cfg!(windows) { self.windows } else { self.linux }
-    }
-}
-
-impl Together {
-    /// How a GBA game is played together, from its four-letter game code:
-    /// trading and battling games keep the link cable that carries each
-    /// player's own save; every other game plays on the linked GBAs.
-    pub(crate) fn for_gba(code: [u8; 4]) -> Self {
-        // Pokémon Ruby, Sapphire, Emerald, FireRed, LeafGreen; Advance Wars 1, 2.
-        const OWN_SAVES: [&[u8; 3]; 7] = [b"AXV", b"AXP", b"BPE", b"BPR", b"BPG", b"AWR", b"AW2"];
-        if OWN_SAVES.iter().any(|prefix| code.starts_with(*prefix)) {
-            Self::Link
-        } else {
-            Self::Rollback
-        }
     }
 }
 
@@ -182,10 +166,31 @@ impl Console {
 
     pub(crate) const fn together(self) -> Together {
         match self {
-            // GBA: the linked GBAs built into Overlan Play (see
-            // `Together::for_gba`).
-            Self::Nes | Self::Snes | Self::Genesis | Self::Ps1 | Self::N64 | Self::Gba => Together::Rollback,
-            Self::GameBoy | Self::Ps2 => Together::Alone,
+            // GBA: the linked GBAs built into Overlan Play, each player with
+            // their own save.
+            Self::Nes | Self::Snes | Self::Gba => Together::Rollback,
+            // Their emulators do not replay a frame exactly (Mupen64Plus-Next
+            // loads a state a frame late; Genesis Plus GX and PCSX ReARMed
+            // keep timing out of their states), so rollback would desync;
+            // PCSX2 is far too heavy to rewind.
+            Self::Genesis | Self::Ps1 | Self::N64 | Self::Ps2 => Together::Share,
+            Self::GameBoy => Together::Alone,
+        }
+    }
+
+    /// Whether friends may join the screen: only consoles that had several
+    /// controllers on one screen (a handheld is one player's screen).
+    pub(crate) const fn can_share(self) -> bool {
+        !matches!(self, Self::GameBoy | Self::Gba)
+    }
+
+    /// The most players a game takes, with the console's multiplayer
+    /// adapter (Four Score, Multitap, Team Player, link cable…).
+    pub(crate) const fn max_players(self) -> u8 {
+        match self {
+            Self::Snes => 5,
+            Self::Nes | Self::Genesis | Self::Ps1 | Self::N64 | Self::Ps2 | Self::Gba => 4,
+            Self::GameBoy => 1,
         }
     }
 
@@ -358,11 +363,17 @@ mod tests {
     }
 
     #[test]
-    fn gba_trading_games_keep_their_own_saves() {
-        assert_eq!(Together::for_gba(*b"BPEE"), Together::Link);
-        assert_eq!(Together::for_gba(*b"AXVS"), Together::Link);
-        assert_eq!(Together::for_gba(*b"B8KE"), Together::Rollback); // Kirby
+    fn handhelds_never_share_their_screen() {
+        assert!(!Console::Gba.can_share());
+        assert!(!Console::GameBoy.can_share());
+        assert!(Console::Snes.can_share() && Console::N64.can_share());
         assert_eq!(Console::Gba.together(), Together::Rollback);
+        assert_eq!(Console::N64.together(), Together::Share);
+        assert_eq!(Console::Snes.max_players(), 5);
+        for console in Console::ALL {
+            let together = console.together() != Together::Alone;
+            assert_eq!(together, console.max_players() > 1, "{console:?}");
+        }
     }
 
     #[test]

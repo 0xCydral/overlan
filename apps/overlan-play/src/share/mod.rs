@@ -5,6 +5,7 @@
 
 pub(crate) mod adpcm;
 mod host;
+pub(crate) mod quality;
 pub(crate) mod video;
 mod viewer;
 pub(crate) mod wire;

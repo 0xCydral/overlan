@@ -25,8 +25,10 @@ const WIDTH: u32 = 240;
 const HEIGHT: u32 = 160;
 const FPS: f64 = 16_777_216.0 / 280_896.0;
 const SAMPLE_RATE: f64 = 32_768.0;
-/// GBAs joined in a game (rollback is two-player).
+/// GBAs a link starts with, before the game knows how many play.
 pub(crate) const PLAYERS: usize = 2;
+/// GBAs a link cable joins at most.
+pub(crate) const MAX_PLAYERS: usize = 4;
 
 #[repr(C)]
 struct RawLink {
@@ -44,7 +46,13 @@ unsafe extern "C" {
     fn ol_link_save(link: *mut RawLink, buffer: *mut u8) -> bool;
     fn ol_link_load(link: *mut RawLink, buffer: *const u8) -> bool;
     fn ol_link_hash(link: *mut RawLink) -> u64;
+    fn ol_link_set_save(link: *mut RawLink, player: c_int, data: *const u8, size: usize) -> bool;
+    fn ol_link_get_save(link: *mut RawLink, player: c_int, out: *mut u8, max: usize) -> usize;
+    fn ol_link_set_clock(link: *mut RawLink, unix_ms: i64);
 }
+
+/// Largest cartridge save (128 KiB flash).
+pub(crate) const MAX_SAVE: usize = 128 * 1024;
 
 /// Whether `--core` asks for the built-in linked GBAs.
 pub(crate) fn is_builtin(core: &Path) -> bool {
@@ -74,7 +82,10 @@ impl std::fmt::Debug for GbaLink {
 impl GbaLink {
     /// Starts `players` GBAs with `rom`, all on one cable.
     pub(crate) fn new(rom: &Path, players: usize) -> Result<Self> {
-        ensure!((1..=4).contains(&players), "a link joins one to four GBAs");
+        ensure!(
+            (1..=MAX_PLAYERS).contains(&players),
+            "a link joins one to four GBAs"
+        );
         let path =
             CString::new(rom.to_string_lossy().into_owned()).context("the game path contains a NUL byte")?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // 1 to 4
@@ -94,6 +105,16 @@ impl GbaLink {
     /// Shows and plays the sound of GBA `index` (this PC's player).
     pub(crate) fn set_view(&mut self, index: usize) {
         self.view = index.min(self.players - 1);
+    }
+
+    /// The GBA this PC shows.
+    pub(crate) fn view(&self) -> usize {
+        self.view
+    }
+
+    /// GBAs on the cable.
+    pub(crate) fn players(&self) -> usize {
+        self.players
     }
 
     pub(crate) fn av() -> SystemAvInfo {
@@ -160,6 +181,37 @@ impl GbaLink {
     pub(crate) fn load_state(&mut self, state: &[u8]) -> bool {
         // SAFETY: a state from `save_state` has exactly the size read.
         unsafe { state.len() == ol_link_state_size(self.raw) && ol_link_load(self.raw, state.as_ptr()) }
+    }
+
+    /// Puts `save` into GBA `player`'s cartridge (before the first frame).
+    pub(crate) fn set_save(&mut self, player: usize, save: &[u8]) -> bool {
+        if player >= self.players || save.is_empty() || save.len() > MAX_SAVE {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // 0 to 3
+        // SAFETY: `raw` is live; the pointer and length describe `save`.
+        unsafe {
+            ol_link_set_save(self.raw, player as c_int, save.as_ptr(), save.len())
+        }
+    }
+
+    /// GBA `player`'s cartridge save, if the game has one.
+    pub(crate) fn save(&mut self, player: usize) -> Option<Vec<u8>> {
+        if player >= self.players {
+            return None;
+        }
+        let mut save = vec![0u8; MAX_SAVE];
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // 0 to 3
+        // SAFETY: `raw` is live; the buffer holds `MAX_SAVE` bytes.
+        let size = unsafe { ol_link_get_save(self.raw, player as c_int, save.as_mut_ptr(), MAX_SAVE) };
+        save.truncate(size);
+        (size > 0).then_some(save)
+    }
+
+    /// Starts every cartridge clock at `unix_ms` (then it follows the game).
+    pub(crate) fn set_clock(&mut self, unix_ms: i64) {
+        // SAFETY: `raw` is live.
+        unsafe { ol_link_set_clock(self.raw, unix_ms) };
     }
 
     /// A fingerprint of what every GBA computed (their work RAM).

@@ -1,73 +1,93 @@
-//! How a game is played: alone, with rollback netplay, or over an emulated
-//! link cable.
+//! How a game is played: alone, with rollback netplay (after a waiting
+//! room), over an emulated link cable, or on a shared screen.
 
 mod link;
+mod lobby;
 mod rollback;
 
-use std::net::SocketAddr;
-
 use anyhow::{Result, bail};
-use ggrs::UdpNonBlockingSocket;
-use overlan_lobby::Room;
 
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
 use crate::share::{ShareHost, ShareViewer};
 
 pub(crate) use self::link::Link;
+pub(crate) use self::lobby::Lobby;
 pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest};
 
-/// What the window title says about the connection.
+/// How the session is going, in a word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Status {
     /// Playing alone.
     Solo,
-    /// Reaching the other player (`done` of `total` handshake steps).
-    Connecting { peer: SocketAddr, done: u32, total: u32 },
-    /// The room is open; nobody has joined yet.
+    /// Reaching the other players.
+    Connecting,
+    /// In the waiting room: `players` of at most `max` are in.
+    Lobby {
+        players: usize,
+        max: usize,
+        hosting: bool,
+    },
+    /// The room is open; nobody has joined yet (sharing, link cable).
     Waiting,
-    /// Playing together.
+    /// Playing together; the slowest connection's ping.
     Playing { ping_ms: Option<u32> },
     /// Sharing the screen with friends.
     Sharing { viewers: usize },
     /// Watching (and playing in) a friend's shared screen.
-    Watching,
-    /// No packets from the other player for a moment.
+    Watching { ping_ms: Option<u32> },
+    /// Someone's connection is shaky.
     Unstable,
-    /// The other player left.
+    /// Every other player left.
     Left,
-    /// Both games stopped matching (rollback): the session must restart.
+    /// The host closed the room before the game started.
+    Closed,
+    /// The host stopped sharing the screen being watched.
+    HostLeft,
+    /// The games stopped matching (rollback): the session must restart.
     Desynced,
 }
 
-/// A rollback host whose room is open: the game waits at its first frame,
-/// so both players start from the very same moment.
-pub(crate) struct Waiting {
-    room: Room,
-    socket: UdpNonBlockingSocket,
-    delay: usize,
+/// Something that just happened, shown for a moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum News {
+    Joined(String),
+    Left(String),
+    HostClosed,
 }
 
-impl std::fmt::Debug for Waiting {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Waiting")
-            .field("room", &self.room)
-            .finish_non_exhaustive()
-    }
+/// One player, as the overlay shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlayerView {
+    /// 1-based player number (which controller they are).
+    pub(crate) number: usize,
+    pub(crate) name: String,
+    /// This PC's player.
+    pub(crate) me: bool,
+    pub(crate) signal: Signal,
 }
 
-impl Waiting {
-    pub(crate) fn new(room: Room, socket: UdpNonBlockingSocket, delay: usize) -> Self {
-        Self { room, socket, delay }
-    }
+/// How a player's connection is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// This PC.
+    Me,
+    /// In the waiting room.
+    Waiting,
+    Connecting,
+    Good {
+        ping_ms: Option<u32>,
+    },
+    Unstable,
+    Left,
 }
 
 /// One way of playing.
 #[derive(Debug)]
 pub(crate) enum Session {
     Solo,
-    /// Hosting rollback, waiting for the friend.
-    Waiting(Box<Waiting>),
+    /// Waiting for everyone before a rollback game.
+    Lobby(Box<Lobby>),
     Rollback(Box<Rollback>),
     Link(Link),
     /// Determinism self-check of the core (no network).
@@ -102,9 +122,14 @@ impl Session {
                 core.run();
                 Ok(())
             }
-            Self::Waiting(waiting) => {
-                if let Some(guest) = waiting.room.guest() {
-                    self.seat_guest(guest.udp, core.av.timing.fps)?;
+            Self::Lobby(lobby) => {
+                if let Some(started) = lobby.step(local, core.av.timing.fps)? {
+                    // Every PC sets the consoles up the same way before the
+                    // first frame.
+                    core.prepare_players(started.players);
+                    core.start_link(&started.saves, started.clock_ms);
+                    core.set_view(started.local);
+                    *self = Self::Rollback(Box::new(started.rollback));
                 }
                 Ok(())
             }
@@ -117,21 +142,10 @@ impl Session {
         }
     }
 
-    /// A friend took the seat: start rollback with them as player 2.
-    fn seat_guest(&mut self, peer: SocketAddr, fps: f64) -> Result<()> {
-        if let Self::Waiting(waiting) = std::mem::replace(self, Self::Solo) {
-            let Waiting { room, socket, delay } = *waiting;
-            *self = Self::Rollback(Box::new(
-                Rollback::start(1, socket, peer, delay, fps)?.with_room(room),
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) fn status(&self) -> Status {
         match self {
             Self::Solo => Status::Solo,
-            Self::Waiting(_) => Status::Waiting,
+            Self::Lobby(lobby) => lobby.status(),
             Self::Rollback(rollback) => rollback.status(),
             Self::Link(link) => link.status(),
             Self::SyncTest(test) => test.status(),
@@ -140,13 +154,47 @@ impl Session {
         }
     }
 
+    /// Everyone in the game (empty when playing alone).
+    pub(crate) fn players(&self) -> Vec<PlayerView> {
+        match self {
+            Self::Lobby(lobby) => lobby.players(),
+            Self::Rollback(rollback) => rollback.players(),
+            Self::Share(share) => share.players(),
+            Self::View(viewer) => viewer.players(),
+            Self::Solo | Self::Link(_) | Self::SyncTest(_) => Vec::new(),
+        }
+    }
+
+    /// What happened since the last call.
+    pub(crate) fn take_news(&mut self) -> Vec<News> {
+        match self {
+            Self::Lobby(lobby) => lobby.take_news(),
+            Self::Rollback(rollback) => rollback.take_news(),
+            Self::Share(share) => share.take_news(),
+            Self::Solo | Self::Link(_) | Self::SyncTest(_) | Self::View(_) => Vec::new(),
+        }
+    }
+
+    /// This PC's player in a rollback game (0-based), once it started.
+    pub(crate) fn local_player(&self) -> Option<usize> {
+        match self {
+            Self::Rollback(rollback) => Some(rollback.local()),
+            _ => None,
+        }
+    }
+
+    /// Whether the game may pause: only when nobody else depends on it.
+    pub(crate) fn can_pause(&self) -> bool {
+        matches!(self, Self::Solo)
+    }
+
     /// How much longer than usual the next frame should take: above 1 when
-    /// this game runs ahead of the other player's, so both stay in step.
+    /// this game runs ahead of the others, so everyone stays in step.
     pub(crate) fn pace(&self) -> f64 {
         match self {
             Self::Rollback(rollback) => rollback.pace(),
             Self::Solo
-            | Self::Waiting(_)
+            | Self::Lobby(_)
             | Self::Link(_)
             | Self::SyncTest(_)
             | Self::Share(_)
@@ -159,6 +207,14 @@ impl Session {
         matches!(self, Self::Share(_))
     }
 
+    /// The shared screen's settings, when sharing.
+    pub(crate) fn share_host(&mut self) -> Option<&mut ShareHost> {
+        match self {
+            Self::Share(share) => Some(share),
+            _ => None,
+        }
+    }
+
     /// Streams the frame that just ran (sharing only).
     pub(crate) fn send_shared(&mut self, core: Option<&Core>) -> Result<()> {
         match (self, core) {
@@ -167,12 +223,12 @@ impl Session {
         }
     }
 
-    /// Whether the cartridge save is kept: rollback needs both games to start
-    /// identical, so it neither loads nor writes saves.
+    /// Whether the cartridge save is kept: rollback needs every game to
+    /// start identical, so it neither loads nor writes saves.
     pub(crate) fn keeps_saves(&self) -> bool {
         !matches!(
             self,
-            Self::Waiting(_) | Self::Rollback(_) | Self::SyncTest(_) | Self::View(_)
+            Self::Lobby(_) | Self::Rollback(_) | Self::SyncTest(_) | Self::View(_)
         )
     }
 }

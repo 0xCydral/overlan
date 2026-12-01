@@ -22,8 +22,8 @@ use super::ffi::{
     self, GameGeometry, HwRenderCallback, NetpacketCallback, SystemAvInfo, env, hw, input, pixel,
 };
 
-/// Controller ports the frontend serves.
-pub(crate) const MAX_PORTS: usize = 4;
+/// Controller ports the frontend serves (a SNES with a Multitap has five).
+pub(crate) const MAX_PORTS: usize = 5;
 
 thread_local! {
     static HOST: RefCell<Host> = RefCell::new(Host::default());
@@ -55,6 +55,8 @@ pub(crate) struct Host {
     /// `GET_AUDIO_VIDEO_ENABLE` bits: 1 = video, 2 = audio.
     pub(crate) av_enable: i32,
     options: Options,
+    /// The devices each port takes (`SET_CONTROLLER_INFO`): name and id.
+    pub(crate) controllers: Vec<Vec<(String, c_uint)>>,
     system_dir: CString,
     save_dir: CString,
     /// New timing or geometry announced by the core.
@@ -83,6 +85,7 @@ impl Default for Host {
             inputs: [Pad::default(); MAX_PORTS],
             av_enable: 3,
             options: Options::default(),
+            controllers: Vec::new(),
             system_dir: CString::default(),
             save_dir: CString::default(),
             av_info: None,
@@ -201,6 +204,7 @@ impl Host {
                     self.pixel_format = format;
                 }
                 env::SET_VARIABLES => self.set_variables(data.cast()),
+                env::SET_CONTROLLER_INFO => self.set_controller_info(data.cast()),
                 env::GET_VARIABLE => return self.get_variable(data.cast()),
                 env::GET_VARIABLE_UPDATE => put(data, std::mem::take(&mut self.options.updated)),
                 env::GET_INPUT_DEVICE_CAPABILITIES => {
@@ -251,7 +255,6 @@ impl Host {
                 | env::SET_INPUT_DESCRIPTORS
                 | env::SET_SUPPORT_NO_GAME
                 | env::SET_SUBSYSTEM_INFO
-                | env::SET_CONTROLLER_INFO
                 | env::SET_MEMORY_MAPS
                 | env::SET_SUPPORT_ACHIEVEMENTS
                 | env::SET_SERIALIZATION_QUIRKS
@@ -316,6 +319,45 @@ impl Host {
                 list = list.add(1);
             }
         }
+        self.options.updated = true;
+    }
+
+    /// # Safety
+    /// `list` must be null or a `retro_controller_info` array ending in an
+    /// entry without types.
+    unsafe fn set_controller_info(&mut self, mut list: *const ffi::ControllerInfo) {
+        self.controllers.clear();
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            while let Some(port) = list.as_ref() {
+                if port.types.is_null() || self.controllers.len() >= 16 {
+                    break;
+                }
+                let types = std::slice::from_raw_parts(port.types, port.num_types as usize);
+                self.controllers
+                    .push(types.iter().map(|t| (string(t.desc), t.id)).collect());
+                list = list.add(1);
+            }
+        }
+        tracing::debug!(controllers = ?self.controllers, "the core's controllers");
+    }
+
+    /// Changes a core option while the game runs (the core picks it up on
+    /// its next frame).
+    pub(crate) fn set_option(&mut self, key: &str, value: &str) {
+        if self
+            .options
+            .values
+            .get(key)
+            .is_some_and(|v| v.to_bytes() == value.as_bytes())
+        {
+            return;
+        }
+        tracing::debug!(%key, %value, "core option changed");
+        self.options.overrides.insert(key.to_owned(), value.to_owned());
+        self.options
+            .values
+            .insert(key.to_owned(), CString::new(value).unwrap_or_default());
         self.options.updated = true;
     }
 

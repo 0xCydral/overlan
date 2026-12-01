@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result};
 use winit::window::Window;
 
 use crate::libretro::host::Frame;
+use crate::overlay::Layer;
 
 /// Overlan's window background (`#111317`), around the picture.
 const BACKGROUND: u32 = 0x0011_1317;
@@ -35,8 +36,9 @@ impl Presenter {
         })
     }
 
-    /// Draws `frame` shown at `aspect` (width / height).
-    pub(crate) fn draw(&mut self, window: &Window, frame: &Frame, aspect: f32) -> Result<()> {
+    /// Draws `frame` shown at `aspect` (width / height), with the overlay's
+    /// panels on top.
+    pub(crate) fn draw(&mut self, window: &Window, frame: &Frame, aspect: f32, layer: &Layer) -> Result<()> {
         let size = window.inner_size();
         let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(()); // minimized
@@ -58,6 +60,23 @@ impl Presenter {
                 let out_row = &mut buffer[(rect.y + y) * out_w + rect.x..][..rect.w];
                 for (out, &column) in out_row.iter_mut().zip(&self.columns) {
                     *out = src_row[column];
+                }
+            }
+        }
+        if layer.width as usize == out_w && layer.height as usize == out_h {
+            for rect in &layer.rects {
+                let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                    usize::try_from(rect.x),
+                    usize::try_from(rect.y),
+                    usize::try_from(rect.w),
+                    usize::try_from(rect.h),
+                ) else {
+                    continue;
+                };
+                for row in y..(y + h).min(out_h) {
+                    let at = row * out_w + x;
+                    let end = (at + w).min(row * out_w + out_w);
+                    buffer[at..end].copy_from_slice(&layer.pixels[at..end]);
                 }
             }
         }

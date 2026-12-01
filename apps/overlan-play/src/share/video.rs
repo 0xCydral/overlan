@@ -29,6 +29,8 @@ pub(crate) fn bitrate(width: u32, height: u32) -> u32 {
 pub(crate) struct VideoEncoder {
     encoder: Encoder,
     size: (u32, u32),
+    /// The scale of [`bitrate`] in use.
+    scale: f64,
     yuv: YUVBuffer,
     cropped: Vec<u32>,
 }
@@ -42,9 +44,11 @@ impl std::fmt::Debug for VideoEncoder {
 }
 
 impl VideoEncoder {
-    fn new(width: u32, height: u32) -> Result<Self> {
+    fn new(width: u32, height: u32, scale: f64) -> Result<Self> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few Mbit/s
+        let bps = (f64::from(bitrate(width, height)) * scale).round() as u32;
         let config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(bitrate(width, height)))
+            .bitrate(BitRate::from_bps(bps))
             .max_frame_rate(FrameRate::from_hz(60.0))
             .usage_type(UsageType::CameraVideoRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
@@ -52,24 +56,28 @@ impl VideoEncoder {
             .intra_frame_period(IntraFramePeriod::from_num_frames(KEY_EVERY_FRAMES));
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
             .context("cannot start the video encoder")?;
+        tracing::debug!(width, height, bps, "video encoder ready");
         Ok(Self {
             encoder,
             size: (width, height),
+            scale,
             yuv: YUVBuffer::new(width as usize, height as usize),
             cropped: Vec::new(),
         })
     }
 
     /// An encoder for `frame`'s size (even width and height: H.264's colour
-    /// planes are half size).
-    pub(crate) fn for_frame(current: Option<Self>, frame: &Frame) -> Result<Option<Self>> {
+    /// planes are half size) at `scale` times the usual bitrate.
+    pub(crate) fn for_frame(current: Option<Self>, frame: &Frame, scale: f64) -> Result<Option<Self>> {
         let size = (frame.width & !1, frame.height & !1);
         if size.0 == 0 || size.1 == 0 {
             return Ok(None);
         }
         match current {
-            Some(encoder) if encoder.size == size => Ok(Some(encoder)),
-            _ => Self::new(size.0, size.1).map(Some),
+            Some(encoder) if encoder.size == size && (encoder.scale - scale).abs() < 0.01 => {
+                Ok(Some(encoder))
+            }
+            _ => Self::new(size.0, size.1, scale).map(Some),
         }
     }
 
@@ -170,7 +178,7 @@ mod tests {
     #[test]
     fn a_picture_survives_encoding() -> Result<()> {
         let source = picture(256, 224, 80);
-        let mut encoder = VideoEncoder::for_frame(None, &source)?.context("no encoder")?;
+        let mut encoder = VideoEncoder::for_frame(None, &source, 1.0)?.context("no encoder")?;
         let mut decoder = VideoDecoder::new()?;
         let mut shown = Frame::default();
         let (bitstream, key) = encoder.encode(&source, true)?;
@@ -191,11 +199,34 @@ mod tests {
     #[test]
     fn odd_sizes_are_cropped_to_even() -> Result<()> {
         let source = picture(161, 145, 0);
-        let mut encoder = VideoEncoder::for_frame(None, &source)?.context("no encoder")?;
+        let mut encoder = VideoEncoder::for_frame(None, &source, 0.5)?.context("no encoder")?;
         let (bitstream, _) = encoder.encode(&source, true)?;
         let mut shown = Frame::default();
         assert!(VideoDecoder::new()?.decode(&bitstream, &mut shown)?);
         assert_eq!((shown.width, shown.height), (160, 144));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lower_quality_sends_fewer_bytes() -> Result<()> {
+        let sizes: Vec<usize> = [0.4, 1.8]
+            .into_iter()
+            .map(|scale| -> Result<usize> {
+                let mut encoder =
+                    VideoEncoder::for_frame(None, &picture(320, 240, 0), scale)?.context("no encoder")?;
+                let mut total = 0;
+                for i in 0..60u32 {
+                    let mut frame = picture(320, 240, i * 4 % 256);
+                    // Busy content, as in a game.
+                    for (j, p) in (0u32..).zip(frame.pixels.iter_mut()) {
+                        *p ^= j.wrapping_mul(2_654_435_761).wrapping_add(i * 7919) & 0x003F_3F3F;
+                    }
+                    total += encoder.encode(&frame, i == 0)?.0.len();
+                }
+                Ok(total)
+            })
+            .collect::<Result<_>>()?;
+        assert!(sizes[0] * 2 < sizes[1], "{sizes:?}");
         Ok(())
     }
 

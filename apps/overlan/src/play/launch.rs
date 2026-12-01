@@ -30,12 +30,54 @@ pub(crate) fn uses_builtin(game: &Game, way: Way) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Way {
     Alone,
-    /// Open a game room for friends (rollback or link cable).
+    /// Open a game room where every player runs the game (rollback).
     Host,
     /// Open a game room where friends watch this screen and play.
     Share,
     /// Join the room of the member at this address.
     Join(IpAddr),
+}
+
+/// Why Overlan Play stopped, from its exit code (see `overlan-play`'s
+/// `main.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// Closed normally.
+    Done,
+    Full,
+    DifferentGame,
+    DifferentCore,
+    Version,
+    Started,
+    Unreachable,
+    Failed,
+}
+
+impl Stopped {
+    pub(crate) fn from_code(code: Option<i32>) -> Self {
+        match code {
+            Some(0) => Self::Done,
+            Some(10) => Self::Full,
+            Some(11) => Self::DifferentGame,
+            Some(12) => Self::DifferentCore,
+            Some(13) => Self::Version,
+            Some(14) => Self::Started,
+            Some(15) => Self::Unreachable,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Who is playing and where Overlan Play keeps its settings.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Player<'a> {
+    /// The user's name in the network, shown to the other players.
+    pub(crate) name: &'a str,
+}
+
+/// Overlan Play's own settings file (volume, shared picture quality).
+fn settings_file(data: &Path) -> PathBuf {
+    data.join("play-settings.json")
 }
 
 /// The Overlan Play program: `OVERLAN_PLAY` (development override) or the
@@ -54,7 +96,7 @@ pub(crate) fn player() -> Option<PathBuf> {
 }
 
 /// The arguments for `game` played `way`.
-pub(crate) fn arguments(data: &Path, game: &Game, way: Way) -> Vec<OsString> {
+pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) -> Vec<OsString> {
     let core: OsString = if uses_builtin(game, way) {
         BUILTIN_GBA_LINK.into()
     } else {
@@ -71,7 +113,14 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way) -> Vec<OsString> {
         game.console.id().into(),
         "--system-dir".into(),
         data.join("system").into(),
+        "--settings".into(),
+        settings_file(data).into(),
+        "--players".into(),
+        game.console.max_players().max(2).to_string().into(),
     ];
+    if !player.name.is_empty() {
+        args.extend(["--name".into(), player.name.into()]);
+    }
     // Saves made by other emulators sit next to the game as `<name>.sav`.
     let sav = game.path.with_extension("sav");
     if sav.is_file() {
@@ -81,6 +130,8 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way) -> Vec<OsString> {
         Way::Alone => {}
         Way::Host => args.extend([
             "--host".into(),
+            "--mode".into(),
+            "rollback".into(),
             "--delay".into(),
             game.console.input_delay().to_string().into(),
         ]),
@@ -91,26 +142,40 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way) -> Vec<OsString> {
 }
 
 /// Starts the player.
-pub(crate) fn start(player: &Path, data: &Path, game: &Game, way: Way) -> io::Result<Child> {
+pub(crate) fn start(
+    program: &Path,
+    data: &Path,
+    game: &Game,
+    way: Way,
+    player: Player<'_>,
+) -> io::Result<Child> {
     fs::create_dir_all(data.join("system"))?;
     tracing::info!(game = %game.title, ?way, "starting Overlan Play");
-    spawn(player, data, arguments(data, game, way))
+    spawn(program, data, arguments(data, game, way, player))
 }
 
 /// Starts the player to watch the screen shared from `address` (no game
 /// or emulator needed).
-pub(crate) fn watch(player: &Path, data: &Path, address: IpAddr, title: &str) -> io::Result<Child> {
+pub(crate) fn watch(
+    program: &Path,
+    data: &Path,
+    address: IpAddr,
+    title: &str,
+    player: Player<'_>,
+) -> io::Result<Child> {
     tracing::info!(%address, "watching a shared screen");
-    spawn(
-        player,
-        data,
-        vec![
-            "--join".into(),
-            address.to_string().into(),
-            "--title".into(),
-            title.into(),
-        ],
-    )
+    let mut args: Vec<OsString> = vec![
+        "--join".into(),
+        address.to_string().into(),
+        "--title".into(),
+        title.into(),
+        "--settings".into(),
+        settings_file(data).into(),
+    ];
+    if !player.name.is_empty() {
+        args.extend(["--name".into(), player.name.into()]);
+    }
+    spawn(program, data, args)
 }
 
 fn spawn(player: &Path, data: &Path, args: Vec<OsString>) -> io::Result<Child> {
@@ -136,6 +201,7 @@ mod tests {
             console: Console::Snes,
             size: 1,
             together: Together::Rollback,
+            archive: None,
         }
     }
 
@@ -143,19 +209,42 @@ mod tests {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
+    const ME: Player<'static> = Player { name: "Jean" };
+
     #[test]
     fn hosting_and_joining_add_their_flag() {
         let data = Path::new("data");
-        let alone = text(&arguments(data, &game(), Way::Alone));
+        let alone = text(&arguments(data, &game(), Way::Alone, ME));
         assert!(alone.contains(&"--console".to_owned()) && alone.contains(&"snes".to_owned()));
         assert!(!alone.iter().any(|a| a == "--host" || a == "--join"));
-        let host = text(&arguments(data, &game(), Way::Host));
-        assert_eq!(&host[host.len() - 3..], ["--host", "--delay", "2"]);
+        let players = alone
+            .iter()
+            .position(|a| a == "--players")
+            .map(|i| alone[i + 1].clone());
+        assert_eq!(
+            players.as_deref(),
+            Some("5"),
+            "a SNES takes five with the Multitap"
+        );
+        assert!(alone.windows(2).any(|w| w == ["--name", "Jean"]));
+        let host = text(&arguments(data, &game(), Way::Host, ME));
+        assert_eq!(
+            &host[host.len() - 5..],
+            ["--host", "--mode", "rollback", "--delay", "2"]
+        );
         let ip: IpAddr = [10, 88, 0, 5].into();
-        let join = text(&arguments(data, &game(), Way::Join(ip)));
+        let join = text(&arguments(data, &game(), Way::Join(ip), ME));
         assert_eq!(&join[join.len() - 2..], ["--join", "10.88.0.5"]);
-        let share = text(&arguments(data, &game(), Way::Share));
+        let share = text(&arguments(data, &game(), Way::Share, ME));
         assert_eq!(&share[share.len() - 3..], ["--host", "--mode", "share"]);
+    }
+
+    #[test]
+    fn exit_codes_say_why_the_player_stopped() {
+        assert_eq!(Stopped::from_code(Some(0)), Stopped::Done);
+        assert_eq!(Stopped::from_code(Some(14)), Stopped::Started);
+        assert_eq!(Stopped::from_code(Some(1)), Stopped::Failed);
+        assert_eq!(Stopped::from_code(None), Stopped::Failed);
     }
 
     #[test]
@@ -165,14 +254,9 @@ mod tests {
             console: Console::Gba,
             ..game()
         };
-        let core = |game: &Game, way| text(&arguments(data, game, way))[1].clone();
+        let core = |game: &Game, way| text(&arguments(data, game, way, ME))[1].clone();
         assert_eq!(core(&kirby, Way::Host), BUILTIN_GBA_LINK);
         assert_eq!(core(&kirby, Way::Join([10, 88, 0, 5].into())), BUILTIN_GBA_LINK);
         assert_ne!(core(&kirby, Way::Alone), BUILTIN_GBA_LINK);
-        let pokemon = Game {
-            together: Together::Link,
-            ..kirby
-        };
-        assert_ne!(core(&pokemon, Way::Host), BUILTIN_GBA_LINK);
     }
 }

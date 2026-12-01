@@ -1,8 +1,9 @@
 //! The window and the frame loop.
 //!
 //! Frames run on a fixed clock at the core's rate (stretched a little while
-//! this game is ahead of the other player's), independent of the display's
-//! refresh rate. The picture is redrawn after every frame that produced one.
+//! this game is ahead of the others'), independent of the display's
+//! refresh rate. The picture is redrawn after every frame that produced one
+//! and whenever the overlay changes.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,15 +15,17 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Fullscreen, Icon, Window, WindowId};
+use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 
 use crate::audio::Audio;
 use crate::gl::GlPresenter;
 use crate::input::Input;
-use crate::libretro::hw;
-use crate::libretro::{Core, SystemAvInfo, host};
+use crate::libretro::{Core, SystemAvInfo, button, host, hw};
+use crate::overlay::{self, Facts, Item, Menu, Overlay};
+use crate::pad::Pad;
 use crate::save;
-use crate::session::{Session, Status};
+use crate::session::{News, Session, Status};
+use crate::settings::Settings;
 use crate::video::Presenter;
 
 /// How the picture reaches the window.
@@ -32,6 +35,18 @@ enum Screen {
     Soft(Presenter),
     /// The core draws with OpenGL.
     Gl(Box<GlPresenter>),
+}
+
+/// What the window needs besides the game.
+#[derive(Debug)]
+pub(crate) struct Window {
+    /// The game's name.
+    pub(crate) title: String,
+    pub(crate) settings: Settings,
+    /// Where the settings are saved when they change.
+    pub(crate) settings_path: Option<PathBuf>,
+    /// The console's short id.
+    pub(crate) console: Option<String>,
 }
 
 /// The Overlan icon, 64 px straight RGBA.
@@ -44,6 +59,22 @@ const INITIAL_SCALE: f64 = 3.0;
 /// The first window fits common screens (logical pixels).
 const MAX_INITIAL_WIDTH: f64 = 1280.0;
 const MAX_INITIAL_HEIGHT: f64 = 900.0;
+/// How long a passing status message stays on screen.
+const STATUS_FRESH: Duration = Duration::from_secs(6);
+/// Steps of the volume in the menu.
+const VOLUME_STEP: u8 = 10;
+
+/// A menu command from the keyboard or a gamepad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nav {
+    Toggle,
+    Up,
+    Down,
+    Left,
+    Right,
+    Accept,
+    Back,
+}
 
 /// The running player. Fields drop in order: the session (which may still
 /// talk to the core) goes before the core.
@@ -57,12 +88,22 @@ pub(crate) struct App {
     audio: Audio,
     game: String,
     save: Option<PathBuf>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    overlay: Overlay,
+    menu: Option<Menu>,
+    /// Gamepad buttons on the previous frame (menu presses are edges).
+    held: u16,
+    guide_held: bool,
     /// Drops before the window: an OpenGL context needs its window.
     screen: Option<Screen>,
-    window: Option<Arc<Window>>,
+    window: Option<Arc<OsWindow>>,
     frame_time: Duration,
     next_frame: Instant,
     title: String,
+    last_status: Option<Status>,
+    /// When the status last changed.
+    status_since: Instant,
     error: Option<anyhow::Error>,
 }
 
@@ -80,7 +121,7 @@ impl App {
         session: Session,
         mut core: Option<Core>,
         av: SystemAvInfo,
-        game: String,
+        window: Window,
         save: Option<PathBuf>,
     ) -> Self {
         if let Some(path) = &save
@@ -90,20 +131,34 @@ impl App {
             tracing::warn!(%error, "playing without the save");
         }
         let fps = av.timing.fps;
-        let audio = Audio::new(av.timing.sample_rate, fps);
+        let mut audio = Audio::new(av.timing.sample_rate, fps);
+        audio.set_gain(window.settings.gain());
+        let mut session = session;
+        if let Some(share) = session.share_host() {
+            share.set_quality(window.settings.quality);
+        }
+        tracing::debug!(console = ?window.console, "window ready");
         Self {
             session,
             core,
             av,
             input: Input::new(),
             audio,
-            game,
+            game: window.title,
             save,
+            settings: window.settings,
+            settings_path: window.settings_path,
+            overlay: Overlay::new(),
+            menu: None,
+            held: 0,
+            guide_held: false,
             screen: None,
             window: None,
             frame_time: frame_time(fps),
             next_frame: Instant::now(),
             title: String::new(),
+            last_status: None,
+            status_since: Instant::now(),
             error: None,
         }
     }
@@ -118,10 +173,27 @@ impl App {
         if matches!(self.screen, Some(Screen::Gl(_))) {
             hw::context_destroy();
         }
-        if let Some(path) = self.save.take()
-            && let Some(core) = &mut self.core
-            && let Err(error) = save::store(core, &path)
-        {
+        let Some(path) = self.save.take() else {
+            return;
+        };
+        let Some(core) = &mut self.core else {
+            return;
+        };
+        let written = if core.is_linked_gba() {
+            // Linked GBAs: only this player's own GBA, and only once the
+            // game started (it began from this player's save).
+            match self
+                .session
+                .local_player()
+                .and_then(|player| core.link_save(player))
+            {
+                Some(data) => save::write(&path, &data),
+                None => Ok(()),
+            }
+        } else {
+            save::store(core, &path)
+        };
+        if let Err(error) = written {
             tracing::error!(%error, "the save could not be written");
         }
     }
@@ -136,10 +208,15 @@ impl App {
             .min(MAX_INITIAL_WIDTH / width)
             .min(MAX_INITIAL_HEIGHT / height)
             .max(1.0);
-        let attributes = Window::default_attributes()
+        // Never smaller than the overlay's panels need.
+        let min = LogicalSize::new(width.max(480.0), height.max(360.0));
+        let attributes = OsWindow::default_attributes()
             .with_title(title(&self.game, &self.session.status()))
-            .with_inner_size(LogicalSize::new(width * scale, height * scale))
-            .with_min_inner_size(LogicalSize::new(width, height))
+            .with_inner_size(LogicalSize::new(
+                (width * scale).max(min.width),
+                (height * scale).max(min.height),
+            ))
+            .with_min_inner_size(min)
             .with_window_icon(Icon::from_rgba(ICON.to_vec(), 64, 64).ok());
         if let Some(request) = hw::request() {
             let max = (
@@ -167,20 +244,28 @@ impl App {
         let mut ran = false;
         let mut frames = 0;
         while now >= self.next_frame && frames < MAX_BEHIND {
-            let buttons = self.input.poll();
-            if let Err(error) = self.session.step(self.core.as_mut(), buttons) {
-                tracing::error!(%error, "the session stopped");
-                self.error = Some(error);
-                event_loop.exit();
-                return;
+            let pad = self.input.poll();
+            for nav in self.pad_navigation(pad) {
+                self.navigate(nav, event_loop);
             }
-            self.after_frame();
-            if let Err(error) = self.share_frame() {
-                tracing::warn!(%error, "sharing the picture failed");
+            // The menu takes the controls; alone, it also pauses the game.
+            let paused = self.menu.is_some() && self.session.can_pause();
+            if !paused {
+                let local = if self.menu.is_some() { Pad::default() } else { pad };
+                if let Err(error) = self.session.step(self.core.as_mut(), local) {
+                    tracing::error!(%error, "the session stopped");
+                    self.error = Some(error);
+                    event_loop.exit();
+                    return;
+                }
+                self.after_frame();
+                if let Err(error) = self.share_frame() {
+                    tracing::warn!(%error, "sharing the picture failed");
+                }
+                ran = true;
             }
             self.next_frame += self.frame_time.mul_f64(self.session.pace());
             frames += 1;
-            ran = true;
         }
         if now >= self.next_frame {
             self.next_frame = now + self.frame_time; // too far behind: resync
@@ -189,8 +274,10 @@ impl App {
             event_loop.exit();
             return;
         }
-        if let Some(window) = &self.window {
-            if ran && host::with(|h| h.frame_ready) {
+        self.follow_session();
+        if let Some(window) = self.window.clone() {
+            let overlay_changed = self.update_overlay(&window, now);
+            if (ran && host::with(|h| h.frame_ready)) || overlay_changed {
                 window.request_redraw();
             }
             let title = title(&self.game, &self.session.status());
@@ -200,6 +287,172 @@ impl App {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+    }
+
+    /// Turns what happened in the session into notices.
+    fn follow_session(&mut self) {
+        for news in self.session.take_news() {
+            let text = match news {
+                News::Joined(name) => format!("{name} entró"),
+                News::Left(name) => format!("{name} salió de la partida"),
+                News::HostClosed => "El anfitrión cerró la sala".to_owned(),
+            };
+            self.overlay.toast(text);
+        }
+        let status = self.session.status();
+        let previous = self.last_status.replace(status.clone());
+        if previous.as_ref().map(std::mem::discriminant) != Some(std::mem::discriminant(&status)) {
+            self.status_since = Instant::now();
+        }
+        let started = matches!(previous, Some(Status::Lobby { .. } | Status::Connecting))
+            && matches!(status, Status::Playing { .. });
+        if started {
+            self.overlay.toast("¡A jugar!".to_owned());
+        }
+    }
+
+    fn update_overlay(&mut self, window: &OsWindow, now: Instant) -> bool {
+        let size = window.inner_size();
+        let sharing = self.session.shares();
+        let facts = Facts {
+            title: self.game.clone(),
+            status: self.session.status(),
+            players: self.session.players(),
+            settings: self.settings.clone(),
+            items: overlay::items(sharing),
+            menu: self.menu,
+            fullscreen: window.fullscreen().is_some(),
+            paused: self.menu.is_some() && self.session.can_pause(),
+            fresh: now.duration_since(self.status_since) < STATUS_FRESH,
+        };
+        self.overlay
+            .update(&facts, (size.width, size.height), window.scale_factor(), now)
+    }
+
+    /// Menu commands from a gamepad: Guide, or Select and Start together,
+    /// opens and closes it; inside it, the d-pad moves, the bottom face
+    /// button accepts and the right one goes back.
+    fn pad_navigation(&mut self, pad: Pad) -> Vec<Nav> {
+        let buttons = pad.buttons;
+        let pressed = buttons & !self.held;
+        self.held = buttons;
+        let guide = self.input.guide && !self.guide_held;
+        self.guide_held = self.input.guide;
+        let bit = |id: u16| 1u16 << id;
+        let both = bit(button::SELECT) | bit(button::START);
+        let mut navs = Vec::new();
+        if guide || (buttons & both == both && pressed & both != 0) {
+            navs.push(Nav::Toggle);
+            return navs;
+        }
+        if self.menu.is_none() {
+            return navs;
+        }
+        for (id, nav) in [
+            (button::UP, Nav::Up),
+            (button::DOWN, Nav::Down),
+            (button::LEFT, Nav::Left),
+            (button::RIGHT, Nav::Right),
+            (button::B, Nav::Accept),
+            (button::START, Nav::Accept),
+            (button::A, Nav::Back),
+        ] {
+            if pressed & bit(id) != 0 {
+                navs.push(nav);
+            }
+        }
+        navs
+    }
+
+    /// Carries out a menu command.
+    fn navigate(&mut self, nav: Nav, event_loop: &ActiveEventLoop) {
+        let items = overlay::items(self.session.shares());
+        let Some(menu) = &mut self.menu else {
+            if nav == Nav::Toggle {
+                self.input.release_keys();
+                self.menu = Some(Menu {
+                    selected: 0,
+                    controls: false,
+                });
+            }
+            return;
+        };
+        if menu.controls {
+            if matches!(nav, Nav::Back | Nav::Accept | Nav::Toggle) {
+                menu.controls = false;
+            }
+            return;
+        }
+        let count = items.len();
+        let item = items.get(menu.selected).copied();
+        match nav {
+            Nav::Toggle | Nav::Back => self.menu = None,
+            Nav::Up => menu.selected = (menu.selected + count - 1) % count,
+            Nav::Down => menu.selected = (menu.selected + 1) % count,
+            Nav::Left | Nav::Right | Nav::Accept => {
+                let Some(item) = item else { return };
+                self.use_item(item, nav, event_loop);
+            }
+        }
+    }
+
+    fn use_item(&mut self, item: Item, nav: Nav, event_loop: &ActiveEventLoop) {
+        let forward = nav != Nav::Left;
+        match item {
+            Item::Resume if nav == Nav::Accept => self.menu = None,
+            Item::Volume => {
+                let volume = self.settings.volume;
+                self.settings.volume = if forward {
+                    volume.saturating_add(VOLUME_STEP).min(100)
+                } else {
+                    volume.saturating_sub(VOLUME_STEP)
+                };
+                self.settings.muted = false;
+                self.settings_changed();
+            }
+            Item::Mute => {
+                self.settings.muted = !self.settings.muted;
+                self.settings_changed();
+            }
+            Item::Quality => {
+                self.settings.quality = overlay::next_quality(self.settings.quality, forward);
+                self.settings_changed();
+            }
+            Item::ShowPlayers => {
+                self.settings.show_players = !self.settings.show_players;
+                self.settings_changed();
+            }
+            Item::Fullscreen => self.toggle_fullscreen(),
+            Item::Controls if nav == Nav::Accept => {
+                if let Some(menu) = &mut self.menu {
+                    menu.controls = true;
+                }
+            }
+            Item::Quit if nav == Nav::Accept => event_loop.exit(),
+            Item::Resume | Item::Controls | Item::Quit => {}
+        }
+    }
+
+    /// Applies and keeps the settings.
+    fn settings_changed(&mut self) {
+        self.audio.set_gain(self.settings.gain());
+        let quality = self.settings.quality;
+        if let Some(share) = self.session.share_host() {
+            share.set_quality(quality);
+        }
+        if let Some(path) = &self.settings_path {
+            self.settings.store(path);
+        }
+    }
+
+    fn toggle_fullscreen(&self) {
+        if let Some(window) = &self.window {
+            let fullscreen = window
+                .fullscreen()
+                .is_none()
+                .then_some(Fullscreen::Borderless(None));
+            window.set_fullscreen(fullscreen);
+        }
     }
 
     /// Picks up what the core produced during a frame.
@@ -241,6 +494,7 @@ impl App {
             return;
         };
         let geometry = self.av.geometry;
+        let layer = self.overlay.layer();
         let result = host::with(|h| {
             h.frame_ready = false;
             let aspect = if geometry.aspect_ratio > 0.0 {
@@ -251,8 +505,8 @@ impl App {
                 ratio
             };
             match screen {
-                Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect),
-                Screen::Gl(presenter) => presenter.present(window, &h.frame, aspect),
+                Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
+                Screen::Gl(presenter) => presenter.present(window, &h.frame, aspect, layer),
             }
         });
         if let Err(error) = result {
@@ -260,18 +514,38 @@ impl App {
         }
     }
 
-    fn key(&mut self, event: &KeyEvent) {
+    fn key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
         let PhysicalKey::Code(code) = event.physical_key else {
             return;
         };
         let pressed = event.state == ElementState::Pressed;
-        if code == KeyCode::F11 && pressed && !event.repeat {
-            if let Some(window) = &self.window {
-                let fullscreen = window
-                    .fullscreen()
-                    .is_none()
-                    .then_some(Fullscreen::Borderless(None));
-                window.set_fullscreen(fullscreen);
+        if pressed && !event.repeat {
+            match code {
+                KeyCode::F11 => {
+                    self.toggle_fullscreen();
+                    return;
+                }
+                KeyCode::Escape => {
+                    self.navigate(Nav::Toggle, event_loop);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.menu.is_some() {
+            if pressed {
+                let nav = match code {
+                    KeyCode::ArrowUp => Some(Nav::Up),
+                    KeyCode::ArrowDown => Some(Nav::Down),
+                    KeyCode::ArrowLeft => Some(Nav::Left),
+                    KeyCode::ArrowRight => Some(Nav::Right),
+                    KeyCode::Enter | KeyCode::Space | KeyCode::KeyX => Some(Nav::Accept),
+                    KeyCode::Backspace | KeyCode::KeyZ => Some(Nav::Back),
+                    _ => None,
+                };
+                if let Some(nav) = nav {
+                    self.navigate(nav, event_loop);
+                }
             }
             return;
         }
@@ -298,12 +572,13 @@ impl ApplicationHandler for App {
                 if let Some(Screen::Gl(presenter)) = &self.screen {
                     presenter.resize(size.width, size.height);
                 }
-                if let Some(window) = &self.window {
+                if let Some(window) = self.window.clone() {
+                    self.update_overlay(&window, Instant::now());
                     window.request_redraw();
                 }
             }
             WindowEvent::Focused(false) => self.input.release_keys(),
-            WindowEvent::KeyboardInput { event, .. } => self.key(&event),
+            WindowEvent::KeyboardInput { event, .. } => self.key(&event, event_loop),
             _ => {}
         }
     }
@@ -324,18 +599,21 @@ fn frame_time(fps: f64) -> Duration {
 fn title(game: &str, status: &Status) -> String {
     match status {
         Status::Solo => format!("{game} · Overlan Play"),
-        Status::Connecting { peer, done, total } if *total > 0 => {
-            format!("Conectando con {}… ({done}/{total}) · {game}", peer.ip())
+        Status::Connecting => format!("Conectando… · {game}"),
+        Status::Lobby { players, max, .. } => format!("Sala de espera ({players}/{max}) · {game}"),
+        Status::Waiting => format!("Esperando a tus amigos · {game}"),
+        Status::Playing { ping_ms: Some(ms) } | Status::Watching { ping_ms: Some(ms) } => {
+            format!("{game} · Jugando juntos · {ms} ms")
         }
-        Status::Connecting { peer, .. } => format!("Conectando con {}… · {game}", peer.ip()),
-        Status::Waiting => format!("Esperando a tu amigo · {game}"),
-        Status::Playing { ping_ms: Some(ms) } => format!("{game} · Jugando juntos · {ms} ms"),
-        Status::Playing { ping_ms: None } => format!("{game} · Jugando juntos"),
+        Status::Playing { ping_ms: None } | Status::Watching { ping_ms: None } => {
+            format!("{game} · Jugando juntos")
+        }
         Status::Sharing { viewers: 1 } => format!("{game} · Compartiendo con 1 amigo"),
         Status::Sharing { viewers } => format!("{game} · Compartiendo con {viewers} amigos"),
-        Status::Watching => format!("{game} · Pantalla compartida"),
         Status::Unstable => format!("{game} · Conexión inestable…"),
-        Status::Left => format!("{game} · Tu amigo salió de la partida"),
+        Status::Left => format!("{game} · Todos salieron de la partida"),
+        Status::Closed => format!("{game} · El anfitrión cerró la sala"),
+        Status::HostLeft => format!("{game} · El anfitrión salió de la partida"),
         Status::Desynced => format!("{game} · Las partidas dejaron de coincidir: vuelvan a empezar"),
     }
 }
@@ -346,18 +624,17 @@ mod tests {
 
     #[test]
     fn the_title_says_what_is_happening() {
-        let peer = "10.88.0.7:7310".parse().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(title("Mario", &Status::Solo), "Mario · Overlan Play");
         assert_eq!(
             title(
                 "Mario",
-                &Status::Connecting {
-                    peer,
-                    done: 2,
-                    total: 5
+                &Status::Lobby {
+                    players: 2,
+                    max: 4,
+                    hosting: true
                 }
             ),
-            "Conectando con 10.88.0.7… (2/5) · Mario"
+            "Sala de espera (2/4) · Mario"
         );
         assert_eq!(
             title("Mario", &Status::Playing { ping_ms: Some(46) }),

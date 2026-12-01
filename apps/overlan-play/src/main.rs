@@ -24,9 +24,11 @@ mod gl;
 mod guide;
 mod input;
 mod libretro;
+mod overlay;
 mod pad;
 mod save;
 mod session;
+mod settings;
 mod share;
 mod video;
 
@@ -38,19 +40,53 @@ use tracing_subscriber::EnvFilter;
 use winit::event_loop::EventLoop;
 
 use std::net::{SocketAddr, TcpStream};
+use std::process::ExitCode;
 use std::time::Duration;
 
-use overlan_lobby::{Mode, Room, Seat, Table};
+use overlan_lobby::{Joiner, Listener, Mode, Refusal, Room, Seat, Table};
 
 use crate::cli::Args;
 use crate::libretro::{Core, SystemAvInfo, host, netpacket};
-use crate::session::{Link, Rollback, Session, SyncTest, Waiting};
+use crate::session::{Link, Lobby, Rollback, Session, SyncTest};
+use crate::settings::Settings;
 use crate::share::{ShareHost, ShareViewer};
 
 /// How long a joining player keeps trying to reach the room.
 const JOIN_PATIENCE: Duration = Duration::from_secs(30);
 
-fn main() -> Result<()> {
+/// Why the player stopped, for Overlan to tell the user: the process exit
+/// code. Overlan maps these numbers (see `apps/overlan/src/play/launch.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Something else went wrong (see the log).
+    Failed = 1,
+    Full = 10,
+    DifferentGame = 11,
+    DifferentCore = 12,
+    Version = 13,
+    Started = 14,
+    /// The friend's room could not be reached.
+    Unreachable = 15,
+}
+
+impl Stop {
+    fn of(error: &anyhow::Error) -> Self {
+        match error.downcast_ref::<overlan_lobby::Error>() {
+            Some(overlan_lobby::Error::Refused(refusal)) => match refusal {
+                Refusal::Full => Self::Full,
+                Refusal::DifferentGame => Self::DifferentGame,
+                Refusal::DifferentCore => Self::DifferentCore,
+                Refusal::Version => Self::Version,
+                Refusal::Started => Self::Started,
+            },
+            Some(overlan_lobby::Error::Io(_)) => Self::Unreachable,
+            Some(overlan_lobby::Error::Protocol) => Self::Version,
+            None => Self::Failed,
+        }
+    }
+}
+
+fn main() -> ExitCode {
     let dropped = guide::dropped_game();
     logging(dropped.is_some());
     if let Some(game) = dropped {
@@ -59,14 +95,20 @@ fn main() -> Result<()> {
             tracing::error!("{error:#}");
         }
         guide::finish(&result);
-        return result;
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
     let args = Args::parse();
-    if let Err(error) = run(&args) {
-        tracing::error!("{error:#}");
-        return Err(error);
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::from(Stop::of(&error) as u8)
+        }
     }
-    Ok(())
 }
 
 /// Logs go to the console, or to `registro.txt` next to the program in the
@@ -94,26 +136,54 @@ fn logging(to_file: bool) {
     }
 }
 
+/// This player's name: the one given, or a plain default.
+fn player_name(args: &Args) -> String {
+    let name = overlan_lobby::clean_name(&args.name);
+    if name.is_empty() {
+        "Jugador 1".to_owned()
+    } else {
+        name
+    }
+}
+
 fn run(args: &Args) -> Result<()> {
+    let settings = Settings::load(args.settings.as_deref());
     // Joining happens before the core starts: the host's options apply, and
     // a shared screen needs no core at all.
     let joined = match args.join {
         Some(room) => Some((room, take_seat(args, room)?)),
         None => None,
     };
-    if let Some((room, (seat, _))) = &joined
-        && seat.mode == Mode::Share
-    {
-        let viewer = ShareViewer::start(SocketAddr::new(room.ip(), seat.udp_port), args.udp_port)?;
-        let title = args.title.clone().unwrap_or_else(|| "Overlan Play".to_owned());
-        return play(
-            Session::View(Box::new(viewer)),
-            None,
-            ShareViewer::initial_av(),
-            title,
-            None,
-        );
-    }
+    let title = args.title.clone().unwrap_or_else(|| {
+        args.game
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map_or_else(|| "Overlan Play".to_owned(), |s| s.to_string_lossy().into_owned())
+    });
+    let window = app::Window {
+        title: title.clone(),
+        settings,
+        settings_path: args.settings.clone(),
+        console: args.console.clone(),
+    };
+    let joined = match joined {
+        Some((room, (seat, stream))) if seat.mode == Mode::Share => {
+            let host = SocketAddr::new(room.ip(), seat.udp_port);
+            let viewer = ShareViewer::start(host, args.udp_port, stream)?.with_players(
+                &seat.host_name,
+                &player_name(args),
+                seat.player,
+            );
+            return play(
+                Session::View(Box::new(viewer)),
+                None,
+                ShareViewer::initial_av(),
+                window,
+                None,
+            );
+        }
+        other => other,
+    };
 
     let (Some(core_path), Some(game)) = (args.core.as_deref(), args.game.as_deref()) else {
         bail!("--core and --game are needed to play");
@@ -121,39 +191,39 @@ fn run(args: &Args) -> Result<()> {
     let game_dir = game.parent().map(Path::to_path_buf).unwrap_or_default();
     let system_dir = args.system_dir.clone().unwrap_or_else(|| game_dir.clone());
     let save_dir = args.save_dir.clone().unwrap_or_else(|| game_dir.clone());
-    let title = args.title.clone().unwrap_or_else(|| {
-        game.file_stem()
-            .map_or_else(|| "Overlan Play".to_owned(), |s| s.to_string_lossy().into_owned())
-    });
 
     let mut options = args.option_map();
     if let Some((_, (seat, _))) = &joined {
         options.extend(seat.options.clone());
     }
     host::reset(&system_dir, &save_dir, options);
-    let mut core = Core::load(core_path, game)?;
-    if let Some((_, (seat, _))) = &joined {
-        // Linked GBAs: this PC shows its own player's console.
-        core.set_view(usize::from(seat.player.saturating_sub(1)));
-    }
+    let mut core = Core::load(core_path, game, args.console.as_deref())?;
+    let save_path = args
+        .save
+        .clone()
+        .unwrap_or_else(|| save::default_path(&save_dir, game));
+    // Linked GBAs start with every player's own save: this one travels.
+    let own_save = if core.is_linked_gba() {
+        save::read(&save_path)
+    } else {
+        None
+    };
 
     let session = if args.synctest {
-        Session::SyncTest(Box::new(SyncTest::start()?))
+        let players = usize::from(args.players);
+        core.prepare_players(players);
+        Session::SyncTest(Box::new(SyncTest::start(players)?))
     } else if let Some((room, (seat, stream))) = joined {
-        guest_session(args, &core, room, &seat, stream)?
+        guest_session(args, room, &seat, stream, own_save.as_deref())?
     } else if args.host {
-        host_session(args, core_path, game, title.clone())?
+        host_session(args, core_path, game, title, &window.settings, own_save)?
     } else {
         Session::Solo
     };
 
-    let save = session.keeps_saves().then(|| {
-        args.save
-            .clone()
-            .unwrap_or_else(|| save::default_path(&save_dir, game))
-    });
+    let save = (session.keeps_saves() || core.is_linked_gba()).then_some(save_path);
     let av = core.av;
-    play(session, Some(core), av, title, save)
+    play(session, Some(core), av, window, save)
 }
 
 /// Opens the window and runs until it closes.
@@ -161,11 +231,11 @@ fn play(
     session: Session,
     core: Option<Core>,
     av: SystemAvInfo,
-    title: String,
+    window: app::Window,
     save: Option<PathBuf>,
 ) -> Result<()> {
     let event_loop = EventLoop::new().context("cannot open a window")?;
-    let mut app = app::App::new(session, core, av, title, save);
+    let mut app = app::App::new(session, core, av, window, save);
     event_loop
         .run_app(&mut app)
         .context("the window closed unexpectedly")?;
@@ -187,7 +257,13 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream)> {
         None => overlan_lobby::NO_GAME.to_owned(),
     };
     tracing::info!(%room, "joining the game room");
-    let joined = overlan_lobby::join(room, &game, &core, args.udp_port, JOIN_PATIENCE)?;
+    let who = Joiner {
+        game: &game,
+        core: &core,
+        udp_port: args.udp_port,
+        name: &player_name(args),
+    };
+    let joined = overlan_lobby::join(room, who, JOIN_PATIENCE)?;
     tracing::info!(mode = ?joined.0.mode, player = joined.0.player, "seat taken");
     if joined.0.mode != Mode::Share && args.game.is_none() {
         bail!("this game is played on every PC: a copy of it is needed");
@@ -197,26 +273,27 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream)> {
 
 fn guest_session(
     args: &Args,
-    core: &Core,
     room: SocketAddr,
     seat: &Seat,
     stream: TcpStream,
+    own_save: Option<&[u8]>,
 ) -> Result<Session> {
     Ok(match seat.mode {
         Mode::Rollback => {
-            drop(stream);
             let socket = Rollback::bind(args.udp_port)?;
-            let peer = SocketAddr::new(room.ip(), seat.udp_port);
-            Session::Rollback(Box::new(Rollback::start(
+            let host = SocketAddr::new(room.ip(), seat.udp_port);
+            let listener = Listener::new(stream).context("cannot keep the seat")?;
+            Session::Lobby(Box::new(Lobby::guest(
+                listener,
+                host,
                 seat.player,
                 socket,
-                peer,
                 seat.delay,
-                core.av.timing.fps,
-            )?))
+                own_save,
+            )))
         }
         Mode::Link if args.core.as_deref().is_some_and(gba::is_builtin) => {
-            bail!("this friend's Overlan is older: both need the same version to link GBAs")
+            bail!(overlan_lobby::Error::Refused(Refusal::Version))
         }
         Mode::Link => Session::Link(Link::join(stream)?),
         Mode::Share => bail!("a shared screen is watched without a core"),
@@ -232,10 +309,14 @@ fn core_identity(core: &Path) -> Result<String> {
     overlan_lobby::fingerprint(core).context("cannot read the core")
 }
 
-/// Friends who can watch a shared screen at once (players 2 to 4).
-const SHARE_SEATS: u8 = 3;
-
-fn host_session(args: &Args, core: &Path, game: &Path, title: String) -> Result<Session> {
+fn host_session(
+    args: &Args,
+    core: &Path,
+    game: &Path,
+    title: String,
+    settings: &Settings,
+    own_save: Option<Vec<u8>>,
+) -> Result<Session> {
     let mode = args.mode.map_or_else(
         || {
             if netpacket::supported() {
@@ -246,6 +327,10 @@ fn host_session(args: &Args, core: &Path, game: &Path, title: String) -> Result<
         },
         Mode::from,
     );
+    let seats = match mode {
+        Mode::Link => 1,
+        Mode::Rollback | Mode::Share => args.players.saturating_sub(1).max(1),
+    };
     let table = Table {
         title,
         console: args.console.clone(),
@@ -256,19 +341,32 @@ fn host_session(args: &Args, core: &Path, game: &Path, title: String) -> Result<
         udp_port: args.udp_port,
         delay: args.delay,
         options: args.option_map(),
-        seats: if mode == Mode::Share { SHARE_SEATS } else { 1 },
+        seats,
+        host_name: player_name(args),
     };
     let open = |table| {
         Room::open(args.room_port, table)
             .with_context(|| format!("cannot open the game room on port {}", args.room_port))
     };
+    let name = player_name(args);
     Ok(match mode {
         Mode::Rollback => {
-            // Take the UDP port first: the room promises it to the guest.
+            // Take the UDP port first: the room promises it to the guests.
             let socket = Rollback::bind(args.udp_port)?;
-            Session::Waiting(Box::new(Waiting::new(open(table)?, socket, args.delay)))
+            Session::Lobby(Box::new(Lobby::host(
+                open(table)?,
+                socket,
+                args.delay,
+                &name,
+                own_save,
+            )))
         }
         Mode::Link => Session::Link(Link::host(open(table)?)?),
-        Mode::Share => Session::Share(Box::new(ShareHost::start(open(table)?, args.udp_port)?)),
+        Mode::Share => Session::Share(Box::new(ShareHost::start(
+            open(table)?,
+            args.udp_port,
+            settings.quality,
+            &name,
+        )?)),
     })
 }

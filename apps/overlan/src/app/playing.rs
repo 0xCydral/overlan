@@ -5,7 +5,7 @@
 //! the UI thread and comes back as a [`Message`].
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 
 use iced::Task;
@@ -19,7 +19,7 @@ use crate::i18n::Key;
 use crate::play::bios::{self, BiosError};
 use crate::play::catalog::Console;
 use crate::play::components::{self, InstallError};
-use crate::play::launch::{self, Way};
+use crate::play::launch::{self, Stopped, Way};
 use crate::play::library::{self, Game};
 use crate::screen::play::{self as screen, Event, Request};
 use crate::validate::MAX_GAME_CHARS;
@@ -51,6 +51,8 @@ pub(crate) enum Joinable {
 pub(crate) enum JoinError {
     Gone,
     Full,
+    /// The game has started: nobody can join it any more.
+    Started,
     Version,
     NoCopy(String),
 }
@@ -230,9 +232,11 @@ impl App {
         self.play
             .update(screen::Msg::Event(Event::Joining(Some(address))));
         let games = self.play.games.clone();
-        Task::perform(blocking(move || find_game(address, &games)), move |result| {
-            Message::JoinResolved(address, result.unwrap_or(Err(JoinError::Gone)))
-        })
+        let data = self.play_data.clone().unwrap_or_default();
+        Task::perform(
+            blocking(move || find_game(address, &games, &data)),
+            move |result| Message::JoinResolved(address, result.unwrap_or(Err(JoinError::Gone))),
+        )
     }
 
     pub(super) fn join_resolved(
@@ -251,6 +255,7 @@ impl App {
             Err(error) => {
                 let key = match error {
                     JoinError::Full => Key::PlayJoinFull,
+                    JoinError::Started => Key::PlayJoinStarted,
                     JoinError::Version => Key::PlayJoinVersion,
                     JoinError::Gone | JoinError::NoCopy(_) => Key::PlayJoinGone,
                 };
@@ -277,7 +282,22 @@ impl App {
         if !bios::is_ready(&data, game.console) {
             return self.show_toast(toast::Kind::Err, Key::BiosMissing);
         }
-        let child = match launch::start(&player, &data, game, way) {
+        // A game in an archive starts from its unpacked copy.
+        let unpacked;
+        let game = match game.playable(&data) {
+            Some(path) if game.archive.is_some() => {
+                unpacked = Game {
+                    path,
+                    archive: None,
+                    ..game.clone()
+                };
+                &unpacked
+            }
+            Some(_) => game,
+            None => return self.unpack(game, way, data),
+        };
+        let me = self.player_name();
+        let child = match launch::start(&player, &data, game, way, launch::Player { name: &me }) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "cannot start Overlan Play");
@@ -317,7 +337,8 @@ impl App {
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
             return self.show_toast(toast::Kind::Err, Key::PlayMissingPlayer);
         };
-        match launch::watch(&player, &data, address, &title) {
+        let me = self.player_name();
+        match launch::watch(&player, &data, address, &title, launch::Player { name: &me }) {
             Ok(child) => {
                 self.running = Some(Running {
                     child,
@@ -340,15 +361,16 @@ impl App {
         let Some(running) = &mut self.running else {
             return Task::none();
         };
-        let failed = match running.child.try_wait() {
+        let stopped = match running.child.try_wait() {
             Ok(None) => return Task::none(),
-            Ok(Some(status)) => !status.success() && !running.stopped,
-            Err(_) => false,
+            Ok(Some(_)) if running.stopped => Stopped::Done,
+            Ok(Some(status)) => Stopped::from_code(status.code()),
+            Err(_) => Stopped::Done,
         };
         let Some(running) = self.running.take() else {
             return Task::none();
         };
-        tracing::info!(game = %running.title, failed, "Overlan Play closed");
+        tracing::info!(game = %running.title, ?stopped, "Overlan Play closed");
         let mut tasks = Vec::new();
         if running.hosting {
             tasks.push(self.send(
@@ -358,8 +380,17 @@ impl App {
                 Purpose::SetHosting,
             ));
         }
-        if failed {
-            tasks.push(self.show_toast(toast::Kind::Err, Key::PlayCrashed));
+        let problem = match stopped {
+            Stopped::Done => None,
+            Stopped::Full => Some(Key::PlayJoinFull),
+            Stopped::Started => Some(Key::PlayJoinStarted),
+            Stopped::Version | Stopped::DifferentCore => Some(Key::PlayJoinVersion),
+            Stopped::DifferentGame => Some(Key::PlayJoinDifferent),
+            Stopped::Unreachable => Some(Key::PlayJoinGone),
+            Stopped::Failed => Some(Key::PlayCrashed),
+        };
+        if let Some(key) = problem {
+            tasks.push(self.show_toast(toast::Kind::Err, key));
         }
         Task::batch(tasks)
     }
@@ -379,6 +410,66 @@ impl App {
         }
     }
 
+    /// Unpacks an archived game (once), then starts it.
+    fn unpack(&mut self, game: &Game, way: Way, data: PathBuf) -> Task<Message> {
+        if self.unpacking {
+            return self.show_toast(toast::Kind::Info, Key::PlayUnpacking);
+        }
+        self.unpacking = true;
+        let text = self.lang.tf(Key::PlayUnpackingGame, &[("game", &game.title)]);
+        let toast = self.show_text_toast(toast::Kind::Info, text);
+        let game = game.clone();
+        let work = {
+            let game = game.clone();
+            move || match &game.archive {
+                Some(inside) => {
+                    crate::play::archive::unpack(&data, &game.path, inside).map_err(|e| e.to_string())
+                }
+                None => Ok(game.path.clone()),
+            }
+        };
+        let unpack = Task::perform(blocking(work), move |result| {
+            Message::GameUnpacked(
+                Box::new(game.clone()),
+                way,
+                result.unwrap_or_else(|| Err("stopped".to_owned())),
+            )
+        });
+        Task::batch([toast, unpack])
+    }
+
+    pub(super) fn game_unpacked(
+        &mut self,
+        game: Game,
+        way: Way,
+        result: Result<PathBuf, String>,
+    ) -> Task<Message> {
+        self.unpacking = false;
+        match result {
+            Ok(path) => {
+                let game = Game {
+                    path,
+                    archive: None,
+                    ..game
+                };
+                self.start_game(&game, way)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot unpack the game");
+                self.show_toast(toast::Kind::Err, Key::PlayUnpackFailed)
+            }
+        }
+    }
+
+    /// This user's name in the network, shown to the other players.
+    fn player_name(&self) -> String {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.me.as_ref())
+            .map(|me| me.name.clone())
+            .unwrap_or_default()
+    }
+
     pub(super) fn play_setup(&self) -> screen::Setup<'_> {
         screen::Setup {
             folder: self.prefs.games_dir.as_deref(),
@@ -389,12 +480,19 @@ impl App {
 }
 
 /// Looks into the member's room and finds the local copy of its game.
-fn find_game(address: IpAddr, games: &[Game]) -> Result<Joinable, JoinError> {
+fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Joinable, JoinError> {
     let offer = overlan_lobby::query(overlan_lobby::room_address(address)).map_err(|error| match error {
         overlan_lobby::Error::Refused(Refusal::Version) => JoinError::Version,
         overlan_lobby::Error::Refused(Refusal::Full) => JoinError::Full,
+        overlan_lobby::Error::Refused(Refusal::Started) => JoinError::Started,
         _ => JoinError::Gone,
     })?;
+    if offer.version != overlan_lobby::VERSION {
+        return Err(JoinError::Version);
+    }
+    if offer.started {
+        return Err(JoinError::Started);
+    }
     if !offer.open {
         return Err(JoinError::Full);
     }
@@ -402,7 +500,7 @@ fn find_game(address: IpAddr, games: &[Game]) -> Result<Joinable, JoinError> {
         return Ok(Joinable::Watch(offer.title));
     }
     let console = offer.console.as_deref().and_then(Console::from_id);
-    library::find_copy(games, console, offer.size, &offer.game)
+    library::find_copy(games, console, offer.size, &offer.game, data)
         .cloned()
         .map(Joinable::Play)
         .ok_or(JoinError::NoCopy(offer.title))
@@ -441,13 +539,14 @@ mod tests {
             delay: 2,
             options: BTreeMap::new(),
             seats: 1,
+            host_name: "Jean".into(),
         };
         let room = Room::open(overlan_lobby::ROOM_PORT, table)?;
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let found = find_game(local, &games);
+        let found = find_game(local, &games, &dir);
         assert!(matches!(found, Ok(Joinable::Play(g)) if g.title == "Kart"));
         assert_eq!(
-            find_game(local, &games[..0]),
+            find_game(local, &games[..0], &dir),
             Err(JoinError::NoCopy("Super Mario Kart".into()))
         );
         drop(room);

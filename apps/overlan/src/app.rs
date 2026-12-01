@@ -24,6 +24,7 @@ use crate::ipc::{self, Handle, LinkIssue, Tracker};
 use crate::play::bios::BiosError;
 use crate::play::catalog::Console;
 use crate::play::components::InstallError;
+use crate::play::launch::Way;
 use crate::play::library::Game;
 use crate::prefs::{self, Prefs};
 use crate::screen::{self, Ctx, admin, chat, home, onboarding, play, settings};
@@ -70,6 +71,8 @@ pub(crate) enum Message {
     /// The BIOS dialog closed (`None`) or the picked file was added.
     BiosAdded(Console, Option<Result<String, BiosError>>),
     JoinResolved(IpAddr, Result<Joinable, JoinError>),
+    /// A game kept in an archive was unpacked (or could not be).
+    GameUnpacked(Box<Game>, Way, Result<PathBuf, String>),
     /// Checks whether the running game has closed.
     PlayTick,
     Navigate(Tab),
@@ -142,6 +145,8 @@ pub(crate) struct App {
     running: Option<Running>,
     /// A friend's game to join once its console is installed.
     pending_join: Option<(Game, IpAddr)>,
+    /// A game is being unpacked from its archive.
+    unpacking: bool,
     dialog: Option<Dialog>,
     toast: Option<Toast>,
     toast_seq: u64,
@@ -175,6 +180,7 @@ impl App {
             play_data: crate::play::data_dir(),
             running: None,
             pending_join: None,
+            unpacking: false,
             dialog: None,
             toast: None,
             toast_seq: 0,
@@ -272,6 +278,7 @@ impl App {
             Message::PlayInstalled(console, result) => self.installed(console, result),
             Message::BiosAdded(console, result) => self.bios_added(console, result),
             Message::JoinResolved(address, result) => self.join_resolved(address, result),
+            Message::GameUnpacked(game, way, result) => self.game_unpacked(*game, way, result),
             Message::PlayTick => self.play_tick(),
             Message::Navigate(tab) => self.navigate(tab),
             Message::LeaveRemoved => self.send(RequestKind::Leave, Purpose::Leave),

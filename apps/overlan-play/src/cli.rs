@@ -77,6 +77,20 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = DEFAULT_DELAY)]
     pub(crate) delay: usize,
 
+    /// Players a hosted game takes at most, the host included (the
+    /// self-check plays this many).
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(2..=5))]
+    pub(crate) players: u8,
+
+    /// This player's name, shown to the others.
+    #[arg(long, default_value = "")]
+    pub(crate) name: String,
+
+    /// Where the player's settings (volume, shared picture quality) are
+    /// kept.
+    #[arg(long)]
+    pub(crate) settings: Option<PathBuf>,
+
     /// Check that the core replays frames identically (needed for rollback
     /// netplay), with random buttons, instead of playing.
     #[arg(long)]
@@ -119,6 +133,9 @@ impl Args {
             room_port: ROOM_PORT,
             udp_port: UDP_PORT,
             delay: DEFAULT_DELAY,
+            players: 2,
+            name: String::new(),
+            settings: None,
             synctest: false,
         }
     }

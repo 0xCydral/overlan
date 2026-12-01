@@ -20,6 +20,7 @@ console = []
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 overlan-lobby.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -36,6 +37,7 @@ glutin = "0.32"
 glutin-winit = "0.5"
 glow = "0.16"
 raw-window-handle = "0.6"
+fontdue = "0.9"
 
 [build-dependencies]
 # Build mGBA and the GBA link cable (see build.rs).

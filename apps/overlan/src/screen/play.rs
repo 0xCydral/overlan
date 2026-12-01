@@ -490,9 +490,7 @@ fn game_detail<'a>(state: &State, ctx: &Ctx<'_>, index: usize, game: &Game, busy
     } else if state.needs_bios(console) {
         bios_prompt(lang, console)
     } else {
-        choices(lang, game.together, |way| {
-            (!busy).then_some(Msg::Start(index, way))
-        })
+        choices(lang, console, |way| (!busy).then_some(Msg::Start(index, way)))
     });
     if busy && installed {
         body = body.push(caption(lang.t(Key::PlayBusy)));
@@ -504,32 +502,53 @@ fn game_detail<'a>(state: &State, ctx: &Ctx<'_>, index: usize, game: &Game, busy
         .into()
 }
 
-/// The ways to start an installed game; the usual one is highlighted.
-fn choices<'a>(lang: Lang, together: Together, start: impl Fn(Way) -> Option<Msg>) -> Element<'a, Msg> {
+/// The ways to start an installed game, as the console allows: playing
+/// together (the recommended way), sharing the screen (consoles that had
+/// several controllers on one screen) and playing alone.
+fn choices<'a>(lang: Lang, console: Console, start: impl Fn(Way) -> Option<Msg>) -> Element<'a, Msg> {
     let mut list = column![].spacing(SPACE_XS);
-    let together_text = match together {
-        Together::Rollback => Some(Key::PlayTogetherRollback),
-        Together::Link => Some(Key::PlayTogetherLink),
-        Together::Alone => None,
-    };
-    if let Some(text) = together_text {
-        list = list.push(
-            choice(Icon::Users, lang.t(Key::PlayChoiceTogether), lang.t(text))
+    let players = console.max_players().to_string();
+    let n = [("n", players.as_str())];
+    match console.together() {
+        Together::Rollback => {
+            let text = if console == Console::Gba {
+                Key::PlayTogetherGba
+            } else {
+                Key::PlayTogetherRollback
+            };
+            list = list.push(
+                choice(Icon::Users, lang.t(Key::PlayChoiceTogether), lang.tf(text, &n))
+                    .recommended(true)
+                    .on_press_maybe(start(Way::Host)),
+            );
+            if console.can_share() {
+                let friends = console.max_players().saturating_sub(1).to_string();
+                list = list.push(
+                    choice(
+                        Icon::Gamepad,
+                        lang.t(Key::PlayChoiceShare),
+                        lang.tf(Key::PlayChoiceShareText, &[("n", friends.as_str())]),
+                    )
+                    .on_press_maybe(start(Way::Share)),
+                );
+            }
+        }
+        Together::Share => {
+            list = list.push(
+                choice(
+                    Icon::Users,
+                    lang.t(Key::PlayChoiceTogether),
+                    lang.tf(Key::PlayTogetherShare, &n),
+                )
                 .recommended(true)
-                .on_press_maybe(start(Way::Host)),
-        );
+                .on_press_maybe(start(Way::Share)),
+            );
+        }
+        Together::Alone => {}
     }
     list.push(
-        choice(
-            Icon::Gamepad,
-            lang.t(Key::PlayChoiceShare),
-            lang.t(Key::PlayChoiceShareText),
-        )
-        .recommended(together_text.is_none())
-        .on_press_maybe(start(Way::Share)),
-    )
-    .push(
         choice(Icon::Play, lang.t(Key::PlaySolo), lang.t(Key::PlayChoiceSoloText))
+            .recommended(console.together() == Together::Alone)
             .on_press_maybe(start(Way::Alone)),
     )
     .into()
@@ -582,8 +601,8 @@ fn install_prompt<'a>(state: &State, ctx: &Ctx<'_>, console: Console) -> Element
 const fn together_caption(together: Together) -> Key {
     match together {
         Together::Rollback => Key::PlayCaptionTogether,
-        Together::Link => Key::PlayCaptionLink,
-        Together::Alone => Key::PlayChoiceShare,
+        Together::Share => Key::PlayCaptionShared,
+        Together::Alone => Key::PlayCaptionAlone,
     }
 }
 
@@ -608,6 +627,7 @@ mod tests {
             console,
             size: 1,
             together: console.together(),
+            archive: None,
         }
     }
 

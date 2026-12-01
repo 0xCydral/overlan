@@ -55,6 +55,10 @@ pub(crate) struct Core {
     engine: Engine,
     pub(crate) info: CoreInfo,
     pub(crate) av: SystemAvInfo,
+    /// The console's short id (`snes`…), to set up its multiplayer adapter.
+    console: Option<String>,
+    /// The game file (the linked GBAs restart with it).
+    game: std::path::PathBuf,
 }
 
 enum Engine {
@@ -83,10 +87,17 @@ impl std::fmt::Debug for Core {
 }
 
 impl Core {
-    /// Loads the core at `core_path` and starts `game`.
+    /// Loads the core at `core_path` and starts `game` of `console`.
     ///
     /// [`host::reset`] must have been called first.
-    pub(crate) fn load(core_path: &Path, game: &Path) -> Result<Self> {
+    pub(crate) fn load(core_path: &Path, game: &Path, console: Option<&str>) -> Result<Self> {
+        let mut core = Self::load_engine(core_path, game)?;
+        core.console = console.map(str::to_owned);
+        core.game = game.to_path_buf();
+        Ok(core)
+    }
+
+    fn load_engine(core_path: &Path, game: &Path) -> Result<Self> {
         if gba::is_builtin(core_path) {
             return Ok(Self {
                 engine: Engine::Gba(Box::new(GbaLink::new(game, gba::PLAYERS)?)),
@@ -95,6 +106,8 @@ impl Core {
                     version: env!("CARGO_PKG_VERSION").into(),
                 },
                 av: GbaLink::av(),
+                console: None,
+                game: game.to_path_buf(),
             });
         }
         if LOADED.swap(true, Ordering::SeqCst) {
@@ -189,7 +202,110 @@ impl Core {
             }),
             info,
             av,
+            console: None,
+            game: game.to_path_buf(),
         })
+    }
+
+    /// Sets the consoles up for `players` players before (or while) a game
+    /// played together runs: the linked GBAs get one console per player,
+    /// other consoles their multiplayer adapter when more than two play.
+    /// Every PC of a rollback game calls it the same way before the first
+    /// frame.
+    pub(crate) fn prepare_players(&mut self, players: usize) {
+        let console = self.console.clone().unwrap_or_default();
+        if let Engine::Gba(link) = &mut self.engine {
+            let players = players.clamp(1, gba::MAX_PLAYERS);
+            if link.players() != players {
+                match GbaLink::new(&self.game, players) {
+                    Ok(mut new) => {
+                        new.set_view(link.view());
+                        **link = new;
+                    }
+                    Err(error) => tracing::error!(%error, "cannot link {players} GBAs"),
+                }
+            }
+            return;
+        }
+        let many = players > 2;
+        match console.as_str() {
+            // Multitap in port 2: players 2 to 5 are ports 2 to 5.
+            "snes" => self.plug(1, if many { "multitap" } else { "" }),
+            // Four Score: players 3 and 4 on ports 3 and 4.
+            "nes" => {
+                for port in [2, 3] {
+                    self.plug(port, if many { "gamepad" } else { "" });
+                }
+            }
+            // Team Player in port 2: player 1 on port 1, players 2 to 5 on
+            // the adapter.
+            "genesis" => self.plug(1, if many { "teamplayer" } else { "" }),
+            // Multitap in port 1: players 1 to 4.
+            "ps1" => host::with(|h| {
+                h.set_option("pcsx_rearmed_multitap", if many { "port 1" } else { "disabled" });
+            }),
+            _ => {}
+        }
+        tracing::info!(players, %console, "controllers set up");
+    }
+
+    /// Linked GBAs: puts each player's cartridge save in their GBA and
+    /// starts the cartridge clocks at `clock_ms`, the same on every PC.
+    pub(crate) fn start_link(&mut self, saves: &[Option<Vec<u8>>], clock_ms: i64) {
+        let Engine::Gba(link) = &mut self.engine else {
+            return;
+        };
+        link.set_clock(clock_ms);
+        for (player, save) in saves.iter().enumerate() {
+            if let Some(save) = save
+                && !link.set_save(player, save)
+            {
+                tracing::warn!(player = player + 1, "this player's save does not fit: blank save");
+            }
+        }
+    }
+
+    /// Linked GBAs: the cartridge save of GBA `player`.
+    pub(crate) fn link_save(&mut self, player: usize) -> Option<Vec<u8>> {
+        match &mut self.engine {
+            Engine::Gba(link) => link.save(player),
+            Engine::Libretro(_) => None,
+        }
+    }
+
+    /// Whether this is the built-in linked GBAs.
+    pub(crate) fn is_linked_gba(&self) -> bool {
+        matches!(self.engine, Engine::Gba(_))
+    }
+
+    /// Plugs the device whose name contains `name` (any case) into `port`;
+    /// an empty name means a plain joypad.
+    fn plug(&mut self, port: usize, name: &str) {
+        let Engine::Libretro(core) = &self.engine else {
+            return;
+        };
+        let device = if name.is_empty() {
+            Some(ffi::input::DEVICE_JOYPAD)
+        } else {
+            host::with(|h| {
+                h.controllers.get(port).and_then(|types| {
+                    types
+                        .iter()
+                        .find(|(desc, _)| desc.to_lowercase().contains(name))
+                        .map(|(_, id)| *id)
+                })
+            })
+        };
+        let Some(device) = device else {
+            tracing::warn!(port, name, "the core has no such controller");
+            return;
+        };
+        #[allow(clippy::cast_possible_truncation)] // a port number
+        // SAFETY: the game is loaded; the device id comes from the core.
+        unsafe {
+            (core.api.set_controller_port_device)(port as c_uint, device);
+        }
+        tracing::debug!(port, device, name, "controller plugged");
     }
 
     /// Shows this PC's player (linked GBAs show one of several consoles;

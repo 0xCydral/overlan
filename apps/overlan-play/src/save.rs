@@ -33,12 +33,32 @@ pub(crate) fn store(core: &mut Core, path: &Path) -> Result<()> {
     let Some(memory) = core.save_ram() else {
         return Ok(());
     };
+    write(path, memory)
+}
+
+/// The save file's bytes (keeping the one-time copy), if there is one.
+pub(crate) fn read(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
+        return None;
+    }
+    let data = fs::read(path)
+        .map_err(|error| tracing::warn!(%error, "cannot read the save"))
+        .ok()?;
+    if let Err(error) = backup(path) {
+        tracing::warn!(%error, "cannot back up the save");
+    }
+    tracing::info!(path = %path.display(), bytes = data.len(), "save read");
+    Some(data)
+}
+
+/// Writes `data` as the save file at `path`.
+pub(crate) fn write(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     // Write next to it, then replace: a crash never leaves half a save.
     let temporary = with_suffix(path, "tmp");
-    fs::write(&temporary, &*memory).with_context(|| format!("cannot write {}", temporary.display()))?;
+    fs::write(&temporary, data).with_context(|| format!("cannot write {}", temporary.display()))?;
     fs::rename(&temporary, path).with_context(|| format!("cannot replace {}", path.display()))?;
     tracing::info!(path = %path.display(), "save written");
     Ok(())

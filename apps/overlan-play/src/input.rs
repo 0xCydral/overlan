@@ -59,6 +59,8 @@ pub(crate) struct Input {
     keys: u16,
     /// Right-stick keys held (bits: left, right, up, down).
     right_keys: u8,
+    /// A gamepad's Guide (Home) button is held.
+    pub(crate) guide: bool,
 }
 
 /// Keys that move the right stick: left, right, up, down.
@@ -85,6 +87,7 @@ impl Input {
             gilrs,
             keys: 0,
             right_keys: 0,
+            guide: false,
         }
     }
 
@@ -119,9 +122,11 @@ impl Input {
     pub(crate) fn poll(&mut self) -> Pad {
         let mut mask = self.keys;
         let mut sticks = self.key_sticks();
+        self.guide = false;
         if let Some(gilrs) = &mut self.gilrs {
             while gilrs.next_event().is_some() {}
             for (_, pad) in gilrs.gamepads() {
+                self.guide |= pad.is_pressed(Button::Mode);
                 for &(pad_button, id) in &PAD {
                     if pad.is_pressed(pad_button) {
                         mask |= 1 << id;
@@ -191,6 +196,7 @@ mod tests {
             gilrs: None,
             keys: 0,
             right_keys: 0,
+            guide: false,
         };
         input.key(KeyCode::KeyZ, true);
         input.key(KeyCode::Enter, true);

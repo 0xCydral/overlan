@@ -8,12 +8,15 @@
 //!   way of playing and whether a seat is free. The app uses it to find its
 //!   own copy of the game before showing "Join";
 //! - **join** ([`join`]): the host checks that both have the same game (and,
-//!   for rollback, the same emulator core), gives the seat away and answers
+//!   for rollback, the same emulator core), gives a seat away and answers
 //!   with everything needed to start: player number, ports and core options.
 //!
 //! Each request is one line of JSON and gets one line of JSON back. For the
-//! link cable the joined connection then carries the cable's data; for
-//! rollback it is closed and the players talk over UDP.
+//! link cable the joined connection then carries the cable's data. In the
+//! other modes it stays open as the seat itself: the host sends [`Notice`]s
+//! over it (who is in the room, when the game starts, who left) and both
+//! ends send [`Notice::Alive`] every [`ALIVE_EVERY`]; a connection that
+//! closes or goes quiet for [`ALIVE_TIMEOUT`] means that player left.
 //!
 //! Everything is plain blocking `std` networking with timeouts, so it works
 //! from the player's threads and from the app (through a blocking task).
@@ -24,8 +27,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,10 +39,18 @@ use sha2::{Digest, Sha256};
 /// TCP port of a room.
 pub const ROOM_PORT: u16 = 7312;
 /// Version of the room protocol.
-pub const VERSION: u32 = 1;
+///
+/// 2: rooms for more than two players, with a waiting room ([`Notice`]).
+pub const VERSION: u32 = 2;
 
 /// Longest request or answer line.
 const MAX_LINE: usize = 16 * 1024;
+/// Longest [`Notice`] line (one can carry every player's game save).
+const MAX_NOTICE: usize = 8 * 1024 * 1024;
+/// How often both ends of a seat say they are still there.
+pub const ALIVE_EVERY: Duration = Duration::from_secs(2);
+/// A seat silent for this long has been left.
+pub const ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one exchange may take.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -81,6 +93,22 @@ pub struct Offer {
     pub mode: Mode,
     /// A seat is still free.
     pub open: bool,
+    /// The room's protocol [`VERSION`] (1 before it was announced).
+    #[serde(default = "first_version")]
+    pub version: u32,
+    /// Players in the room, the host included.
+    #[serde(default)]
+    pub players: u8,
+    /// Players the room takes at most, the host included.
+    #[serde(default)]
+    pub max_players: u8,
+    /// The game has started: nobody else can join.
+    #[serde(default)]
+    pub started: bool,
+}
+
+const fn first_version() -> u32 {
+    1
 }
 
 /// The fingerprint a guest sends when joining a [`Mode::Share`] room, where
@@ -99,6 +127,9 @@ pub struct Seat {
     pub delay: usize,
     /// The host's core options: rollback needs both games set up the same.
     pub options: BTreeMap<String, String>,
+    /// The host's name, for the others.
+    #[serde(default)]
+    pub host_name: String,
 }
 
 /// Why a room turned a player away.
@@ -113,6 +144,8 @@ pub enum Refusal {
     Full,
     #[error("the other Overlan Play is a different version")]
     Version,
+    #[error("the game has already started")]
+    Started,
 }
 
 /// Something went wrong talking to a room.
@@ -137,6 +170,9 @@ enum Request {
         game: String,
         core: String,
         udp_port: u16,
+        /// The player's name, for the others.
+        #[serde(default)]
+        name: String,
     },
 }
 
@@ -185,14 +221,7 @@ pub fn fingerprint(path: &Path) -> io::Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        }))
+    Ok(to_hex(&hasher.finalize()))
 }
 
 /// Asks the room at `room` what it offers.
@@ -206,16 +235,24 @@ pub fn query(room: SocketAddr) -> Result<Offer, Error> {
     }
 }
 
+/// Who is joining a room.
+#[derive(Debug, Clone, Copy)]
+pub struct Joiner<'a> {
+    /// [`fingerprint`] of their game, or [`NO_GAME`].
+    pub game: &'a str,
+    /// [`fingerprint`] of their emulator core.
+    pub core: &'a str,
+    /// Their local UDP port.
+    pub udp_port: u16,
+    /// Their name, for the others.
+    pub name: &'a str,
+}
+
 /// Takes a seat in the room at `room`, retrying until `patience` runs out
 /// (the host may still be starting). Returns the seat and the connection,
-/// which carries the link cable's data in [`Mode::Link`].
-pub fn join(
-    room: SocketAddr,
-    game: &str,
-    core: &str,
-    udp_port: u16,
-    patience: Duration,
-) -> Result<(Seat, TcpStream), Error> {
+/// which carries the link cable's data in [`Mode::Link`] and the host's
+/// [`Notice`]s otherwise.
+pub fn join(room: SocketAddr, joiner: Joiner<'_>, patience: Duration) -> Result<(Seat, TcpStream), Error> {
     let deadline = Instant::now() + patience;
     let mut stream = loop {
         match connect(room) {
@@ -228,9 +265,10 @@ pub fn join(
         &mut stream,
         &Request::Join {
             version: VERSION,
-            game: game.to_owned(),
-            core: core.to_owned(),
-            udp_port,
+            game: joiner.game.to_owned(),
+            core: joiner.core.to_owned(),
+            udp_port: joiner.udp_port,
+            name: joiner.name.to_owned(),
         },
     )?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -253,14 +291,40 @@ pub struct Guest {
     pub udp: SocketAddr,
     /// Their 1-based player number.
     pub player: u8,
+    /// Their name (may be empty).
+    pub name: String,
 }
 
 /// An open room. Dropping it stops answering new players.
 #[derive(Debug)]
 pub struct Room {
     guests: Receiver<Guest>,
-    closed: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     port: u16,
+}
+
+/// What the room's threads share.
+#[derive(Debug)]
+struct Shared {
+    table: Table,
+    /// Taken seats: index 0 is player 2.
+    taken: Mutex<Vec<bool>>,
+    started: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl Shared {
+    fn taken(&self) -> std::sync::MutexGuard<'_, Vec<bool>> {
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Claims the first free seat: its player number, or `None` when full.
+    fn take_seat(&self) -> Option<u8> {
+        let mut taken = self.taken();
+        let index = taken.iter().position(|t| !t)?;
+        taken[index] = true;
+        u8::try_from(index + 2).ok()
+    }
 }
 
 /// What the host puts on the table.
@@ -277,6 +341,15 @@ pub struct Table {
     pub options: BTreeMap<String, String>,
     /// How many friends may join (players 2, 3, ...).
     pub seats: u8,
+    /// The host's name, for the others.
+    pub host_name: String,
+}
+
+impl Table {
+    /// Players the room takes, the host included.
+    pub fn max_players(&self) -> u8 {
+        self.seats.saturating_add(1)
+    }
 }
 
 impl Room {
@@ -286,26 +359,29 @@ impl Room {
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         let port = listener.local_addr()?.port();
         let (found, guests) = mpsc::channel();
-        let closed = Arc::new(AtomicBool::new(false));
-        let taken = Arc::new(AtomicU8::new(0));
-        let table = Arc::new(table);
-        let stop = closed.clone();
+        let shared = Arc::new(Shared {
+            taken: Mutex::new(vec![false; usize::from(table.seats)]),
+            table,
+            started: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+        let listening = shared.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
-                if stop.load(Ordering::Relaxed) {
+                if listening.closed.load(Ordering::Relaxed) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let (table, taken, found) = (table.clone(), taken.clone(), found.clone());
+                let (shared, found) = (listening.clone(), found.clone());
                 thread::spawn(move || {
-                    if let Err(error) = serve(stream, &table, &taken, &found) {
+                    if let Err(error) = serve(stream, &shared, &found) {
                         tracing::debug!(%error, "room request failed");
                     }
                 });
             }
         });
         tracing::info!(port, "game room open");
-        Ok(Self { guests, closed, port })
+        Ok(Self { guests, shared, port })
     }
 
     /// The TCP port the room listens on.
@@ -317,11 +393,41 @@ impl Room {
     pub fn guest(&self) -> Option<Guest> {
         self.guests.try_recv().ok()
     }
+
+    /// Player `player` left: their seat is free again (until the game
+    /// starts).
+    pub fn release(&self, player: u8) {
+        if let Some(seat) = usize::from(player).checked_sub(2)
+            && let Some(taken) = self.shared.taken().get_mut(seat)
+        {
+            *taken = false;
+        }
+    }
+
+    /// The game started: nobody else can join.
+    pub fn start(&self) {
+        self.shared.started.store(true, Ordering::SeqCst);
+    }
+
+    /// Players in the room, the host included.
+    pub fn players(&self) -> u8 {
+        players(&self.shared)
+    }
+
+    /// Players the room takes at most, the host included.
+    pub fn max_players(&self) -> u8 {
+        self.shared.table.max_players()
+    }
+}
+
+fn players(shared: &Shared) -> u8 {
+    let taken = shared.taken().iter().filter(|t| **t).count();
+    u8::try_from(taken + 1).unwrap_or(u8::MAX)
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.shared.closed.store(true, Ordering::Relaxed);
         // Wake the listener so its thread ends.
         let _ = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], self.port)),
@@ -330,7 +436,9 @@ impl Drop for Room {
     }
 }
 
-fn serve(mut stream: TcpStream, table: &Table, taken: &AtomicU8, found: &Sender<Guest>) -> Result<(), Error> {
+fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Result<(), Error> {
+    let table = &shared.table;
+    let started = shared.started.load(Ordering::SeqCst);
     stream.set_read_timeout(Some(EXCHANGE_TIMEOUT))?;
     stream.set_write_timeout(Some(EXCHANGE_TIMEOUT))?;
     let from = stream.peer_addr()?;
@@ -346,7 +454,11 @@ fn serve(mut stream: TcpStream, table: &Table, taken: &AtomicU8, found: &Sender<
             size: table.size,
             core: table.core.clone(),
             mode: table.mode,
-            open: taken.load(Ordering::SeqCst) < table.seats,
+            open: !started && shared.taken().iter().any(|t| !t),
+            version: VERSION,
+            players: players(shared),
+            max_players: table.max_players(),
+            started,
         }),
         Request::Join { version, .. } if version != VERSION => Answer::Refused {
             reason: Refusal::Version,
@@ -357,9 +469,11 @@ fn serve(mut stream: TcpStream, table: &Table, taken: &AtomicU8, found: &Sender<
         Request::Join { core, .. } if table.mode == Mode::Rollback && core != table.core => Answer::Refused {
             reason: Refusal::DifferentCore,
         },
-        Request::Join { udp_port, .. } => {
-            if let Some(index) = take_seat(taken, table.seats) {
-                let player = index + 2;
+        Request::Join { .. } if started => Answer::Refused {
+            reason: Refusal::Started,
+        },
+        Request::Join { udp_port, name, .. } => {
+            if let Some(player) = shared.take_seat() {
                 send(
                     &mut stream,
                     &Answer::Seat(Seat {
@@ -368,13 +482,19 @@ fn serve(mut stream: TcpStream, table: &Table, taken: &AtomicU8, found: &Sender<
                         udp_port: table.udp_port,
                         delay: table.delay,
                         options: table.options.clone(),
+                        host_name: table.host_name.clone(),
                     }),
                 )?;
                 stream.set_read_timeout(None)?;
                 stream.set_write_timeout(None)?;
                 tracing::info!(%from, player, "a player took a seat");
                 let udp = SocketAddr::new(from.ip(), udp_port);
-                let _ = found.send(Guest { stream, udp, player });
+                let _ = found.send(Guest {
+                    stream,
+                    udp,
+                    player,
+                    name: clean_name(&name),
+                });
                 return Ok(());
             }
             Answer::Refused {
@@ -385,16 +505,176 @@ fn serve(mut stream: TcpStream, table: &Table, taken: &AtomicU8, found: &Sender<
     send(&mut stream, &answer)
 }
 
-/// Claims the next free seat: its 0-based index, or `None` when full.
-fn take_seat(taken: &AtomicU8, seats: u8) -> Option<u8> {
-    let mut current = taken.load(Ordering::SeqCst);
-    while current < seats {
-        match taken.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(index) => return Some(index),
-            Err(now) => current = now,
+/// Longest player name kept.
+const MAX_NAME: usize = 32;
+
+/// A name fit to show: no control characters, at most [`MAX_NAME`].
+pub fn clean_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// A player in the room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// 1-based player number.
+    pub player: u8,
+    pub name: String,
+}
+
+/// Where a player's game listens, for players who talk to each other
+/// directly (rollback).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    /// 1-based player number.
+    pub player: u8,
+    /// Their Overlan address and UDP port.
+    pub address: SocketAddr,
+}
+
+/// What travels over a seat's connection once it is taken (not in
+/// [`Mode::Link`], where the connection is the cable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Notice {
+    /// Still here (both ways, every [`ALIVE_EVERY`]).
+    Alive,
+    /// Who is in the room (host to guests, on every change).
+    Roster {
+        players: Vec<Member>,
+        /// Players the room takes at most, the host included.
+        #[serde(default)]
+        max_players: u8,
+    },
+    /// The game starts now, with these players (host to guests).
+    Start {
+        players: Vec<Member>,
+        peers: Vec<Peer>,
+        /// Data every PC needs to start the game the same way (such as
+        /// every player's game save), as hex; empty when there is none.
+        #[serde(default)]
+        extra: String,
+    },
+    /// This player's game save, for the start (guest to host), as hex.
+    Save { data: String },
+    /// Player `player` left (host to guests).
+    Left { player: u8 },
+}
+
+/// Sends `notice` over a seat's connection.
+pub fn send_notice(stream: &mut TcpStream, notice: &Notice) -> io::Result<()> {
+    let mut line = serde_json::to_vec(notice).map_err(io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line)
+}
+
+/// What came over a seat's connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    Notice(Notice),
+    /// The connection closed or went quiet for [`ALIVE_TIMEOUT`]: the other
+    /// end left.
+    Gone,
+}
+
+/// A seat's connection, listened to on a thread of its own, that says
+/// [`Notice::Alive`] every [`ALIVE_EVERY`]. Dropping it closes the
+/// connection.
+#[derive(Debug)]
+pub struct Listener {
+    heard: Receiver<Heard>,
+    stream: TcpStream,
+    stop: Arc<AtomicBool>,
+}
+
+impl Listener {
+    pub fn new(stream: TcpStream) -> io::Result<Self> {
+        let reading = stream.try_clone()?;
+        reading.set_read_timeout(Some(ALIVE_TIMEOUT))?;
+        stream.set_write_timeout(Some(EXCHANGE_TIMEOUT))?;
+        let mut talking = stream.try_clone()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tell, heard) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(reading);
+            loop {
+                let mut line = Vec::new();
+                let read = (&mut reader)
+                    .take(MAX_NOTICE as u64 + 1)
+                    .read_until(b'\n', &mut line);
+                let notice = match read {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) if line.last() != Some(&b'\n') => None,
+                    Ok(_) => serde_json::from_slice::<Notice>(&line).ok(),
+                };
+                let Some(notice) = notice else {
+                    let _ = tell.send(Heard::Gone);
+                    return;
+                };
+                if notice != Notice::Alive && tell.send(Heard::Notice(notice)).is_err() {
+                    return;
+                }
+            }
+        });
+        let stopped = stop.clone();
+        thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                if send_notice(&mut talking, &Notice::Alive).is_err() {
+                    return;
+                }
+                thread::sleep(ALIVE_EVERY);
+            }
+        });
+        Ok(Self { heard, stream, stop })
+    }
+
+    /// The next thing heard, if any.
+    pub fn next(&self) -> Option<Heard> {
+        match self.heard.try_recv() {
+            Ok(heard) => Some(heard),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Heard::Gone),
         }
     }
-    None
+
+    /// Sends `notice` to the other end.
+    pub fn send(&mut self, notice: &Notice) -> io::Result<()> {
+        send_notice(&mut self.stream, notice)
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Bytes as lowercase hex.
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The bytes of [`to_hex`] text, or `None` when it is not hex.
+pub fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    let digits = hex.as_bytes();
+    if !digits.len().is_multiple_of(2) {
+        return None;
+    }
+    digits
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
 }
 
 fn connect(room: SocketAddr) -> io::Result<TcpStream> {
@@ -446,11 +726,109 @@ mod tests {
             delay: 2,
             options: BTreeMap::from([("gpsp_serial".into(), "auto".into())]),
             seats: 1,
+            host_name: "Jean".into(),
         }
     }
 
     fn local(room: &Room) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], room.port()))
+    }
+
+    fn who(game: &'static str, core: &'static str, udp_port: u16) -> Joiner<'static> {
+        Joiner {
+            game,
+            core,
+            udp_port,
+            name: "Akira\u{7}Rub ",
+        }
+    }
+
+    fn next_guest(room: &Room) -> Guest {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(guest) = room.guest() {
+                return guest;
+            }
+            assert!(Instant::now() < deadline, "no guest");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_left_seat_is_free_again_until_the_game_starts() -> Result<(), Error> {
+        let mut table = table(Mode::Rollback);
+        table.seats = 3;
+        let room = Room::open(0, table)?;
+        let offer = query(local(&room))?;
+        assert_eq!((offer.players, offer.max_players, offer.version), (1, 4, VERSION));
+        let (a, _a) = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
+        let (b, _b) = join(local(&room), who("aa", "cc", 2), Duration::ZERO)?;
+        assert_eq!((a.player, b.player), (2, 3));
+        assert_eq!(next_guest(&room).name, "AkiraRub");
+        assert_eq!(room.players(), 3);
+        room.release(2);
+        assert_eq!(query(local(&room))?.players, 2);
+        let (c, _c) = join(local(&room), who("aa", "cc", 3), Duration::ZERO)?;
+        assert_eq!(c.player, 2, "the free seat is given again");
+        room.start();
+        let offer = query(local(&room))?;
+        assert!(offer.started && !offer.open);
+        assert!(matches!(
+            join(local(&room), who("aa", "cc", 4), Duration::ZERO),
+            Err(Error::Refused(Refusal::Started))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_seat_carries_notices_and_notices_when_it_is_left() -> Result<(), Error> {
+        let room = Room::open(0, table(Mode::Rollback))?;
+        let (_, stream) = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
+        let guest_end = Listener::new(stream)?;
+        let mut host_end = Listener::new(next_guest(&room).stream)?;
+        let roster = Notice::Roster {
+            players: vec![Member {
+                player: 1,
+                name: "Jean".into(),
+            }],
+            max_players: 4,
+        };
+        host_end.send(&roster)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let heard = loop {
+            if let Some(heard) = guest_end.next() {
+                break heard;
+            }
+            assert!(Instant::now() < deadline, "nothing heard");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(heard, Heard::Notice(roster), "Alive is never handed over");
+        drop(guest_end);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if host_end.next() == Some(Heard::Gone) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the closed seat was not noticed");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        assert_eq!(to_hex(&[0, 0xab, 0x10]), "00ab10");
+        assert_eq!(from_hex("00ab10"), Some(vec![0, 0xab, 0x10]));
+        assert_eq!(from_hex("0"), None);
+        assert_eq!(from_hex("zz"), None);
+    }
+
+    #[test]
+    fn an_old_offer_reads_as_version_one() {
+        let old =
+            r#"{"title":"t","console":null,"game":"g","size":1,"core":"c","mode":"rollback","open":true}"#;
+        let offer: Offer = serde_json::from_str(old).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((offer.version, offer.players, offer.started), (1, 0, false));
     }
 
     #[test]
@@ -468,22 +846,15 @@ mod tests {
     #[test]
     fn the_first_matching_player_gets_the_seat() -> Result<(), Error> {
         let room = Room::open(0, table(Mode::Rollback))?;
-        let (seat, _stream) = join(local(&room), "aa", "cc", 7320, Duration::from_secs(2))?;
+        let (seat, _stream) = join(local(&room), who("aa", "cc", 7320), Duration::from_secs(2))?;
         assert_eq!(seat.player, 2);
         assert_eq!(seat.udp_port, 7310);
         assert_eq!(seat.options.get("gpsp_serial").map(String::as_str), Some("auto"));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let guest = loop {
-            if let Some(guest) = room.guest() {
-                break guest;
-            }
-            assert!(Instant::now() < deadline, "no guest");
-            thread::sleep(Duration::from_millis(10));
-        };
+        let guest = next_guest(&room);
         assert_eq!(guest.udp.port(), 7320);
         assert!(!query(local(&room))?.open);
         assert!(matches!(
-            join(local(&room), "aa", "cc", 7330, Duration::ZERO),
+            join(local(&room), who("aa", "cc", 7330), Duration::ZERO),
             Err(Error::Refused(Refusal::Full))
         ));
         Ok(())
@@ -493,31 +864,24 @@ mod tests {
     fn different_games_and_cores_are_turned_away() -> Result<(), Error> {
         let rollback = Room::open(0, table(Mode::Rollback))?;
         assert!(matches!(
-            join(local(&rollback), "bb", "cc", 1, Duration::ZERO),
+            join(local(&rollback), who("bb", "cc", 1), Duration::ZERO),
             Err(Error::Refused(Refusal::DifferentGame))
         ));
         assert!(matches!(
-            join(local(&rollback), "aa", "dd", 1, Duration::ZERO),
+            join(local(&rollback), who("aa", "dd", 1), Duration::ZERO),
             Err(Error::Refused(Refusal::DifferentCore))
         ));
         // The link cable only needs the same game: each side runs its own.
         let link = Room::open(0, table(Mode::Link))?;
-        assert!(join(local(&link), "aa", "dd", 1, Duration::ZERO).is_ok());
+        assert!(join(local(&link), who("aa", "dd", 1), Duration::ZERO).is_ok());
         Ok(())
     }
 
     #[test]
     fn the_link_connection_stays_open_after_joining() -> Result<(), Error> {
         let room = Room::open(0, table(Mode::Link))?;
-        let (_, mut stream) = join(local(&room), "aa", "cc", 1, Duration::ZERO)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut guest = loop {
-            if let Some(guest) = room.guest() {
-                break guest;
-            }
-            assert!(Instant::now() < deadline, "no guest");
-            thread::sleep(Duration::from_millis(10));
-        };
+        let (_, mut stream) = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
+        let mut guest = next_guest(&room);
         stream.write_all(b"cable")?;
         let mut buffer = [0u8; 5];
         guest.stream.read_exact(&mut buffer)?;
@@ -530,12 +894,12 @@ mod tests {
         let mut table = table(Mode::Share);
         table.seats = 2;
         let room = Room::open(0, table)?;
-        let (first, _a) = join(local(&room), NO_GAME, "x", 1, Duration::ZERO)?;
-        let (second, _b) = join(local(&room), NO_GAME, "y", 2, Duration::ZERO)?;
+        let (first, _a) = join(local(&room), who(NO_GAME, "x", 1), Duration::ZERO)?;
+        let (second, _b) = join(local(&room), who(NO_GAME, "y", 2), Duration::ZERO)?;
         assert_eq!((first.player, second.player), (2, 3));
         assert!(!query(local(&room))?.open);
         assert!(matches!(
-            join(local(&room), NO_GAME, "z", 3, Duration::ZERO),
+            join(local(&room), who(NO_GAME, "z", 3), Duration::ZERO),
             Err(Error::Refused(Refusal::Full))
         ));
         Ok(())

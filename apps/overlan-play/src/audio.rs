@@ -25,6 +25,9 @@ pub(crate) struct Audio {
     resampler: Resampler,
     target: f64,
     limit: usize,
+    /// Volume, 0.0 to 1.0.
+    gain: f32,
+    scaled: Vec<i16>,
 }
 
 impl std::fmt::Debug for Audio {
@@ -56,6 +59,8 @@ impl Audio {
             resampler: Resampler::new(in_rate, out_rate),
             target: frame * TARGET_FRAMES,
             limit,
+            gain: 1.0,
+            scaled: Vec::new(),
         }
     }
 
@@ -64,11 +69,27 @@ impl Audio {
         self.resampler = Resampler::new(in_rate, self.out_rate);
     }
 
+    /// Sets the volume (0.0 to 1.0).
+    pub(crate) fn set_gain(&mut self, gain: f32) {
+        self.gain = gain.clamp(0.0, 1.0);
+    }
+
     /// Queues interleaved stereo samples from the core.
     pub(crate) fn push(&mut self, samples: &[i16]) {
         if self.stream.is_none() || samples.is_empty() {
             return;
         }
+        let samples = if self.gain < 1.0 {
+            // A curve, so the low half of the slider is still audible.
+            let gain = self.gain * self.gain;
+            self.scaled.clear();
+            #[allow(clippy::cast_possible_truncation)] // scaled down, always in range
+            self.scaled
+                .extend(samples.iter().map(|&s| (f32::from(s) * gain) as i16));
+            &self.scaled[..]
+        } else {
+            samples
+        };
         let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
         #[allow(clippy::cast_precision_loss)] // buffer sizes are tiny
         let queued = (buffer.len() / 2) as f64;

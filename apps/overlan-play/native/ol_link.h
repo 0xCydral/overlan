@@ -19,5 +19,13 @@ size_t ol_link_state_size(OlLink* link);
 bool ol_link_save(OlLink* link, void* buffer);
 bool ol_link_load(OlLink* link, const void* buffer);
 uint64_t ol_link_hash(OlLink* link);
+/* Puts a cartridge save into GBA `player` (before its first frame). */
+bool ol_link_set_save(OlLink* link, int player, const void* data, size_t size);
+/* Copies GBA `player`'s cartridge save into `out` (up to `max` bytes);
+ * returns its size, 0 when it has none. */
+size_t ol_link_get_save(OlLink* link, int player, void* out, size_t max);
+/* Starts every GBA's real-time clock at `unix_ms` (it then follows the
+ * emulated time, so it is the same on every PC). */
+void ol_link_set_clock(OlLink* link, int64_t unix_ms);
 
 #endif
