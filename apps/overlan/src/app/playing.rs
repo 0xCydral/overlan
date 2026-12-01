@@ -36,6 +36,15 @@ pub(crate) struct Running {
     stopped: bool,
 }
 
+/// What joining a friend's room leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Joinable {
+    /// Play the local copy of the game.
+    Play(Game),
+    /// Watch the shared screen (no copy needed); the game's title.
+    Watch(String),
+}
+
 /// Why joining a friend's game did not work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JoinError {
@@ -168,11 +177,12 @@ impl App {
     pub(super) fn join_resolved(
         &mut self,
         address: IpAddr,
-        result: Result<Game, JoinError>,
+        result: Result<Joinable, JoinError>,
     ) -> Task<Message> {
         self.play.update(screen::Msg::Event(Event::Joining(None)));
         let game = match result {
-            Ok(game) => game,
+            Ok(Joinable::Play(game)) => game,
+            Ok(Joinable::Watch(title)) => return self.start_watching(address, title),
             Err(JoinError::NoCopy(title)) => {
                 let text = self.lang.tf(Key::PlayJoinNoCopy, &[("game", &title)]);
                 return self.show_text_toast(toast::Kind::Err, text);
@@ -209,7 +219,7 @@ impl App {
                 return self.show_toast(toast::Kind::Err, Key::PlayStartFailed);
             }
         };
-        let hosting = way == Way::Host;
+        let hosting = matches!(way, Way::Host | Way::Share);
         let previous = self
             .snapshot
             .as_ref()
@@ -233,6 +243,31 @@ impl App {
             );
         }
         Task::none()
+    }
+
+    fn start_watching(&mut self, address: IpAddr, title: String) -> Task<Message> {
+        if self.running.is_some() {
+            return self.show_toast(toast::Kind::Err, Key::PlayBusy);
+        }
+        let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
+            return self.show_toast(toast::Kind::Err, Key::PlayMissingPlayer);
+        };
+        match launch::watch(&player, &data, address, &title) {
+            Ok(child) => {
+                self.running = Some(Running {
+                    child,
+                    title,
+                    hosting: false,
+                    previous: None,
+                    stopped: false,
+                });
+                Task::none()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot start Overlan Play");
+                self.show_toast(toast::Kind::Err, Key::PlayStartFailed)
+            }
+        }
     }
 
     /// Notices when the game has closed.
@@ -289,7 +324,7 @@ impl App {
 }
 
 /// Looks into the member's room and finds the local copy of its game.
-fn find_game(address: IpAddr, games: &[Game]) -> Result<Game, JoinError> {
+fn find_game(address: IpAddr, games: &[Game]) -> Result<Joinable, JoinError> {
     let offer = overlan_lobby::query(overlan_lobby::room_address(address)).map_err(|error| match error {
         overlan_lobby::Error::Refused(Refusal::Version) => JoinError::Version,
         overlan_lobby::Error::Refused(Refusal::Full) => JoinError::Full,
@@ -298,9 +333,13 @@ fn find_game(address: IpAddr, games: &[Game]) -> Result<Game, JoinError> {
     if !offer.open {
         return Err(JoinError::Full);
     }
+    if !offer.mode.needs_game() {
+        return Ok(Joinable::Watch(offer.title));
+    }
     let console = offer.console.as_deref().and_then(Console::from_id);
     library::find_copy(games, console, offer.size, &offer.game)
         .cloned()
+        .map(Joinable::Play)
         .ok_or(JoinError::NoCopy(offer.title))
 }
 
@@ -336,11 +375,12 @@ mod tests {
             udp_port: 7310,
             delay: 2,
             options: BTreeMap::new(),
+            seats: 1,
         };
         let room = Room::open(overlan_lobby::ROOM_PORT, table)?;
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let found = find_game(local, &games);
-        assert_eq!(found.map(|g| g.title), Ok("Kart".to_owned()));
+        assert!(matches!(found, Ok(Joinable::Play(g)) if g.title == "Kart"));
         assert_eq!(
             find_game(local, &games[..0]),
             Err(JoinError::NoCopy("Super Mario Kart".into()))

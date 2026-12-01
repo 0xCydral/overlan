@@ -18,7 +18,7 @@ use winit::window::{Fullscreen, Icon, Window, WindowId};
 
 use crate::audio::Audio;
 use crate::input::Input;
-use crate::libretro::{Core, host};
+use crate::libretro::{Core, SystemAvInfo, host};
 use crate::save;
 use crate::session::{Session, Status};
 use crate::video::Presenter;
@@ -35,7 +35,10 @@ const INITIAL_SCALE: f64 = 3.0;
 /// talk to the core) goes before the core.
 pub(crate) struct App {
     session: Session,
-    core: Core,
+    /// The emulator; a viewer of a shared screen has none.
+    core: Option<Core>,
+    /// Timing and picture shape: the core's, or the shared screen's.
+    av: SystemAvInfo,
     input: Input,
     audio: Audio,
     game: String,
@@ -58,17 +61,25 @@ impl std::fmt::Debug for App {
 }
 
 impl App {
-    pub(crate) fn new(session: Session, mut core: Core, game: String, save: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        session: Session,
+        mut core: Option<Core>,
+        av: SystemAvInfo,
+        game: String,
+        save: Option<PathBuf>,
+    ) -> Self {
         if let Some(path) = &save
-            && let Err(error) = save::load(&mut core, path)
+            && let Some(core) = &mut core
+            && let Err(error) = save::load(core, path)
         {
             tracing::warn!(%error, "playing without the save");
         }
-        let fps = core.av.timing.fps;
-        let audio = Audio::new(core.av.timing.sample_rate, fps);
+        let fps = av.timing.fps;
+        let audio = Audio::new(av.timing.sample_rate, fps);
         Self {
             session,
             core,
+            av,
             input: Input::new(),
             audio,
             game,
@@ -90,14 +101,15 @@ impl App {
 
     fn finish(&mut self) {
         if let Some(path) = self.save.take()
-            && let Err(error) = save::store(&mut self.core, &path)
+            && let Some(core) = &mut self.core
+            && let Err(error) = save::store(core, &path)
         {
             tracing::error!(%error, "the save could not be written");
         }
     }
 
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        let geometry = self.core.av.geometry;
+        let geometry = self.av.geometry;
         let (width, height) = (
             f64::from(geometry.base_width.max(160)),
             f64::from(geometry.base_height.max(144)),
@@ -121,7 +133,7 @@ impl App {
         let mut frames = 0;
         while now >= self.next_frame && frames < MAX_BEHIND {
             let buttons = self.input.poll();
-            if let Err(error) = self.session.step(&mut self.core, buttons) {
+            if let Err(error) = self.session.step(self.core.as_mut(), buttons) {
                 tracing::error!(%error, "the session stopped");
                 self.error = Some(error);
                 event_loop.exit();
@@ -157,12 +169,18 @@ impl App {
         let (audio, av_info, geometry) =
             host::with(|h| (std::mem::take(&mut h.audio), h.av_info.take(), h.geometry.take()));
         if let Some(info) = av_info {
-            self.core.av = info;
+            self.av = info;
+            if let Some(core) = &mut self.core {
+                core.av = info;
+            }
             self.frame_time = frame_time(info.timing.fps);
             self.audio.set_input_rate(info.timing.sample_rate);
         }
         if let Some(geometry) = geometry {
-            self.core.av.geometry = geometry;
+            self.av.geometry = geometry;
+            if let Some(core) = &mut self.core {
+                core.av.geometry = geometry;
+            }
         }
         self.audio.push(&audio);
     }
@@ -171,7 +189,7 @@ impl App {
         let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter) else {
             return;
         };
-        let geometry = self.core.av.geometry;
+        let geometry = self.av.geometry;
         let result = host::with(|h| {
             h.frame_ready = false;
             let aspect = if geometry.aspect_ratio > 0.0 {
@@ -256,6 +274,9 @@ fn title(game: &str, status: &Status) -> String {
         Status::Waiting => format!("Esperando a tu amigo · {game}"),
         Status::Playing { ping_ms: Some(ms) } => format!("{game} · Jugando juntos · {ms} ms"),
         Status::Playing { ping_ms: None } => format!("{game} · Jugando juntos"),
+        Status::Sharing { viewers: 1 } => format!("{game} · Compartiendo con 1 amigo"),
+        Status::Sharing { viewers } => format!("{game} · Compartiendo con {viewers} amigos"),
+        Status::Watching => format!("{game} · Pantalla compartida"),
         Status::Unstable => format!("{game} · Conexión inestable…"),
         Status::Left => format!("{game} · Tu amigo salió de la partida"),
         Status::Desynced => format!("{game} · Las partidas dejaron de coincidir: vuelvan a empezar"),

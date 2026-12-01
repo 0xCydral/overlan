@@ -8,3 +8,4 @@ pub(crate) mod netpacket;
 
 pub(crate) use self::core::Core;
 pub(crate) use self::ffi::input as button;
+pub(crate) use self::ffi::{GameGeometry, SystemAvInfo, SystemTiming};

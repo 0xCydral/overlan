@@ -6,11 +6,12 @@ mod rollback;
 
 use std::net::SocketAddr;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use ggrs::UdpNonBlockingSocket;
 use overlan_lobby::Room;
 
 use crate::libretro::{Core, host};
+use crate::share::{ShareHost, ShareViewer};
 
 pub(crate) use self::link::Link;
 pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest};
@@ -26,6 +27,10 @@ pub(crate) enum Status {
     Waiting,
     /// Playing together.
     Playing { ping_ms: Option<u32> },
+    /// Sharing the screen with friends.
+    Sharing { viewers: usize },
+    /// Watching (and playing in) a friend's shared screen.
+    Watching,
     /// No packets from the other player for a moment.
     Unstable,
     /// The other player left.
@@ -66,12 +71,25 @@ pub(crate) enum Session {
     Link(Link),
     /// Determinism self-check of the core (no network).
     SyncTest(Box<SyncTest>),
+    /// Sharing the screen.
+    Share(Box<ShareHost>),
+    /// Watching a shared screen (no core runs here).
+    View(Box<ShareViewer>),
 }
 
 impl Session {
     /// Advances the game by one frame with the local player's buttons.
-    pub(crate) fn step(&mut self, core: &mut Core, local: u16) -> Result<()> {
+    pub(crate) fn step(&mut self, core: Option<&mut Core>, local: u16) -> Result<()> {
+        if let Self::View(viewer) = self {
+            viewer.step(local);
+            return Ok(());
+        }
+        let Some(core) = core else {
+            bail!("no game is loaded");
+        };
         match self {
+            Self::View(_) => Ok(()),
+            Self::Share(share) => share.step(core, local),
             Self::Solo => {
                 host::with(|h| {
                     h.inputs = [0; host::MAX_PORTS];
@@ -113,6 +131,8 @@ impl Session {
             Self::Rollback(rollback) => rollback.status(),
             Self::Link(link) => link.status(),
             Self::SyncTest(test) => test.status(),
+            Self::Share(share) => share.status(),
+            Self::View(viewer) => viewer.status(),
         }
     }
 
@@ -121,13 +141,21 @@ impl Session {
     pub(crate) fn pace(&self) -> f64 {
         match self {
             Self::Rollback(rollback) => rollback.pace(),
-            Self::Solo | Self::Waiting(_) | Self::Link(_) | Self::SyncTest(_) => 1.0,
+            Self::Solo
+            | Self::Waiting(_)
+            | Self::Link(_)
+            | Self::SyncTest(_)
+            | Self::Share(_)
+            | Self::View(_) => 1.0,
         }
     }
 
     /// Whether the cartridge save is kept: rollback needs both games to start
     /// identical, so it neither loads nor writes saves.
     pub(crate) fn keeps_saves(&self) -> bool {
-        !matches!(self, Self::Waiting(_) | Self::Rollback(_) | Self::SyncTest(_))
+        !matches!(
+            self,
+            Self::Waiting(_) | Self::Rollback(_) | Self::SyncTest(_) | Self::View(_)
+        )
     }
 }

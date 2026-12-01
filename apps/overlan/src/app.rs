@@ -27,7 +27,7 @@ use crate::play::library::Game;
 use crate::prefs::{self, Prefs};
 use crate::screen::{self, Ctx, admin, chat, home, onboarding, play, settings};
 
-use self::playing::{JoinError, Running};
+use self::playing::{JoinError, Joinable, Running};
 
 /// How long a toast stays visible.
 const TOAST_DURATION: Duration = Duration::from_millis(2500);
@@ -66,7 +66,7 @@ pub(crate) enum Message {
     /// The folder dialog closed.
     FolderPicked(Option<PathBuf>),
     PlayInstalled(Console, Result<(), InstallError>),
-    JoinResolved(IpAddr, Result<Game, JoinError>),
+    JoinResolved(IpAddr, Result<Joinable, JoinError>),
     /// Checks whether the running game has closed.
     PlayTick,
     Navigate(Tab),

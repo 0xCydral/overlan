@@ -18,8 +18,10 @@ use super::library::Game;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Way {
     Alone,
-    /// Open a game room for friends.
+    /// Open a game room for friends (rollback or link cable).
     Host,
+    /// Open a game room where friends watch this screen and play.
+    Share,
     /// Join the room of the member at this address.
     Join(IpAddr),
 }
@@ -61,6 +63,7 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way) -> Vec<OsString> {
     match way {
         Way::Alone => {}
         Way::Host => args.push("--host".into()),
+        Way::Share => args.extend(["--host".into(), "--mode".into(), "share".into()]),
         Way::Join(ip) => args.extend(["--join".into(), ip.to_string().into()]),
     }
     args
@@ -68,13 +71,33 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way) -> Vec<OsString> {
 
 /// Starts the player.
 pub(crate) fn start(player: &Path, data: &Path, game: &Game, way: Way) -> io::Result<Child> {
+    fs::create_dir_all(data.join("system"))?;
+    tracing::info!(game = %game.title, ?way, "starting Overlan Play");
+    spawn(player, data, arguments(data, game, way))
+}
+
+/// Starts the player to watch the screen shared from `address` (no game
+/// or emulator needed).
+pub(crate) fn watch(player: &Path, data: &Path, address: IpAddr, title: &str) -> io::Result<Child> {
+    tracing::info!(%address, "watching a shared screen");
+    spawn(
+        player,
+        data,
+        vec![
+            "--join".into(),
+            address.to_string().into(),
+            "--title".into(),
+            title.into(),
+        ],
+    )
+}
+
+fn spawn(player: &Path, data: &Path, args: Vec<OsString>) -> io::Result<Child> {
     let logs = data.join("logs");
     fs::create_dir_all(&logs)?;
-    fs::create_dir_all(data.join("system"))?;
     let log = File::create(logs.join("overlan-play.log"))?;
-    tracing::info!(game = %game.title, ?way, "starting Overlan Play");
     Command::new(player)
-        .args(arguments(data, game, way))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)
@@ -114,5 +137,7 @@ mod tests {
         let ip: IpAddr = [10, 88, 0, 5].into();
         let join = text(&arguments(data, &game(), Way::Join(ip)));
         assert_eq!(&join[join.len() - 2..], ["--join", "10.88.0.5"]);
+        let share = text(&arguments(data, &game(), Way::Share));
+        assert_eq!(&share[share.len() - 3..], ["--host", "--mode", "share"]);
     }
 }

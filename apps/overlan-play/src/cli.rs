@@ -18,13 +18,14 @@ pub(crate) const UDP_PORT: u16 = 7310;
 #[derive(Debug, Parser)]
 #[command(version, group(ArgGroup::new("together").args(["host", "join", "synctest"])))]
 pub(crate) struct Args {
-    /// The emulator core (libretro .dll / .so).
-    #[arg(long)]
-    pub(crate) core: PathBuf,
+    /// The emulator core (libretro .dll / .so). Not needed to watch a
+    /// shared screen.
+    #[arg(long, required_unless_present = "join")]
+    pub(crate) core: Option<PathBuf>,
 
-    /// The game file.
-    #[arg(long)]
-    pub(crate) game: PathBuf,
+    /// The game file. Not needed to watch a shared screen.
+    #[arg(long, required_unless_present = "join")]
+    pub(crate) game: Option<PathBuf>,
 
     /// BIOS and other system files the core may need.
     #[arg(long)]
@@ -87,6 +88,7 @@ pub(crate) struct Args {
 pub(crate) enum ModeArg {
     Rollback,
     Link,
+    Share,
 }
 
 impl From<ModeArg> for Mode {
@@ -94,6 +96,7 @@ impl From<ModeArg> for Mode {
         match mode {
             ModeArg::Rollback => Self::Rollback,
             ModeArg::Link => Self::Link,
+            ModeArg::Share => Self::Share,
         }
     }
 }
@@ -102,8 +105,8 @@ impl Args {
     /// Arguments with only the core and the game set: playing alone.
     pub(crate) fn bare(core: PathBuf, game: PathBuf) -> Self {
         Self {
-            core,
-            game,
+            core: Some(core),
+            game: Some(game),
             system_dir: None,
             save_dir: None,
             save: None,
@@ -175,6 +178,12 @@ mod tests {
             Ok("10.88.0.2:9000".parse().unwrap_or_else(|e| panic!("{e}")))
         );
         assert!(parse_room("friend").is_err());
+    }
+
+    #[test]
+    fn watching_needs_neither_core_nor_game() {
+        assert!(Args::try_parse_from(["overlan-play", "--join", "10.88.0.2"]).is_ok());
+        assert!(Args::try_parse_from(["overlan-play", "--host"]).is_err());
     }
 
     #[test]

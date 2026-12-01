@@ -17,6 +17,7 @@ use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_SMALL};
 use overlan_ui::widget::button::{Size, Variant, button, icon_button, link};
+use overlan_ui::widget::choice::choice;
 use overlan_ui::widget::game::game_row;
 use overlan_ui::widget::input::field;
 use overlan_ui::widget::section::section_header;
@@ -26,7 +27,7 @@ use overlan_ui::widget::tooltip::{Position, tip};
 
 use super::{Ctx, page};
 use crate::action::Action;
-use crate::i18n::Key;
+use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::components::InstallError;
 use crate::play::launch::Way;
@@ -466,21 +467,61 @@ fn library<'a>(state: &'a State, ctx: &Ctx<'_>, busy: bool) -> Element<'a, Msg> 
 fn game_detail<'a>(state: &State, ctx: &Ctx<'_>, index: usize, game: &Game, busy: bool) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let console = game.console;
-    let together = console.together();
-    let explain = match together {
-        Together::Rollback => Key::PlayTogetherRollback,
-        Together::Link => Key::PlayTogetherLink,
-        Together::Alone => Key::PlayTogetherAlone,
-    };
-    let mut body = column![
-        secondary(lang.t(explain))
-            .size(TEXT_SMALL)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-    ]
-    .spacing(SPACE_SM);
+    let installed = state.installed.contains(&console);
+    let mut body = column![].spacing(SPACE_XS);
+    body = body.push(if installed {
+        choices(lang, console.together(), |way| {
+            (!busy).then_some(Msg::Start(index, way))
+        })
+    } else {
+        install_prompt(state, ctx, console)
+    });
+    if busy && installed {
+        body = body.push(caption(lang.t(Key::PlayBusy)));
+    }
+    container(body)
+        .padding(SPACE_SM)
+        .width(Length::Fill)
+        .style(shapes::panel)
+        .into()
+}
 
-    let actions: Element<'a, Msg> = if !state.installed.contains(&console) {
-        let installing = state.installing.contains(&console);
+/// The ways to start an installed game; the usual one is highlighted.
+fn choices<'a>(lang: Lang, together: Together, start: impl Fn(Way) -> Option<Msg>) -> Element<'a, Msg> {
+    let mut list = column![].spacing(SPACE_XS);
+    let together_text = match together {
+        Together::Rollback => Some(Key::PlayTogetherRollback),
+        Together::Link => Some(Key::PlayTogetherLink),
+        Together::Alone => None,
+    };
+    if let Some(text) = together_text {
+        list = list.push(
+            choice(Icon::Users, lang.t(Key::PlayChoiceTogether), lang.t(text))
+                .recommended(true)
+                .on_press_maybe(start(Way::Host)),
+        );
+    }
+    list.push(
+        choice(
+            Icon::Gamepad,
+            lang.t(Key::PlayChoiceShare),
+            lang.t(Key::PlayChoiceShareText),
+        )
+        .recommended(together_text.is_none())
+        .on_press_maybe(start(Way::Share)),
+    )
+    .push(
+        choice(Icon::Play, lang.t(Key::PlaySolo), lang.t(Key::PlayChoiceSoloText))
+            .on_press_maybe(start(Way::Alone)),
+    )
+    .into()
+}
+
+/// The console is not installed yet: one button installs it.
+fn install_prompt<'a>(state: &State, ctx: &Ctx<'_>, console: Console) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let installing = state.installing.contains(&console);
+    container(
         column![
             button(lang.tf(
                 Key::PlayInstall,
@@ -495,43 +536,17 @@ fn game_detail<'a>(state: &State, ctx: &Ctx<'_>, index: usize, game: &Game, busy
             .on_press_maybe((!installing).then_some(Msg::Install(console))),
             caption(lang.t(Key::PlayInstallNote)),
         ]
-        .spacing(SPACE_XS)
-        .into()
-    } else if together == Together::Alone {
-        button(lang.t(Key::PlayStart))
-            .variant(Variant::Primary)
-            .icon(Icon::Play)
-            .on_press_maybe((!busy).then_some(Msg::Start(index, Way::Alone)))
-            .into()
-    } else {
-        row![
-            button(lang.t(Key::PlayCreate))
-                .variant(Variant::Primary)
-                .icon(Icon::Users)
-                .on_press_maybe((!busy).then_some(Msg::Start(index, Way::Host))),
-            button(lang.t(Key::PlaySolo))
-                .icon(Icon::Play)
-                .on_press_maybe((!busy).then_some(Msg::Start(index, Way::Alone))),
-        ]
-        .spacing(SPACE_SM)
-        .into()
-    };
-    body = body.push(actions);
-    if busy && state.installed.contains(&console) {
-        body = body.push(caption(lang.t(Key::PlayBusy)));
-    }
-    container(body)
-        .padding(SPACE_MD)
-        .width(Length::Fill)
-        .style(shapes::panel)
-        .into()
+        .spacing(SPACE_XS),
+    )
+    .padding(SPACE_XS)
+    .into()
 }
 
 const fn together_caption(together: Together) -> Key {
     match together {
         Together::Rollback => Key::PlayCaptionTogether,
         Together::Link => Key::PlayCaptionLink,
-        Together::Alone => Key::PlayCaptionAlone,
+        Together::Alone => Key::PlayChoiceShare,
     }
 }
 

@@ -6,6 +6,7 @@
 
 pub mod badge;
 pub mod button;
+pub mod choice;
 pub mod copy;
 pub mod game;
 pub mod input;

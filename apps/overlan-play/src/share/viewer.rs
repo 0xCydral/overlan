@@ -1,0 +1,219 @@
+//! The watching side: shows the host's picture, plays its sound and sends
+//! this player's buttons. No emulator runs here.
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+use super::adpcm;
+use super::video::VideoDecoder;
+use super::wire::{Packet, Reassembler};
+use crate::libretro::host;
+use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
+use crate::session::Status;
+
+/// Announce ourselves this often (keeps the host's seat and NAT mapping).
+const HELLO_EVERY: Duration = Duration::from_secs(1);
+/// Ask for a key frame at most this often.
+const KEY_REQUEST_EVERY: Duration = Duration::from_millis(300);
+/// No picture for this long: the connection is shaky.
+const QUIET_UNSTABLE: Duration = Duration::from_secs(2);
+/// No packet at all for this long: the host is gone.
+const QUIET_GONE: Duration = Duration::from_secs(10);
+
+/// Watching a shared game.
+#[derive(Debug)]
+pub(crate) struct ShareViewer {
+    socket: UdpSocket,
+    host: SocketAddr,
+    decoder: VideoDecoder,
+    reassembler: Reassembler,
+    /// Waiting for a key frame (at the start and after a lost frame).
+    need_key: bool,
+    last_key_request: Option<Instant>,
+    last_hello: Option<Instant>,
+    last_packet: Instant,
+    last_picture: Option<Instant>,
+    seq: u32,
+    rate: u32,
+    status: Status,
+}
+
+impl ShareViewer {
+    /// Watches the game shared from `host`, receiving on UDP `port`.
+    pub(crate) fn start(host: SocketAddr, port: u16) -> Result<Self> {
+        let socket =
+            UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
+        socket.set_nonblocking(true)?;
+        tracing::info!(%host, port, "watching a shared game");
+        Ok(Self {
+            socket,
+            host,
+            decoder: VideoDecoder::new()?,
+            reassembler: Reassembler::default(),
+            need_key: true,
+            last_key_request: None,
+            last_hello: None,
+            last_packet: Instant::now(),
+            last_picture: None,
+            seq: 0,
+            rate: 0,
+            status: Status::Connecting {
+                peer: host,
+                done: 0,
+                total: 0,
+            },
+        })
+    }
+
+    /// The timing a viewer starts with (the host's sound rate arrives with
+    /// its first sound).
+    pub(crate) fn initial_av() -> SystemAvInfo {
+        SystemAvInfo {
+            geometry: GameGeometry {
+                base_width: 256,
+                base_height: 224,
+                max_width: 1280,
+                max_height: 720,
+                aspect_ratio: 4.0 / 3.0,
+            },
+            timing: SystemTiming {
+                fps: 60.0,
+                sample_rate: 48_000.0,
+            },
+        }
+    }
+
+    pub(crate) fn step(&mut self, local: u16) {
+        let now = Instant::now();
+        self.seq = self.seq.wrapping_add(1);
+        self.send(&Packet::Input {
+            seq: self.seq,
+            buttons: local,
+        });
+        if self
+            .last_hello
+            .is_none_or(|t| now.duration_since(t) >= HELLO_EVERY)
+        {
+            self.last_hello = Some(now);
+            self.send(&Packet::Hello);
+        }
+        self.receive(now);
+        if self.need_key
+            && self
+                .last_key_request
+                .is_none_or(|t| now.duration_since(t) >= KEY_REQUEST_EVERY)
+        {
+            self.last_key_request = Some(now);
+            self.send(&Packet::KeyRequest);
+        }
+        self.status = if now.duration_since(self.last_packet) >= QUIET_GONE {
+            Status::Left
+        } else if self
+            .last_picture
+            .is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE)
+        {
+            Status::Unstable
+        } else if self.last_picture.is_some() {
+            Status::Watching
+        } else {
+            self.status.clone()
+        };
+    }
+
+    fn receive(&mut self, now: Instant) {
+        let mut buffer = [0u8; 2048];
+        loop {
+            let (len, from) = match self.socket.recv_from(&mut buffer) {
+                Ok(received) => received,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => continue,
+            };
+            if from.ip() != self.host.ip() {
+                continue;
+            }
+            self.last_packet = now;
+            match Packet::decode(&buffer[..len]) {
+                Some(Packet::Video {
+                    frame,
+                    index,
+                    count,
+                    key,
+                    picture,
+                    data,
+                }) => {
+                    let lost = self.reassembler.lost;
+                    let assembled = self.reassembler.push(frame, index, count, key, picture, data);
+                    if self.reassembler.lost != lost {
+                        self.need_key = true;
+                    }
+                    let Some(assembled) = assembled else { continue };
+                    if self.need_key && !assembled.key {
+                        continue;
+                    }
+                    self.show(&assembled.bitstream, assembled.picture.aspect_milli, now);
+                }
+                Some(Packet::Audio { rate, data, .. }) => self.play(rate, data),
+                _ => {}
+            }
+        }
+    }
+
+    fn show(&mut self, bitstream: &[u8], aspect_milli: u16, now: Instant) {
+        let shown = host::with(|h| match self.decoder.decode(bitstream, &mut h.frame) {
+            Ok(true) => {
+                h.frame_ready = true;
+                let (width, height) = (h.frame.width, h.frame.height);
+                h.geometry = Some(GameGeometry {
+                    base_width: width,
+                    base_height: height,
+                    max_width: width,
+                    max_height: height,
+                    aspect_ratio: f32::from(aspect_milli) / 1000.0,
+                });
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::debug!(%error, "picture lost");
+                false
+            }
+        });
+        if shown {
+            self.need_key = false;
+            self.last_picture = Some(now);
+        } else {
+            self.need_key = true;
+        }
+    }
+
+    fn play(&mut self, rate: u32, block: &[u8]) {
+        if rate != self.rate && (8_000..=192_000).contains(&rate) {
+            self.rate = rate;
+            let mut info = Self::initial_av();
+            info.timing.sample_rate = f64::from(rate);
+            host::with(|h| h.av_info = Some(info));
+        }
+        host::with(|h| {
+            if !adpcm::decode(block, &mut h.audio) {
+                tracing::debug!("sound block lost");
+            }
+        });
+    }
+
+    fn send(&self, packet: &Packet<'_>) {
+        let _ = self.socket.send_to(&packet.encode(), self.host);
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        self.status.clone()
+    }
+}
+
+impl Drop for ShareViewer {
+    fn drop(&mut self) {
+        self.send(&Packet::Bye);
+    }
+}

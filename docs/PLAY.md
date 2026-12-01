@@ -12,7 +12,7 @@ service, server and protocol do not change for it.
 | Rollback | Every player | Button presses (2 bytes a frame) | NES, SNES, Genesis, GB/GBA, later N64/PS1 |
 | Lockstep | Every player | Button presses | GameCube/Wii (later; GGRS with no prediction) |
 | Link cable | Every player, each with their own save | The emulated cable's data | GBA trades and battles (gpSP) |
-| Screen share | The host only | Video and sound out, buttons in | PS2, Switch, anything (later) |
+| Screen share | The host only | Video and sound out, buttons in | Every console; friends need no copy |
 
 ### Rollback
 
@@ -31,6 +31,26 @@ a mismatch stops the session and says so.
 `--synctest` checks a core for this: every frame is rewound and replayed
 seven frames later with random buttons, and the replay must match. Cores
 that pass play rollback without desyncs.
+
+### Screen share
+
+Only the host runs the game (`--host --mode share`); up to three friends
+join without a copy of the game or an emulator (`--join <ip>` alone). Each
+frame the host encodes the picture with OpenH264 (BSD, built from source:
+baseline profile, no frame skipping, key frames every 300 frames and on
+request) and the sound with IMA ADPCM, and sends both over UDP to every
+seated viewer. Video frames are cut into datagrams of at most 1100 bytes
+(under the tunnel MTU) and put back together by the viewer; a frame with a
+missing piece is dropped and the viewer asks for a key frame. Viewers send
+their buttons every frame; the host feeds them into the game as players 2,
+3 and 4, so no virtual controller driver is involved. Bit rate follows the
+picture size: 1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
+Mbit/s above.
+
+Packets: `"OS" | version | kind`, then per kind: video (frame, index, count,
+key flag, width, height, aspect x1000, data), audio (seq, sample rate,
+ADPCM block), input (seq, buttons), key request, hello (every second),
+bye. The host only listens to the addresses that took a seat in its room.
 
 ### Link cable
 
@@ -105,6 +125,8 @@ overlan-play --core snes9x_libretro.dll --game game.sfc                 # alone
 overlan-play --core … --game … --host                                   # open a room
 overlan-play --core … --game … --join 10.88.0.2                         # join it
 overlan-play --core … --game … --host --mode rollback                   # force a mode
+overlan-play --core … --game … --host --mode share                      # share the screen
+overlan-play --join 10.88.0.2                                           # watch and play
 overlan-play --core … --game … --synctest                               # determinism check
 ```
 
