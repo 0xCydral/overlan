@@ -22,6 +22,7 @@ use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::launch::Way;
 use crate::play::library::Game;
+use crate::play::switch::Missing;
 use crate::screen::Ctx;
 use crate::screen::shell::centered_page;
 
@@ -93,6 +94,16 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
             recommended: true,
             flow: Flow::Shared,
         }),
+        // The game itself finds the others: starting is the same as alone.
+        Together::Lan => list.push(Option_ {
+            icon: Icon::Network,
+            title: Key::WayLocalWireless,
+            body: lang.tf(Key::PlayTogetherLan, &[("n", &players)]),
+            way: Way::Host,
+            button: Key::WaySoloButton,
+            recommended: true,
+            flow: Flow::EachOwn,
+        }),
         Together::Alone => {}
     }
     list.push(Option_ {
@@ -112,6 +123,7 @@ fn main_way(console: Console) -> (Way, Key) {
     match console.together() {
         Together::Rollback => (Way::Host, Key::PlayCreate),
         Together::Share => (Way::Share, Key::PlayCreate),
+        Together::Lan => (Way::Host, Key::WaySoloButton),
         Together::Alone => (Way::Alone, Key::WaySoloButton),
     }
 }
@@ -128,13 +140,14 @@ pub(super) fn view<'a>(
     let lang = ctx.lang;
     let console = game.console;
     let installed = state.installed.contains(&console);
-    let ready = installed && !state.needs_bios(console);
+    let ready = installed && !state.needs_files(console);
     let free = setup.running.is_none() && !setup.unpacking;
     let wide = ctx.window.width >= 1000.0;
 
     let (main, main_key) = main_way(console);
     let mut actions = row![].spacing(8).align_y(Alignment::Center);
-    if console.together() != Together::Alone {
+    // A second button only when playing alone differs from the main way.
+    if main_key != Key::WaySoloButton {
         actions = actions.push(
             button(lang.t(Key::WaySoloButton))
                 .size(Size::Large)
@@ -146,7 +159,7 @@ pub(super) fn view<'a>(
         button(lang.t(main_key))
             .size(Size::Large)
             .variant(Variant::Primary)
-            .icon(if main == Way::Alone {
+            .icon(if main_key == Key::WaySoloButton {
                 Icon::Play
             } else {
                 Icon::Users
@@ -254,6 +267,23 @@ pub(super) fn view<'a>(
                 .variant(Variant::Primary)
                 .icon(Icon::Folder)
                 .on_press(Msg::PickBios(console))
+                .into(),
+        ));
+    } else if let Some(missing) = state.switch_missing(console) {
+        let (title, body) = match missing {
+            Missing::NewerKeys => (Key::SwitchNewerTitle, Key::SwitchNewerText),
+            Missing::Keys | Missing::Firmware => (Key::SwitchNeededTitle, Key::SwitchNeededText),
+        };
+        let busy = state.setting_up_switch;
+        right = right.push(prerequisite(
+            Icon::Key,
+            lang.t(title).to_owned(),
+            lang.t(body).to_owned(),
+            button(lang.t(Key::SwitchSetUp))
+                .variant(Variant::Primary)
+                .icon(Icon::Folder)
+                .loading_maybe(busy.then_some(ctx.seconds))
+                .on_press_maybe((!busy).then_some(Msg::SetUpSwitch))
                 .into(),
         ));
     }

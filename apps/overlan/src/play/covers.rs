@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use super::catalog::Console;
 use super::library::Game;
+use super::switch::icon::{self, IconError};
 
 /// Where the collection is.
 const BASE: &str = "https://raw.githubusercontent.com/libretro-thumbnails";
@@ -64,6 +65,8 @@ const fn repositories(console: Console) -> &'static [&'static str] {
         Console::Ps1 => &["Sony_-_PlayStation"],
         Console::N64 => &["Nintendo_-_Nintendo_64"],
         Console::Ps2 => &["Sony_-_PlayStation_2"],
+        // The collection has no Switch games.
+        Console::Switch => &[],
     }
 }
 
@@ -167,6 +170,9 @@ fn encode(segment: &str) -> String {
 
 /// Fetches the cover of `game` (blocking: a few small requests).
 pub(crate) fn fetch(data: &Path, game: &Game) -> Result<Cover, CoverError> {
+    if game.console == Console::Switch {
+        return switch_cover(data, game);
+    }
     let client = overlan_update::Client::default();
     let mut bytes = None;
     'search: for repository in repositories(game.console) {
@@ -191,6 +197,30 @@ pub(crate) fn fetch(data: &Path, game: &Game) -> Result<Cover, CoverError> {
     save(&bytes, &cover).map_err(CoverError::Failed)?;
     let _ = std::fs::remove_file(&missing);
     Ok(cover)
+}
+
+/// A Switch game's cover: its own icon, read with the user's keys (no
+/// download). Without keys yet nothing is noted, so it is tried again
+/// once they are in place.
+fn switch_cover(data: &Path, game: &Game) -> Result<Cover, CoverError> {
+    let (cover, missing) = paths(data, game);
+    std::fs::create_dir_all(folder(data)).map_err(|e| CoverError::Failed(e.to_string()))?;
+    let found = match &game.archive {
+        Some(_) => Err(IconError::Missing),
+        None => icon::icon(data, &game.path),
+    };
+    match found {
+        Ok(bytes) => {
+            save(&bytes, &cover).map_err(CoverError::Failed)?;
+            let _ = std::fs::remove_file(&missing);
+            Ok(cover)
+        }
+        Err(IconError::NoKeys) => Err(CoverError::Failed("no Switch keys yet".to_owned())),
+        Err(IconError::Missing) => {
+            let _ = std::fs::write(&missing, b"");
+            Err(CoverError::Missing)
+        }
+    }
 }
 
 /// Writes the scaled art and its backdrop.

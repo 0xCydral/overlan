@@ -35,6 +35,7 @@ use crate::play::components::InstallError;
 use crate::play::covers::Cover;
 use crate::play::launch::Way;
 use crate::play::library::Game;
+use crate::play::switch::{self, Missing};
 
 /// What the screen asks the application to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,8 @@ pub(crate) enum Request {
     Remove(Console),
     /// Ask for the console's BIOS file.
     PickBios(Console),
+    /// Put the Switch keys and firmware in place.
+    SetUpSwitch,
     Start(Box<Game>, Way),
     /// Join the game room of a member.
     Join {
@@ -70,6 +73,10 @@ pub(crate) enum Event {
     Removed(Console),
     /// The console's BIOS is in place (with a short description).
     BiosAdded(Console, String),
+    /// The Switch keys and firmware being set up (`true`) or done.
+    SettingUpSwitch(bool),
+    /// What the Switch has of the user's files.
+    SwitchStatus(switch::Status),
     Joining(Option<IpAddr>),
     /// The cover of the game at a path, or `None` when it has none.
     Cover(PathBuf, Option<Cover>),
@@ -114,6 +121,7 @@ pub(crate) enum Msg {
     SkipPicker,
     Install(Console),
     PickBios(Console),
+    SetUpSwitch,
     Start(usize, Way),
     Reveal(usize),
     Join(IpAddr),
@@ -130,6 +138,8 @@ pub(crate) struct Setup<'a> {
     pub(crate) running: Option<(&'a str, bool)>,
     /// A game is being unpacked from its archive.
     pub(crate) unpacking: bool,
+    /// A game is being made ready to start (the Switch's).
+    pub(crate) preparing: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,6 +149,10 @@ pub(crate) struct State {
     pub(crate) installing: BTreeSet<Console>,
     /// Consoles that need the user's BIOS and have it (with a description).
     pub(crate) bios: BTreeMap<Console, String>,
+    /// The Switch keys and firmware in place.
+    pub(crate) switch: switch::Status,
+    /// They are being set up.
+    pub(crate) setting_up_switch: bool,
     /// Fetched covers, by game file.
     pub(crate) covers: BTreeMap<PathBuf, Cover>,
     scanning: bool,
@@ -206,6 +220,7 @@ impl State {
             Msg::SkipPicker => Request::FinishSetup,
             Msg::Install(console) => Request::Install(console),
             Msg::PickBios(console) => Request::PickBios(console),
+            Msg::SetUpSwitch => Request::SetUpSwitch,
             Msg::Start(index, way) => {
                 let game = self.games.get(index)?.clone();
                 Request::Start(Box::new(game), way)
@@ -251,6 +266,8 @@ impl State {
             Event::BiosAdded(console, label) => {
                 self.bios.insert(console, label);
             }
+            Event::SettingUpSwitch(on) => self.setting_up_switch = on,
+            Event::SwitchStatus(status) => self.switch = status,
             Event::Joining(address) => self.joining = address,
             Event::Cover(path, cover) => {
                 if let Some(cover) = cover {
@@ -268,6 +285,19 @@ impl State {
     /// The console needs the user's BIOS and does not have it yet.
     pub(crate) fn needs_bios(&self, console: Console) -> bool {
         console.bios_dir().is_some() && !self.bios.contains_key(&console)
+    }
+
+    /// What the Switch still needs of the user's files (for other
+    /// consoles, nothing).
+    pub(crate) fn switch_missing(&self, console: Console) -> Option<Missing> {
+        (console == Console::Switch)
+            .then(|| self.switch.missing())
+            .flatten()
+    }
+
+    /// The console needs files from the user before a game can start.
+    pub(crate) fn needs_files(&self, console: Console) -> bool {
+        self.needs_bios(console) || self.switch_missing(console).is_some()
     }
 
     /// Something is downloading or a game room is being looked into (the
@@ -351,6 +381,11 @@ pub(crate) fn readiness(state: &State, console: Console) -> (Tone, Key) {
         (Tone::Warn, Key::StatusNotInstalled)
     } else if state.needs_bios(console) {
         (Tone::Warn, Key::StatusNeedsBios)
+    } else if let Some(missing) = state.switch_missing(console) {
+        match missing {
+            Missing::NewerKeys => (Tone::Warn, Key::StatusNeedsNewerKeys),
+            Missing::Keys | Missing::Firmware => (Tone::Warn, Key::StatusNeedsSwitchFiles),
+        }
     } else {
         (Tone::Success, Key::StatusReady)
     }
@@ -365,6 +400,7 @@ pub(crate) const fn mode_look(console: Console) -> (Icon, Key, Key) {
         }
         Together::Rollback => (Icon::Network, Key::ModeRollback, Key::ModeRollbackHelp),
         Together::Share => (Icon::Monitor, Key::ModeShare, Key::ModeShareHelp),
+        Together::Lan => (Icon::Network, Key::ModeLan, Key::ModeLanHelp),
         Together::Alone => (Icon::User, Key::ModeAlone, Key::ModeAloneHelp),
     }
 }
@@ -454,6 +490,8 @@ fn busy_note<'a>(lang: Lang, setup: Setup<'_>) -> Option<Element<'a, Msg>> {
         Key::PlayBusy
     } else if setup.unpacking {
         Key::PlayUnpacking
+    } else if setup.preparing {
+        Key::PlayPreparing
     } else {
         return None;
     };
@@ -590,6 +628,24 @@ mod tests {
         assert!(!state.needs_bios(Console::Snes));
         state.update(Msg::Event(Event::BiosAdded(Console::Ps2, "PAL v2.00".into())));
         assert!(!state.needs_bios(Console::Ps2));
+    }
+
+    #[test]
+    fn the_switch_needs_its_files_until_they_are_set_up() {
+        let mut state = State::default();
+        assert!(state.needs_files(Console::Switch));
+        assert!(!state.needs_files(Console::Snes));
+        state.installed.insert(Console::Switch);
+        assert_eq!(readiness(&state, Console::Switch).1, Key::StatusNeedsSwitchFiles);
+        state.update(Msg::Event(Event::SwitchStatus(switch::Status {
+            keys: Some(0x13),
+            firmware: None,
+        })));
+        assert_eq!(state.switch_missing(Console::Switch), Some(Missing::Firmware));
+        assert_eq!(
+            state.update(Msg::SetUpSwitch),
+            Some(Action::Play(vec![Request::SetUpSwitch]))
+        );
     }
 
     #[test]

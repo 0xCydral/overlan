@@ -93,6 +93,19 @@ impl App {
                 lang.t(Key::BiosPick),
                 Message::Play(play::Msg::PickBios(console)),
             ));
+        } else if self.play.switch_missing(console).is_some() {
+            entries.push(Entry::item(
+                Icon::Key,
+                lang.t(Key::SwitchSetUp),
+                Message::Play(play::Msg::SetUpSwitch),
+            ));
+        } else if console.together() == Together::Lan {
+            // The game finds the others itself: one way to start.
+            entries.push(Entry::item(
+                Icon::Play,
+                lang.t(Key::WaySoloButton),
+                start(Way::Host),
+            ));
         } else {
             match console.together() {
                 Together::Rollback => {
@@ -116,7 +129,7 @@ impl App {
                         start(Way::Share),
                     ));
                 }
-                Together::Alone => {}
+                Together::Alone | Together::Lan => {}
             }
             entries.push(Entry::item(Icon::User, lang.t(Key::PlaySolo), start(Way::Alone)));
         }

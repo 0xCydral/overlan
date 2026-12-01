@@ -2,6 +2,7 @@
 
 mod menus;
 mod playing;
+mod switching;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -30,13 +31,25 @@ use crate::play::covers::Cover;
 use crate::play::launch::Way;
 use crate::play::library::Game;
 use crate::play::settings::PlaySettings;
+use crate::play::switch::{self as switch, Setup, SetupError};
 use crate::prefs::{self, Prefs};
 use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, settings};
 
 use self::playing::{JoinError, Joinable, Running};
+use self::switching::{SwitchFile, SwitchStartError};
 
-/// How long a toast stays visible.
+/// How long a short toast stays visible.
 const TOAST_DURATION: Duration = Duration::from_millis(2800);
+/// The longest a toast stays, however long its text.
+const TOAST_MAX: Duration = Duration::from_secs(10);
+
+/// How long a toast stays: longer texts take longer to read (about 15
+/// characters a second past the first 40).
+fn toast_duration(text: &str) -> Duration {
+    let extra = text.chars().count().saturating_sub(40);
+    let extra = u64::try_from(extra).unwrap_or(u64::MAX).saturating_mul(66);
+    (TOAST_DURATION + Duration::from_millis(extra)).min(TOAST_MAX)
+}
 /// The size the window opens at.
 const WINDOW_SIZE: Size = Size::new(1280.0, 820.0);
 
@@ -84,6 +97,12 @@ pub(crate) enum Message {
     JoinResolved(IpAddr, Result<Joinable, JoinError>),
     /// A game kept in an archive was unpacked (or could not be).
     GameUnpacked(Box<Game>, Way, Result<PathBuf, String>),
+    /// Setting the Switch up went this far (with what is in place now).
+    SwitchSetUp(Box<switch::Status>, Result<Setup, SetupError>),
+    /// The dialog for a Switch file closed.
+    SwitchFilePicked(SwitchFile, Option<PathBuf>),
+    /// A Switch game was checked and Ryubing prepared (or not).
+    SwitchPrepared(Box<Game>, Result<(), SwitchStartError>),
     /// The games folder was scanned.
     LibraryScanned(Vec<Game>),
     /// A game's cover was fetched (or it has none).
@@ -190,6 +209,8 @@ pub(crate) struct App {
     pending_join: Option<(Game, IpAddr)>,
     /// A game is being unpacked from its archive.
     unpacking: bool,
+    /// A Switch game is being made ready to start.
+    preparing: bool,
     dialog: Option<Dialog>,
     toast: Option<Toast>,
     toast_seq: u64,
@@ -230,6 +251,7 @@ impl App {
             running: None,
             pending_join: None,
             unpacking: false,
+            preparing: false,
             dialog: None,
             toast: None,
             toast_seq: 0,
@@ -376,6 +398,9 @@ impl App {
             Message::BiosAdded(console, result) => self.bios_added(console, result),
             Message::JoinResolved(address, result) => self.join_resolved(address, result),
             Message::GameUnpacked(game, way, result) => self.game_unpacked(*game, way, result),
+            Message::SwitchSetUp(status, result) => self.switch_set_up(*status, result),
+            Message::SwitchFilePicked(file, path) => self.switch_file_picked(file, path),
+            Message::SwitchPrepared(game, result) => self.switch_prepared(*game, result),
             Message::LibraryScanned(games) => self.library_scanned(games),
             Message::CoverFetched(path, cover) => {
                 self.play
@@ -851,10 +876,9 @@ impl App {
     fn show_text_toast(&mut self, kind: toast::Kind, text: String) -> Task<Message> {
         self.toast_seq += 1;
         let id = self.toast_seq;
+        let duration = toast_duration(&text);
         self.toast = Some(Toast { id, kind, text });
-        Task::perform(tokio::time::sleep(TOAST_DURATION), move |()| {
-            Message::ToastExpired(id)
-        })
+        Task::perform(tokio::time::sleep(duration), move |()| Message::ToastExpired(id))
     }
 
     // ----- view ----------------------------------------------------------

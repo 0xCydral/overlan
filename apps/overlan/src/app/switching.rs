@@ -1,0 +1,254 @@
+//! The Switch from the application: setting up the user's keys and
+//! firmware, and starting a game in Ryubing.
+//!
+//! Setting up looks in the games folder first and asks with a file dialog
+//! only for what it does not find. Starting checks the game against the
+//! keys, prepares Ryubing's configuration (both off the UI thread, Ryubing
+//! is run briefly to list the controllers) and then opens the game.
+
+use std::path::PathBuf;
+
+use iced::Task;
+use overlan_ui::widget::toast;
+
+use super::playing::{Running, blocking};
+use super::{App, Message};
+use crate::i18n::{Key, Lang};
+use crate::play::catalog::Console;
+use crate::play::components;
+use crate::play::library::Game;
+use crate::play::switch::firmware::FirmwareError;
+use crate::play::switch::keys::KeysError;
+use crate::play::switch::{self, GameError, Setup, SetupError, ryubing};
+use crate::screen::play::{self as screen, Event};
+
+/// A file the Switch set-up asked the user for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchFile {
+    Keys,
+    Firmware,
+}
+
+/// Why a Switch game did not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SwitchStartError {
+    Game(GameError),
+    /// Ryubing's folder could not be prepared.
+    Disk(String),
+}
+
+impl App {
+    /// Notes what the Switch has of the user's files.
+    pub(super) fn load_switch(&mut self) {
+        if let Some(data) = &self.play_data {
+            let status = switch::status(data);
+            self.play.update(screen::Msg::Event(Event::SwitchStatus(status)));
+        }
+    }
+
+    /// Puts the keys and firmware in place: `keys` and `firmware` are files
+    /// the user picked; what is not given is looked for in the games folder.
+    pub(super) fn set_up_switch(
+        &mut self,
+        keys: Option<PathBuf>,
+        firmware: Option<PathBuf>,
+    ) -> Task<Message> {
+        let Some(data) = self.play_data.clone() else {
+            return self.show_toast(toast::Kind::Err, Key::PlayInstallFailedDisk);
+        };
+        self.play.update(screen::Msg::Event(Event::SettingUpSwitch(true)));
+        let games = self.prefs.games_dir.clone();
+        Task::perform(
+            blocking(move || {
+                let result = switch::set_up(&data, games.as_deref(), keys, firmware);
+                (switch::status(&data), result)
+            }),
+            |outcome| {
+                let (status, result) = outcome
+                    .unwrap_or_else(|| (switch::Status::default(), Err(SetupError::Keys(KeysError::Disk))));
+                Message::SwitchSetUp(Box::new(status), result)
+            },
+        )
+    }
+
+    pub(super) fn switch_set_up(
+        &mut self,
+        status: switch::Status,
+        result: Result<Setup, SetupError>,
+    ) -> Task<Message> {
+        self.play.update(screen::Msg::Event(Event::SwitchStatus(status)));
+        // With keys in place, the Switch games' icons can be read.
+        let covers = self.load_covers();
+        let next = self.after_set_up(result);
+        Task::batch([covers, next])
+    }
+
+    fn after_set_up(&mut self, result: Result<Setup, SetupError>) -> Task<Message> {
+        let ask = match result {
+            Ok(Setup::NeedKeys) => SwitchFile::Keys,
+            Ok(Setup::NeedFirmware) => SwitchFile::Firmware,
+            Ok(Setup::Done(status)) => {
+                self.play
+                    .update(screen::Msg::Event(Event::SettingUpSwitch(false)));
+                let text = match status.version() {
+                    Some(version) => self.lang.tf(Key::SwitchSetUpDone, &[("version", version)]),
+                    None => self.lang.t(Key::SwitchSetUpDonePlain).to_owned(),
+                };
+                return self.show_text_toast(toast::Kind::Ok, text);
+            }
+            Err(error) => {
+                self.play
+                    .update(screen::Msg::Event(Event::SettingUpSwitch(false)));
+                let text = setup_error(self.lang, error);
+                return self.show_text_toast(toast::Kind::Err, text);
+            }
+        };
+        let (title, filter, extensions): (Key, &str, &[&str]) = match ask {
+            SwitchFile::Keys => (Key::SwitchPickKeys, "prod.keys", &["keys"]),
+            SwitchFile::Firmware => (Key::SwitchPickFirmware, "Firmware", &["zip"]),
+        };
+        let title = self.lang.t(title).to_owned();
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title(title)
+            .add_filter(filter, extensions);
+        if let Some(folder) = &self.prefs.games_dir {
+            dialog = dialog.set_directory(folder);
+        }
+        Task::perform(
+            async move { dialog.pick_file().await.map(|file| file.path().to_path_buf()) },
+            move |path| Message::SwitchFilePicked(ask, path),
+        )
+    }
+
+    pub(super) fn switch_file_picked(&mut self, file: SwitchFile, path: Option<PathBuf>) -> Task<Message> {
+        match (file, path) {
+            (_, None) => {
+                self.play
+                    .update(screen::Msg::Event(Event::SettingUpSwitch(false)));
+                Task::none()
+            }
+            (SwitchFile::Keys, Some(path)) => self.set_up_switch(Some(path), None),
+            (SwitchFile::Firmware, Some(path)) => self.set_up_switch(None, Some(path)),
+        }
+    }
+
+    /// Checks the game and prepares Ryubing, then starts it
+    /// ([`Self::switch_prepared`]).
+    pub(super) fn start_switch(&mut self, game: &Game) -> Task<Message> {
+        let Some(data) = self.play_data.clone() else {
+            return self.show_toast(toast::Kind::Err, Key::PlayInstallFailedDisk);
+        };
+        let Some(program) = components::program(&data, Console::Switch) else {
+            return self.show_toast(toast::Kind::Err, Key::StatusNotInstalled);
+        };
+        if self.play.switch_missing(Console::Switch).is_some() {
+            return self.show_toast(toast::Kind::Err, Key::SwitchSetUpFirst);
+        }
+        if self.preparing {
+            return Task::none();
+        }
+        self.preparing = true;
+        let name = self.player_name();
+        let spanish = self.lang == Lang::Es;
+        let volume = if self.play_settings.muted {
+            0
+        } else {
+            self.play_settings.volume
+        };
+        let path = game.path.clone();
+        let game = game.clone();
+        Task::perform(
+            blocking(move || {
+                switch::check_game(&data, &path).map_err(SwitchStartError::Game)?;
+                let settings = ryubing::Prepare {
+                    name: &name,
+                    spanish,
+                    volume,
+                };
+                ryubing::prepare(&program, &switch::root(&data), settings)
+                    .map_err(|error| SwitchStartError::Disk(error.to_string()))
+            }),
+            move |result| {
+                Message::SwitchPrepared(
+                    Box::new(game.clone()),
+                    result.unwrap_or_else(|| Err(SwitchStartError::Disk("stopped".to_owned()))),
+                )
+            },
+        )
+    }
+
+    pub(super) fn switch_prepared(
+        &mut self,
+        game: Game,
+        result: Result<(), SwitchStartError>,
+    ) -> Task<Message> {
+        self.preparing = false;
+        if let Err(error) = result {
+            let key = match error {
+                SwitchStartError::Game(GameError::Missing(_)) => Key::SwitchSetUpFirst,
+                SwitchStartError::Game(GameError::KeysTooOld) => Key::SwitchGameKeysTooOld,
+                SwitchStartError::Game(GameError::Unreadable) => Key::SwitchGameUnreadable,
+                SwitchStartError::Disk(error) => {
+                    tracing::warn!(%error, "cannot prepare the Switch emulator");
+                    Key::PlayStartFailed
+                }
+            };
+            return self.show_toast(toast::Kind::Err, key);
+        }
+        if self.running.is_some() {
+            return self.show_toast(toast::Kind::Err, Key::PlayBusy);
+        }
+        let (Some(data), Some(program)) = (
+            self.play_data.clone(),
+            self.play_data
+                .as_deref()
+                .and_then(|data| components::program(data, Console::Switch)),
+        ) else {
+            return self.show_toast(toast::Kind::Err, Key::PlayStartFailed);
+        };
+        tracing::info!(game = %game.title, "starting Ryubing");
+        match ryubing::start(&program, &switch::root(&data), &game.path) {
+            Ok(child) => {
+                self.running = Some(Running::new(child, game.title));
+                Task::none()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot start Ryubing");
+                self.show_toast(toast::Kind::Err, Key::PlayStartFailed)
+            }
+        }
+    }
+}
+
+/// What to tell the user when setting the Switch up failed.
+fn setup_error(lang: Lang, error: SetupError) -> String {
+    match error {
+        SetupError::Keys(KeysError::NotKeys) => lang.t(Key::SwitchNotKeys).to_owned(),
+        SetupError::Firmware(FirmwareError::NotFirmware) => lang.t(Key::SwitchNotFirmware).to_owned(),
+        SetupError::Firmware(FirmwareError::KeysTooOld { needed, have }) => lang.tf(
+            Key::SwitchKeysTooOld,
+            &[("needed", &needed.to_string()), ("have", &have.to_string())],
+        ),
+        SetupError::Firmware(FirmwareError::WrongKeys) => lang.t(Key::SwitchWrongKeys).to_owned(),
+        SetupError::Keys(KeysError::Disk) | SetupError::Firmware(FirmwareError::Disk) => {
+            lang.t(Key::PlayInstallFailedDisk).to_owned()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn too_old_keys_say_which_generations() {
+        let text = setup_error(
+            Lang::En,
+            SetupError::Firmware(FirmwareError::KeysTooOld {
+                needed: 0x16,
+                have: 0x13,
+            }),
+        );
+        assert!(text.contains("22") && text.contains("19"), "{text}");
+    }
+}

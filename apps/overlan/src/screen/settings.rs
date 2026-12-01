@@ -125,6 +125,7 @@ pub(crate) enum Msg {
     ChooseFolder,
     Component(Console, bool),
     PickBios(Console),
+    SetUpSwitch,
     Covers(bool),
     Volume(f32),
     Muted(bool),
@@ -205,6 +206,7 @@ impl State {
             Msg::Component(console, true) => Some(Action::Play(vec![Request::Install(console)])),
             Msg::Component(console, false) => Some(Action::Play(vec![Request::Remove(console)])),
             Msg::PickBios(console) => Some(Action::Play(vec![Request::PickBios(console)])),
+            Msg::SetUpSwitch => Some(Action::Play(vec![Request::SetUpSwitch])),
             Msg::Covers(on) => Some(Action::SetCovers(on)),
             Msg::Volume(volume) => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -580,7 +582,27 @@ fn consoles_page<'a>(ctx: &Ctx<'_>, play: &play::State) -> Element<'a, Msg> {
         let installing = play.installing.contains(&console);
         let control: Element<'a, Msg> = if installed {
             let mut controls = row![].spacing(SPACE_SM).align_y(Alignment::Center);
-            if console.bios_dir().is_some() {
+            if console == Console::Switch {
+                let busy = play.setting_up_switch;
+                let shown = if play.switch_missing(console).is_some() {
+                    status(color::WARN, lang.t(Key::SwitchMissingShort))
+                } else if let Some(version) = play.switch.version() {
+                    status(color::SUCCESS, lang.tf(Key::SwitchReady, &[("version", version)]))
+                } else {
+                    status(color::SUCCESS, lang.t(Key::SwitchReadyPlain))
+                };
+                controls = controls.push(shown).push(
+                    ui_button(lang.t(Key::SwitchSetUpShort))
+                        .size(Size::Small)
+                        .variant(if play.switch_missing(console).is_some() {
+                            Variant::Primary
+                        } else {
+                            Variant::Secondary
+                        })
+                        .loading_maybe(busy.then_some(ctx.seconds))
+                        .on_press_maybe((!busy).then_some(Msg::SetUpSwitch)),
+                );
+            } else if console.bios_dir().is_some() {
                 if play.needs_bios(console) {
                     controls = controls.push(status(color::WARN, lang.t(Key::BiosMissingShort)));
                     controls = controls.push(

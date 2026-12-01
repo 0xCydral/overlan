@@ -25,7 +25,7 @@ use crate::play::library::{self, Game};
 use crate::screen::play::{self as screen, Event, Request};
 use crate::validate::MAX_GAME_CHARS;
 
-/// The game Overlan Play is running.
+/// The game Overlan Play (or Ryubing, for the Switch) is running.
 #[derive(Debug)]
 pub(crate) struct Running {
     child: Child,
@@ -36,6 +36,19 @@ pub(crate) struct Running {
     previous: Option<Hosting>,
     /// The user closed it from the app.
     stopped: bool,
+}
+
+impl Running {
+    /// A game played without a room of Overlan's.
+    pub(super) const fn new(child: Child, title: String) -> Self {
+        Self {
+            child,
+            title,
+            hosting: false,
+            previous: None,
+            stopped: false,
+        }
+    }
 }
 
 /// What joining a friend's room leads to.
@@ -72,6 +85,7 @@ impl App {
                 .map(|c| (c, bios::describe(data, c).unwrap_or_default()))
                 .collect();
         }
+        self.load_switch();
         self.scan_games()
     }
 
@@ -89,6 +103,7 @@ impl App {
             Request::Rescan => self.scan_games(),
             Request::Install(console) => self.install(console),
             Request::PickBios(console) => self.pick_bios(console),
+            Request::SetUpSwitch => self.set_up_switch(None, None),
             Request::Remove(console) => {
                 if let Some(data) = &self.play_data
                     && let Err(error) = components::remove(data, console)
@@ -327,6 +342,11 @@ impl App {
         if self.running.is_some() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
+        // Switch games open in Ryubing, which finds the other players
+        // itself: every way to start is the same.
+        if game.console == Console::Switch && game.archive.is_none() {
+            return self.start_switch(game);
+        }
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
             return self.show_toast(toast::Kind::Err, Key::PlayMissingPlayer);
         };
@@ -347,6 +367,9 @@ impl App {
             Some(_) => game,
             None => return self.unpack(game, way, data),
         };
+        if game.console == Console::Switch {
+            return self.start_switch(game);
+        }
         let me = self.player_name();
         let child = match launch::start(&player, &data, game, way, launch::Player { name: &me }) {
             Ok(child) => child,
@@ -391,13 +414,7 @@ impl App {
         let me = self.player_name();
         match launch::watch(&player, &data, address, &title, launch::Player { name: &me }) {
             Ok(child) => {
-                self.running = Some(Running {
-                    child,
-                    title,
-                    hosting: false,
-                    previous: None,
-                    stopped: false,
-                });
+                self.running = Some(Running::new(child, title));
                 Task::none()
             }
             Err(error) => {
@@ -513,7 +530,7 @@ impl App {
     }
 
     /// This user's name in the network, shown to the other players.
-    fn player_name(&self) -> String {
+    pub(super) fn player_name(&self) -> String {
         self.snapshot
             .as_ref()
             .and_then(|s| s.me.as_ref())
@@ -527,6 +544,7 @@ impl App {
             picked: self.prefs.play_picked,
             running: self.running.as_ref().map(|r| (r.title.as_str(), r.hosting)),
             unpacking: self.unpacking,
+            preparing: self.preparing,
         }
     }
 }
@@ -576,7 +594,7 @@ fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Joinable, J
 }
 
 /// Runs `work` on the blocking thread pool.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(work).await.ok()
 }
 

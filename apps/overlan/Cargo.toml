@@ -34,6 +34,15 @@ sha2.workspace = true
 sevenz-rust2 = { version = "0.20", default-features = false, features = ["util"] }
 # Cover art: decoded once, scaled and turned into a blurred backdrop.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Switch: reads the (AES-XTS encrypted) headers of game and firmware files
+# with the user's own keys, to check those keys can open them.
+aes = "0.8"
+xts-mode = "0.5"
+
+[target.'cfg(not(windows))'.dependencies]
+# The Linux build of the Switch emulator comes as a .tar.gz.
+tar = "0.4"
+flate2 = "1"
 
 [build-dependencies]
 # Embeds the icon and the version information (Windows).

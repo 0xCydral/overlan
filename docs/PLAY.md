@@ -13,6 +13,7 @@ service, server and protocol do not change for it.
 | Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
 | Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64 and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
 | Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
+| Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles) |
 
 A handheld (Game Boy, GBA) is one player's screen, so it is never shared;
 its multiplayer is the link cable. Consoles whose emulator cannot replay a
@@ -164,6 +165,7 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | Nintendo 64 | Mupen64Plus-Next (OpenGL) | Screen share | 4 |
 | GameCube | Dolphin | Not yet: the core freezes in this frontend (needs shared OpenGL contexts) | |
 | PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share | 4 (multitap) |
+| Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`) | Local network | 8 consoles |
 
 Every console can also be played alone.
 
@@ -180,6 +182,52 @@ it): the user picks the `.bin`, or a `.zip` holding it. Overlan keeps only
 files that really are one (PS2: 4 MiB with a `RESET`/`ROMDIR` module
 directory near the start), copies them to `<data>/system/pcsx2/bios` and
 shows the region and version from its `ROMVER` module ("PAL v2.00").
+
+## Nintendo Switch
+
+Switch games do not run in Overlan Play: they run in Ryubing (a Ryujinx
+fork, MIT), downloaded on demand like a core. It is the archive Ryubing
+publishes, mirrored on Overlan's components release with its size and
+SHA-256 pinned in the app, unpacked once into
+`<data>/components/ryujinx-<version>-<platform>/` (a mark file written
+last says the unpacking finished).
+
+**The user's files.** Ryubing needs the console's keys (`prod.keys`, and
+`title.keys`) and its system software (the firmware, a `.zip` of NCAs),
+both dumped from the user's own Switch. "Set up Switch" (game page,
+Settings > Consoles) looks for them in the games folder and asks with a
+file dialog only for what it does not find. Before installing anything it
+reads every firmware NCA header (AES-XTS, the `header_key`) and refuses a
+firmware that needs a newer key generation than the keys have, saying
+which: Ryubing itself would only fail later with "Unable to decrypt NCA
+section". The firmware is installed the way Ryubing's own installer does
+it (`bis/system/Contents/registered/<id>.nca/00`). Games are checked the
+same way before they start.
+
+**Ryubing's folder** is `<data>/switch`, passed with `--root-data-dir`
+(the folder must exist, or Ryubing falls back to one in the user's
+profile). Before every start Overlan sets in its `Config.json`:
+
+- multiplayer mode `ldn_mitm` (LAN) on the Overlan adapter, named by its
+  fixed GUID (Windows) or its name (Linux). The games' local wireless
+  play is UDP broadcast and TCP between consoles, which the Overlan network
+  already carries to every member: nothing changes in the engine, the
+  server or the firewall rules;
+- no update prompt, exit confirmation, Discord status or profile picker;
+- the system language and volume from Overlan's;
+- player 1 takes the keyboard and every connected controller ("dynamic
+  input swap": Ryubing maps each controller itself). The controllers' ids
+  come from Ryubing (`--no-gui --list-input-ids`, read from its output; it
+  does not exit afterwards, so it is stopped once the list is read).
+
+The emulator's profiles take the user's Overlan name (10 characters), which
+the games show to the other players.
+
+**Covers.** The cover collection has no Switch games, but each game carries
+its own icon: Overlan reads it from the game's control NCA with the user's
+keys (the section key from the key area, or the title key of the game's
+common ticket or of `title.keys`; AES-CTR; the `icon_AmericanEnglish.dat`
+JPEG of its RomFS), in memory only.
 
 ## Linked GBAs
 

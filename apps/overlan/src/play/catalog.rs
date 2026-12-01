@@ -1,9 +1,13 @@
-//! The consoles Overlan Play supports and the emulator core of each.
+//! The consoles Overlan Play supports and the emulator of each.
 //!
-//! Cores are downloaded on demand from Overlan's own releases. Their sizes
-//! and SHA-256 hashes are pinned here, inside the (signed, updated) app, so
-//! a download is trusted because of the bytes it has, not where it came
-//! from. Changing a core means a new app release.
+//! Emulators are downloaded on demand from Overlan's own releases. Their
+//! sizes and SHA-256 hashes are pinned here, inside the (signed, updated)
+//! app, so a download is trusted because of the bytes it has, not where it
+//! came from. Changing an emulator means a new app release.
+//!
+//! Most consoles use a libretro core that Overlan Play loads. The Switch
+//! uses Ryubing (a Ryujinx fork), a program of its own, shipped as the
+//! archive its authors publish and unpacked once (see [`Packaging`]).
 
 /// Where the cores are published.
 const RELEASE_URL: &str = "https://github.com/Jchnc/overlan-releases/releases/download/components-1";
@@ -17,6 +21,10 @@ pub(crate) enum Together {
     /// Only the host's PC runs the game; friends play on its shared screen
     /// (consoles whose emulator cannot rewind exactly: N64, PS2).
     Share,
+    /// Every player runs the game on their own PC and the game finds the
+    /// others by itself, as on a real local network (the Switch's local
+    /// wireless play).
+    Lan,
     /// Not yet: one player at a time.
     Alone,
 }
@@ -32,6 +40,7 @@ pub(crate) enum Console {
     Ps1,
     N64,
     Ps2,
+    Switch,
 }
 
 /// One downloadable file.
@@ -63,13 +72,28 @@ impl Pinned {
     }
 }
 
-/// An emulator core.
+/// How an emulator's download is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Packaging {
+    /// A libretro core: the file itself, loaded by Overlan Play.
+    Core,
+    /// An archive (`.zip` on Windows, `.tar.gz` on Linux) unpacked into a
+    /// folder of its own; the emulator is a program inside it.
+    Program {
+        /// The program, relative to the unpacked folder.
+        windows: &'static str,
+        linux: &'static str,
+    },
+}
+
+/// An emulator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Core {
     /// The emulator's name, for the credits.
     pub(crate) name: &'static str,
     /// Its license, for the credits.
     pub(crate) license: &'static str,
+    pub(crate) packaging: Packaging,
     windows: Pinned,
     linux: Pinned,
 }
@@ -79,10 +103,18 @@ impl Core {
     pub(crate) const fn file(&self) -> Pinned {
         if cfg!(windows) { self.windows } else { self.linux }
     }
+
+    /// The program inside the unpacked folder, for emulators that are one.
+    pub(crate) const fn program(&self) -> Option<&'static str> {
+        match self.packaging {
+            Packaging::Core => None,
+            Packaging::Program { windows, linux } => Some(if cfg!(windows) { windows } else { linux }),
+        }
+    }
 }
 
 impl Console {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Nes,
         Self::Snes,
         Self::Genesis,
@@ -91,6 +123,7 @@ impl Console {
         Self::Ps1,
         Self::N64,
         Self::Ps2,
+        Self::Switch,
     ];
 
     /// Short id used in game rooms and settings files.
@@ -104,6 +137,7 @@ impl Console {
             Self::Ps1 => "ps1",
             Self::N64 => "n64",
             Self::Ps2 => "ps2",
+            Self::Switch => "switch",
         }
     }
 
@@ -122,6 +156,7 @@ impl Console {
             Self::Ps1 => "PlayStation",
             Self::N64 => "Nintendo 64",
             Self::Ps2 => "PlayStation 2",
+            Self::Switch => "Nintendo Switch",
         }
     }
 
@@ -136,6 +171,7 @@ impl Console {
             Self::Ps1 => "PS1",
             Self::N64 => "N64",
             Self::Ps2 => "PS2",
+            Self::Switch => "NSW",
         }
     }
 
@@ -153,6 +189,7 @@ impl Console {
             Self::Ps1 => &["cue", "chd", "pbp", "iso"],
             Self::N64 => &["n64", "z64", "v64"],
             Self::Ps2 => &["cso", "zso"],
+            Self::Switch => &["nsp", "xci"],
         }
     }
 
@@ -174,6 +211,9 @@ impl Console {
             // keep timing out of their states), so rollback would desync;
             // PCSX2 is far too heavy to rewind.
             Self::Genesis | Self::Ps1 | Self::N64 | Self::Ps2 => Together::Share,
+            // Ryubing takes the games' own local wireless play over the
+            // Overlan network (its "ldn_mitm" LAN mode).
+            Self::Switch => Together::Lan,
             Self::GameBoy => Together::Alone,
         }
     }
@@ -181,13 +221,15 @@ impl Console {
     /// Whether friends may join the screen: only consoles that had several
     /// controllers on one screen (a handheld is one player's screen).
     pub(crate) const fn can_share(self) -> bool {
-        !matches!(self, Self::GameBoy | Self::Gba)
+        !matches!(self, Self::GameBoy | Self::Gba | Self::Switch)
     }
 
     /// The most players a game takes, with the console's multiplayer
     /// adapter (Four Score, Multitap, Team Player, link cable…).
     pub(crate) const fn max_players(self) -> u8 {
         match self {
+            // Eight consoles in one local wireless game.
+            Self::Switch => 8,
             Self::Snes => 5,
             Self::Nes | Self::Genesis | Self::Ps1 | Self::N64 | Self::Ps2 | Self::Gba => 4,
             Self::GameBoy => 1,
@@ -218,6 +260,7 @@ impl Console {
             Self::Nes => Core {
                 name: "FCEUmm",
                 license: "GPL-2.0",
+                packaging: Packaging::Core,
                 windows: Pinned {
                     file: "fceumm_libretro.dll",
                     size: 4_179_456,
@@ -232,6 +275,7 @@ impl Console {
             Self::Snes => Core {
                 name: "Snes9x",
                 license: "Snes9x (non-commercial)",
+                packaging: Packaging::Core,
                 windows: Pinned {
                     file: "snes9x_libretro.dll",
                     size: 3_955_712,
@@ -246,6 +290,7 @@ impl Console {
             Self::Genesis => Core {
                 name: "Genesis Plus GX",
                 license: "Genesis Plus GX (non-commercial)",
+                packaging: Packaging::Core,
                 windows: Pinned {
                     file: "genesis_plus_gx_libretro.dll",
                     size: 8_942_011,
@@ -260,6 +305,7 @@ impl Console {
             Self::GameBoy => Core {
                 name: "Gambatte",
                 license: "GPL-2.0",
+                packaging: Packaging::Core,
                 windows: Pinned {
                     file: "gambatte_libretro.dll",
                     size: 4_137_001,
@@ -274,6 +320,7 @@ impl Console {
             Self::Ps1 => Core {
                 name: "PCSX ReARMed",
                 license: "GPL-2.0",
+                packaging: Packaging::Core,
                 windows: Pinned {
                     file: "pcsx_rearmed_libretro.dll",
                     size: 7_056_384,
@@ -288,6 +335,7 @@ impl Console {
             Self::N64 => Core {
                 name: "Mupen64Plus-Next",
                 license: "GPL-2.0",
+                packaging: Packaging::Core,
                 windows: Pinned {
                     file: "mupen64plus_next_libretro.dll",
                     size: 8_383_093,
@@ -302,6 +350,7 @@ impl Console {
             Self::Ps2 => Core {
                 name: "LRPS2 (PCSX2)",
                 license: "GPL-3.0",
+                packaging: Packaging::Core,
                 windows: Pinned {
                     file: "pcsx2_libretro.dll",
                     size: 9_929_728,
@@ -316,6 +365,7 @@ impl Console {
             Self::Gba => Core {
                 name: "gpSP",
                 license: "GPL-2.0",
+                packaging: Packaging::Core,
                 windows: Pinned {
                     file: "gpsp_libretro.dll",
                     size: 848_384,
@@ -325,6 +375,25 @@ impl Console {
                     file: "gpsp_libretro.so",
                     size: 864_952,
                     sha256: "a00f440870471afffbe72a78536aaef1163816d6e16d6f740121296a262a7d13",
+                },
+            },
+            // The archives Ryubing publishes, unchanged.
+            Self::Switch => Core {
+                name: "Ryubing",
+                license: "MIT",
+                packaging: Packaging::Program {
+                    windows: "publish/Ryujinx.exe",
+                    linux: "publish/Ryujinx",
+                },
+                windows: Pinned {
+                    file: "ryujinx-1.4.0-win_x64.zip",
+                    size: 37_830_677,
+                    sha256: "e0af45d3aa00ca05efba2fed9cab5016fa2e303c9f20c5aff8028b5a10823a61",
+                },
+                linux: Pinned {
+                    file: "ryujinx-1.4.0-linux_x64.tar.gz",
+                    size: 36_609_688,
+                    sha256: "a1fba9f2036af5bb8550b92b8aeaf3e5aba3ff5cdab9438bc64236a19307eeb9",
                 },
             },
         }
@@ -353,6 +422,7 @@ mod tests {
         assert_eq!(Console::for_extension("gbc"), Some(Console::GameBoy));
         assert_eq!(Console::for_extension("gba"), Some(Console::Gba));
         assert_eq!(Console::for_extension("cue"), Some(Console::Ps1));
+        assert_eq!(Console::for_extension("XCI"), Some(Console::Switch));
         assert_eq!(Console::for_extension("zip"), None);
         let mut seen = std::collections::HashSet::new();
         for console in Console::ALL {
@@ -370,6 +440,8 @@ mod tests {
         assert_eq!(Console::Gba.together(), Together::Rollback);
         assert_eq!(Console::N64.together(), Together::Share);
         assert_eq!(Console::Snes.max_players(), 5);
+        assert!(!Console::Switch.can_share());
+        assert_eq!(Console::Switch.together(), Together::Lan);
         for console in Console::ALL {
             let together = console.together() != Together::Alone;
             assert_eq!(together, console.max_players() > 1, "{console:?}");
