@@ -35,7 +35,7 @@ pub fn window(_theme: &Theme) -> Style {
 /// A group of rows on the main panel: surface fill, 1px border.
 #[must_use]
 pub fn panel(_theme: &Theme) -> Style {
-    bordered(color::SURFACE, color::BORDER, RADIUS)
+    bordered(color::SURFACE, color::BORDER, RADIUS_DIALOG)
 }
 
 /// The inset main panel that holds the current page.

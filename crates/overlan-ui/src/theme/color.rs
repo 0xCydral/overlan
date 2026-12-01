@@ -69,68 +69,68 @@ pub fn parse_hex(input: &str) -> Option<Color> {
 }
 
 /// Window background: the sidebar and the frame around the main panel.
-pub const BG: Color = hex(0x090A0B);
+pub const BG: Color = hex(0x000000);
 /// The inset main panel that holds the current page.
-pub const PANEL: Color = hex(0x0F1012);
+pub const PANEL: Color = hex(0x000000);
 /// Group headers and bars sitting on [`PANEL`].
-pub const BAND: Color = hex(0x121316);
+pub const BAND: Color = hex(0x0A0A0A);
 /// Lists, cards and fields sitting on [`PANEL`].
-pub const SURFACE: Color = hex(0x151619);
+pub const SURFACE: Color = hex(0x0A0A0A);
 /// Popovers: menus, tooltips, dialogs and the command menu.
-pub const RAISED: Color = hex(0x18191C);
+pub const RAISED: Color = hex(0x111111);
 /// Hover background for rows and controls.
-pub const HOVER: Color = hex(0x1A1B1E);
+pub const HOVER: Color = hex(0x161616);
 /// Pressed / active background, and the highlighted menu item.
-pub const ACTIVE: Color = hex(0x24252A);
+pub const ACTIVE: Color = hex(0x1F1F1F);
 /// Selected row or navigation item.
-pub const SELECT: Color = hex(0x1E1F23);
+pub const SELECT: Color = hex(0x1A1A1A);
 /// Default 1px border and dividers.
-pub const BORDER: Color = hex(0x1F2023);
+pub const BORDER: Color = hex(0x1F1F1F);
 /// Border for interactive controls and popovers.
-pub const BORDER_STRONG: Color = hex(0x2C2D31);
+pub const BORDER_STRONG: Color = hex(0x2E2E2E);
 /// Strongest neutral: focused fields, scroll thumbs.
-pub const BORDER_STRONGER: Color = hex(0x3D3F45);
+pub const BORDER_STRONGER: Color = hex(0x454545);
 
 /// Primary text.
-pub const TEXT: Color = hex(0xEDEEF0);
+pub const TEXT: Color = hex(0xEDEDED);
 /// Secondary text: values, descriptions.
-pub const TEXT_2: Color = hex(0x9A9DA4);
+pub const TEXT_2: Color = hex(0xA1A1A1);
 /// Muted text: labels, captions, placeholders, disabled labels.
-pub const MUTED: Color = hex(0x62656C);
+pub const MUTED: Color = hex(0x737373);
 
-/// The main action of a view: the accent fill.
-pub const PRIMARY: Color = hex(0x5E6AD2);
+/// The main action of a view: a white fill with black text.
+pub const PRIMARY: Color = hex(0xEDEDED);
 /// [`PRIMARY`] when hovered.
-pub const PRIMARY_HOVER: Color = hex(0x6F7AE0);
+pub const PRIMARY_HOVER: Color = hex(0xFFFFFF);
 /// [`PRIMARY`] when pressed.
-pub const PRIMARY_PRESSED: Color = hex(0x5059C0);
+pub const PRIMARY_PRESSED: Color = hex(0xCCCCCC);
 /// Text and icons on [`PRIMARY`].
-pub const ON_PRIMARY: Color = hex(0xFFFFFF);
+pub const ON_PRIMARY: Color = hex(0x000000);
 
 /// The single accent color, legible as text and icons: selection, links,
 /// unread marks. Used sparingly.
-pub const ACCENT: Color = hex(0x8B93F8);
+pub const ACCENT: Color = hex(0x3291FF);
 /// Accent hover shade.
-pub const ACCENT_HOVER: Color = hex(0xA3AAFA);
+pub const ACCENT_HOVER: Color = hex(0x52A8FF);
 /// Accent pressed shade.
-pub const ACCENT_PRESSED: Color = hex(0x7880EE);
+pub const ACCENT_PRESSED: Color = hex(0x0070F3);
 /// [`ACCENT`] at 14% alpha, for soft fills.
 pub const ACCENT_SOFT: Color = with_alpha(ACCENT, 0.14);
 /// Text and icons on solid danger fills.
 pub const ON_SOLID: Color = hex(0xFFFFFF);
 
 /// Positive state: connected, good latency.
-pub const SUCCESS: Color = hex(0x4CC38A);
+pub const SUCCESS: Color = hex(0x45D483);
 /// Intermediate state: connecting, medium latency.
-pub const WARN: Color = hex(0xE5A93D);
+pub const WARN: Color = hex(0xF5A524);
 /// Negative state and destructive actions.
-pub const DANGER: Color = hex(0xE5575B);
+pub const DANGER: Color = hex(0xF75F5F);
 /// Danger hover shade for solid fills.
-pub const DANGER_HOVER: Color = hex(0xEC6C70);
+pub const DANGER_HOVER: Color = hex(0xFF7676);
 /// Danger pressed shade for solid fills.
-pub const DANGER_PRESSED: Color = hex(0xC9474B);
+pub const DANGER_PRESSED: Color = hex(0xE24C4C);
 /// Danger color legible as text on dark backgrounds.
-pub const DANGER_TEXT: Color = hex(0xEE7B7E);
+pub const DANGER_TEXT: Color = hex(0xFF8A8A);
 
 /// Modal backdrop: flat black at 55% alpha.
 pub const SCRIM: Color = with_alpha(hex(0x000000), 0.55);

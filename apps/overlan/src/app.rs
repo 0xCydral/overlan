@@ -38,7 +38,7 @@ use self::playing::{JoinError, Joinable, Running};
 /// How long a toast stays visible.
 const TOAST_DURATION: Duration = Duration::from_millis(2800);
 /// The size the window opens at.
-const WINDOW_SIZE: Size = Size::new(1180.0, 740.0);
+const WINDOW_SIZE: Size = Size::new(1280.0, 820.0);
 
 /// Opens the window and runs the application until it closes.
 pub(crate) fn run() -> iced::Result {
@@ -49,7 +49,7 @@ pub(crate) fn run() -> iced::Result {
         .default_font(theme::font::REGULAR)
         .window(window::Settings {
             size: WINDOW_SIZE,
-            min_size: Some(Size::new(940.0, 600.0)),
+            min_size: Some(Size::new(900.0, 620.0)),
             icon: overlan_ui::brand::window_icon(),
             // Matches `StartupWMClass` of the Linux menu entry.
             #[cfg(target_os = "linux")]
@@ -104,6 +104,8 @@ pub(crate) enum Message {
     StopGame,
     /// A key the focused widget did not use.
     Key(keyboard::Key, keyboard::Modifiers),
+    /// The mouse's back button: leave the open page.
+    GoBack,
     Resized(Size),
     /// Forget a removed membership.
     LeaveRemoved,
@@ -300,8 +302,29 @@ impl App {
 
     // ----- update -------------------------------------------------------
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        let before = self.page_key();
+        let task = self.handle(message);
+        if self.page_key() == before {
+            task
+        } else {
+            Task::batch([
+                task,
+                iced::widget::operation::snap_to(
+                    screen::shell::PAGE,
+                    iced::widget::scrollable::RelativeOffset::START,
+                ),
+            ])
+        }
+    }
+
+    /// Which page is shown: the tab and the open game or member.
+    fn page_key(&self) -> (Tab, Option<usize>, Option<u32>) {
+        (self.current_tab(), self.play.open_game(), self.members.selected())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle(&mut self, message: Message) -> Task<Message> {
         // Anything the user does closes an open context menu.
         if !matches!(
             message,
@@ -327,8 +350,7 @@ impl App {
                 self.perform_all(action)
             }
             Message::Members(msg) => {
-                let status = self.status().unwrap_or(Status::NotJoined);
-                let action = self.members.update(msg, status);
+                let action = self.members.update(msg);
                 self.perform_all(action)
             }
             Message::Chat(msg) => {
@@ -382,6 +404,13 @@ impl App {
             },
             Message::StopGame => self.play_request(play::Request::Stop),
             Message::Key(key, modifiers) => self.on_key(&key, modifiers),
+            Message::GoBack => {
+                if self.palette.is_some() || self.dialog.is_some() {
+                    Task::none()
+                } else {
+                    self.go_back()
+                }
+            }
             Message::Resized(size) => {
                 self.window = size;
                 Task::none()
@@ -433,8 +462,7 @@ impl App {
                 if self.palette.take().is_some() || self.dialog.take().is_some() {
                     return Task::none();
                 }
-                self.play.update(play::Msg::Back);
-                Task::none()
+                self.go_back()
             }
             keyboard::Key::Named(Named::ArrowDown) if self.palette.is_some() => {
                 self.palette_message(palette::Msg::Move(1))
@@ -444,6 +472,18 @@ impl App {
             }
             _ => Task::none(),
         }
+    }
+
+    /// Leaves the open game or member page for its list.
+    fn go_back(&mut self) -> Task<Message> {
+        match self.current_tab() {
+            Tab::Library => {
+                self.play.update(play::Msg::Back);
+            }
+            Tab::Members => self.members.select(None),
+            Tab::Chat | Tab::Manage | Tab::Settings => {}
+        }
+        Task::none()
     }
 
     fn open_palette(&mut self) -> Task<Message> {
@@ -554,6 +594,10 @@ impl App {
                 Task::none()
             }
             Action::Navigate(tab) => self.navigate(tab),
+            Action::Mention(name) => {
+                let actions = self.chat.update(chat::Msg::Mention(name));
+                self.perform_all(actions)
+            }
             Action::SetCovers(on) => {
                 self.prefs.covers = on;
                 self.save_prefs();
@@ -922,18 +966,17 @@ impl App {
             let installing = self.pending.any(|p| *p == Purpose::ApplyUpdate);
             banners.push(screen::shell::update_ready(ctx, update, installing));
         }
-        let sidebar = screen::shell::sidebar(
+        let header = screen::shell::header(
             ctx,
             snapshot,
-            screen::shell::Sidebar {
+            screen::shell::Header {
                 tab,
                 is_owner: self.is_owner(),
                 unread_chat: self.unread_chat,
-                games: self.play.games.len(),
                 running: self.running.as_ref().map(|r| (r.title.as_str(), r.hosting)),
             },
         );
-        let frame = screen::shell::frame(sidebar, banners, page);
+        let frame = screen::shell::frame(header, banners, page);
         container(column![frame])
             .width(Length::Fill)
             .height(Length::Fill)
@@ -989,6 +1032,9 @@ impl App {
 
 /// Keys the app reacts to wherever the focus is.
 fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
+    if let Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) = event {
+        return Some(Message::GoBack);
+    }
     let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
         return None;
     };

@@ -1,43 +1,33 @@
-//! The frame around a joined network: the sidebar, the inset main panel and
-//! the banners at its top.
-//!
-//! The sidebar holds what is always useful: the network and its state, the
-//! search, the sections, the game being played, who is online and, at the
-//! bottom, this device with its connect button and the settings.
+//! The frame around a joined network: the two-row header (the network,
+//! search and this device; then the tabs), the banners under it and the
+//! centered page.
 
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Element, Length, Padding};
-use overlan_ipc::{FailureCode, Member, Snapshot, Status, UpdateInfo};
+use overlan_ipc::{FailureCode, Snapshot, Status, UpdateInfo};
 use overlan_ui::icon::Icon;
 use overlan_ui::style::button as button_style;
 use overlan_ui::style::container as shapes;
-use overlan_ui::theme::metrics::{
-    ITEM_HEIGHT, RADIUS, SIDEBAR_WIDTH, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_CAPTION, TEXT_SMALL,
-};
+use overlan_ui::theme::metrics::{CONTENT_WIDTH, GUTTER, RADIUS, SPACE_MD, TEXT_BASE, TEXT_SMALL};
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::avatar::{avatar, kbd};
-use overlan_ui::widget::button::{Size, Variant, button as ui_button, icon_button};
-use overlan_ui::widget::list::{Trailing, nav_item};
-use overlan_ui::widget::menu::right_click;
-use overlan_ui::widget::spinner::spinner;
-use overlan_ui::widget::tooltip::{Position, explain, tip};
+use overlan_ui::widget::button::{Size, Variant, button as ui_button};
+use overlan_ui::widget::kit::{Tab as TabItem, Tone, pill, tab_bar};
+use overlan_ui::widget::scroll::scroll;
+use overlan_ui::widget::section::divider;
+use overlan_ui::widget::tooltip::{Position, explain_with, tip};
 
 use super::Ctx;
 use crate::action::{MenuTarget, Tab};
 use crate::app::Message;
 use crate::i18n::Key;
-use crate::roster;
 
-/// How many online friends the sidebar lists before "and N more".
-const FRIENDS_SHOWN: usize = 8;
-
-/// What the sidebar shows besides the snapshot.
+/// What the header shows besides the snapshot.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Sidebar<'a> {
+pub(crate) struct Header<'a> {
     pub(crate) tab: Tab,
     pub(crate) is_owner: bool,
     pub(crate) unread_chat: u32,
-    pub(crate) games: usize,
     /// The game Overlan Play is running and whether its room is open.
     pub(crate) running: Option<(&'a str, bool)>,
 }
@@ -51,18 +41,13 @@ pub(crate) const fn status_key(status: Status) -> Key {
     }
 }
 
-/// The color of a status.
-pub(crate) const fn status_color(status: Status) -> iced::Color {
+/// The tone of a status.
+pub(crate) const fn status_tone(status: Status) -> Tone {
     match status {
-        Status::Connected => color::SUCCESS,
-        Status::Connecting | Status::Joining => color::WARN,
-        Status::Disconnected | Status::NotJoined | Status::Removed => color::MUTED,
+        Status::Connected => Tone::Success,
+        Status::Connecting | Status::Joining => Tone::Warn,
+        Status::Disconnected | Status::NotJoined | Status::Removed => Tone::Neutral,
     }
-}
-
-/// The color of a ping: green when good, amber, then red.
-fn ping_tone(ms: u32) -> iced::Color {
-    overlan_ui::widget::status::Quality::from_ping_ms(ms).color()
 }
 
 /// The two letters standing for the network.
@@ -81,16 +66,69 @@ fn initials(name: &str) -> String {
     letters.to_uppercase()
 }
 
-fn dot<'a>(tone: iced::Color) -> Element<'a, Message> {
-    container(space())
-        .width(6)
-        .height(6)
-        .style(move |_theme| shapes::filled(tone, 3.0))
+/// Content centered in the window, at most [`CONTENT_WIDTH`] wide.
+pub(crate) fn centered<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(
+        container(content)
+            .max_width(CONTENT_WIDTH + GUTTER * 2.0)
+            .padding([0.0, GUTTER])
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .center_x(Length::Fill)
+    .into()
+}
+
+/// The id of the page's scroll area, to bring it back to the top when the
+/// page changes.
+pub(crate) const PAGE: &str = "page";
+
+/// Generic over the screen's message, for pages built by screens.
+pub(crate) fn centered_page<'a, M: 'a>(blocks: Vec<Element<'a, M>>) -> Element<'a, M> {
+    scroll(
+        container(
+            container(column(blocks).spacing(28))
+                .max_width(CONTENT_WIDTH + GUTTER * 2.0)
+                .padding(Padding::from([32.0, GUTTER]).bottom(48.0))
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .center_x(Length::Fill),
+    )
+    .id(PAGE)
+    .height(Length::Fill)
+    .into()
+}
+
+/// Content centered in the window that fills its height (the chat).
+pub(crate) fn centered_fill<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    container(
+        container(content)
+            .max_width(CONTENT_WIDTH + GUTTER * 2.0)
+            .padding(Padding::from([32.0, GUTTER]))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .into()
+}
+
+fn logo<'a>() -> Element<'a, Message> {
+    container(text("O").size(14).font(font::BOLD).color(color::ON_PRIMARY))
+        .width(28)
+        .height(28)
+        .center(28)
+        .style(|_theme| shapes::filled(color::PRIMARY, 7.0))
         .into()
 }
 
-/// The network: its initials, name and state. Pressing it opens the
-/// network's menu (connect, copy the address, repair).
+fn slash<'a>() -> Element<'a, Message> {
+    text("/").size(22).color(color::BORDER_STRONGER).into()
+}
+
+/// The network: initials, name and state. Pressing it opens its menu.
 fn network<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Message> {
     let lang = ctx.lang;
     let name = snapshot
@@ -99,352 +137,170 @@ fn network<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Message> {
         .unwrap_or_else(|| "Overlan".to_owned());
     let mark = container(
         text(initials(&name))
-            .size(TEXT_CAPTION)
-            .font(font::SEMIBOLD)
+            .size(10.5)
+            .font(font::BOLD)
             .color(color::TEXT),
     )
-    .width(20)
-    .height(20)
-    .center(20)
-    .style(|_theme| shapes::filled(color::ACTIVE, 5.0));
-    let state: Element<'a, Message> = match (snapshot.status, snapshot.server_quality.rtt_ms) {
-        (Status::Connecting | Status::Joining, _) => spinner(11.0, color::MUTED, ctx.seconds).into(),
-        (Status::Connected, Some(ms)) => row![
-            dot(color::SUCCESS),
-            text(format!("{ms} ms")).size(TEXT_SMALL).color(ping_tone(ms))
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center)
-        .into(),
-        (status, _) => dot(status_color(status)),
+    .width(24)
+    .height(24)
+    .center(24)
+    .style(|_theme| shapes::filled(color::ACTIVE, 12.0));
+    let state = match (snapshot.status, snapshot.server_quality.rtt_ms) {
+        (Status::Connected, Some(ms)) => format!("{} \u{b7} {ms} ms", lang.t(Key::StatusOnline)),
+        (status, _) => lang.t(status_key(status)).to_owned(),
     };
-    let state = explain(
-        state,
-        lang.t(status_key(snapshot.status)),
-        lang.t(Key::SidebarPingTip),
-        Position::Bottom,
-    );
-    let header = row![
+    let content = row![
         mark,
         text(name)
             .size(TEXT_BASE)
-            .font(font::MEDIUM)
+            .font(font::SEMIBOLD)
             .color(color::TEXT)
             .wrapping(text::Wrapping::None),
-        space::horizontal(),
-        state,
+        pill(status_tone(snapshot.status), state, true),
+        Icon::ChevronDown.view(14.0, color::MUTED),
     ]
-    .spacing(SPACE_SM)
+    .spacing(10)
     .align_y(Alignment::Center);
-    let open = button(header.height(Length::Fill))
-        .height(30)
-        .width(Length::Fill)
-        .padding([0.0, 6.0])
+    let open = button(content)
+        .padding([6.0, 8.0])
         .on_press(Message::OpenMenu(
-            iced::Point::new(10.0, 44.0),
+            iced::Point::new(56.0, 56.0),
             MenuTarget::Network,
         ))
         .style(|_theme, status| button_style::row(false, RADIUS, status));
-    tip(open, lang.t(Key::SidebarNetworkTip), Position::Bottom)
+    explain_with(
+        open,
+        Some(Icon::Globe),
+        lang.t(Key::SidebarNetworkTitle),
+        lang.t(Key::SidebarPingTip),
+        Position::Bottom,
+    )
 }
 
-/// The search button: opens the command menu.
+/// The search box: opens the command menu. Narrow windows get an icon.
 fn search<'a>(ctx: &Ctx<'_>) -> Element<'a, Message> {
-    let content = row![
-        Icon::Search.view(13.0, color::MUTED),
-        text(ctx.lang.t(Key::SearchPlaceholder))
-            .size(TEXT_BASE)
-            .color(color::MUTED),
-        space::horizontal(),
-        kbd("Ctrl K"),
-    ]
-    .spacing(SPACE_SM)
-    .align_y(Alignment::Center);
-    button(content.height(Length::Fill))
-        .height(ITEM_HEIGHT)
-        .width(Length::Fill)
-        .padding([0.0, SPACE_SM])
+    let wide = ctx.window.width >= 1080.0;
+    let mut content = row![Icon::Search.view(15.0, color::MUTED)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+    if wide {
+        content = content
+            .push(
+                text(ctx.lang.t(Key::SearchPlaceholder))
+                    .size(TEXT_BASE)
+                    .color(color::MUTED),
+            )
+            .push(space::horizontal())
+            .push(kbd("Ctrl K"));
+    }
+    let field = button(content.height(Length::Fill))
+        .height(36)
+        .width(if wide {
+            Length::Fixed(260.0)
+        } else {
+            Length::Fixed(36.0)
+        })
+        .padding(if wide { [0.0, 12.0] } else { [0.0, 10.0] })
         .on_press(Message::OpenPalette)
         .style(|_theme, status| {
             let mut style = button_style::row(false, RADIUS, status);
-            style.border.color = color::BORDER;
+            style.border.color = color::BORDER_STRONG;
             style.border.width = 1.0;
             if style.background.is_none() {
-                style.background = Some(color::PANEL.into());
+                style.background = Some(color::SURFACE.into());
             }
             style
-        })
-        .into()
+        });
+    tip(field, ctx.lang.t(Key::SearchTip), Position::Bottom)
 }
 
-/// A muted heading in the sidebar.
-fn heading<'a>(label: String, count: Option<usize>) -> Element<'a, Message> {
-    let mut line = row![
-        text(label)
+/// The game being played: a pill that closes it.
+fn now_playing<'a>(ctx: &Ctx<'_>, title: &str) -> Element<'a, Message> {
+    let lang = ctx.lang;
+    let content = row![
+        container(space())
+            .width(7)
+            .height(7)
+            .style(|_theme| shapes::filled(color::SUCCESS, 3.5)),
+        text(lang.tf(Key::PlayingNow, &[("game", title)]))
             .size(TEXT_SMALL)
             .font(font::MEDIUM)
-            .color(color::MUTED)
+            .color(color::TEXT)
+            .wrapping(text::Wrapping::None),
+        Icon::Close.view(13.0, color::TEXT_2),
     ]
-    .spacing(6);
-    if let Some(count) = count {
-        line = line.push(text(count.to_string()).size(TEXT_SMALL).color(color::MUTED));
-    }
-    container(line)
-        .padding(Padding::from([0.0, SPACE_SM]).top(18.0).bottom(4.0))
-        .into()
-}
-
-/// The game being played, with a button that closes it.
-fn now_playing<'a>(ctx: &Ctx<'_>, title: &str, hosting: bool) -> Element<'a, Message> {
-    let lang = ctx.lang;
-    let note = if hosting {
-        Key::PlayRunningHost
-    } else {
-        Key::PlayRunningSolo
-    };
-    let close = tip(
-        icon_button(Icon::Close)
-            .size(Size::Small)
-            .on_press(Message::StopGame),
+    .spacing(8)
+    .align_y(Alignment::Center);
+    tip(
+        button(content)
+            .padding([7.0, 12.0])
+            .on_press(Message::StopGame)
+            .style(|_theme, status| {
+                let mut style = button_style::row(false, 999.0, status);
+                style.border.color = overlan_ui::theme::color::with_alpha(color::SUCCESS, 0.35);
+                style.border.width = 1.0;
+                if style.background.is_none() {
+                    style.background =
+                        Some(overlan_ui::theme::color::with_alpha(color::SUCCESS, 0.08).into());
+                }
+                style
+            }),
         lang.t(Key::PlayClose),
-        Position::Right,
-    );
-    column![
-        heading(lang.t(Key::SidebarNowPlaying).to_owned(), None),
-        container(
-            row![
-                Icon::Gamepad.view(14.0, color::SUCCESS),
-                column![
-                    text(title.to_owned())
-                        .size(TEXT_BASE)
-                        .font(font::MEDIUM)
-                        .color(color::TEXT)
-                        .wrapping(text::Wrapping::None),
-                    text(lang.t(note))
-                        .size(TEXT_CAPTION)
-                        .color(color::MUTED)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(1)
-                .width(Length::Fill),
-                close,
-            ]
-            .spacing(SPACE_SM)
-            .align_y(Alignment::Center),
-        )
-        .padding([6.0, SPACE_SM])
-        .width(Length::Fill)
-        .clip(true)
-        .style(shapes::panel),
-    ]
-    .into()
-}
-
-/// One online friend: avatar, name and what they play. Pressing it opens
-/// their details in Members; a right click opens their menu.
-fn friend(member: &Member) -> Element<'_, Message> {
-    let playing = member.hosting.as_ref().map(|h| h.game.clone());
-    let mut texts = column![
-        text(member.name.as_str())
-            .size(TEXT_BASE)
-            .color(color::TEXT_2)
-            .wrapping(text::Wrapping::None)
-    ];
-    if let Some(game) = playing {
-        texts = texts.push(
-            row![
-                Icon::Gamepad.view(11.0, color::MUTED),
-                text(game)
-                    .size(TEXT_CAPTION)
-                    .color(color::MUTED)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        );
-    }
-    let node = member.node_id;
-    let item = button(
-        row![
-            avatar(&member.name, 18.0, Some(true), color::BG),
-            texts.width(Length::Fill)
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center),
+        Position::Bottom,
     )
-    .width(Length::Fill)
-    .padding([4.0, SPACE_SM])
-    .on_press(Message::ShowMember(node))
-    .style(|_theme, status| button_style::row(false, RADIUS, status));
-    right_click(item, move |at| Message::OpenMenu(at, MenuTarget::Member(node))).into()
 }
 
-/// This device: name, address, the connect button and the settings.
-fn me<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, settings_open: bool) -> Element<'a, Message> {
-    let lang = ctx.lang;
+/// This device: its avatar opens the same menu as the network.
+fn me<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Message> {
     let Some(me) = &snapshot.me else {
         return space().into();
     };
     let online = snapshot.status == Status::Connected;
-    let (power_label, power_tone) = match snapshot.status {
-        Status::Connected => (Key::PowerDisconnect, color::SUCCESS),
-        Status::Connecting => (Key::PowerCancel, color::WARN),
-        _ => (Key::PowerConnect, color::MUTED),
-    };
-    let power = tip(
-        button(Icon::Power.view(14.0, power_tone))
-            .width(26)
-            .height(26)
-            .padding(6)
-            .on_press(Message::TogglePower)
-            .style(|_theme, status| button_style::row(false, RADIUS, status)),
-        lang.t(power_label),
-        Position::Top,
-    );
-    let address = me.address.to_string();
-    let identity = button(
-        row![
-            avatar(&me.name, 24.0, Some(online), color::BG),
-            column![
-                text(me.name.as_str())
-                    .size(TEXT_BASE)
-                    .font(font::MEDIUM)
-                    .color(color::TEXT)
-                    .wrapping(text::Wrapping::None),
-                text(address.clone())
-                    .size(TEXT_CAPTION)
-                    .font(font::MONO)
-                    .color(color::MUTED),
-            ]
-            .width(Length::Fill),
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center),
+    tip(
+        button(avatar(&me.name, 32.0, Some(online), color::BG))
+            .padding(2)
+            .on_press(Message::OpenMenu(
+                iced::Point::new(ctx.window.width - 240.0, 56.0),
+                MenuTarget::Network,
+            ))
+            .style(|_theme, status| button_style::row(false, 999.0, status)),
+        format!("{} \u{b7} {}", me.name, me.address),
+        Position::Bottom,
     )
-    .width(Length::Fill)
-    .padding([4.0, 6.0])
-    .on_press(Message::CopyText(address))
-    .style(|_theme, status| button_style::row(false, RADIUS, status));
-    let gear = tip(
-        button(Icon::Gear.view(14.0, if settings_open { color::TEXT } else { color::TEXT_2 }))
-            .width(26)
-            .height(26)
-            .padding(6)
-            .on_press(Message::Navigate(Tab::Settings))
-            .style(move |_theme, status| button_style::row(settings_open, RADIUS, status)),
-        lang.t(Key::NavSettings),
-        Position::Top,
-    );
-    column![
-        container(space())
-            .width(Length::Fill)
-            .height(1)
-            .style(|_theme| shapes::filled(color::BORDER, 0.0)),
-        container(
-            row![
-                tip(identity, lang.t(Key::CopyAddress), Position::Top),
-                power,
-                gear
-            ]
-            .spacing(2)
-            .align_y(Alignment::Center)
-        )
-        .padding([SPACE_SM, 0.0]),
-    ]
-    .into()
 }
 
-/// The sidebar.
-pub(crate) fn sidebar<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, bar: Sidebar<'_>) -> Element<'a, Message> {
+/// The header: the network, search and this device; then the tabs.
+pub(crate) fn header<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, bar: Header<'_>) -> Element<'a, Message> {
     let lang = ctx.lang;
-    let online: Vec<&Member> = roster::sorted(&snapshot.members)
-        .into_iter()
-        .filter(|m| m.online)
-        .collect();
-    let item = |icon, key, tab: Tab, trailing| {
-        nav_item(
-            icon,
-            lang.t(key),
-            bar.tab == tab,
-            trailing,
-            Message::Navigate(tab),
-        )
+    let mut top = row![logo(), slash(), network(ctx, snapshot), space::horizontal()]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .height(64);
+    if let Some((title, _)) = bar.running {
+        top = top.push(now_playing(ctx, title));
+    }
+    top = top.push(search(ctx)).push(me(ctx, snapshot));
+
+    let tab = |tab: Tab, key: Key, badge: u32| TabItem {
+        label: lang.t(key).to_owned(),
+        badge,
+        selected: bar.tab == tab,
+        on_press: Message::Navigate(tab),
     };
-    let mut nav = column![
-        item(
-            Icon::Library,
-            Key::NavLibrary,
-            Tab::Library,
-            if bar.games > 0 {
-                Trailing::Count(bar.games.to_string())
-            } else {
-                Trailing::None
-            }
-        ),
-        item(
-            Icon::Users,
-            Key::NavMembers,
-            Tab::Members,
-            Trailing::Count(format!("{}/{}", online.len(), snapshot.members.len()))
-        ),
-        item(
-            Icon::Chat,
-            Key::NavChat,
-            Tab::Chat,
-            Trailing::Badge(bar.unread_chat)
-        ),
-    ]
-    .spacing(1);
-    if bar.is_owner {
-        nav = nav.push(item(Icon::Shield, Key::NavManage, Tab::Manage, Trailing::None));
-    }
-
-    let mut body = column![
-        network(ctx, snapshot),
-        container(search(ctx)).padding([6.0, 0.0]),
-        nav
+    let mut tabs = vec![
+        tab(Tab::Members, Key::NavMembers, 0),
+        tab(Tab::Library, Key::NavLibrary, 0),
+        tab(Tab::Chat, Key::NavChat, bar.unread_chat),
     ];
-    if let Some((title, hosting)) = bar.running {
-        body = body.push(now_playing(ctx, title, hosting));
+    if bar.is_owner {
+        tabs.push(tab(Tab::Manage, Key::NavManage, 0));
     }
-    if !online.is_empty() {
-        body = body.push(heading(lang.t(Key::SidebarOnline).to_owned(), Some(online.len())));
-        let mut friends = column![].spacing(1);
-        for member in online.iter().take(FRIENDS_SHOWN) {
-            friends = friends.push(friend(member));
-        }
-        if online.len() > FRIENDS_SHOWN {
-            friends = friends.push(
-                button(
-                    text(lang.tf(
-                        Key::SidebarMore,
-                        &[("n", &(online.len() - FRIENDS_SHOWN).to_string())],
-                    ))
-                    .size(TEXT_SMALL)
-                    .color(color::MUTED),
-                )
-                .padding([4.0, SPACE_SM])
-                .on_press(Message::Navigate(Tab::Members))
-                .style(|_theme, status| button_style::row(false, RADIUS, status)),
-            );
-        }
-        body = body.push(friends);
-    }
+    tabs.push(tab(Tab::Settings, Key::NavSettings, 0));
 
-    column![
-        scrollable(body.spacing(0))
-            .direction(overlan_ui::style::scrollable::direction())
-            .style(overlan_ui::style::scrollable::scrollable)
-            .height(Length::Fill),
-        me(ctx, snapshot, bar.tab == Tab::Settings),
-    ]
-    .width(SIDEBAR_WIDTH)
-    .height(Length::Fill)
-    .padding(Padding::from([10.0, SPACE_SM]).bottom(0.0))
-    .into()
+    column![centered(column![top, tab_bar(tabs)]), divider(),].into()
 }
 
-/// A slim banner across the top of the main panel.
+/// A slim banner across the top of the page.
 fn banner(
     tone: iced::Color,
     icon: Icon,
@@ -452,7 +308,7 @@ fn banner(
     actions: Vec<Element<'_, Message>>,
 ) -> Element<'_, Message> {
     let line = row![
-        icon.view(14.0, tone),
+        icon.view(16.0, tone),
         text(message)
             .size(TEXT_BASE)
             .color(color::TEXT)
@@ -463,14 +319,11 @@ fn banner(
     .spacing(SPACE_MD)
     .align_y(Alignment::Center);
     column![
-        container(line)
-            .padding([7.0, SPACE_MD + 4.0])
+        container(centered(line))
+            .padding([10.0, 0.0])
             .width(Length::Fill)
-            .style(move |_theme| shapes::filled(color::with_alpha(tone, 0.08), 0.0)),
-        container(space())
-            .width(Length::Fill)
-            .height(1)
-            .style(|_theme| shapes::filled(color::BORDER, 0.0)),
+            .style(move |_theme| shapes::filled(overlan_ui::theme::color::with_alpha(tone, 0.07), 0.0)),
+        divider(),
     ]
     .into()
 }
@@ -525,27 +378,17 @@ pub(crate) fn update_ready<'a>(ctx: &Ctx<'_>, update: &UpdateInfo, installing: b
     banner(color::ACCENT, Icon::Download, title, actions)
 }
 
-/// Places the sidebar next to the inset main panel, with the banners at the
-/// top of the panel.
+/// Stacks the header, the banners and the page.
 pub(crate) fn frame<'a>(
-    sidebar: Element<'a, Message>,
+    header: Element<'a, Message>,
     banners: Vec<Element<'a, Message>>,
     page: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let panel = column(banners).push(container(page).height(Length::Fill));
-    row![
-        sidebar,
-        container(
-            container(panel)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true)
-                .style(shapes::main_panel)
-        )
-        .padding(Padding::from(SPACE_SM).left(0.0)),
-    ]
-    .height(Length::Fill)
-    .into()
+    column![header]
+        .extend(banners)
+        .push(container(page).height(Length::Fill))
+        .height(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]

@@ -1,25 +1,23 @@
 //! Owner tools, in three views: invites, members and the server.
 
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length, Point};
 use overlan_ipc::{AdminCommand, InviteInfo, Member, RequestKind, Role, ServerStats, Snapshot};
 use overlan_ui::icon::Icon;
-use overlan_ui::style::button as button_style;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::{Size, Variant, button as ui_button, icon_button};
 use overlan_ui::widget::field::selectable;
 use overlan_ui::widget::input::field;
-use overlan_ui::widget::list::{Crumb, top_bar};
+use overlan_ui::widget::kit::{Tab as KitTab, page_header, tab_bar};
 use overlan_ui::widget::menu::right_click;
-use overlan_ui::widget::property::{
-    help, label, page_title, property, setting, settings_group, settings_section, value,
-};
+use overlan_ui::widget::property::{help, label, property, setting, settings_group, settings_section, value};
 use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::tooltip::{Position, tip};
 
-use super::{Ctx, reading_page};
+use super::Ctx;
+use super::shell::centered_page;
 use crate::action::{Action, Dialog, MenuTarget, Purpose};
 use crate::format;
 use crate::i18n::{Key, Lang};
@@ -190,39 +188,50 @@ fn invite_message(lang: Lang, code: &str) -> String {
 /// The page.
 pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     let lang = ctx.lang;
-    let tab = |view: View, key: Key| {
-        let current = state.view == view;
-        button(
-            text(lang.t(key))
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(if current { color::TEXT } else { color::TEXT_2 }),
-        )
-        .padding([4.0, 10.0])
-        .on_press(Msg::Show(view))
-        .style(move |_theme, status| button_style::row(current, 6.0, status))
-    };
-    let bar = top_bar(
-        vec![Crumb {
-            label: lang.t(Key::NavManage).to_owned(),
-            on_press: None,
-        }],
-        vec![
-            row![
-                tab(View::Invites, Key::AdminInvites),
-                tab(View::Members, Key::NavMembers),
-                tab(View::Server, Key::AdminServer),
-            ]
-            .spacing(2)
-            .into(),
-        ],
-    );
+    let tabs = tab_bar(vec![
+        KitTab {
+            label: lang.t(Key::AdminInvites).to_owned(),
+            badge: 0,
+            selected: state.view == View::Invites,
+            on_press: Msg::Show(View::Invites),
+        },
+        KitTab {
+            label: lang.t(Key::NavMembers).to_owned(),
+            badge: 0,
+            selected: state.view == View::Members,
+            on_press: Msg::Show(View::Members),
+        },
+        KitTab {
+            label: lang.t(Key::AdminServer).to_owned(),
+            badge: 0,
+            selected: state.view == View::Server,
+            on_press: Msg::Show(View::Server),
+        },
+    ]);
     let page = match state.view {
         View::Invites => invites_view(state, ctx),
         View::Members => members_view(lang, snapshot),
         View::Server => server_view(state, ctx),
     };
-    column![bar, page].into()
+    centered_page(vec![
+        page_header(lang.t(Key::NavManage), lang.t(Key::AdminLead), Vec::new()),
+        column![tabs, overlan_ui::widget::section::divider()].into(),
+        page,
+    ])
+}
+
+/// The blocks of a view, stacked.
+fn column_blocks(blocks: Vec<Element<'_, Msg>>) -> Element<'_, Msg> {
+    column(blocks).spacing(28).width(Length::Fill).into()
+}
+
+/// The line that explains a view.
+fn intro<'a>(body: &str) -> Element<'a, Msg> {
+    text(body.to_owned())
+        .size(TEXT_BASE)
+        .color(color::TEXT_2)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .into()
 }
 
 fn invites_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
@@ -304,8 +313,8 @@ fn invites_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
                 .collect(),
         ),
     };
-    reading_page(vec![
-        page_title(lang.t(Key::AdminInvites), lang.t(Key::AdminInvitesText)),
+    column_blocks(vec![
+        intro(lang.t(Key::AdminInvitesText)),
         new.into(),
         column![
             text(lang.t(Key::PendingSection))
@@ -369,10 +378,7 @@ fn members_view<'a>(lang: Lang, snapshot: &'a Snapshot) -> Element<'a, Msg> {
                 .collect(),
         )
     };
-    reading_page(vec![
-        page_title(lang.t(Key::NavMembers), lang.t(Key::AdminMembersText)),
-        list,
-    ])
+    column_blocks(vec![intro(lang.t(Key::AdminMembersText)), list])
 }
 
 fn member_row(member: &Member, lang: Lang, now: u64) -> Element<'_, Msg> {
@@ -494,8 +500,8 @@ fn server_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
         hint,
     ]
     .spacing(6);
-    reading_page(vec![
-        page_title(lang.t(Key::AdminServer), lang.t(Key::AdminServerText)),
+    column_blocks(vec![
+        intro(lang.t(Key::AdminServerText)),
         usage.into(),
         settings_section(
             lang.t(Key::AdvancedZone),

@@ -44,8 +44,8 @@ pub(crate) enum Dialog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Tab {
     #[default]
-    Library,
     Members,
+    Library,
     Chat,
     Manage,
     Settings,
@@ -85,4 +85,6 @@ pub(crate) enum Action {
     Navigate(Tab),
     /// Fetch cover art for the library, or stop.
     SetCovers(bool),
+    /// Start a chat message to someone.
+    Mention(String),
 }

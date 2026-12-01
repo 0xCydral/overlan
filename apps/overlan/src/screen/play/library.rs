@@ -1,37 +1,42 @@
-//! The library: friends' open games, then every game as a cover tile.
+//! The library: friends' games in progress, then every game in one of three
+//! views (compact rows, a full list, or cards with large covers).
 
 use std::fmt;
 use std::net::IpAddr;
 
-use iced::widget::{button, column, container, image, row, space, stack, text};
+use iced::widget::{button, column, container, image, row, space, text};
 use iced::{Alignment, ContentFit, Element, Length};
 use overlan_ipc::{Member, Snapshot};
 use overlan_ui::icon::Icon;
-use overlan_ui::style::button as button_style;
 use overlan_ui::style::container as shapes;
-use overlan_ui::theme::metrics::{RADIUS, SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
+use overlan_ui::theme::metrics::{
+    CONTENT_WIDTH, GUTTER, SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL,
+};
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::avatar::avatar;
-use overlan_ui::widget::button::{Size, Variant, button as ui_button, icon_button};
+use overlan_ui::widget::button::{Variant, button as ui_button, icon_button};
 use overlan_ui::widget::field::filter;
 use overlan_ui::widget::input::field;
-use overlan_ui::widget::list::{Crumb, group_header, list_row, meta, top_bar};
+use overlan_ui::widget::kit::{
+    Choice as ViewChoice, bordered, column_name, page_header, pill, player_dots, section_title, table_header,
+    view_switch,
+};
+use overlan_ui::widget::list::list_row;
 use overlan_ui::widget::menu::right_click;
-use overlan_ui::widget::scroll::scroll;
-use overlan_ui::widget::section::divider;
 use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::tooltip::{Position, tip};
 
-use super::{Msg, Setup, Sort, State, badge, has_room};
+use super::{Msg, Setup, Sort, State, View, badge, has_room, megabytes, mode_mark, readiness};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::library::Game;
+use crate::screen::shell::centered_page;
 use crate::screen::{Ctx, empty_state};
 
-/// Narrowest a tile gets.
-const TILE_MIN: f32 = 150.0;
-/// Space between tiles.
-const GAP: f32 = 18.0;
+/// Narrowest a card gets.
+const CARD_MIN: f32 = 190.0;
+/// Space between cards.
+const GAP: f32 = 16.0;
 
 /// A labelled option of a drop-down.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +90,11 @@ pub(super) fn view<'a>(
     setup: Setup<'a>,
 ) -> Element<'a, Msg> {
     let lang = ctx.lang;
+    let ready = state
+        .games
+        .iter()
+        .filter(|g| readiness(state, g.console).1 == Key::StatusReady)
+        .count();
     let refresh = tip(
         icon_button(Icon::Refresh).on_press_maybe((!state.scanning).then_some(Msg::Rescan)),
         lang.t(Key::PlayRescan),
@@ -97,11 +107,15 @@ pub(super) fn view<'a>(
         setup.folder.map_or_else(String::new, |f| f.display().to_string()),
         Position::Bottom,
     );
-    let bar = top_bar(
-        vec![Crumb {
-            label: lang.t(Key::NavLibrary).to_owned(),
-            on_press: None,
-        }],
+    let header = page_header(
+        lang.t(Key::NavLibrary),
+        lang.tf(
+            Key::LibrarySummary,
+            &[
+                ("n", &state.games.len().to_string()),
+                ("ready", &ready.to_string()),
+            ],
+        ),
         vec![refresh, folder],
     );
 
@@ -109,63 +123,58 @@ pub(super) fn view<'a>(
     let current = consoles.iter().find(|c| c.value == state.filter).cloned();
     let sorts = sort_choices(lang);
     let sort = sorts.iter().find(|c| c.value == state.sort).cloned();
-    let shown = state.shown();
-    let count = if shown.len() == state.games.len() {
-        lang.tf(Key::LibraryCount, &[("n", &state.games.len().to_string())])
-    } else {
-        lang.tf(
-            Key::LibraryCountOf,
-            &[
-                ("n", &shown.len().to_string()),
-                ("total", &state.games.len().to_string()),
-            ],
-        )
-    };
-    let filters = column![
-        container(
-            row![
-                filter(
-                    Icon::Filter,
-                    lang.t(Key::FilterConsole),
-                    consoles,
-                    current,
-                    |c: Choice<Option<Console>>| { Msg::Filter(c.value) }
-                ),
-                filter(
-                    Icon::Sort,
-                    lang.t(Key::FilterOrder),
-                    sorts,
-                    sort,
-                    |c: Choice<Sort>| Msg::Sort(c.value)
-                ),
-                field(lang.t(Key::PlaySearch), &state.query)
-                    .on_input(Msg::Search)
-                    .width(Length::Fixed(200.0))
-                    .size(TEXT_SMALL),
-                space::horizontal(),
-                meta(count),
-            ]
-            .spacing(SPACE_SM)
-            .align_y(Alignment::Center),
-        )
-        .padding([SPACE_SM, SPACE_LG]),
-        divider(),
-    ];
+    let views = view_switch(vec![
+        ViewChoice {
+            icon: Icon::Rows,
+            label: lang.t(Key::ViewRows).to_owned(),
+            selected: state.view == View::Rows,
+            on_press: Msg::View(View::Rows),
+        },
+        ViewChoice {
+            icon: Icon::List,
+            label: lang.t(Key::ViewList).to_owned(),
+            selected: state.view == View::List,
+            on_press: Msg::View(View::List),
+        },
+        ViewChoice {
+            icon: Icon::Cards,
+            label: lang.t(Key::ViewCards).to_owned(),
+            selected: state.view == View::Cards,
+            on_press: Msg::View(View::Cards),
+        },
+    ]);
+    let toolbar = row![
+        field(lang.t(Key::PlaySearch), &state.query)
+            .on_input(Msg::Search)
+            .width(Length::Fill),
+        filter(
+            Icon::Filter,
+            lang.t(Key::FilterConsole),
+            consoles,
+            current,
+            |c: Choice<Option<Console>>| Msg::Filter(c.value)
+        ),
+        filter(
+            Icon::Sort,
+            lang.t(Key::FilterOrder),
+            sorts,
+            sort,
+            |c: Choice<Sort>| Msg::Sort(c.value)
+        ),
+        views,
+    ]
+    .spacing(SPACE_SM)
+    .align_y(Alignment::Center);
 
-    let mut body = column![];
+    let mut blocks = vec![header];
     if let Some(rooms) = rooms(state, ctx, snapshot, setup) {
-        body = body.push(rooms);
+        blocks.push(rooms);
     }
-    body = body.push(group_header(
-        lang.t(Key::LibraryAll),
-        Some(shown.len()),
-        true,
-        None,
-    ));
-    if state.scanning && state.games.is_empty() {
-        body = body.push(tiles_skeleton(ctx));
+    let shown = state.shown();
+    let body: Element<'a, Msg> = if state.scanning && state.games.is_empty() {
+        rows_skeleton(ctx)
     } else if state.games.is_empty() {
-        body = body.push(empty_state(
+        bordered(empty_state(
             Icon::Folder,
             lang.t(Key::PlayNoGamesTitle),
             lang.t(Key::PlayNoGamesText),
@@ -175,23 +184,62 @@ pub(super) fn view<'a>(
                     .on_press(Msg::PickFolder)
                     .into(),
             ),
-        ));
+        ))
+        .into()
     } else if shown.is_empty() {
-        body = body.push(empty_state(
+        bordered(empty_state(
             Icon::Search,
             lang.t(Key::LibraryNoMatchTitle),
             lang.t(Key::LibraryNoMatchText),
             None,
-        ));
+        ))
+        .into()
     } else {
-        body = body.push(grid(state, lang, &shown, ctx.panel_width()));
-    }
-    column![bar, filters, scroll(body).height(Length::Fill)].into()
+        match state.view {
+            View::Rows => compact(state, lang, &shown),
+            View::List => table(state, ctx, &shown),
+            View::Cards => cards(state, ctx, &shown),
+        }
+    };
+    blocks.push(column![toolbar, body].spacing(16).into());
+    centered_page(blocks)
+}
+
+/// A game's cover in `width` x `height`, or its console's badge.
+fn thumb<'a>(state: &'a State, game: &Game, width: f32, height: f32) -> Element<'a, Msg> {
+    let inner: Element<'a, Msg> = match state.covers.get(&game.path) {
+        Some(cover) => image(image::Handle::from_path(&cover.art))
+            .content_fit(ContentFit::Cover)
+            .width(width)
+            .height(height)
+            .into(),
+        None => badge(game.console, (width * 0.28).max(9.0)),
+    };
+    container(inner)
+        .width(width)
+        .height(height)
+        .clip(true)
+        .style(|_theme| iced::widget::container::Style {
+            background: Some(color::RAISED.into()),
+            border: iced::Border {
+                color: color::BORDER_STRONG,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..iced::widget::container::Style::default()
+        })
+        .into()
+}
+
+/// Whether the game can start, as a pill.
+fn status_pill<'a>(state: &State, lang: Lang, game: &Game) -> Element<'a, Msg> {
+    let (tone, key) = readiness(state, game.console);
+    pill(tone, lang.t(key), true)
 }
 
 /// Friends' open game rooms, each with a join button.
 fn rooms<'a>(
-    state: &State,
+    state: &'a State,
     ctx: &Ctx<'_>,
     snapshot: &'a Snapshot,
     setup: Setup<'_>,
@@ -201,189 +249,300 @@ fn rooms<'a>(
     if open.is_empty() {
         return None;
     }
-    let mut list = column![group_header(lang.t(Key::PlayRooms), Some(open.len()), true, None)];
+    let mut list = column![];
     for member in open {
-        let game = member.hosting.as_ref().map_or("", |h| h.game.as_str());
+        let game_title = member.hosting.as_ref().map_or("", |h| h.game.as_str());
         let address = IpAddr::V4(member.address);
         let joining = state.joining == Some(address);
         let free = setup.running.is_none() && state.joining.is_none();
-        let join = ui_button(lang.t(Key::PlayJoin))
-            .variant(Variant::Primary)
-            .size(Size::Small)
-            .loading_maybe(joining.then_some(ctx.seconds))
-            .on_press_maybe(free.then_some(Msg::Join(address)));
-        let cover = state
+        let local = state
             .games
             .iter()
-            .find(|g| g.title.eq_ignore_ascii_case(game))
-            .and_then(|g| state.covers.get(&g.path));
-        let thumb: Element<'a, Msg> = match cover {
-            Some(cover) => container(
-                image(image::Handle::from_path(&cover.art))
-                    .content_fit(ContentFit::Cover)
-                    .width(26)
-                    .height(26),
-            )
-            .clip(true)
-            .style(|_theme| shapes::filled(color::SURFACE, 4.0))
-            .into(),
-            None => container(Icon::Gamepad.view(14.0, color::MUTED))
-                .width(26)
-                .height(26)
-                .center(26)
-                .style(|_theme| shapes::filled(color::SURFACE, 4.0))
+            .find(|g| g.title.eq_ignore_ascii_case(game_title));
+        let art: Element<'a, Msg> = match local {
+            Some(game) => thumb(state, game, 36.0, 46.0),
+            None => container(Icon::Gamepad.view(16.0, color::TEXT_2))
+                .width(36)
+                .height(46)
+                .center(36)
+                .style(|_theme| shapes::filled(color::RAISED, 5.0))
                 .into(),
         };
         let line = row![
-            thumb,
-            text(game.to_owned())
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(color::TEXT)
-                .wrapping(text::Wrapping::None),
-            space::horizontal(),
-            avatar(&member.name, 18.0, None, color::PANEL),
-            text(lang.tf(Key::PlayRoomBy, &[("name", &member.name)]))
-                .size(TEXT_SMALL)
-                .color(color::TEXT_2),
-            join,
+            art,
+            column![
+                text(game_title.to_owned())
+                    .size(TEXT_BASE)
+                    .font(font::SEMIBOLD)
+                    .color(color::TEXT),
+                row![
+                    avatar(&member.name, 18.0, None, color::SURFACE),
+                    text(lang.tf(Key::PlayRoomBy, &[("name", &member.name)]))
+                        .size(TEXT_SMALL)
+                        .color(color::TEXT_2),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            pill(
+                overlan_ui::widget::kit::Tone::Success,
+                lang.t(Key::RoomLive),
+                true
+            ),
+            ui_button(lang.t(Key::PlayJoin))
+                .variant(Variant::Primary)
+                .loading_maybe(joining.then_some(ctx.seconds))
+                .on_press_maybe(free.then_some(Msg::Join(address))),
         ]
         .spacing(SPACE_MD)
         .align_y(Alignment::Center);
-        list = list.push(list_row(line).height(46.0).view());
+        list = list.push(list_row(line).height(70.0).view());
     }
-    Some(list.into())
+    Some(
+        column![section_title(lang.t(Key::PlayRooms)), bordered(list)]
+            .spacing(12)
+            .into(),
+    )
 }
 
-/// Every shown game as a tile, in as many columns as fit the panel.
-fn grid<'a>(state: &'a State, lang: Lang, shown: &[usize], panel_width: f32) -> Element<'a, Msg> {
-    let width = panel_width - SPACE_LG * 2.0;
+/// The compact view: one row per game, the key facts at the right.
+fn compact<'a>(state: &'a State, lang: Lang, shown: &[usize]) -> Element<'a, Msg> {
+    let mut list = column![];
+    for &index in shown {
+        let game = &state.games[index];
+        let line = row![
+            thumb(state, game, 30.0, 38.0),
+            column![
+                text(game.title.as_str())
+                    .size(TEXT_BASE)
+                    .font(font::SEMIBOLD)
+                    .color(color::TEXT)
+                    .wrapping(text::Wrapping::None),
+                text(game.console.name()).size(TEXT_SMALL).color(color::TEXT_2),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            mode_mark(lang, game.console, false),
+            tip(
+                row![
+                    Icon::Users.view(15.0, color::TEXT_2),
+                    text(game.console.max_players().to_string())
+                        .size(TEXT_BASE)
+                        .color(color::TEXT_2)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                lang.tf(
+                    Key::PlayersUpToLong,
+                    &[("n", &game.console.max_players().to_string())]
+                ),
+                Position::Top,
+            ),
+            container(status_pill(state, lang, game))
+                .width(150)
+                .align_x(Alignment::End),
+            Icon::ChevronRight.view(16.0, color::MUTED),
+        ]
+        .spacing(SPACE_LG)
+        .align_y(Alignment::Center);
+        let item = list_row(line).height(58.0).on_press(Msg::Open(index)).view();
+        list = list.push(right_click(item, move |at| Msg::Menu(at, index)));
+    }
+    bordered(list).into()
+}
+
+/// The list view: a table with every detail.
+fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let wide = ctx.window.width >= 1100.0;
+    let mut head = row![
+        space().width(36),
+        container(column_name(lang.t(Key::ColumnGame))).width(Length::FillPortion(3)),
+        container(column_name(lang.t(Key::PropConsole))).width(Length::FillPortion(2)),
+        container(column_name(lang.t(Key::PropPlayers))).width(110),
+        container(column_name(lang.t(Key::PropOnline))).width(Length::FillPortion(2)),
+        container(column_name(lang.t(Key::PropStatus))).width(150),
+    ]
+    .spacing(SPACE_LG)
+    .align_y(Alignment::Center);
+    if wide {
+        head = head.push(container(column_name(lang.t(Key::PropSize))).width(70));
+    }
+    let mut list = column![table_header(head.into())];
+    for &index in shown {
+        let game = &state.games[index];
+        let max = game.console.max_players();
+        let mut line = row![
+            thumb(state, game, 36.0, 46.0),
+            container(
+                text(game.title.as_str())
+                    .size(TEXT_BASE)
+                    .font(font::SEMIBOLD)
+                    .color(color::TEXT)
+                    .wrapping(text::Wrapping::None)
+            )
+            .width(Length::FillPortion(3))
+            .clip(true),
+            container(text(game.console.name()).size(TEXT_BASE).color(color::TEXT_2))
+                .width(Length::FillPortion(2))
+                .clip(true),
+            container(
+                row![
+                    player_dots(max, 5),
+                    text(max.to_string()).size(TEXT_SMALL).color(color::TEXT_2)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+            )
+            .width(110),
+            container(mode_mark(lang, game.console, true))
+                .width(Length::FillPortion(2))
+                .clip(true),
+            container(status_pill(state, lang, game)).width(150),
+        ]
+        .spacing(SPACE_LG)
+        .align_y(Alignment::Center);
+        if wide {
+            line = line.push(
+                container(
+                    text(megabytes(game.size))
+                        .size(TEXT_SMALL)
+                        .font(font::MONO)
+                        .color(color::TEXT_2),
+                )
+                .width(70),
+            );
+        }
+        let item = list_row(line).height(66.0).on_press(Msg::Open(index)).view();
+        list = list.push(right_click(item, move |at| Msg::Menu(at, index)));
+    }
+    bordered(list).into()
+}
+
+/// The cards view: large covers in as many columns as fit.
+fn cards<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let width = (ctx.window.width - GUTTER * 2.0).min(CONTENT_WIDTH);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let columns = (((width + GAP) / (TILE_MIN + GAP)).floor() as usize).clamp(2, 9);
+    let columns = (((width + GAP) / (CARD_MIN + GAP)).floor() as usize).clamp(2, 7);
     #[allow(clippy::cast_precision_loss)]
-    let tile = ((width - GAP * (columns as f32 - 1.0)) / columns as f32).floor();
+    let card = ((width - GAP * (columns as f32 - 1.0)) / columns as f32).floor();
     let mut rows = column![].spacing(GAP);
     for chunk in shown.chunks(columns) {
         let mut line = row![].spacing(GAP);
         for &index in chunk {
-            line = line.push(tile_view(state, lang, index, &state.games[index], tile));
+            line = line.push(card_view(state, lang, index, &state.games[index], card));
         }
         rows = rows.push(line);
     }
-    container(rows).padding([SPACE_LG + 2.0, SPACE_LG]).into()
+    rows.into()
 }
 
-/// One game: its cover (or its console's badge), title and console.
-fn tile_view<'a>(state: &'a State, lang: Lang, index: usize, game: &'a Game, width: f32) -> Element<'a, Msg> {
-    let height = (width * 4.0 / 3.0).round();
-    let installed = state.installed.contains(&game.console);
+fn card_view<'a>(state: &'a State, lang: Lang, index: usize, game: &'a Game, width: f32) -> Element<'a, Msg> {
+    let art_height = (width * 1.05).round();
     let art: Element<'a, Msg> = match state.covers.get(&game.path) {
-        Some(cover) => stack![
-            image(image::Handle::from_path(&cover.backdrop))
-                .content_fit(ContentFit::Cover)
-                .width(Length::Fill)
-                .height(Length::Fill),
-            container(
-                image(image::Handle::from_path(&cover.art))
-                    .content_fit(ContentFit::Contain)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .padding(6),
-        ]
-        .into(),
-        None => badge(game.console, 18.0),
-    };
-    let mut layers = stack![art];
-    if !installed {
-        layers = layers.push(
-            container(
-                container(
-                    row![
-                        Icon::Download.view(12.0, color::TEXT_2),
-                        text(lang.t(Key::TileNotInstalled))
-                            .size(TEXT_SMALL)
-                            .color(color::WARN)
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([3.0, 7.0])
-                .style(|_theme| shapes::filled(color::with_alpha(color::BG, 0.85), 4.0)),
-            )
+        Some(cover) => image(image::Handle::from_path(&cover.art))
+            .content_fit(ContentFit::Contain)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(8)
-            .align_x(Alignment::Start)
-            .align_y(Alignment::End)
-            .style(|_theme| shapes::filled(color::with_alpha(color::BG, 0.35), 0.0)),
-        );
-    }
-    let frame = container(layers)
-        .width(width)
-        .height(height)
-        .clip(true)
-        .style(|_theme| iced::widget::container::Style {
-            background: Some(color::SURFACE.into()),
-            border: iced::Border {
-                color: color::BORDER,
-                width: 1.0,
-                radius: RADIUS.into(),
-            },
-            ..iced::widget::container::Style::default()
-        });
-    // About 7 px a character at this size.
+            .into(),
+        None => badge(game.console, 22.0),
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let fits = ((width / 7.2).floor() as usize).max(8);
+    let fits = ((width / 8.0).floor() as usize).max(8);
     let title = overlan_ui::widget::text::ellipsize(&game.title, fits);
     let cut = title != game.title;
-    let caption = column![
+    let (tone, key) = readiness(state, game.console);
+    let body = column![
         text(title)
             .size(TEXT_BASE)
-            .font(font::MEDIUM)
+            .font(font::SEMIBOLD)
             .color(color::TEXT)
             .wrapping(text::Wrapping::None),
-        text(game.console.name())
-            .size(TEXT_SMALL)
-            .color(color::MUTED)
-            .wrapping(text::Wrapping::None),
+        row![
+            text(game.console.name())
+                .size(TEXT_SMALL)
+                .color(color::TEXT_2)
+                .wrapping(text::Wrapping::None),
+            space::horizontal(),
+            mode_mark(lang, game.console, false),
+            Icon::Users.view(14.0, color::TEXT_2),
+            text(game.console.max_players().to_string())
+                .size(TEXT_SMALL)
+                .color(color::TEXT_2),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
     ]
-    .spacing(1)
-    .width(width)
-    .clip(true);
-    let item = button(column![frame, caption].spacing(SPACE_SM))
-        .padding(0)
-        .on_press(Msg::Open(index))
-        .style(|theme, status| {
-            let mut style = button_style::bare(theme, status);
-            if matches!(
-                status,
-                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-            ) {
-                style.text_color = color::PRIMARY_HOVER;
-            }
-            style
-        });
-    let item: Element<'a, Msg> = if cut {
-        tip(item, game.title.clone(), Position::Bottom)
-    } else {
-        item.into()
-    };
-    right_click(item, move |at| Msg::Menu(at, index)).into()
-}
-
-/// Placeholder tiles while the folder is scanned.
-fn tiles_skeleton<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    let mut line = row![].spacing(GAP);
-    for _ in 0..5 {
-        line = line.push(
-            column![
-                skeleton(TILE_MIN, TILE_MIN * 4.0 / 3.0, ctx.seconds),
-                skeleton(TILE_MIN * 0.8, 12, ctx.seconds),
-                skeleton(TILE_MIN * 0.5, 10, ctx.seconds),
-            ]
-            .spacing(SPACE_SM),
+    .spacing(6);
+    let mut cover = column![
+        container(art)
+            .width(Length::Fill)
+            .height(art_height)
+            .padding(14)
+            .style(|_theme| shapes::filled(color::RAISED, 0.0)),
+    ];
+    if tone != overlan_ui::widget::kit::Tone::Success {
+        cover = cover.push(
+            container(pill(tone, lang.t(key), true))
+                .padding([8.0, 14.0])
+                .width(Length::Fill)
+                .style(|_theme| shapes::filled(color::RAISED, 0.0)),
         );
     }
-    container(line).padding([SPACE_LG + 2.0, SPACE_LG]).into()
+    let card =
+        button(column![cover, container(body).padding([12.0, 14.0]).width(Length::Fill)].width(Length::Fill))
+            .width(width)
+            .padding(0)
+            .on_press(Msg::Open(index))
+            .style(|_theme, status| {
+                let hovered = matches!(
+                    status,
+                    iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+                );
+                iced::widget::button::Style {
+                    background: Some(color::SURFACE.into()),
+                    text_color: color::TEXT,
+                    border: iced::Border {
+                        color: if hovered {
+                            color::BORDER_STRONGER
+                        } else {
+                            color::BORDER
+                        },
+                        width: 1.0,
+                        radius: 12.0.into(),
+                    },
+                    ..iced::widget::button::Style::default()
+                }
+            });
+    let card: Element<'a, Msg> = if cut {
+        tip(card, game.title.clone(), Position::Bottom)
+    } else {
+        card.into()
+    };
+    right_click(card, move |at| Msg::Menu(at, index)).into()
+}
+
+/// Placeholder rows while the folder is scanned.
+fn rows_skeleton<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+    let mut list = column![];
+    for _ in 0..6 {
+        list = list.push(
+            list_row(
+                row![
+                    skeleton(30, 38, ctx.seconds),
+                    column![skeleton(220, 13, ctx.seconds), skeleton(120, 11, ctx.seconds)].spacing(6),
+                    space::horizontal(),
+                    skeleton(90, 20, ctx.seconds),
+                ]
+                .spacing(SPACE_LG)
+                .align_y(Alignment::Center),
+            )
+            .height(58.0)
+            .view(),
+        );
+    }
+    bordered(list).into()
 }

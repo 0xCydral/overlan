@@ -1,5 +1,5 @@
-//! A game's page: how it is played with friends, its buttons, and its
-//! details with the cover on the right.
+//! A game's page: a back button, the cover, the buttons, the facts, how it
+//! is played with friends (drawn), and its file.
 
 use std::path::Path;
 
@@ -7,26 +7,26 @@ use iced::widget::{column, container, image, row, space, text};
 use iced::{Alignment, ContentFit, Element, Length};
 use overlan_ui::icon::Icon;
 use overlan_ui::style::container as shapes;
-use overlan_ui::theme::metrics::{
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TEXT_BASE, TEXT_DISPLAY, TEXT_SMALL,
-};
+use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, TEXT_BASE, TEXT_DISPLAY, TEXT_SMALL};
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::button::{Size, Variant, button};
-use overlan_ui::widget::list::{Crumb, top_bar};
+use overlan_ui::widget::kit::{
+    Stat, Tone, back_button, bordered, icon_box, pill, player_dots, section_title, stat_label, stat_strip,
+};
 use overlan_ui::widget::menu::more_button;
 use overlan_ui::widget::property::{help, label, property, value};
-use overlan_ui::widget::scroll::scroll;
 use overlan_ui::widget::section::divider;
 
-use super::{Msg, Setup, State, badge, busy_note, megabytes};
+use super::{Msg, Setup, State, badge, busy_note, megabytes, mode_look, readiness};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::launch::Way;
 use crate::play::library::Game;
-use crate::screen::{Ctx, properties};
+use crate::screen::Ctx;
+use crate::screen::shell::centered_page;
 
-/// Width of the cover in the properties panel.
-const COVER_WIDTH: f32 = 252.0;
+/// Width of the cover column.
+const COVER_WIDTH: f32 = 300.0;
 
 /// One way to play, as offered on the page.
 struct Option_ {
@@ -36,6 +36,19 @@ struct Option_ {
     way: Way,
     button: Key,
     recommended: bool,
+    /// What the picture of the way shows: screens and controllers.
+    flow: Flow,
+}
+
+/// The little picture of a way to play.
+#[derive(Clone, Copy)]
+enum Flow {
+    /// Several PCs linked: each one plays.
+    EachOwn,
+    /// One screen, several controllers.
+    Shared,
+    /// One screen, one controller.
+    Alone,
 }
 
 /// The ways to play `console` with friends and alone, best first.
@@ -45,18 +58,19 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
     let mut list = Vec::new();
     match console.together() {
         Together::Rollback => {
-            let text = if console == Console::Gba {
-                Key::PlayTogetherGba
+            let (icon, title, text) = if console == Console::Gba {
+                (Icon::Link, Key::ModeLink, Key::PlayTogetherGba)
             } else {
-                Key::PlayTogetherRollback
+                (Icon::Network, Key::WayEachOwn, Key::PlayTogetherRollback)
             };
             list.push(Option_ {
-                icon: Icon::Users,
-                title: Key::WayEachOwn,
+                icon,
+                title,
                 body: lang.tf(text, &[("n", &players)]),
                 way: Way::Host,
                 button: Key::PlayCreate,
                 recommended: true,
+                flow: Flow::EachOwn,
             });
             if console.can_share() {
                 list.push(Option_ {
@@ -66,6 +80,7 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
                     way: Way::Share,
                     button: Key::WayShareButton,
                     recommended: false,
+                    flow: Flow::Shared,
                 });
             }
         }
@@ -76,6 +91,7 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
             way: Way::Share,
             button: Key::PlayCreate,
             recommended: true,
+            flow: Flow::Shared,
         }),
         Together::Alone => {}
     }
@@ -86,20 +102,21 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
         way: Way::Alone,
         button: Key::WaySoloButton,
         recommended: console.together() == Together::Alone,
+        flow: Flow::Alone,
     });
     list
 }
 
-/// How the console plays with friends, in two words, and why.
-const fn online_mode(console: Console) -> (Key, Key) {
+/// The main action of the page: the recommended way to play.
+fn main_way(console: Console) -> (Way, Key) {
     match console.together() {
-        Together::Rollback if matches!(console, Console::Gba) => (Key::ModeLink, Key::ModeLinkHelp),
-        Together::Rollback => (Key::ModeRollback, Key::ModeRollbackHelp),
-        Together::Share => (Key::ModeShare, Key::ModeShareHelp),
-        Together::Alone => (Key::ModeAlone, Key::ModeAloneHelp),
+        Together::Rollback => (Way::Host, Key::PlayCreate),
+        Together::Share => (Way::Share, Key::PlayCreate),
+        Together::Alone => (Way::Alone, Key::WaySoloButton),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn view<'a>(
     state: &'a State,
     ctx: &Ctx<'_>,
@@ -110,47 +127,108 @@ pub(super) fn view<'a>(
 ) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let console = game.console;
-    let bar = top_bar(
-        vec![
-            Crumb {
-                label: lang.t(Key::NavLibrary).to_owned(),
-                on_press: Some(Msg::Back),
-            },
-            Crumb {
-                label: game.title.clone(),
-                on_press: None,
-            },
-        ],
-        vec![more_button(move |at| Msg::Menu(at, index))],
-    );
-
     let installed = state.installed.contains(&console);
     let ready = installed && !state.needs_bios(console);
     let free = setup.running.is_none() && !setup.unpacking;
+    let wide = ctx.window.width >= 1000.0;
 
-    let mut main = column![
-        column![
-            text(game.title.as_str())
-                .size(TEXT_DISPLAY)
-                .font(font::SEMIBOLD)
-                .color(color::TEXT),
-            text(lang.tf(
-                Key::GameSubtitle,
-                &[
-                    ("console", console.name()),
-                    ("n", &console.max_players().to_string())
-                ]
-            ))
-            .size(TEXT_BASE)
+    let (main, main_key) = main_way(console);
+    let mut actions = row![].spacing(8).align_y(Alignment::Center);
+    if console.together() != Together::Alone {
+        actions = actions.push(
+            button(lang.t(Key::WaySoloButton))
+                .size(Size::Large)
+                .icon(Icon::Play)
+                .on_press_maybe((ready && free).then_some(Msg::Start(index, Way::Alone))),
+        );
+    }
+    actions = actions.push(
+        button(lang.t(main_key))
+            .size(Size::Large)
+            .variant(Variant::Primary)
+            .icon(if main == Way::Alone {
+                Icon::Play
+            } else {
+                Icon::Users
+            })
+            .on_press_maybe((ready && free).then_some(Msg::Start(index, main))),
+    );
+    actions = actions.push(more_button(move |at| Msg::Menu(at, index)));
+
+    let title = column![
+        text(console.name().to_uppercase())
+            .size(TEXT_SMALL)
+            .font(font::SEMIBOLD)
             .color(color::TEXT_2),
-        ]
-        .spacing(SPACE_XS),
+        text(game.title.as_str())
+            .size(TEXT_DISPLAY)
+            .font(font::BOLD)
+            .color(color::TEXT)
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
-    .spacing(SPACE_XL);
+    .spacing(6)
+    .width(Length::Fill);
+
+    let (tone, status) = readiness(state, console);
+    let (mode_icon, mode_name, mode_help) = mode_look(console);
+    let max = console.max_players();
+    let facts = stat_strip(vec![
+        Stat {
+            label: stat_label(lang.t(Key::PropStatus)),
+            value: container(pill(tone, lang.t(status), true))
+                .padding([4.0, 0.0])
+                .into(),
+        },
+        Stat {
+            label: stat_label(lang.t(Key::PropPlayers)),
+            value: row![
+                player_dots(max, max.max(4)),
+                text(lang.tf(Key::PlayersUpTo, &[("n", &max.to_string())]))
+                    .size(TEXT_BASE + 2.0)
+                    .font(font::SEMIBOLD)
+                    .color(color::TEXT)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+        },
+        Stat {
+            label: help(lang.t(Key::PropOnline), lang.t(mode_help)),
+            value: row![
+                mode_icon.view(18.0, color::ACCENT),
+                text(lang.t(mode_name))
+                    .size(TEXT_BASE + 2.0)
+                    .font(font::SEMIBOLD)
+                    .color(color::TEXT)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        },
+    ]);
+
+    // Narrow windows put a small cover beside the title instead of a
+    // column of its own.
+    let heading: Element<'a, Msg> = if wide {
+        row![title, actions]
+            .spacing(SPACE_LG)
+            .align_y(Alignment::End)
+            .into()
+    } else {
+        row![
+            cover(state, game, 120.0),
+            column![title, actions].spacing(SPACE_LG)
+        ]
+        .spacing(24)
+        .align_y(Alignment::End)
+        .into()
+    };
+    let mut right = column![heading, facts].spacing(24);
 
     if !installed {
         let installing = state.installing.contains(&console);
-        main = main.push(prerequisite(
+        right = right.push(prerequisite(
             Icon::Download,
             lang.tf(Key::GameNeedsConsole, &[("console", console.name())]),
             lang.t(Key::PlayInstallNote).to_owned(),
@@ -168,7 +246,7 @@ pub(super) fn view<'a>(
             .into(),
         ));
     } else if state.needs_bios(console) {
-        main = main.push(prerequisite(
+        right = right.push(prerequisite(
             Icon::Key,
             lang.t(Key::BiosNeededTitle).to_owned(),
             lang.tf(Key::BiosNeededText, &[("console", console.name())]),
@@ -180,39 +258,52 @@ pub(super) fn view<'a>(
         ));
     }
 
-    let mut ways = column![
-        text(lang.t(Key::GameHowToPlay))
-            .size(TEXT_BASE)
-            .font(font::MEDIUM)
-            .color(color::TEXT)
-    ]
-    .spacing(SPACE_SM);
-    for option in options(lang, console) {
-        ways = ways.push(way_card(lang, &option, index, ready && free));
+    let mut ways = column![];
+    let all = options(lang, console);
+    let count = all.len();
+    for (position, option) in all.into_iter().enumerate() {
+        ways = ways.push(way_row(lang, &option, index, ready && free));
+        if position + 1 < count {
+            ways = ways.push(divider());
+        }
     }
+    let mut how = column![section_title(lang.t(Key::GameHowToPlay)), bordered(ways)].spacing(12);
     if let Some(note) = busy_note(lang, setup) {
-        ways = ways.push(note);
+        how = how.push(note);
     }
-    main = main.push(ways);
-
-    let content = scroll(
-        container(main)
-            .padding([SPACE_XL + 4.0, SPACE_XL + 8.0])
-            .max_width(760)
-            .width(Length::Fill),
-    )
-    .height(Length::Fill);
-
-    let page: Element<'a, Msg> = if ctx.wide() {
-        row![
-            container(content).width(Length::Fill),
-            properties(details(state, lang, game, data))
+    right = right.push(how);
+    right = right.push(
+        column![
+            section_title(lang.t(Key::PropFile)),
+            file_card(lang, index, game, data)
         ]
-        .into()
+        .spacing(12),
+    );
+
+    let body: Element<'a, Msg> = if wide {
+        row![cover(state, game, COVER_WIDTH), right.width(Length::Fill)]
+            .spacing(32)
+            .align_y(Alignment::Start)
+            .into()
     } else {
-        content.into()
+        right.into()
     };
-    column![bar, page].into()
+    centered_page(vec![back_button(lang.t(Key::NavLibrary), Msg::Back), body])
+}
+
+/// The cover in a bordered frame.
+fn cover<'a>(state: &'a State, game: &Game, width: f32) -> Element<'a, Msg> {
+    let art: Element<'a, Msg> = match state.covers.get(&game.path) {
+        Some(cover) => image(image::Handle::from_path(&cover.art))
+            .content_fit(ContentFit::Contain)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        None => badge(game.console, 30.0),
+    };
+    bordered(container(art).padding(20).width(width).height(width * 1.25))
+        .width(width)
+        .into()
 }
 
 /// What is missing before the game can start, with the button that fixes
@@ -220,56 +311,73 @@ pub(super) fn view<'a>(
 fn prerequisite(icon: Icon, title: String, body: String, action: Element<'_, Msg>) -> Element<'_, Msg> {
     container(
         row![
-            icon.view(16.0, color::WARN),
+            icon.view(18.0, color::WARN),
             column![
-                text(title).size(TEXT_BASE).font(font::MEDIUM).color(color::TEXT),
+                text(title)
+                    .size(TEXT_BASE)
+                    .font(font::SEMIBOLD)
+                    .color(color::TEXT),
                 text(body)
                     .size(TEXT_SMALL)
                     .color(color::TEXT_2)
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
-            .spacing(3)
+            .spacing(4)
             .width(Length::Fill),
             action,
         ]
         .spacing(SPACE_MD)
         .align_y(Alignment::Center),
     )
-    .padding([SPACE_MD, SPACE_LG])
+    .padding([14.0, 18.0])
     .width(Length::Fill)
     .style(|_theme| iced::widget::container::Style {
         background: Some(color::with_alpha(color::WARN, 0.06).into()),
         border: iced::Border {
-            color: color::with_alpha(color::WARN, 0.25),
+            color: color::with_alpha(color::WARN, 0.3),
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 12.0.into(),
         },
         ..iced::widget::container::Style::default()
     })
     .into()
 }
 
-/// One way to play: icon, name, explanation and its own button.
-fn way_card<'a>(lang: Lang, option: &Option_, index: usize, enabled: bool) -> Element<'a, Msg> {
+/// The picture of a way to play: screens and controllers.
+fn flow_view<'a>(flow: Flow) -> Element<'a, Msg> {
+    let tone = color::TEXT_2;
+    let link = || -> Element<'a, Msg> {
+        container(space())
+            .width(14)
+            .height(1.5)
+            .style(move |_theme| shapes::filled(color::ACCENT, 1.0))
+            .into()
+    };
+    let screen = || -> Element<'a, Msg> { Icon::Monitor.view(18.0, tone).into() };
+    let pad = || -> Element<'a, Msg> { Icon::Gamepad.view(16.0, tone).into() };
+    let items: Vec<Element<'a, Msg>> = match flow {
+        Flow::EachOwn => vec![screen(), link(), screen(), link(), screen()],
+        Flow::Shared => vec![screen(), link(), pad(), pad(), pad()],
+        Flow::Alone => vec![screen(), pad()],
+    };
+    container(row(items).spacing(6).align_y(Alignment::Center))
+        .width(130)
+        .align_x(Alignment::Center)
+        .into()
+}
+
+/// One way to play: icon, name, explanation, picture and its button.
+fn way_row<'a>(lang: Lang, option: &Option_, index: usize, enabled: bool) -> Element<'a, Msg> {
     let mut title = row![
         text(lang.t(option.title))
             .size(TEXT_BASE)
-            .font(font::MEDIUM)
+            .font(font::SEMIBOLD)
             .color(color::TEXT)
     ]
-    .spacing(SPACE_SM)
+    .spacing(8)
     .align_y(Alignment::Center);
     if option.recommended {
-        title = title.push(
-            container(
-                text(lang.t(Key::Recommended))
-                    .size(overlan_ui::theme::metrics::TEXT_CAPTION)
-                    .font(font::MEDIUM)
-                    .color(color::ACCENT),
-            )
-            .padding([1.0, 7.0])
-            .style(|_theme| shapes::filled(color::ACCENT_SOFT, 5.0)),
-        );
+        title = title.push(pill(Tone::Accent, lang.t(Key::Recommended), false));
     }
     let action = button(lang.t(option.button))
         .variant(if option.recommended {
@@ -277,67 +385,33 @@ fn way_card<'a>(lang: Lang, option: &Option_, index: usize, enabled: bool) -> El
         } else {
             Variant::Secondary
         })
-        .size(Size::Normal)
-        .icon(if option.way == Way::Alone {
-            Icon::Play
-        } else {
-            option.icon
-        })
         .on_press_maybe(enabled.then_some(Msg::Start(index, option.way)));
     container(
         row![
-            container(option.icon.view(15.0, color::TEXT_2))
-                .width(30)
-                .height(30)
-                .center(30)
-                .style(|_theme| iced::widget::container::Style {
-                    border: iced::Border {
-                        color: color::BORDER_STRONG,
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..iced::widget::container::Style::default()
-                }),
+            icon_box(option.icon, 44.0),
             column![
                 title,
                 text(option.body.clone())
                     .size(TEXT_SMALL)
                     .color(color::TEXT_2)
-                    .line_height(1.45)
+                    .line_height(1.5)
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
-            .spacing(3)
+            .spacing(4)
             .width(Length::Fill),
-            action,
+            flow_view(option.flow),
+            container(action).width(140).align_x(Alignment::End),
         ]
-        .spacing(SPACE_MD)
+        .spacing(SPACE_LG)
         .align_y(Alignment::Center),
     )
-    .padding([SPACE_MD, SPACE_LG])
+    .padding([16.0, 18.0])
     .width(Length::Fill)
-    .style(shapes::panel)
     .into()
 }
 
-/// The cover and the facts of the game.
-fn details<'a>(state: &'a State, lang: Lang, game: &'a Game, data: Option<&Path>) -> Element<'a, Msg> {
-    let console = game.console;
-    let cover: Element<'a, Msg> = match state.covers.get(&game.path) {
-        Some(cover) => container(
-            image(image::Handle::from_path(&cover.art))
-                .content_fit(ContentFit::Contain)
-                .width(COVER_WIDTH),
-        )
-        .width(Length::Fill)
-        .center_x(Length::Fill)
-        .into(),
-        None => container(badge(console, 26.0))
-            .width(Length::Fill)
-            .height(COVER_WIDTH * 0.8)
-            .style(shapes::panel)
-            .into(),
-    };
-    let (mode, mode_help) = online_mode(console);
+/// The game's file: its name, size, archive state and where it is.
+fn file_card<'a>(lang: Lang, index: usize, game: &'a Game, data: Option<&Path>) -> Element<'a, Msg> {
     let file = game
         .archive
         .as_ref()
@@ -346,51 +420,21 @@ fn details<'a>(state: &'a State, lang: Lang, game: &'a Game, data: Option<&Path>
             |inside| Some(inside.entry.clone()),
         )
         .unwrap_or_default();
-    let mut list = column![
-        property(label(lang.t(Key::PropConsole)), value(console.name())),
+    let mut facts = column![
         property(
-            label(lang.t(Key::PropPlayers)),
-            value(lang.tf(Key::PlayersUpTo, &[("n", &console.max_players().to_string())]))
-        ),
-        property(
-            help(lang.t(Key::PropOnline), lang.t(mode_help)),
-            value(lang.t(mode))
-        ),
-        property(label(lang.t(Key::PropEmulator)), value(console.core().name)),
-    ];
-    let installed = state.installed.contains(&console);
-    list = list.push(property(
-        label(lang.t(Key::PropStatus)),
-        text(lang.t(if !installed {
-            Key::StatusNotInstalled
-        } else if state.needs_bios(console) {
-            Key::StatusNeedsBios
-        } else {
-            Key::StatusReady
-        }))
-        .size(TEXT_BASE)
-        .color(if installed && !state.needs_bios(console) {
-            color::SUCCESS
-        } else {
-            color::WARN
-        }),
-    ));
-    let mut files = column![
-        column![
             label(lang.t(Key::PropFile)),
             text(file)
                 .size(TEXT_SMALL)
                 .font(font::MONO)
-                .color(color::TEXT_2)
+                .color(color::TEXT)
                 .wrapping(text::Wrapping::WordOrGlyph),
-        ]
-        .spacing(4)
-        .padding([4.0, 0.0]),
+        ),
         property(label(lang.t(Key::PropSize)), value(megabytes(game.size))),
+        property(label(lang.t(Key::PropEmulator)), value(game.console.core().name)),
     ];
     if game.archive.is_some() {
         let unpacked = data.is_some_and(|data| game.playable(data).is_some());
-        files = files.push(property(
+        facts = facts.push(property(
             help(lang.t(Key::PropArchive), lang.t(Key::PropArchiveHelp)),
             value(lang.t(if unpacked {
                 Key::ArchiveUnpacked
@@ -399,25 +443,18 @@ fn details<'a>(state: &'a State, lang: Lang, game: &'a Game, data: Option<&Path>
             })),
         ));
     }
-    column![
-        cover,
-        list,
-        divider(),
-        files,
+    bordered(
         container(
-            button(lang.t(Key::MenuReveal))
-                .icon(Icon::Folder)
-                .variant(Variant::Ghost)
-                .on_press(Msg::Reveal(
-                    state
-                        .games
-                        .iter()
-                        .position(|g| g.path == game.path)
-                        .unwrap_or_default()
-                ))
-        ),
-        space().height(SPACE_SM),
-    ]
-    .spacing(SPACE_MD)
+            row![
+                facts.width(Length::Fill),
+                button(lang.t(Key::MenuReveal))
+                    .icon(Icon::Folder)
+                    .on_press(Msg::Reveal(index)),
+            ]
+            .spacing(SPACE_LG)
+            .align_y(Alignment::Center),
+        )
+        .padding([10.0, 18.0]),
+    )
     .into()
 }

@@ -20,13 +20,12 @@ pub(crate) mod settings;
 pub(crate) mod shell;
 pub(crate) mod unavailable;
 
-use iced::widget::{column, container, space, text};
+use iced::widget::{column, container, text};
 use iced::{Alignment, Element, Length, Size};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::color;
 use overlan_ui::theme::font;
-use overlan_ui::theme::metrics::{PROPERTIES_WIDTH, SPACE_LG, SPACE_SM, SPACE_XL, TEXT_BASE, TEXT_LARGE};
-use overlan_ui::widget::scroll::scroll;
+use overlan_ui::theme::metrics::{SPACE_LG, SPACE_SM, TEXT_BASE, TEXT_LARGE};
 
 use crate::action::Purpose;
 use crate::i18n::Lang;
@@ -34,8 +33,6 @@ use crate::ipc::Tracker;
 
 /// Width of single-column pages (onboarding, notices), in pixels.
 pub(crate) const PAGE_WIDTH: f32 = 380.0;
-/// Width of the content of a settings-like page.
-pub(crate) const READING_WIDTH: f32 = 640.0;
 
 /// What every view needs to know about the application.
 #[derive(Debug, Clone, Copy)]
@@ -58,50 +55,6 @@ impl Ctx<'_> {
     pub(crate) fn loading(&self, matches: impl Fn(&Purpose) -> bool) -> Option<f32> {
         self.pending.any(matches).then_some(self.seconds)
     }
-
-    /// Whether the window is wide enough for a properties panel beside the
-    /// content.
-    pub(crate) fn wide(&self) -> bool {
-        self.window.width >= 1000.0
-    }
-
-    /// The inner width of the main panel: the window less the sidebar,
-    /// the margin and the borders.
-    pub(crate) fn panel_width(&self) -> f32 {
-        (self.window.width - overlan_ui::theme::metrics::SIDEBAR_WIDTH - 8.0 - 2.0 - 6.0).max(300.0)
-    }
-}
-
-/// A scrollable page whose content keeps a comfortable reading width,
-/// centered in the panel (settings, administration).
-pub(crate) fn reading_page<'a, Message: 'a>(blocks: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    scroll(
-        container(
-            container(column(blocks).spacing(28))
-                .max_width(READING_WIDTH)
-                .width(Length::Fill),
-        )
-        .padding([36.0, SPACE_XL + 8.0])
-        .width(Length::Fill)
-        .center_x(Length::Fill),
-    )
-    .height(Length::Fill)
-    .into()
-}
-
-/// The properties panel at the right of a page, with its left border.
-pub(crate) fn properties<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    iced::widget::row![
-        container(space())
-            .width(1)
-            .height(Length::Fill)
-            .style(|_theme| overlan_ui::style::container::filled(color::BORDER, 0.0)),
-        scroll(container(content).padding([20.0, 18.0]).width(Length::Fill))
-            .height(Length::Fill)
-            .width(PROPERTIES_WIDTH),
-    ]
-    .height(Length::Fill)
-    .into()
 }
 
 /// An empty state: an icon, a title, an explanation and an optional

@@ -13,22 +13,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use iced::widget::{column, container, row, space, text};
+use iced::widget::{container, row, space, text};
 use iced::{Alignment, Element, Length, Point};
 use overlan_ipc::{Member, Snapshot};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::color;
 use overlan_ui::theme::font;
-use overlan_ui::theme::metrics::TEXT_SMALL;
+use overlan_ui::theme::metrics::{TEXT_BASE, TEXT_SMALL};
 use overlan_ui::widget::button::{Variant, button};
-use overlan_ui::widget::list::{Crumb, top_bar};
-use overlan_ui::widget::property::{page_title, setting, settings_group};
+use overlan_ui::widget::kit::{Tone, bordered, page_header};
+use overlan_ui::widget::property::{setting, settings_group};
 use overlan_ui::widget::toggle::toggle;
+use overlan_ui::widget::tooltip::{Position, explain_with};
 
-use super::{Ctx, empty_state, reading_page};
+use super::shell::centered_page;
+use super::{Ctx, empty_state};
 use crate::action::{Action, MenuTarget};
 use crate::i18n::{Key, Lang};
-use crate::play::catalog::Console;
+use crate::play::catalog::{Console, Together};
 use crate::play::components::InstallError;
 use crate::play::covers::Cover;
 use crate::play::launch::Way;
@@ -73,6 +75,18 @@ pub(crate) enum Event {
     Cover(PathBuf, Option<Cover>),
 }
 
+/// How the library is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum View {
+    /// One compact row per game.
+    #[default]
+    Rows,
+    /// A table with every detail.
+    List,
+    /// Cards with large covers.
+    Cards,
+}
+
 /// The order of the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Sort {
@@ -89,6 +103,7 @@ pub(crate) enum Msg {
     Search(String),
     Filter(Option<Console>),
     Sort(Sort),
+    View(View),
     /// Open a game's page.
     Open(usize),
     /// Back to the library from a game's page.
@@ -132,6 +147,7 @@ pub(crate) struct State {
     query: String,
     filter: Option<Console>,
     sort: Sort,
+    view: View,
     /// The picker's selection; `None` until it is first shown.
     picks: Option<BTreeSet<Console>>,
     joining: Option<IpAddr>,
@@ -148,6 +164,10 @@ impl State {
             }
             Msg::Filter(console) => {
                 self.filter = console;
+                return None;
+            }
+            Msg::View(view) => {
+                self.view = view;
                 return None;
             }
             Msg::Sort(sort) => {
@@ -240,6 +260,11 @@ impl State {
         }
     }
 
+    /// The game whose page is open.
+    pub(crate) fn open_game(&self) -> Option<usize> {
+        self.open
+    }
+
     /// The console needs the user's BIOS and does not have it yet.
     pub(crate) fn needs_bios(&self, console: Console) -> bool {
         console.bios_dir().is_some() && !self.bios.contains_key(&console)
@@ -298,14 +323,10 @@ pub(crate) fn view<'a>(
     {
         return game::view(state, ctx, index, game, setup, data);
     }
-    let crumbs = vec![Crumb {
-        label: lang.t(Key::NavLibrary).to_owned(),
-        on_press: None,
-    }];
     match setup.folder {
-        None => column![
-            top_bar(crumbs, Vec::new()),
-            empty_state(
+        None => centered_page(vec![
+            page_header(lang.t(Key::NavLibrary), "", Vec::new()),
+            bordered(empty_state(
                 Icon::Gamepad,
                 lang.t(Key::PlayIntroTitle),
                 lang.t(Key::PlayIntroText),
@@ -314,14 +335,55 @@ pub(crate) fn view<'a>(
                         .variant(Variant::Primary)
                         .icon(Icon::Folder)
                         .on_press(Msg::PickFolder)
-                        .into()
+                        .into(),
                 ),
-            )
-        ]
-        .into(),
+            ))
+            .into(),
+        ]),
         Some(_) if !setup.picked && !state.games.is_empty() => picker(state, lang),
         Some(_) => library::view(state, ctx, snapshot, setup),
     }
+}
+
+/// Whether a game can start, and if not, what is missing.
+pub(crate) fn readiness(state: &State, console: Console) -> (Tone, Key) {
+    if !state.installed.contains(&console) {
+        (Tone::Warn, Key::StatusNotInstalled)
+    } else if state.needs_bios(console) {
+        (Tone::Warn, Key::StatusNeedsBios)
+    } else {
+        (Tone::Success, Key::StatusReady)
+    }
+}
+
+/// How a console plays with friends: its icon, short name and the rich
+/// explanation of its tooltip.
+pub(crate) const fn mode_look(console: Console) -> (Icon, Key, Key) {
+    match console.together() {
+        Together::Rollback if matches!(console, Console::Gba) => {
+            (Icon::Link, Key::ModeLink, Key::ModeLinkHelp)
+        }
+        Together::Rollback => (Icon::Network, Key::ModeRollback, Key::ModeRollbackHelp),
+        Together::Share => (Icon::Monitor, Key::ModeShare, Key::ModeShareHelp),
+        Together::Alone => (Icon::User, Key::ModeAlone, Key::ModeAloneHelp),
+    }
+}
+
+/// The way a console plays with friends, with its explanation on hover.
+pub(crate) fn mode_mark<'a>(lang: Lang, console: Console, with_label: bool) -> Element<'a, Msg> {
+    let (icon, name, help) = mode_look(console);
+    let mut content = row![icon.view(15.0, color::ACCENT)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if with_label {
+        content = content.push(
+            text(lang.t(name))
+                .size(TEXT_BASE)
+                .color(color::TEXT_2)
+                .wrapping(text::Wrapping::None),
+        );
+    }
+    explain_with(content, Some(icon), lang.t(name), lang.t(help), Position::Top)
 }
 
 /// Whether a member has an Overlan Play room open.
@@ -375,21 +437,15 @@ fn picker(state: &State, lang: Lang) -> Element<'_, Msg> {
             .on_press(Msg::ConfirmPicker),
     ]
     .align_y(Alignment::Center);
-    column![
-        top_bar(
-            vec![Crumb {
-                label: lang.t(Key::NavLibrary).to_owned(),
-                on_press: None,
-            }],
-            Vec::new()
+    centered_page(vec![
+        page_header(
+            lang.t(Key::PlayPickerTitle),
+            lang.t(Key::PlayPickerText),
+            Vec::new(),
         ),
-        reading_page(vec![
-            page_title(lang.t(Key::PlayPickerTitle), lang.t(Key::PlayPickerText)),
-            settings_group(rows),
-            actions.into(),
-        ]),
-    ]
-    .into()
+        settings_group(rows),
+        actions.into(),
+    ])
 }
 
 /// A short line explaining why the play buttons are off.

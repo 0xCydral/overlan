@@ -142,13 +142,25 @@ pub enum Icon {
     Scale,
     /// Sliders: general preferences.
     Sliders,
+    /// A check in a circle.
+    CheckCircle,
+    /// A small dot.
+    Dot,
+    /// Three linked computers.
+    Network,
+    /// Two wide rows.
+    Rows,
+    /// A grid of cards.
+    Cards,
+    /// A cross in a circle.
+    XCircle,
     /// A stethoscope: diagnostics.
     Stethoscope,
 }
 
 impl Icon {
     /// Every icon, in declaration order. Handy for galleries and tests.
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 58] = [
         Self::Power,
         Self::Chat,
         Self::Help,
@@ -200,6 +212,12 @@ impl Icon {
         Self::Lock,
         Self::Scale,
         Self::Sliders,
+        Self::CheckCircle,
+        Self::Dot,
+        Self::Network,
+        Self::Rows,
+        Self::Cards,
+        Self::XCircle,
         Self::Stethoscope,
     ];
 
@@ -258,6 +276,12 @@ impl Icon {
             Self::Lock => "lock",
             Self::Scale => "scale",
             Self::Sliders => "sliders",
+            Self::CheckCircle => "check-circle",
+            Self::Dot => "dot",
+            Self::Network => "network",
+            Self::Rows => "rows",
+            Self::Cards => "cards",
+            Self::XCircle => "x-circle",
             Self::Stethoscope => "stethoscope",
         }
     }
@@ -397,6 +421,20 @@ impl Icon {
             Self::Sliders => stroke_svg!(
                 r#"<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>"#
             ),
+            Self::CheckCircle => stroke_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>"#),
+            Self::Dot => stroke_svg!(r#"<circle cx="12" cy="12" r="2.5"/>"#),
+            Self::Network => stroke_svg!(
+                r#"<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>"#
+            ),
+            Self::Rows => stroke_svg!(
+                r#"<rect width="18" height="7" x="3" y="3" rx="1"/><rect width="18" height="7" x="3" y="14" rx="1"/>"#
+            ),
+            Self::Cards => stroke_svg!(
+                r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/><path d="M12 3v18"/>"#
+            ),
+            Self::XCircle => {
+                stroke_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>"#)
+            }
             Self::Stethoscope => stroke_svg!(
                 r#"<path d="M11 2v2"/><path d="M5 2v2"/><path d="M5 3H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1"/><path d="M8 15a6 6 0 0 0 12 0v-3"/><circle cx="20" cy="10" r="2"/>"#
             ),

@@ -12,6 +12,7 @@ pub mod copy;
 pub mod field;
 pub mod game;
 pub mod input;
+pub mod kit;
 pub mod list;
 pub mod member;
 pub mod menu;

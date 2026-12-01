@@ -14,10 +14,10 @@ use crate::style::container as shapes;
 use crate::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_XS, TEXT_BASE, TEXT_SMALL};
 use crate::theme::{color, font};
 use crate::widget::section::divider;
-use crate::widget::tooltip::{Position, tip};
+use crate::widget::tooltip::Position;
 
 /// Width of the label column of a property.
-pub const LABEL_WIDTH: f32 = 136.0;
+pub const LABEL_WIDTH: f32 = 172.0;
 /// Smallest height of a property row.
 pub const PROPERTY_HEIGHT: f32 = 30.0;
 
@@ -26,10 +26,11 @@ pub fn help<'a, Message: 'a>(
     label: impl Into<String>,
     explanation: impl Into<String>,
 ) -> Element<'a, Message> {
-    let mark: Element<'a, Message> = Icon::Help.view(12.0, color::MUTED).into();
+    let label = label.into();
+    let mark: Element<'a, Message> = Icon::Help.view(13.0, color::MUTED).into();
     row![
-        text(label.into()).size(TEXT_SMALL).color(color::MUTED),
-        tip(mark, explanation, Position::Top),
+        text(label.clone()).size(TEXT_SMALL).color(color::TEXT_2),
+        crate::widget::tooltip::explain_with(mark, Some(Icon::Info), label, explanation, Position::Top),
     ]
     .spacing(5)
     .align_y(Alignment::Center)
@@ -57,7 +58,7 @@ pub fn property<'a, Message: 'a>(
 
 /// A property label: muted text.
 pub fn label<'a, Message: 'a>(label: impl Into<String>) -> Element<'a, Message> {
-    text(label.into()).size(TEXT_SMALL).color(color::MUTED).into()
+    text(label.into()).size(TEXT_SMALL).color(color::TEXT_2).into()
 }
 
 /// A label above a long value (an address, a path) that gets the whole

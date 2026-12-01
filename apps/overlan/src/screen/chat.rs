@@ -15,7 +15,7 @@ use overlan_ui::theme::{color, font};
 use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::{Variant, button};
 use overlan_ui::widget::input::field;
-use overlan_ui::widget::list::{Crumb, meta, top_bar};
+use overlan_ui::widget::kit::{bordered, page_header};
 use overlan_ui::widget::menu::right_click;
 use overlan_ui::widget::scroll::scroll;
 use overlan_ui::widget::section::divider;
@@ -79,12 +79,10 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
     let my_id = snapshot.me.as_ref().map(|me| me.node_id);
     let now = format::unix_now();
     let online = snapshot.members.iter().filter(|m| m.online).count();
-    let bar = top_bar(
-        vec![Crumb {
-            label: lang.t(Key::NavChat).to_owned(),
-            on_press: None,
-        }],
-        vec![meta(lang.tf(Key::ChatWhoReads, &[("n", &online.to_string())]))],
+    let header = page_header(
+        lang.t(Key::NavChat),
+        lang.tf(Key::ChatWhoReads, &[("n", &online.to_string())]),
+        Vec::new(),
     );
 
     let history: Element<'a, Msg> = if snapshot.chat.is_empty() {
@@ -112,7 +110,6 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
         }
         container(list)
             .padding([SPACE_XL, SPACE_XL])
-            .max_width(820)
             .width(Length::Fill)
             .into()
     };
@@ -143,13 +140,16 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
     .padding([SPACE_MD, SPACE_XL])
     .width(Length::Fill);
 
-    column![
-        bar,
-        scroll(history).anchor_bottom().height(Length::Fill),
-        divider(),
-        composer,
-    ]
-    .into()
+    let conversation = bordered(
+        column![
+            scroll(history).anchor_bottom().height(Length::Fill),
+            divider(),
+            composer,
+        ]
+        .height(Length::Fill),
+    )
+    .height(Length::Fill);
+    super::shell::centered_fill(column![header, conversation].spacing(24).height(Length::Fill))
 }
 
 /// Messages of one person, under their name and the time of the first.

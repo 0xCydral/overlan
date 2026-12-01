@@ -15,11 +15,12 @@ use overlan_ui::theme::{color, font};
 use overlan_ui::widget::button::{Size, Variant, button as ui_button};
 use overlan_ui::widget::field::{select, selectable, slider};
 use overlan_ui::widget::input::field;
-use overlan_ui::widget::list::{Crumb, top_bar};
-use overlan_ui::widget::property::{page_title, setting, setting_with, settings_section, status};
+use overlan_ui::widget::kit::page_header;
+use overlan_ui::widget::property::{setting, setting_with, settings_section, status};
 use overlan_ui::widget::toggle::toggle;
 
-use super::{Ctx, play, reading_page};
+use super::shell::centered_page;
+use super::{Ctx, play};
 use crate::action::{Action, Dialog, Purpose, Tab};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
@@ -30,7 +31,7 @@ use crate::validate;
 /// The version of this application.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Width of the list of pages.
-const NAV_WIDTH: f32 = 228.0;
+const NAV_WIDTH: f32 = 220.0;
 
 /// A page of the settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -245,19 +246,6 @@ pub(crate) fn view<'a>(
     covers: bool,
 ) -> Element<'a, Msg> {
     let lang = ctx.lang;
-    let bar = top_bar(
-        vec![
-            Crumb {
-                label: lang.t(Key::NavSettings).to_owned(),
-                on_press: None,
-            },
-            Crumb {
-                label: lang.t(state.page.key()).to_owned(),
-                on_press: None,
-            },
-        ],
-        Vec::new(),
-    );
     let content = match state.page {
         Page::Profile => profile_page(state, ctx, snapshot),
         Page::Network => network_page(state, ctx, snapshot),
@@ -268,18 +256,39 @@ pub(crate) fn view<'a>(
         Page::Diagnostics => diagnostics_page(ctx),
         Page::About => about_page(lang, snapshot),
     };
+    let nav = nav(state.page, lang);
+    let layout: Element<'a, Msg> = if ctx.window.width >= 900.0 {
+        row![nav, container(content).width(Length::Fill)]
+            .spacing(40)
+            .align_y(Alignment::Start)
+            .into()
+    } else {
+        column![nav, content].spacing(24).into()
+    };
+    centered_page(vec![
+        page_header(lang.t(Key::NavSettings), lang.t(Key::SettingsLead), Vec::new()),
+        layout,
+    ])
+}
+
+/// The blocks of a settings page, stacked.
+fn page_blocks(blocks: Vec<Element<'_, Msg>>) -> Element<'_, Msg> {
+    column(blocks).spacing(28).width(Length::Fill).into()
+}
+
+/// The title and description of a settings page.
+fn section_head<'a>(title: &str, description: &str) -> Element<'a, Msg> {
     column![
-        bar,
-        row![
-            nav(state.page, lang),
-            container(space())
-                .width(1)
-                .height(Length::Fill)
-                .style(|_theme| overlan_ui::style::container::filled(color::BORDER, 0.0)),
-            container(content).width(Length::Fill)
-        ]
-        .height(Length::Fill)
+        text(title.to_owned())
+            .size(20)
+            .font(font::BOLD)
+            .color(color::TEXT),
+        text(description.to_owned())
+            .size(TEXT_BASE)
+            .color(color::TEXT_2)
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
+    .spacing(6)
     .into()
 }
 
@@ -360,7 +369,7 @@ fn profile_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> 
     if let Some(me) = &snapshot.me {
         rows.push(setting(
             lang.t(Key::PropAddress),
-            lang.t(Key::PropAddressHelp),
+            lang.t(Key::PropAddressShort),
             selectable(&me.address.to_string(), TEXT_BASE, true, Msg::Noop),
         ));
         let role = match me.role {
@@ -373,8 +382,8 @@ fn profile_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> 
             text(lang.t(role.0)).size(TEXT_BASE).color(color::TEXT_2),
         ));
     }
-    reading_page(vec![
-        page_title(lang.t(Key::SettingsProfile), lang.t(Key::SettingsProfileText)),
+    page_blocks(vec![
+        section_head(lang.t(Key::SettingsProfile), lang.t(Key::SettingsProfileText)),
         overlan_ui::widget::property::settings_group(rows),
     ])
 }
@@ -423,8 +432,8 @@ fn network_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> 
             .on_press_maybe(repairing.is_none().then_some(Msg::Repair)),
     ));
     let leaving = ctx.loading(|p| *p == Purpose::Leave);
-    reading_page(vec![
-        page_title(lang.t(Key::SettingsNetwork), lang.t(Key::SettingsNetworkText)),
+    page_blocks(vec![
+        section_head(lang.t(Key::SettingsNetwork), lang.t(Key::SettingsNetworkText)),
         overlan_ui::widget::property::settings_group(rows),
         settings_section(
             lang.t(Key::DangerZone),
@@ -444,8 +453,8 @@ fn network_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> 
 fn general_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let languages: Vec<LangChoice> = Lang::ALL.into_iter().map(LangChoice).collect();
-    reading_page(vec![
-        page_title(lang.t(Key::SettingsGeneral), lang.t(Key::SettingsGeneralText)),
+    page_blocks(vec![
+        section_head(lang.t(Key::SettingsGeneral), lang.t(Key::SettingsGeneralText)),
         overlan_ui::widget::property::settings_group(vec![
             setting(
                 lang.t(Key::LanguageLabel),
@@ -495,8 +504,8 @@ fn games_page<'a>(
     ]
     .spacing(SPACE_SM)
     .align_y(Alignment::Center);
-    reading_page(vec![
-        page_title(lang.t(Key::SettingsGames), lang.t(Key::SettingsGamesText)),
+    page_blocks(vec![
+        section_head(lang.t(Key::SettingsGames), lang.t(Key::SettingsGamesText)),
         settings_section(
             lang.t(Key::NavLibrary),
             vec![
@@ -610,8 +619,8 @@ fn consoles_page<'a>(ctx: &Ctx<'_>, play: &play::State) -> Element<'a, Msg> {
         };
         rows.push(setting(console.name(), detail, control));
     }
-    reading_page(vec![
-        page_title(
+    page_blocks(vec![
+        section_head(
             lang.t(Key::SettingsComponents),
             lang.t(Key::SettingsComponentsText),
         ),
@@ -661,8 +670,8 @@ fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, M
             space(),
         ));
     }
-    reading_page(vec![
-        page_title(lang.t(Key::UpdatesSection), lang.t(Key::UpdatesPageText)),
+    page_blocks(vec![
+        section_head(lang.t(Key::UpdatesSection), lang.t(Key::UpdatesPageText)),
         overlan_ui::widget::property::settings_group(rows),
     ])
 }
@@ -670,8 +679,8 @@ fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, M
 fn diagnostics_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let repairing = ctx.loading(|p| *p == Purpose::Repair);
-    reading_page(vec![
-        page_title(
+    page_blocks(vec![
+        section_head(
             lang.t(Key::SettingsTroubleshooting),
             lang.t(Key::DiagnosticsPageText),
         ),
@@ -715,8 +724,8 @@ fn about_page<'a>(lang: Lang, snapshot: &Snapshot) -> Element<'a, Msg> {
         lang.t(Key::CreditsCovers),
         space(),
     ));
-    reading_page(vec![
-        page_title(lang.t(Key::AboutSection), lang.t(Key::AboutText)),
+    page_blocks(vec![
+        section_head(lang.t(Key::AboutSection), lang.t(Key::AboutText)),
         overlan_ui::widget::property::settings_group(vec![
             setting(
                 lang.t(Key::AboutApp),
