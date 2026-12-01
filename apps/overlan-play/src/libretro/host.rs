@@ -16,7 +16,11 @@ use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
-use super::ffi::{self, GameGeometry, NetpacketCallback, SystemAvInfo, env, input, pixel};
+use crate::pad::Pad;
+
+use super::ffi::{
+    self, GameGeometry, HwRenderCallback, NetpacketCallback, SystemAvInfo, env, hw, input, pixel,
+};
 
 /// Controller ports the frontend serves.
 pub(crate) const MAX_PORTS: usize = 4;
@@ -46,8 +50,8 @@ pub(crate) struct Host {
     pub(crate) frame_ready: bool,
     /// Interleaved stereo samples produced since the buffer was last drained.
     pub(crate) audio: Vec<i16>,
-    /// Pressed joypad buttons per port (bit `n` = libretro button id `n`).
-    pub(crate) inputs: [u16; MAX_PORTS],
+    /// The controls held on each port.
+    pub(crate) inputs: [Pad; MAX_PORTS],
     /// `GET_AUDIO_VIDEO_ENABLE` bits: 1 = video, 2 = audio.
     pub(crate) av_enable: i32,
     options: Options,
@@ -63,6 +67,10 @@ pub(crate) struct Host {
     inbox: Option<Receiver<Packet>>,
     /// The core asked to quit.
     pub(crate) shutdown: bool,
+    /// The core draws with OpenGL.
+    pub(crate) hw: Option<HwRenderCallback>,
+    /// The framebuffer the core draws into (OpenGL name).
+    pub(crate) hw_framebuffer: u32,
 }
 
 impl Default for Host {
@@ -72,7 +80,7 @@ impl Default for Host {
             frame: Frame::default(),
             frame_ready: false,
             audio: Vec::new(),
-            inputs: [0; MAX_PORTS],
+            inputs: [Pad::default(); MAX_PORTS],
             av_enable: 3,
             options: Options::default(),
             system_dir: CString::default(),
@@ -83,6 +91,8 @@ impl Default for Host {
             outbox: Vec::new(),
             inbox: None,
             shutdown: false,
+            hw: None,
+            hw_framebuffer: 0,
         }
     }
 }
@@ -193,7 +203,12 @@ impl Host {
                 env::SET_VARIABLES => self.set_variables(data.cast()),
                 env::GET_VARIABLE => return self.get_variable(data.cast()),
                 env::GET_VARIABLE_UPDATE => put(data, std::mem::take(&mut self.options.updated)),
-                env::GET_INPUT_DEVICE_CAPABILITIES => put(data, 1u64 << input::DEVICE_JOYPAD),
+                env::GET_INPUT_DEVICE_CAPABILITIES => {
+                    put(
+                        data,
+                        (1u64 << input::DEVICE_JOYPAD) | (1u64 << input::DEVICE_ANALOG),
+                    );
+                }
                 env::GET_AUDIO_VIDEO_ENABLE => put(data, self.av_enable),
                 env::GET_FASTFORWARDING => put(data, false),
                 env::GET_INPUT_MAX_USERS => {
@@ -212,6 +227,21 @@ impl Host {
                     };
                     self.geometry = Some(geometry);
                 }
+                env::SET_HW_RENDER => return self.set_hw_render(data.cast()),
+                env::GET_LOG_INTERFACE => put(data, ffi::LogCallback { log: core_log }),
+                env::GET_PERF_INTERFACE => put(
+                    data,
+                    ffi::PerfCallback {
+                        get_time_usec: perf_time_usec,
+                        get_cpu_features: perf_cpu_features,
+                        get_perf_counter: perf_counter,
+                        perf_register: perf_noop,
+                        perf_start: perf_noop,
+                        perf_stop: perf_noop,
+                        perf_log,
+                    },
+                ),
+                env::GET_PREFERRED_HW_RENDER => put(data, hw::OPENGL_CORE as c_uint),
                 env::SET_NETPACKET_INTERFACE => {
                     self.netpacket = data.cast::<NetpacketCallback>().as_ref().copied();
                 }
@@ -232,6 +262,33 @@ impl Host {
                 }
             }
         }
+        true
+    }
+
+    /// Accepts OpenGL (any version this PC offers); other APIs are refused,
+    /// so cores that can fall back to another one do.
+    ///
+    /// # Safety
+    /// `callback` must be null or point to a writable
+    /// `retro_hw_render_callback`.
+    unsafe fn set_hw_render(&mut self, callback: *mut HwRenderCallback) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let Some(callback) = (unsafe { callback.as_mut() }) else {
+            return false;
+        };
+        if !matches!(callback.context_type, hw::OPENGL | hw::OPENGL_CORE) {
+            tracing::info!(kind = callback.context_type, "graphics API not supported");
+            return false;
+        }
+        callback.get_current_framebuffer = Some(hw_current_framebuffer);
+        callback.get_proc_address = Some(hw_proc_address);
+        tracing::info!(
+            core_profile = callback.context_type == hw::OPENGL_CORE,
+            major = callback.version_major,
+            minor = callback.version_minor,
+            "the core draws with OpenGL"
+        );
+        self.hw = Some(*callback);
         true
     }
 
@@ -294,8 +351,18 @@ pub(crate) unsafe extern "C" fn video_refresh(
     height: c_uint,
     pitch: usize,
 ) {
-    // Null means "same picture as last time"; -1 is a hardware frame (unsupported).
-    if data.is_null() || data as usize == usize::MAX {
+    // Null means "same picture as last time".
+    if data.is_null() {
+        return;
+    }
+    // -1: the picture is in the OpenGL framebuffer.
+    if data as usize == usize::MAX {
+        try_with((), |host| {
+            host.frame.width = width;
+            host.frame.height = height;
+            host.frame.pixels.clear();
+            host.frame_ready = true;
+        });
         return;
     }
     try_with((), |host| {
@@ -361,14 +428,80 @@ pub(crate) unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usi
 
 pub(crate) unsafe extern "C" fn input_poll() {}
 
-pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, _index: c_uint, id: c_uint) -> i16 {
-    if device & input::DEVICE_MASK != input::DEVICE_JOYPAD {
+/// The core's log: the format string only (its arguments are not read).
+unsafe extern "C" fn core_log(level: c_uint, format: *const c_char) {
+    // SAFETY: the core passes a NUL-terminated format string.
+    let text = unsafe { string(format) };
+    let text = text.trim_end();
+    match level {
+        3 => tracing::warn!(target: "core", "{text}"),
+        2 => tracing::info!(target: "core", "{text}"),
+        _ => tracing::debug!(target: "core", "{text}"),
+    }
+}
+
+/// Microseconds since the frontend started.
+unsafe extern "C" fn perf_time_usec() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX)
+}
+
+unsafe extern "C" fn perf_cpu_features() -> u64 {
+    0
+}
+
+unsafe extern "C" fn perf_counter() -> u64 {
+    // SAFETY: reads a clock; no pointers involved.
+    u64::try_from(unsafe { perf_time_usec() }).unwrap_or_default()
+}
+
+unsafe extern "C" fn perf_noop(_counter: *mut ffi::PerfCounter) {}
+
+unsafe extern "C" fn perf_log() {}
+
+/// Looks up an OpenGL function by name.
+pub(crate) type GlLoader = Box<dyn Fn(&CStr) -> *const c_void>;
+
+thread_local! {
+    /// Looks up OpenGL functions for the core (set when the context exists).
+    static GL_LOADER: RefCell<Option<GlLoader>> = RefCell::new(None);
+}
+
+/// Installs the OpenGL function lookup the core will use.
+pub(crate) fn set_gl_loader(loader: GlLoader) {
+    GL_LOADER.with_borrow_mut(|slot| *slot = Some(loader));
+}
+
+unsafe extern "C" fn hw_current_framebuffer() -> usize {
+    try_with(0, |host| host.hw_framebuffer as usize)
+}
+
+unsafe extern "C" fn hw_proc_address(symbol: *const c_char) -> *const c_void {
+    if symbol.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: the core passes a NUL-terminated name.
+    let name = unsafe { CStr::from_ptr(symbol) };
+    GL_LOADER.with(|slot| match slot.try_borrow() {
+        Ok(loader) => loader.as_ref().map_or(std::ptr::null(), |load| load(name)),
+        Err(_) => std::ptr::null(),
+    })
+}
+
+pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
+    let device = device & input::DEVICE_MASK;
+    if device != input::DEVICE_JOYPAD && device != input::DEVICE_ANALOG {
         return 0;
     }
     try_with(0, |host| {
-        let Some(&mask) = host.inputs.get(port as usize) else {
+        let Some(pad) = host.inputs.get(port as usize) else {
             return 0;
         };
+        if device == input::DEVICE_ANALOG {
+            return pad.axis(index, id);
+        }
+        let mask = pad.buttons;
         if id == input::JOYPAD_MASK {
             i16::from_ne_bytes(mask.to_ne_bytes())
         } else if id < 16 {

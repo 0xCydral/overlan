@@ -8,6 +8,7 @@ use gilrs::{Axis, Button, Gilrs};
 use winit::keyboard::KeyCode;
 
 use crate::libretro::button;
+use crate::pad::{Pad, quantize};
 
 /// Stick deflection that counts as a direction press.
 const STICK_THRESHOLD: f32 = 0.5;
@@ -56,7 +57,12 @@ const PAD: [(Button, u16); 16] = [
 pub(crate) struct Input {
     gilrs: Option<Gilrs>,
     keys: u16,
+    /// Right-stick keys held (bits: left, right, up, down).
+    right_keys: u8,
 }
+
+/// Keys that move the right stick: left, right, up, down.
+const RIGHT_STICK_KEYS: [KeyCode; 4] = [KeyCode::KeyJ, KeyCode::KeyL, KeyCode::KeyI, KeyCode::KeyK];
 
 impl std::fmt::Debug for Input {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,11 +81,24 @@ impl Input {
                 None
             }
         };
-        Self { gilrs, keys: 0 }
+        Self {
+            gilrs,
+            keys: 0,
+            right_keys: 0,
+        }
     }
 
     /// A key changed state.
     pub(crate) fn key(&mut self, code: KeyCode, pressed: bool) {
+        if let Some(bit) = RIGHT_STICK_KEYS.iter().position(|&k| k == code) {
+            let bit = 1 << bit;
+            if pressed {
+                self.right_keys |= bit;
+            } else {
+                self.right_keys &= !bit;
+            }
+            return;
+        }
         if let Some(&(_, id)) = KEYS.iter().find(|(key, _)| *key == code) {
             let bit = 1 << id;
             if pressed {
@@ -93,11 +112,13 @@ impl Input {
     /// Lets go of every key (the window lost focus).
     pub(crate) fn release_keys(&mut self) {
         self.keys = 0;
+        self.right_keys = 0;
     }
 
     /// The buttons held right now.
-    pub(crate) fn poll(&mut self) -> u16 {
+    pub(crate) fn poll(&mut self) -> Pad {
         let mut mask = self.keys;
+        let mut sticks = self.key_sticks();
         if let Some(gilrs) = &mut self.gilrs {
             while gilrs.next_event().is_some() {}
             for (_, pad) in gilrs.gamepads() {
@@ -106,10 +127,39 @@ impl Input {
                         mask |= 1 << id;
                     }
                 }
-                mask |= stick(pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
+                let (lx, ly) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
+                let (rx, ry) = (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY));
+                mask |= stick(lx, ly);
+                // gilrs' Y grows upwards, libretro's downwards.
+                for (slot, value) in [lx, -ly, rx, -ry].into_iter().enumerate() {
+                    let value = quantize(value);
+                    if value != 0 {
+                        sticks[slot] = value;
+                    }
+                }
             }
         }
-        mask
+        Pad {
+            buttons: mask,
+            sticks,
+        }
+    }
+
+    /// Arrow keys move the left stick fully; I, J, K, L the right one.
+    fn key_sticks(&self) -> [i8; 4] {
+        let held = |id: u16| self.keys & (1 << id) != 0;
+        let axis = |minus: bool, plus: bool| match (minus, plus) {
+            (true, false) => -127,
+            (false, true) => 127,
+            _ => 0,
+        };
+        let right = |bit: u16| self.right_keys & (1 << bit) != 0;
+        [
+            axis(held(button::LEFT), held(button::RIGHT)),
+            axis(held(button::UP), held(button::DOWN)),
+            axis(right(0), right(1)),
+            axis(right(2), right(3)),
+        ]
     }
 }
 
@@ -137,14 +187,18 @@ mod tests {
 
     #[test]
     fn keys_set_and_clear_their_button() {
-        let mut input = Input { gilrs: None, keys: 0 };
+        let mut input = Input {
+            gilrs: None,
+            keys: 0,
+            right_keys: 0,
+        };
         input.key(KeyCode::KeyZ, true);
         input.key(KeyCode::Enter, true);
-        assert_eq!(input.poll(), (1 << button::B) | (1 << button::START));
+        assert_eq!(input.poll().buttons, (1 << button::B) | (1 << button::START));
         input.key(KeyCode::KeyZ, false);
-        assert_eq!(input.poll(), 1 << button::START);
+        assert_eq!(input.poll().buttons, 1 << button::START);
         input.release_keys();
-        assert_eq!(input.poll(), 0);
+        assert_eq!(input.poll(), Pad::default());
     }
 
     #[test]

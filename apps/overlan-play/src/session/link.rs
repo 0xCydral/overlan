@@ -19,6 +19,7 @@ use overlan_lobby::Room;
 use super::Status;
 use crate::libretro::host::{self, Packet};
 use crate::libretro::{Core, netpacket};
+use crate::pad::Pad;
 
 /// Largest packet the libretro interface allows (64 KiB).
 const MAX_PACKET: usize = 64 * 1024;
@@ -73,10 +74,10 @@ impl Link {
         })
     }
 
-    pub(crate) fn step(&mut self, core: &mut Core, local: u16) {
+    pub(crate) fn step(&mut self, core: &mut Core, local: Pad) {
         self.check_connection();
         host::with(|h| {
-            h.inputs = [0; host::MAX_PORTS];
+            h.inputs = [Pad::default(); host::MAX_PORTS];
             h.inputs[0] = local;
         });
         host::deliver_inbound();

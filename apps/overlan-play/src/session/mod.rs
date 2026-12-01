@@ -11,6 +11,7 @@ use ggrs::UdpNonBlockingSocket;
 use overlan_lobby::Room;
 
 use crate::libretro::{Core, host};
+use crate::pad::Pad;
 use crate::share::{ShareHost, ShareViewer};
 
 pub(crate) use self::link::Link;
@@ -79,7 +80,7 @@ pub(crate) enum Session {
 
 impl Session {
     /// Advances the game by one frame with the local player's buttons.
-    pub(crate) fn step(&mut self, core: Option<&mut Core>, local: u16) -> Result<()> {
+    pub(crate) fn step(&mut self, core: Option<&mut Core>, local: Pad) -> Result<()> {
         if let Self::View(viewer) = self {
             viewer.step(local);
             return Ok(());
@@ -89,10 +90,13 @@ impl Session {
         };
         match self {
             Self::View(_) => Ok(()),
-            Self::Share(share) => share.step(core, local),
+            Self::Share(share) => {
+                share.step(core, local);
+                Ok(())
+            }
             Self::Solo => {
                 host::with(|h| {
-                    h.inputs = [0; host::MAX_PORTS];
+                    h.inputs = [Pad::default(); host::MAX_PORTS];
                     h.inputs[0] = local;
                 });
                 core.run();
@@ -147,6 +151,19 @@ impl Session {
             | Self::SyncTest(_)
             | Self::Share(_)
             | Self::View(_) => 1.0,
+        }
+    }
+
+    /// Whether this session streams its picture to viewers.
+    pub(crate) fn shares(&self) -> bool {
+        matches!(self, Self::Share(_))
+    }
+
+    /// Streams the frame that just ran (sharing only).
+    pub(crate) fn send_shared(&mut self, core: Option<&Core>) -> Result<()> {
+        match (self, core) {
+            (Self::Share(share), Some(core)) => share.send(core),
+            _ => Ok(()),
         }
     }
 

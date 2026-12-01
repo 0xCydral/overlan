@@ -364,7 +364,7 @@ catalog! {
     PlayChooseFolder => ("Choose folder", "Elegir carpeta"),
     PlayScanning => ("Looking for games\u{2026}", "Buscando juegos\u{2026}"),
     PlayNoGamesTitle => ("No games found", "No se encontraron juegos"),
-    PlayNoGamesText => ("Overlan looks for NES, Super Nintendo, Genesis, Game Boy, Game Boy Advance and PlayStation games in that folder and its sub-folders.", "Overlan busca juegos de NES, Super Nintendo, Genesis, Game Boy, Game Boy Advance y PlayStation en esa carpeta y sus subcarpetas."),
+    PlayNoGamesText => ("Overlan looks for NES, Super Nintendo, Genesis, Game Boy, Game Boy Advance, PlayStation and Nintendo 64 games in that folder and its sub-folders.", "Overlan busca juegos de NES, Super Nintendo, Genesis, Game Boy, Game Boy Advance, PlayStation y Nintendo 64 en esa carpeta y sus subcarpetas."),
     PlayYourGames => ("Your games", "Tus juegos"),
     PlaySearch => ("Search your games", "Busca en tus juegos"),
     PlayChangeFolder => ("Change folder", "Cambiar carpeta"),

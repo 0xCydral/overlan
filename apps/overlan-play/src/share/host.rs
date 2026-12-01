@@ -12,6 +12,7 @@ use super::adpcm;
 use super::video::VideoEncoder;
 use super::wire::{self, Packet, Picture};
 use crate::libretro::{Core, host};
+use crate::pad::Pad;
 use crate::session::Status;
 
 /// A viewer silent for this long has left.
@@ -23,7 +24,7 @@ const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
 struct Viewer {
     addr: SocketAddr,
     player: u8,
-    buttons: u16,
+    pad: Pad,
     seq: Option<u32>,
     seen: Instant,
 }
@@ -62,7 +63,7 @@ impl ShareHost {
         })
     }
 
-    pub(crate) fn step(&mut self, core: &mut Core, local: u16) -> Result<()> {
+    pub(crate) fn step(&mut self, core: &mut Core, local: Pad) {
         let now = Instant::now();
         while let Some(guest) = self.room.guest() {
             tracing::info!(viewer = %guest.udp, player = guest.player, "a viewer joined");
@@ -70,7 +71,7 @@ impl ShareHost {
             self.viewers.push(Viewer {
                 addr: guest.udp,
                 player: guest.player,
-                buttons: 0,
+                pad: Pad::default(),
                 seq: None,
                 seen: now,
             });
@@ -85,18 +86,21 @@ impl ShareHost {
             alive
         });
 
-        let viewers: Vec<(u8, u16)> = self.viewers.iter().map(|v| (v.player, v.buttons)).collect();
+        let viewers: Vec<(u8, Pad)> = self.viewers.iter().map(|v| (v.player, v.pad)).collect();
         host::with(|h| {
-            h.inputs = [0; host::MAX_PORTS];
+            h.inputs = [Pad::default(); host::MAX_PORTS];
             h.inputs[0] = local;
-            for (player, buttons) in viewers {
+            for (player, pad) in viewers {
                 if let Some(slot) = h.inputs.get_mut(usize::from(player.saturating_sub(1))) {
-                    *slot = buttons;
+                    *slot = pad;
                 }
             }
         });
         core.run();
+    }
 
+    /// Streams the frame that just ran to every viewer.
+    pub(crate) fn send(&mut self, core: &Core) -> Result<()> {
         if !self.viewers.is_empty() {
             self.send_picture(core)?;
             self.send_sound(core);
@@ -118,13 +122,13 @@ impl ShareHost {
             };
             viewer.seen = now;
             match Packet::decode(&buffer[..len]) {
-                Some(Packet::Input { seq, buttons }) => {
+                Some(Packet::Input { seq, pad }) => {
                     if viewer
                         .seq
                         .is_none_or(|last| seq.wrapping_sub(last) < u32::MAX / 2 && seq != last)
                     {
                         viewer.seq = Some(seq);
-                        viewer.buttons = buttons;
+                        viewer.pad = pad;
                     }
                 }
                 Some(Packet::KeyRequest) => {

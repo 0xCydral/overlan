@@ -46,6 +46,10 @@ pub(crate) mod env {
     pub(crate) const SET_CORE_OPTIONS_DISPLAY: c_uint = 55;
     pub(crate) const GET_INPUT_MAX_USERS: c_uint = 61;
     pub(crate) const SET_NETPACKET_INTERFACE: c_uint = 78;
+    pub(crate) const SET_HW_RENDER: c_uint = 14;
+    pub(crate) const GET_LOG_INTERFACE: c_uint = 27;
+    pub(crate) const GET_PERF_INTERFACE: c_uint = 28;
+    pub(crate) const GET_PREFERRED_HW_RENDER: c_uint = 56;
 }
 
 /// `retro_pixel_format`.
@@ -60,6 +64,7 @@ pub(crate) mod input {
     use std::ffi::c_uint;
 
     pub(crate) const DEVICE_JOYPAD: c_uint = 1;
+    pub(crate) const DEVICE_ANALOG: c_uint = 5;
     pub(crate) const DEVICE_MASK: c_uint = 0xFF;
     /// Asks for all 16 joypad buttons at once (with `GET_INPUT_BITMASKS`).
     pub(crate) const JOYPAD_MASK: c_uint = 256;
@@ -80,6 +85,66 @@ pub(crate) mod input {
     pub(crate) const R2: u16 = 13;
     pub(crate) const L3: u16 = 14;
     pub(crate) const R3: u16 = 15;
+}
+
+/// `struct retro_log_callback`. The real `log` is variadic; the frontend's
+/// version reads only the level and the format string, which every C ABI
+/// Overlan runs on passes the same way for both kinds of function.
+#[repr(C)]
+pub(crate) struct LogCallback {
+    pub(crate) log: unsafe extern "C" fn(level: c_uint, format: *const c_char),
+}
+
+/// `struct retro_perf_counter`.
+#[repr(C)]
+pub(crate) struct PerfCounter {
+    pub(crate) ident: *const c_char,
+    pub(crate) start: u64,
+    pub(crate) total: u64,
+    pub(crate) call_cnt: u64,
+    pub(crate) registered: bool,
+}
+
+/// `struct retro_perf_callback`.
+#[repr(C)]
+pub(crate) struct PerfCallback {
+    pub(crate) get_time_usec: unsafe extern "C" fn() -> i64,
+    pub(crate) get_cpu_features: unsafe extern "C" fn() -> u64,
+    pub(crate) get_perf_counter: unsafe extern "C" fn() -> u64,
+    pub(crate) perf_register: unsafe extern "C" fn(*mut PerfCounter),
+    pub(crate) perf_start: unsafe extern "C" fn(*mut PerfCounter),
+    pub(crate) perf_stop: unsafe extern "C" fn(*mut PerfCounter),
+    pub(crate) perf_log: unsafe extern "C" fn(),
+}
+
+/// `retro_hw_context_type` values the frontend supports.
+pub(crate) mod hw {
+    /// OpenGL 2.x, or a compatibility profile.
+    pub(crate) const OPENGL: i32 = 1;
+    /// OpenGL 3.2+ core profile (`version_major`/`version_minor`).
+    pub(crate) const OPENGL_CORE: i32 = 3;
+}
+
+pub(crate) type HwContextResetFn = unsafe extern "C" fn();
+pub(crate) type HwGetFramebufferFn = unsafe extern "C" fn() -> usize;
+pub(crate) type HwGetProcAddressFn = unsafe extern "C" fn(*const c_char) -> *const c_void;
+
+/// `struct retro_hw_render_callback`: a core that draws with the GPU.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HwRenderCallback {
+    pub(crate) context_type: i32,
+    pub(crate) context_reset: Option<HwContextResetFn>,
+    pub(crate) get_current_framebuffer: Option<HwGetFramebufferFn>,
+    pub(crate) get_proc_address: Option<HwGetProcAddressFn>,
+    pub(crate) depth: bool,
+    pub(crate) stencil: bool,
+    pub(crate) bottom_left_origin: bool,
+    pub(crate) version_major: c_uint,
+    pub(crate) version_minor: c_uint,
+    pub(crate) cache_context: bool,
+    pub(crate) context_destroy: Option<HwContextResetFn>,
+    pub(crate) debug_context: bool,
 }
 
 /// `RETRO_MEMORY_SAVE_RAM`.

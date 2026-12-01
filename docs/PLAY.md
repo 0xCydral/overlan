@@ -107,8 +107,28 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | Game Boy / Color | Gambatte | Screen share (no two-controller games; link play later) |
 | Game Boy Advance | gpSP | Link cable |
 | PlayStation | PCSX ReARMed | Rollback (`.cue`, `.chd`, `.pbp`, `.iso`; a cue sheet is identified by its data track) |
+| Nintendo 64 | Mupen64Plus-Next (OpenGL) | Rollback with 3 frames of input delay (heavier to rewind) |
+| GameCube / Wii | Dolphin | Not yet: the core freezes in this frontend (needs shared OpenGL contexts) |
+| PlayStation 2 | LRPS2 | Not yet: needs the owner's BIOS to test |
 
 Every console can also be shared (screen share) or played alone.
+
+## Graphics and controls
+
+Most cores hand over plain pixels, drawn in software (softbuffer). Cores that
+draw with the GPU (`RETRO_ENVIRONMENT_SET_HW_RENDER`, OpenGL or OpenGL core
+profile) get a window with an OpenGL context of the requested kind
+(glutin), an offscreen framebuffer (colour texture plus depth/stencil when
+asked) whose name they draw into, and a function lookup for their OpenGL
+calls. Each frame is copied to the window with `glBlitFramebuffer`, flipped
+when the core uses a top-left origin; when the screen is shared it is read
+back with `glReadPixels`. The core's `context_reset` runs once the window
+exists and `context_destroy` before it closes. Log and performance
+interfaces are provided because some cores use them unchecked.
+
+Each player's controls are a `Pad`: the 16 joypad buttons plus both analog
+sticks (-127..127 per axis), served to cores as `RETRO_DEVICE_ANALOG`. Keys:
+arrows also move the left stick; I/J/K/L move the right stick.
 
 ## Game rooms
 

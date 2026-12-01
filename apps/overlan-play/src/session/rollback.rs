@@ -15,6 +15,7 @@ use overlan_lobby::Room;
 
 use super::Status;
 use crate::libretro::{Core, host};
+use crate::pad::Pad;
 
 /// Frames of input delay: a little delay means fewer, smaller rewinds.
 pub(crate) const DEFAULT_DELAY: usize = 2;
@@ -25,7 +26,7 @@ pub(crate) const DEFAULT_DELAY: usize = 2;
 struct Netplay;
 
 impl Config for Netplay {
-    type Input = u16;
+    type Input = Pad;
     type InputPredictor = PredictRepeatLast;
     type State = Vec<u8>;
     type Address = SocketAddr;
@@ -113,7 +114,7 @@ impl Rollback {
         self
     }
 
-    pub(crate) fn step(&mut self, core: &mut Core, local: u16) -> Result<()> {
+    pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<()> {
         self.session.poll_remote_clients();
         self.handle_events();
         if self.session.current_state() != SessionState::Running || self.status == Status::Desynced {
@@ -247,7 +248,7 @@ pub(crate) const WARM_UP_FRAMES: u32 = 120;
 
 /// One warm-up frame: no buttons, no sound.
 fn warm_up(core: &mut Core) {
-    host::with(|h| h.inputs = [0; host::MAX_PORTS]);
+    host::with(|h| h.inputs = [Pad::default(); host::MAX_PORTS]);
     core.run();
     host::with(|h| h.audio.clear());
 }
@@ -272,7 +273,7 @@ impl SyncTest {
         })
     }
 
-    pub(crate) fn step(&mut self, core: &mut Core, local: u16) -> Result<()> {
+    pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<()> {
         if self.warm_up > 0 {
             self.warm_up -= 1;
             warm_up(core);
@@ -281,14 +282,18 @@ impl SyncTest {
         if self.failed {
             // The verdict is in; keep the game running for a look.
             host::with(|h| {
-                h.inputs = [0; host::MAX_PORTS];
+                h.inputs = [Pad::default(); host::MAX_PORTS];
                 h.inputs[0] = local;
             });
             core.run();
             return Ok(());
         }
         let (a, b) = (self.random(), self.random());
-        self.session.add_local_input(0, local | a)?;
+        let mixed = Pad {
+            buttons: local.buttons | a.buttons,
+            sticks: a.sticks,
+        };
+        self.session.add_local_input(0, mixed)?;
         self.session.add_local_input(1, b)?;
         match self.session.advance_frame() {
             Ok(requests) => {
@@ -328,15 +333,18 @@ impl SyncTest {
         }
     }
 
-    /// Random buttons that change every few frames, like a player's.
-    fn random(&mut self) -> u16 {
+    /// Random buttons and sticks, like a (very busy) player's.
+    fn random(&mut self) -> Pad {
         self.seed ^= self.seed << 13;
         self.seed ^= self.seed >> 7;
         self.seed ^= self.seed << 17;
-        #[allow(clippy::cast_possible_truncation)] // keeps the low 16 bits on purpose
-        let buttons = (self.seed >> 24) as u16;
+        let bytes = self.seed.to_le_bytes();
+        let buttons = u16::from_le_bytes([bytes[3], bytes[4]]);
         // Leave Start and Select alone so games do not pause all the time.
-        buttons & !(1 << crate::libretro::button::START) & !(1 << crate::libretro::button::SELECT)
+        let buttons =
+            buttons & !(1 << crate::libretro::button::START) & !(1 << crate::libretro::button::SELECT);
+        let sticks = [bytes[5], bytes[6], bytes[7], bytes[2]].map(|b| i8::from_le_bytes([b]));
+        Pad { buttons, sticks }
     }
 }
 
@@ -359,9 +367,9 @@ fn run(core: &mut Core, request: GgrsRequest<Netplay>) {
         },
         GgrsRequest::AdvanceFrame { inputs } => {
             host::with(|h| {
-                h.inputs = [0; host::MAX_PORTS];
-                for (port, (buttons, _)) in inputs.iter().enumerate().take(host::MAX_PORTS) {
-                    h.inputs[port] = *buttons;
+                h.inputs = [Pad::default(); host::MAX_PORTS];
+                for (port, (pad, _)) in inputs.iter().enumerate().take(host::MAX_PORTS) {
+                    h.inputs[port] = *pad;
                 }
                 // Only the newest frame is heard: replayed frames are silent.
                 h.audio.clear();

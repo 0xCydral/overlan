@@ -12,6 +12,7 @@ use super::video::VideoDecoder;
 use super::wire::{Packet, Reassembler};
 use crate::libretro::host;
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
+use crate::pad::Pad;
 use crate::session::Status;
 
 /// Announce ourselves this often (keeps the host's seat and NAT mapping).
@@ -86,12 +87,12 @@ impl ShareViewer {
         }
     }
 
-    pub(crate) fn step(&mut self, local: u16) {
+    pub(crate) fn step(&mut self, local: Pad) {
         let now = Instant::now();
         self.seq = self.seq.wrapping_add(1);
         self.send(&Packet::Input {
             seq: self.seq,
-            buttons: local,
+            pad: local,
         });
         if self
             .last_hello

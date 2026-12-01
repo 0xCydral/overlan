@@ -4,8 +4,9 @@
 mod core;
 mod ffi;
 pub(crate) mod host;
+pub(crate) mod hw;
 pub(crate) mod netpacket;
 
 pub(crate) use self::core::Core;
 pub(crate) use self::ffi::input as button;
-pub(crate) use self::ffi::{GameGeometry, SystemAvInfo, SystemTiming};
+pub(crate) use self::ffi::{GameGeometry, HwRenderCallback, SystemAvInfo, SystemTiming, hw as hw_kind};

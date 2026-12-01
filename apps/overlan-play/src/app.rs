@@ -17,11 +17,22 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Icon, Window, WindowId};
 
 use crate::audio::Audio;
+use crate::gl::GlPresenter;
 use crate::input::Input;
+use crate::libretro::hw;
 use crate::libretro::{Core, SystemAvInfo, host};
 use crate::save;
 use crate::session::{Session, Status};
 use crate::video::Presenter;
+
+/// How the picture reaches the window.
+#[derive(Debug)]
+enum Screen {
+    /// Software pictures, scaled on the CPU.
+    Soft(Presenter),
+    /// The core draws with OpenGL.
+    Gl(Box<GlPresenter>),
+}
 
 /// The Overlan icon, 64 px straight RGBA.
 const ICON: &[u8] = include_bytes!("../../../assets/icon/overlan-64.rgba");
@@ -30,6 +41,9 @@ const ICON: &[u8] = include_bytes!("../../../assets/icon/overlan-64.rgba");
 const MAX_BEHIND: u32 = 5;
 /// Initial window scale of the game's native resolution.
 const INITIAL_SCALE: f64 = 3.0;
+/// The first window fits common screens (logical pixels).
+const MAX_INITIAL_WIDTH: f64 = 1280.0;
+const MAX_INITIAL_HEIGHT: f64 = 900.0;
 
 /// The running player. Fields drop in order: the session (which may still
 /// talk to the core) goes before the core.
@@ -43,8 +57,9 @@ pub(crate) struct App {
     audio: Audio,
     game: String,
     save: Option<PathBuf>,
+    /// Drops before the window: an OpenGL context needs its window.
+    screen: Option<Screen>,
     window: Option<Arc<Window>>,
-    presenter: Option<Presenter>,
     frame_time: Duration,
     next_frame: Instant,
     title: String,
@@ -84,8 +99,8 @@ impl App {
             audio,
             game,
             save,
+            screen: None,
             window: None,
-            presenter: None,
             frame_time: frame_time(fps),
             next_frame: Instant::now(),
             title: String::new(),
@@ -100,6 +115,9 @@ impl App {
     }
 
     fn finish(&mut self) {
+        if matches!(self.screen, Some(Screen::Gl(_))) {
+            hw::context_destroy();
+        }
         if let Some(path) = self.save.take()
             && let Some(core) = &mut self.core
             && let Err(error) = save::store(core, &path)
@@ -114,14 +132,30 @@ impl App {
             f64::from(geometry.base_width.max(160)),
             f64::from(geometry.base_height.max(144)),
         );
+        let scale = INITIAL_SCALE
+            .min(MAX_INITIAL_WIDTH / width)
+            .min(MAX_INITIAL_HEIGHT / height)
+            .max(1.0);
         let attributes = Window::default_attributes()
             .with_title(title(&self.game, &self.session.status()))
-            .with_inner_size(LogicalSize::new(width * INITIAL_SCALE, height * INITIAL_SCALE))
+            .with_inner_size(LogicalSize::new(width * scale, height * scale))
             .with_min_inner_size(LogicalSize::new(width, height))
             .with_window_icon(Icon::from_rgba(ICON.to_vec(), 64, 64).ok());
-        let window = Arc::new(event_loop.create_window(attributes)?);
-        self.presenter = Some(Presenter::new(&window)?);
-        self.window = Some(window);
+        if let Some(request) = hw::request() {
+            let max = (
+                geometry.max_width.max(geometry.base_width),
+                geometry.max_height.max(geometry.base_height),
+            );
+            let (window, presenter) = GlPresenter::open(event_loop, attributes, &request, max)?;
+            self.screen = Some(Screen::Gl(Box::new(presenter)));
+            self.window = Some(window);
+            // The context exists: the core may set up its graphics now.
+            hw::context_reset();
+        } else {
+            let window = Arc::new(event_loop.create_window(attributes)?);
+            self.screen = Some(Screen::Soft(Presenter::new(&window)?));
+            self.window = Some(window);
+        }
         self.next_frame = Instant::now();
         Ok(())
     }
@@ -140,6 +174,9 @@ impl App {
                 return;
             }
             self.after_frame();
+            if let Err(error) = self.share_frame() {
+                tracing::warn!(%error, "sharing the picture failed");
+            }
             self.next_frame += self.frame_time.mul_f64(self.session.pace());
             frames += 1;
             ran = true;
@@ -185,8 +222,20 @@ impl App {
         self.audio.push(&audio);
     }
 
+    /// Sends the frame to the viewers when sharing; an OpenGL picture is
+    /// read back from the graphics card first.
+    fn share_frame(&mut self) -> Result<()> {
+        if !self.session.shares() {
+            return Ok(());
+        }
+        if let Some(Screen::Gl(presenter)) = &mut self.screen {
+            host::with(|h| presenter.read_back(&mut h.frame));
+        }
+        self.session.send_shared(self.core.as_ref())
+    }
+
     fn redraw(&mut self) {
-        let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter) else {
+        let (Some(window), Some(screen)) = (&self.window, &mut self.screen) else {
             return;
         };
         let geometry = self.av.geometry;
@@ -199,7 +248,10 @@ impl App {
                 let ratio = h.frame.width as f32 / h.frame.height.max(1) as f32;
                 ratio
             };
-            presenter.draw(window, &h.frame, aspect)
+            match screen {
+                Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect),
+                Screen::Gl(presenter) => presenter.present(window, &h.frame, aspect),
+            }
         });
         if let Err(error) = result {
             tracing::warn!(%error, "drawing failed");
@@ -240,7 +292,10 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => self.redraw(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(size) => {
+                if let Some(Screen::Gl(presenter)) = &self.screen {
+                    presenter.resize(size.width, size.height);
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }

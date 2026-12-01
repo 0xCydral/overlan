@@ -5,11 +5,13 @@
 //! the viewer puts a frame back together and drops it when a piece is
 //! missing (then asks for a key frame).
 
+use crate::pad::Pad;
+
 /// Largest payload of one datagram: stays under the Overlan tunnel's MTU.
 pub(crate) const MAX_PAYLOAD: usize = 1100;
 
 const MAGIC: [u8; 2] = *b"OS";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 const KIND_VIDEO: u8 = 1;
 const KIND_AUDIO: u8 = 2;
@@ -46,10 +48,10 @@ pub(crate) enum Packet<'a> {
         rate: u32,
         data: &'a [u8],
     },
-    /// The viewer's buttons (sent every frame; the newest `seq` wins).
+    /// The viewer's controls (sent every frame; the newest `seq` wins).
     Input {
         seq: u32,
-        buttons: u16,
+        pad: Pad,
     },
     /// The viewer lost a frame and needs a fresh key frame.
     KeyRequest,
@@ -89,10 +91,11 @@ impl Packet<'_> {
                 out.extend_from_slice(&rate.to_le_bytes());
                 out.extend_from_slice(data);
             }
-            Self::Input { seq, buttons } => {
+            Self::Input { seq, pad } => {
                 out.push(KIND_INPUT);
                 out.extend_from_slice(&seq.to_le_bytes());
-                out.extend_from_slice(&buttons.to_le_bytes());
+                out.extend_from_slice(&pad.buttons.to_le_bytes());
+                out.extend(pad.sticks.map(|v| v.to_le_bytes()[0]));
             }
             Self::KeyRequest => out.push(KIND_KEY_REQUEST),
             Self::Hello => out.push(KIND_HELLO),
@@ -136,7 +139,15 @@ impl Packet<'_> {
             },
             KIND_INPUT => Packet::Input {
                 seq: u32_at(0)?,
-                buttons: u16_at(4)?,
+                pad: Pad {
+                    buttons: u16_at(4)?,
+                    sticks: [
+                        i8::from_le_bytes([*body.get(6)?]),
+                        i8::from_le_bytes([*body.get(7)?]),
+                        i8::from_le_bytes([*body.get(8)?]),
+                        i8::from_le_bytes([*body.get(9)?]),
+                    ],
+                },
             },
             KIND_KEY_REQUEST => Packet::KeyRequest,
             KIND_HELLO => Packet::Hello,
@@ -255,7 +266,10 @@ mod tests {
         let packets = [
             Packet::Input {
                 seq: 7,
-                buttons: 0x0102,
+                pad: Pad {
+                    buttons: 0x0102,
+                    sticks: [-127, 5, 0, 127],
+                },
             },
             Packet::KeyRequest,
             Packet::Hello,
@@ -283,8 +297,8 @@ mod tests {
     fn malformed_packets_are_ignored() {
         assert_eq!(Packet::decode(b""), None);
         assert_eq!(Packet::decode(b"XX\x01\x05"), None);
-        assert_eq!(Packet::decode(b"OS\x02\x05"), None);
-        assert_eq!(Packet::decode(b"OS\x01\x03\x00"), None);
+        assert_eq!(Packet::decode(b"OS\x01\x05"), None);
+        assert_eq!(Packet::decode(b"OS\x02\x03\x00"), None);
         let mut video = Packet::Video {
             frame: 1,
             index: 0,

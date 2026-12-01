@@ -62,7 +62,11 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way) -> Vec<OsString> {
     }
     match way {
         Way::Alone => {}
-        Way::Host => args.push("--host".into()),
+        Way::Host => args.extend([
+            "--host".into(),
+            "--delay".into(),
+            game.console.input_delay().to_string().into(),
+        ]),
         Way::Share => args.extend(["--host".into(), "--mode".into(), "share".into()]),
         Way::Join(ip) => args.extend(["--join".into(), ip.to_string().into()]),
     }
@@ -128,12 +132,8 @@ mod tests {
         let alone = text(&arguments(data, &game(), Way::Alone));
         assert!(alone.contains(&"--console".to_owned()) && alone.contains(&"snes".to_owned()));
         assert!(!alone.iter().any(|a| a == "--host" || a == "--join"));
-        assert_eq!(
-            text(&arguments(data, &game(), Way::Host))
-                .last()
-                .map(String::as_str),
-            Some("--host")
-        );
+        let host = text(&arguments(data, &game(), Way::Host));
+        assert_eq!(&host[host.len() - 3..], ["--host", "--delay", "2"]);
         let ip: IpAddr = [10, 88, 0, 5].into();
         let join = text(&arguments(data, &game(), Way::Join(ip)));
         assert_eq!(&join[join.len() - 2..], ["--join", "10.88.0.5"]);

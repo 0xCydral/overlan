@@ -1,0 +1,380 @@
+//! OpenGL for cores that draw with the GPU (N64, GameCube/Wii, PS2).
+//!
+//! The window gets an OpenGL context of the kind the core asked for. The
+//! core draws into an offscreen framebuffer this module owns; each frame it
+//! is copied to the window with the right aspect ratio, and read back into
+//! memory when the screen is shared.
+
+#![allow(unsafe_code)]
+
+use std::ffi::CStr;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, anyhow};
+use glow::HasContext;
+use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
+use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, PossiblyCurrentContext, Version};
+use glutin::display::{GetGlDisplay, GlDisplay};
+use glutin::prelude::{GlSurface, NotCurrentGlContext};
+use glutin::surface::{Surface, SwapInterval, WindowSurface};
+use glutin_winit::{DisplayBuilder, GlWindow};
+use raw_window_handle::HasWindowHandle;
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{Window, WindowAttributes};
+
+use crate::libretro::host::{self, Frame};
+use crate::libretro::{HwRenderCallback, hw_kind};
+
+/// Overlan's window background (`#111317`).
+const BACKGROUND: (f32, f32, f32) = (0.067, 0.075, 0.09);
+
+/// The window, its OpenGL context and the core's framebuffer.
+pub(crate) struct GlPresenter {
+    gl: glow::Context,
+    context: PossiblyCurrentContext,
+    surface: Surface<WindowSurface>,
+    framebuffer: glow::Framebuffer,
+    /// The framebuffer's colour texture (software pictures are uploaded
+    /// here too: some OpenGL cores hand over plain pixels now and then).
+    texture: glow::Texture,
+    /// The framebuffer's size.
+    size: (i32, i32),
+    /// The core draws with OpenGL's usual bottom-left origin.
+    bottom_left: bool,
+    readback: Vec<u8>,
+}
+
+impl std::fmt::Debug for GlPresenter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlPresenter")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GlPresenter {
+    /// Opens the window with an OpenGL context for `request`, and a
+    /// framebuffer of `max` pixels for the core.
+    pub(crate) fn open(
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+        request: &HwRenderCallback,
+        max: (u32, u32),
+    ) -> Result<(Arc<Window>, Self)> {
+        let template = ConfigTemplateBuilder::new()
+            .with_depth_size(if request.depth { 24 } else { 0 })
+            .with_stencil_size(if request.stencil { 8 } else { 0 });
+        let (window, config) = DisplayBuilder::new()
+            .with_window_attributes(Some(attributes))
+            .build(event_loop, template, pick_config)
+            .map_err(|e| anyhow!("cannot set up OpenGL: {e}"))?;
+        let window = Arc::new(window.context("no window")?);
+        let raw = window.window_handle().context("no window handle")?.as_raw();
+        let display = config.display();
+
+        let api = if request.context_type == hw_kind::OPENGL_CORE {
+            let (major, minor) = (request.version_major.max(3), request.version_minor);
+            let minor = if request.version_major < 3 { 2 } else { minor };
+            ContextAttributesBuilder::new()
+                .with_profile(GlProfile::Core)
+                .with_context_api(ContextApi::OpenGl(Some(Version::new(
+                    u8::try_from(major).unwrap_or(3),
+                    u8::try_from(minor).unwrap_or(2),
+                ))))
+        } else {
+            ContextAttributesBuilder::new()
+                .with_profile(GlProfile::Compatibility)
+                .with_context_api(ContextApi::OpenGl(None))
+        };
+        // SAFETY: the window handle belongs to `window`, which outlives the
+        // context (both are kept in the app; the presenter drops first).
+        let context = unsafe { display.create_context(&config, &api.build(Some(raw))) }
+            .context("this graphics card does not offer the OpenGL version the emulator needs")?;
+        let surface_attributes = window
+            .build_surface_attributes(glutin::surface::SurfaceAttributesBuilder::default())
+            .context("cannot describe the window surface")?;
+        // SAFETY: as above.
+        let surface = unsafe { display.create_window_surface(&config, &surface_attributes) }
+            .context("cannot create the window surface")?;
+        let context = context
+            .make_current(&surface)
+            .context("cannot use the OpenGL context")?;
+        // Frames are paced by the emulator clock, not the display.
+        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
+
+        let loader = display.clone();
+        // SAFETY: the context is current on this thread.
+        let gl =
+            unsafe { glow::Context::from_loader_function_cstr(|name| loader.get_proc_address(name).cast()) };
+        let lookup = display.clone();
+        host::set_gl_loader(Box::new(move |name: &CStr| lookup.get_proc_address(name).cast()));
+
+        let size = (
+            i32::try_from(max.0.max(1)).unwrap_or(1024),
+            i32::try_from(max.1.max(1)).unwrap_or(1024),
+        );
+        let (framebuffer, texture) = create_framebuffer(&gl, size, request.depth, request.stencil)?;
+        host::with(|h| h.hw_framebuffer = framebuffer.0.get());
+        Ok((
+            window,
+            Self {
+                gl,
+                context,
+                surface,
+                framebuffer,
+                texture,
+                size,
+                bottom_left: request.bottom_left_origin,
+                readback: Vec::new(),
+            },
+        ))
+    }
+
+    /// The window changed size.
+    pub(crate) fn resize(&self, width: u32, height: u32) {
+        if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+            self.surface.resize(&self.context, w, h);
+        }
+    }
+
+    /// Shows the core's last picture at `aspect`: the framebuffer, or the
+    /// plain pixels in `frame` when the core handed over a software picture.
+    pub(crate) fn present(&self, window: &Window, frame: &Frame, aspect: f32) -> Result<()> {
+        let software = !frame.pixels.is_empty();
+        if software {
+            self.upload(frame);
+        }
+        let size = window.inner_size();
+        let (out_w, out_h) = (
+            i32::try_from(size.width).unwrap_or(0),
+            i32::try_from(size.height).unwrap_or(0),
+        );
+        if out_w == 0 || out_h == 0 {
+            return Ok(());
+        }
+        let (src_w, src_h) = self.picture_size(frame);
+        let gl = &self.gl;
+        // SAFETY: the context is current; names are this module's own.
+        unsafe {
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.viewport(0, 0, out_w, out_h);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.clear_color(BACKGROUND.0, BACKGROUND.1, BACKGROUND.2, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            if src_w > 0 && src_h > 0 {
+                let (x, y, w, h) = fit(out_w, out_h, aspect);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer));
+                // Window coordinates grow upwards: a top-left picture is flipped.
+                let upright = self.bottom_left && !software;
+                let (dst_y0, dst_y1) = if upright { (y, y + h) } else { (y + h, y) };
+                gl.blit_framebuffer(
+                    0,
+                    0,
+                    src_w,
+                    src_h,
+                    x,
+                    dst_y0,
+                    x + w,
+                    dst_y1,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::LINEAR,
+                );
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            }
+        }
+        window.pre_present_notify();
+        self.surface
+            .swap_buffers(&self.context)
+            .context("cannot show the picture")
+    }
+
+    /// Puts a software picture (top row first) into the texture.
+    fn upload(&self, frame: &Frame) {
+        let (w, h) = self.picture_size(frame);
+        let row = frame.width as usize;
+        let (wu, hu) = (usize::try_from(w).unwrap_or(0), usize::try_from(h).unwrap_or(0));
+        if wu == 0 || hu == 0 || frame.pixels.len() < row * hu {
+            return;
+        }
+        let bytes: Vec<u8> = frame
+            .pixels
+            .chunks(row)
+            .take(hu)
+            .flat_map(|line| line[..wu].iter().flat_map(|p| p.to_le_bytes()))
+            .collect();
+        // SAFETY: `bytes` holds `w * h` BGRA pixels.
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                w,
+                h,
+                glow::BGRA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&bytes)),
+            );
+        }
+    }
+
+    /// Copies the core's last picture into `frame.pixels` (`0x00RRGGBB`,
+    /// top row first), for sharing the screen. A software picture is
+    /// already there.
+    pub(crate) fn read_back(&mut self, frame: &mut Frame) {
+        if !frame.pixels.is_empty() {
+            return;
+        }
+        let (w, h) = self.picture_size(frame);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let (wu, hu) = (usize::try_from(w).unwrap_or(0), usize::try_from(h).unwrap_or(0));
+        self.readback.resize(wu * hu * 4, 0);
+        let gl = &self.gl;
+        // SAFETY: the buffer holds exactly `w * h` RGBA pixels.
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer));
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            gl.read_pixels(
+                0,
+                0,
+                w,
+                h,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut self.readback)),
+            );
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        }
+        frame.pixels.clear();
+        frame.pixels.reserve(wu * hu);
+        let rows = self.readback.chunks_exact(wu * 4);
+        let mut push = |row: &[u8]| {
+            frame.pixels.extend(
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&[r, g, b, _]| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)),
+            );
+        };
+        // Memory rows start at the bottom for OpenGL-style pictures.
+        if self.bottom_left {
+            rows.rev().for_each(&mut push);
+        } else {
+            rows.for_each(&mut push);
+        }
+    }
+
+    fn picture_size(&self, frame: &Frame) -> (i32, i32) {
+        (
+            i32::try_from(frame.width).unwrap_or(0).min(self.size.0),
+            i32::try_from(frame.height).unwrap_or(0).min(self.size.1),
+        )
+    }
+}
+
+/// The config with the fewest samples (no multisampling: the core's
+/// framebuffer is copied, not drawn into the window).
+fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>) -> Config {
+    configs
+        .reduce(|best, next| {
+            if next.num_samples() < best.num_samples() {
+                next
+            } else {
+                best
+            }
+        })
+        .unwrap_or_else(unreachable_config)
+}
+
+#[allow(clippy::panic)] // glutin never offers an empty list
+fn unreachable_config() -> Config {
+    panic!("the system offered no OpenGL configuration")
+}
+
+fn create_framebuffer(
+    gl: &glow::Context,
+    size: (i32, i32),
+    depth: bool,
+    stencil: bool,
+) -> Result<(glow::Framebuffer, glow::Texture)> {
+    // SAFETY: the context is current; every name is created here.
+    unsafe {
+        let framebuffer = gl.create_framebuffer().map_err(|e| anyhow!("{e}"))?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+        let texture = gl.create_texture().map_err(|e| anyhow!("{e}"))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            i32::try_from(glow::RGBA8).unwrap_or_default(),
+            size.0,
+            size.1,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        let linear = i32::try_from(glow::LINEAR).unwrap_or_default();
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, linear);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, linear);
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        if depth || stencil {
+            let buffer = gl.create_renderbuffer().map_err(|e| anyhow!("{e}"))?;
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
+            let (format, attachment) = if stencil {
+                (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT)
+            } else {
+                (glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT)
+            };
+            gl.renderbuffer_storage(glow::RENDERBUFFER, format, size.0, size.1);
+            gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(buffer));
+        }
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            return Err(anyhow!("the graphics card refused the framebuffer ({status:#x})"));
+        }
+        Ok((framebuffer, texture))
+    }
+}
+
+/// The largest centered rectangle with `aspect` inside the window.
+fn fit(out_w: i32, out_h: i32, aspect: f32) -> (i32, i32, i32, i32) {
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        f64::from(aspect)
+    } else {
+        4.0 / 3.0
+    };
+    #[allow(clippy::cast_possible_truncation)] // window sizes are small
+    let by_height = (f64::from(out_h) * aspect).round() as i32;
+    let (w, h) = if by_height <= out_w {
+        (by_height.max(1), out_h)
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        let h = (f64::from(out_w) / aspect).round() as i32;
+        (out_w, h.clamp(1, out_h))
+    };
+    ((out_w - w) / 2, (out_h - h) / 2, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_picture_is_centred_with_its_aspect() {
+        assert_eq!(fit(1920, 1080, 4.0 / 3.0), (240, 0, 1440, 1080));
+        assert_eq!(fit(640, 960, 4.0 / 3.0), (0, 240, 640, 480));
+    }
+}

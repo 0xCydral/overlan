@@ -19,6 +19,7 @@ workspace = true
 console = []
 
 [dependencies]
+serde.workspace = true
 overlan-lobby.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -31,3 +32,7 @@ cpal = "0.18"
 gilrs = "0.11"
 ggrs = "0.13"
 openh264 = "0.9"
+glutin = "0.32"
+glutin-winit = "0.5"
+glow = "0.16"
+raw-window-handle = "0.6"

@@ -29,6 +29,7 @@ pub(crate) enum Console {
     GameBoy,
     Gba,
     Ps1,
+    N64,
 }
 
 /// One downloadable file.
@@ -79,13 +80,14 @@ impl Core {
 }
 
 impl Console {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Nes,
         Self::Snes,
         Self::Genesis,
         Self::GameBoy,
         Self::Gba,
         Self::Ps1,
+        Self::N64,
     ];
 
     /// Short id used in game rooms and settings files.
@@ -97,6 +99,7 @@ impl Console {
             Self::GameBoy => "gb",
             Self::Gba => "gba",
             Self::Ps1 => "ps1",
+            Self::N64 => "n64",
         }
     }
 
@@ -113,6 +116,7 @@ impl Console {
             Self::GameBoy => "Game Boy / Color",
             Self::Gba => "Game Boy Advance",
             Self::Ps1 => "PlayStation",
+            Self::N64 => "Nintendo 64",
         }
     }
 
@@ -125,6 +129,7 @@ impl Console {
             Self::GameBoy => "GB",
             Self::Gba => "GBA",
             Self::Ps1 => "PS1",
+            Self::N64 => "N64",
         }
     }
 
@@ -138,6 +143,7 @@ impl Console {
             Self::Gba => &["gba"],
             // Disc images; a `.bin` track is reached through its `.cue`.
             Self::Ps1 => &["cue", "chd", "pbp", "iso"],
+            Self::N64 => &["n64", "z64", "v64"],
         }
     }
 
@@ -151,9 +157,18 @@ impl Console {
 
     pub(crate) const fn together(self) -> Together {
         match self {
-            Self::Nes | Self::Snes | Self::Genesis | Self::Ps1 => Together::Rollback,
+            Self::Nes | Self::Snes | Self::Genesis | Self::Ps1 | Self::N64 => Together::Rollback,
             Self::Gba => Together::Link,
             Self::GameBoy => Together::Alone,
+        }
+    }
+
+    /// Frames of input delay for rollback: heavier consoles rewind less
+    /// with a little more delay.
+    pub(crate) const fn input_delay(self) -> usize {
+        match self {
+            Self::N64 => 3,
+            _ => 2,
         }
     }
 
@@ -227,6 +242,20 @@ impl Console {
                     file: "pcsx_rearmed_libretro.so",
                     size: 2_254_376,
                     sha256: "7f1ec5cf78f7ed77c2a989a10ae14cf685c0e7de0ee187f8fb53240f3db3cd2a",
+                },
+            },
+            Self::N64 => Core {
+                name: "Mupen64Plus-Next",
+                license: "GPL-2.0",
+                windows: Pinned {
+                    file: "mupen64plus_next_libretro.dll",
+                    size: 8_383_093,
+                    sha256: "c3266d11c820f13978c95bba58bf05312d382a73cb2d921f2260f238c163ea2e",
+                },
+                linux: Pinned {
+                    file: "mupen64plus_next_libretro.so",
+                    size: 7_554_344,
+                    sha256: "f8cd37ebb40a614bb0a787dd9ab6e402ebe6966b44b45c936b71bbabbbdc7f41",
                 },
             },
             Self::Gba => Core {

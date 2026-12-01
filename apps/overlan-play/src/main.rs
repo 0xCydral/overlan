@@ -19,9 +19,11 @@
 mod app;
 mod audio;
 mod cli;
+mod gl;
 mod guide;
 mod input;
 mod libretro;
+mod pad;
 mod save;
 mod session;
 mod share;
