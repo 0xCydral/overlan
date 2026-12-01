@@ -147,6 +147,7 @@ impl App {
                 geometry.max_height.max(geometry.base_height),
             );
             let (window, presenter) = GlPresenter::open(event_loop, attributes, &request, max)?;
+            presenter.hand_over();
             self.screen = Some(Screen::Gl(Box::new(presenter)));
             self.window = Some(window);
             // The context exists: the core may set up its graphics now.
@@ -206,6 +207,7 @@ impl App {
         let (audio, av_info, geometry) =
             host::with(|h| (std::mem::take(&mut h.audio), h.av_info.take(), h.geometry.take()));
         if let Some(info) = av_info {
+            tracing::debug!(?info, "the core changed its timing or picture");
             self.av = info;
             if let Some(core) = &mut self.core {
                 core.av = info;

@@ -19,6 +19,9 @@ use crate::session::Status;
 const VIEWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Key frame requests closer than this are served once.
 const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
+/// Viewers hear from the host at least this often, even while the game
+/// shows nothing new (a loading screen), so they know it is still there.
+const ALIVE_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct Viewer {
@@ -41,6 +44,7 @@ pub(crate) struct ShareHost {
     last_key: Option<Instant>,
     audio: adpcm::Encoder,
     audio_seq: u32,
+    last_alive: Option<Instant>,
 }
 
 impl ShareHost {
@@ -60,6 +64,7 @@ impl ShareHost {
             last_key: None,
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
+            last_alive: None,
         })
     }
 
@@ -104,6 +109,14 @@ impl ShareHost {
         if !self.viewers.is_empty() {
             self.send_picture(core)?;
             self.send_sound(core);
+            let now = Instant::now();
+            if self
+                .last_alive
+                .is_none_or(|t| now.duration_since(t) >= ALIVE_EVERY)
+            {
+                self.last_alive = Some(now);
+                self.broadcast(&Packet::Hello.encode());
+            }
         }
         Ok(())
     }

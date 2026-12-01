@@ -157,6 +157,7 @@ impl Core {
             }
         }
         tracing::info!(core = %info.name, version = %info.version, fps = av.timing.fps, rate = av.timing.sample_rate, "game started");
+        tracing::debug!(geometry = ?av.geometry, "the core's picture");
         Ok(Self {
             api,
             info,

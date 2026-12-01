@@ -358,6 +358,9 @@ pub(crate) unsafe extern "C" fn video_refresh(
     // -1: the picture is in the OpenGL framebuffer.
     if data as usize == usize::MAX {
         try_with((), |host| {
+            if (host.frame.width, host.frame.height) != (width, height) {
+                tracing::debug!(width, height, "the core's picture changed size");
+            }
             host.frame.width = width;
             host.frame.height = height;
             host.frame.pixels.clear();
@@ -428,10 +431,11 @@ pub(crate) unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usi
 
 pub(crate) unsafe extern "C" fn input_poll() {}
 
-/// The core's log: the format string only (its arguments are not read).
-unsafe extern "C" fn core_log(level: c_uint, format: *const c_char) {
-    // SAFETY: the core passes a NUL-terminated format string.
-    let text = unsafe { string(format) };
+/// The core's log, formatted with its first few arguments.
+unsafe extern "C" fn core_log(level: c_uint, format: *const c_char, a: usize, b: usize, c: usize, d: usize) {
+    // SAFETY: the core passes a NUL-terminated format string and the
+    // arguments it names.
+    let text = unsafe { super::printf::format(&string(format), [a, b, c, d]) };
     let text = text.trim_end();
     match level {
         3 => tracing::warn!(target: "core", "{text}"),

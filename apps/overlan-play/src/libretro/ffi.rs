@@ -88,11 +88,12 @@ pub(crate) mod input {
 }
 
 /// `struct retro_log_callback`. The real `log` is variadic; the frontend's
-/// version reads only the level and the format string, which every C ABI
-/// Overlan runs on passes the same way for both kinds of function.
+/// version declares the first variadic arguments as plain integers, which
+/// the 64-bit C ABIs Overlan runs on pass the same way (see
+/// [`super::printf`]).
 #[repr(C)]
 pub(crate) struct LogCallback {
-    pub(crate) log: unsafe extern "C" fn(level: c_uint, format: *const c_char),
+    pub(crate) log: unsafe extern "C" fn(level: c_uint, format: *const c_char, usize, usize, usize, usize),
 }
 
 /// `struct retro_perf_counter`.

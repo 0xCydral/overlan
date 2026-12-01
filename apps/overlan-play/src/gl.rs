@@ -73,23 +73,27 @@ impl GlPresenter {
         let raw = window.window_handle().context("no window handle")?.as_raw();
         let display = config.display();
 
-        let api = if request.context_type == hw_kind::OPENGL_CORE {
-            let (major, minor) = (request.version_major.max(3), request.version_minor);
-            let minor = if request.version_major < 3 { 2 } else { minor };
-            ContextAttributesBuilder::new()
-                .with_profile(GlProfile::Core)
-                .with_context_api(ContextApi::OpenGl(Some(Version::new(
-                    u8::try_from(major).unwrap_or(3),
-                    u8::try_from(minor).unwrap_or(2),
-                ))))
+        let attempts: Vec<_> = if request.context_type == hw_kind::OPENGL_CORE {
+            core_versions(request.version_major, request.version_minor)
+                .into_iter()
+                .map(|(major, minor)| {
+                    ContextAttributesBuilder::new()
+                        .with_profile(GlProfile::Core)
+                        .with_context_api(ContextApi::OpenGl(Some(Version::new(major, minor))))
+                })
+                .collect()
         } else {
-            ContextAttributesBuilder::new()
-                .with_profile(GlProfile::Compatibility)
-                .with_context_api(ContextApi::OpenGl(None))
+            vec![
+                ContextAttributesBuilder::new()
+                    .with_profile(GlProfile::Compatibility)
+                    .with_context_api(ContextApi::OpenGl(None)),
+            ]
         };
         // SAFETY: the window handle belongs to `window`, which outlives the
         // context (both are kept in the app; the presenter drops first).
-        let context = unsafe { display.create_context(&config, &api.build(Some(raw))) }
+        let context = attempts
+            .into_iter()
+            .find_map(|api| unsafe { display.create_context(&config, &api.build(Some(raw))) }.ok())
             .context("this graphics card does not offer the OpenGL version the emulator needs")?;
         let surface_attributes = window
             .build_surface_attributes(glutin::surface::SurfaceAttributesBuilder::default())
@@ -184,9 +188,23 @@ impl GlPresenter {
             }
         }
         window.pre_present_notify();
-        self.surface
+        let shown = self
+            .surface
             .swap_buffers(&self.context)
-            .context("cannot show the picture")
+            .context("cannot show the picture");
+        self.hand_over();
+        shown
+    }
+
+    /// Leaves the core's framebuffer bound, with a viewport of its size:
+    /// some cores read the drawing size from that state instead of asking.
+    pub(crate) fn hand_over(&self) {
+        // SAFETY: the context is current; the framebuffer is this module's own.
+        unsafe {
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
+            self.gl.viewport(0, 0, self.size.0, self.size.1);
+        }
     }
 
     /// Puts a software picture (top row first) into the texture.
@@ -248,8 +266,8 @@ impl GlPresenter {
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(&mut self.readback)),
             );
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
         }
+        self.hand_over();
         frame.pixels.clear();
         frame.pixels.reserve(wu * hu);
         let rows = self.readback.chunks_exact(wu * 4);
@@ -349,6 +367,23 @@ fn create_framebuffer(
     }
 }
 
+/// Core-profile versions to ask for, newest first. A newer core profile runs
+/// everything an older one does, and some drivers give exactly the version
+/// asked for, so asking for the core's minimum would hide features it can
+/// use when present (PS2 needs 4.3 for its best renderer).
+fn core_versions(major: u32, minor: u32) -> Vec<(u8, u8)> {
+    let wanted = if major < 3 { (3, 2) } else { (major, minor) };
+    let mut versions: Vec<(u8, u8)> = [(4, 6), (4, 5), (4, 3)]
+        .into_iter()
+        .filter(|&(a, b)| (u32::from(a), u32::from(b)) > wanted)
+        .collect();
+    versions.push((
+        u8::try_from(wanted.0).unwrap_or(3),
+        u8::try_from(wanted.1).unwrap_or(2),
+    ));
+    versions
+}
+
 /// The largest centered rectangle with `aspect` inside the window.
 fn fit(out_w: i32, out_h: i32, aspect: f32) -> (i32, i32, i32, i32) {
     let aspect = if aspect.is_finite() && aspect > 0.0 {
@@ -376,5 +411,12 @@ mod tests {
     fn the_picture_is_centred_with_its_aspect() {
         assert_eq!(fit(1920, 1080, 4.0 / 3.0), (240, 0, 1440, 1080));
         assert_eq!(fit(640, 960, 4.0 / 3.0), (0, 240, 640, 480));
+    }
+
+    #[test]
+    fn the_newest_core_profile_is_tried_first() {
+        assert_eq!(core_versions(3, 3), [(4, 6), (4, 5), (4, 3), (3, 3)]);
+        assert_eq!(core_versions(4, 5), [(4, 6), (4, 5)]);
+        assert_eq!(core_versions(0, 0), [(4, 6), (4, 5), (4, 3), (3, 2)]);
     }
 }

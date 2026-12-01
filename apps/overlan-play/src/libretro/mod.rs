@@ -6,6 +6,7 @@ mod ffi;
 pub(crate) mod host;
 pub(crate) mod hw;
 pub(crate) mod netpacket;
+mod printf;
 
 pub(crate) use self::core::Core;
 pub(crate) use self::ffi::input as button;

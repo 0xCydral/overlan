@@ -83,8 +83,10 @@ fn logging(to_file: bool) {
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(file))
             .init(),
+        // Standard error: Overlan sends it to `overlan-play.log`.
         None => tracing_subscriber::fmt()
             .with_env_filter(filter)
+            .with_writer(std::io::stderr)
             // Plain text when the log goes to a file.
             .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
             .init(),
