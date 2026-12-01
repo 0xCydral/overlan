@@ -1,9 +1,14 @@
-//! OpenGL for cores that draw with the GPU (N64, GameCube/Wii, PS2).
+//! OpenGL for cores that draw with the GPU (N64, GameCube, PS2).
 //!
 //! The window gets an OpenGL context of the kind the core asked for. The
 //! core draws into an offscreen framebuffer this module owns; each frame it
 //! is copied to the window with the right aspect ratio, and read back into
 //! memory when the screen is shared.
+//!
+//! The core and this module share the context, and cores keep track of
+//! the state they set (Dolphin remembers which framebuffer it left bound
+//! and does not bind it again). So whatever this module changes to show a
+//! frame is put back exactly as the core left it ([`Saved`]).
 
 #![allow(unsafe_code)]
 
@@ -169,6 +174,7 @@ impl GlPresenter {
         }
         let (src_w, src_h) = self.picture_size(frame);
         let gl = &self.gl;
+        let saved = Saved::capture(gl);
         // SAFETY: the context is current; names are this module's own.
         unsafe {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
@@ -203,7 +209,7 @@ impl GlPresenter {
             .surface
             .swap_buffers(&self.context)
             .context("cannot show the picture");
-        self.hand_over();
+        saved.restore(&self.gl);
         shown
     }
 
@@ -291,8 +297,9 @@ impl GlPresenter {
         }
     }
 
-    /// Leaves the core's framebuffer bound, with a viewport of its size:
-    /// some cores read the drawing size from that state instead of asking.
+    /// Binds the core's framebuffer, with a viewport of its size, before the
+    /// core first draws: some cores read the drawing size from that state
+    /// instead of asking.
     pub(crate) fn hand_over(&self) {
         // SAFETY: the context is current; the framebuffer is this module's own.
         unsafe {
@@ -348,6 +355,7 @@ impl GlPresenter {
         let (wu, hu) = (usize::try_from(w).unwrap_or(0), usize::try_from(h).unwrap_or(0));
         self.readback.resize(wu * hu * 4, 0);
         let gl = &self.gl;
+        let saved = Saved::capture(gl);
         // SAFETY: the buffer holds exactly `w * h` RGBA pixels.
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer));
@@ -362,7 +370,7 @@ impl GlPresenter {
                 glow::PixelPackData::Slice(Some(&mut self.readback)),
             );
         }
-        self.hand_over();
+        saved.restore(gl);
         frame.pixels.clear();
         frame.pixels.reserve(wu * hu);
         let rows = self.readback.chunks_exact(wu * 4);
@@ -402,6 +410,71 @@ fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>) -> Config {
             }
         })
         .unwrap_or_else(unreachable_config)
+}
+
+/// The OpenGL state this module changes to show or read a frame, as the
+/// core left it.
+struct Saved {
+    read_framebuffer: i32,
+    draw_framebuffer: i32,
+    viewport: [i32; 4],
+    scissor_test: bool,
+    clear_color: [f32; 4],
+    texture: i32,
+    unpack_alignment: i32,
+    unpack_row_length: i32,
+    pack_alignment: i32,
+}
+
+impl Saved {
+    fn capture(gl: &glow::Context) -> Self {
+        let mut viewport = [0; 4];
+        let mut clear_color = [0.0; 4];
+        // SAFETY: the context is current; the slices fit what is read.
+        unsafe {
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut clear_color);
+            Self {
+                read_framebuffer: gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING),
+                draw_framebuffer: gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING),
+                viewport,
+                scissor_test: gl.is_enabled(glow::SCISSOR_TEST),
+                clear_color,
+                texture: gl.get_parameter_i32(glow::TEXTURE_BINDING_2D),
+                unpack_alignment: gl.get_parameter_i32(glow::UNPACK_ALIGNMENT),
+                unpack_row_length: gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH),
+                pack_alignment: gl.get_parameter_i32(glow::PACK_ALIGNMENT),
+            }
+        }
+    }
+
+    fn restore(&self, gl: &glow::Context) {
+        let name = |raw: i32| u32::try_from(raw).ok().and_then(NonZeroU32::new);
+        let [left, bottom, width, height] = self.viewport;
+        let [red, green, blue, alpha] = self.clear_color;
+        // SAFETY: the context is current; the names were bound before.
+        unsafe {
+            gl.bind_framebuffer(
+                glow::READ_FRAMEBUFFER,
+                name(self.read_framebuffer).map(glow::NativeFramebuffer),
+            );
+            gl.bind_framebuffer(
+                glow::DRAW_FRAMEBUFFER,
+                name(self.draw_framebuffer).map(glow::NativeFramebuffer),
+            );
+            gl.viewport(left, bottom, width, height);
+            if self.scissor_test {
+                gl.enable(glow::SCISSOR_TEST);
+            } else {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+            gl.clear_color(red, green, blue, alpha);
+            gl.bind_texture(glow::TEXTURE_2D, name(self.texture).map(glow::NativeTexture));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, self.unpack_alignment);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.unpack_row_length);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, self.pack_alignment);
+        }
+    }
 }
 
 #[allow(clippy::panic)] // glutin never offers an empty list

@@ -104,7 +104,48 @@ pub(crate) struct App {
     last_status: Option<Status>,
     /// When the status last changed.
     status_since: Instant,
+    /// How fast the game really runs (debug log).
+    speed: Speed,
     error: Option<anyhow::Error>,
+}
+
+/// Frames run and the time they took, logged every few seconds.
+#[derive(Debug)]
+struct Speed {
+    since: Instant,
+    frames: u32,
+    busy: Duration,
+}
+
+impl Speed {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            busy: Duration::ZERO,
+        }
+    }
+
+    fn frame(&mut self, took: Duration) {
+        self.frames += 1;
+        self.busy += took;
+        let elapsed = self.since.elapsed();
+        if elapsed >= Self::EVERY {
+            let fps = f64::from(self.frames) / elapsed.as_secs_f64();
+            let per_frame = self.busy.as_secs_f64() * 1000.0 / f64::from(self.frames.max(1));
+            let (new, same) = host::with(|h| std::mem::take(&mut h.pictures));
+            tracing::debug!(
+                fps = format!("{fps:.1}"),
+                ms_per_frame = format!("{per_frame:.1}"),
+                new,
+                same,
+                "speed"
+            );
+            *self = Self::new();
+        }
+    }
 }
 
 impl std::fmt::Debug for App {
@@ -159,6 +200,7 @@ impl App {
             title: String::new(),
             last_status: None,
             status_since: Instant::now(),
+            speed: Speed::new(),
             error: None,
         }
     }
@@ -252,12 +294,14 @@ impl App {
             let paused = self.menu.is_some() && self.session.can_pause();
             if !paused {
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
+                let started = Instant::now();
                 if let Err(error) = self.session.step(self.core.as_mut(), local) {
                     tracing::error!(%error, "the session stopped");
                     self.error = Some(error);
                     event_loop.exit();
                     return;
                 }
+                self.speed.frame(started.elapsed());
                 self.after_frame();
                 if let Err(error) = self.share_frame() {
                     tracing::warn!(%error, "sharing the picture failed");
