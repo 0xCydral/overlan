@@ -88,7 +88,12 @@ impl ShareViewer {
     /// Who shares the screen and who watches it here (player `number`).
     pub(crate) fn with_players(mut self, host: &str, me: &str, number: u8) -> Self {
         let host = if host.is_empty() { "Anfitrión" } else { host };
-        self.names = (host.to_owned(), me.to_owned(), number);
+        let me = if me.is_empty() {
+            format!("Jugador {number}")
+        } else {
+            me.to_owned()
+        };
+        self.names = (host.to_owned(), me, number);
         self
     }
 

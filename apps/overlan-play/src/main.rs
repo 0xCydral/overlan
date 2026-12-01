@@ -136,9 +136,15 @@ fn logging(to_file: bool) {
     }
 }
 
-/// This player's name: the one given, or a plain default.
+/// This player's name as given (empty when none: the others then call
+/// them by their player number).
 fn player_name(args: &Args) -> String {
-    let name = overlan_lobby::clean_name(&args.name);
+    overlan_lobby::clean_name(&args.name)
+}
+
+/// The host's name: the one given, or "Jugador 1".
+fn host_name(args: &Args) -> String {
+    let name = player_name(args);
     if name.is_empty() {
         "Jugador 1".to_owned()
     } else {
@@ -342,13 +348,13 @@ fn host_session(
         delay: args.delay,
         options: args.option_map(),
         seats,
-        host_name: player_name(args),
+        host_name: host_name(args),
     };
     let open = |table| {
         Room::open(args.room_port, table)
             .with_context(|| format!("cannot open the game room on port {}", args.room_port))
     };
-    let name = player_name(args);
+    let name = host_name(args);
     Ok(match mode {
         Mode::Rollback => {
             // Take the UDP port first: the room promises it to the guests.
