@@ -128,7 +128,7 @@ pub fn status_dot<'a, Message: 'a>(dot: impl Into<Dot>) -> Container<'a, Message
 pub fn signal_bars<'a, Message: 'a>(ping_ms: Option<u32>) -> iced::Element<'a, Message> {
     let (lit, tone) = match ping_ms.map(Quality::from_ping_ms) {
         None => (0, color::MUTED),
-        Some(Quality::Good) => (4, color::TEXT_2),
+        Some(Quality::Good) => (4, color::SUCCESS),
         Some(Quality::Mid) => (2, color::WARN),
         Some(Quality::Bad) => (1, color::DANGER),
     };

@@ -224,7 +224,7 @@ fn prerequisite(icon: Icon, title: String, body: String, action: Element<'_, Msg
             column![
                 text(title).size(TEXT_BASE).font(font::MEDIUM).color(color::TEXT),
                 text(body)
-                    .size(TEXT_SMALL + 0.5)
+                    .size(TEXT_SMALL)
                     .color(color::TEXT_2)
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
@@ -261,9 +261,14 @@ fn way_card<'a>(lang: Lang, option: &Option_, index: usize, enabled: bool) -> El
     .align_y(Alignment::Center);
     if option.recommended {
         title = title.push(
-            container(text(lang.t(Key::Recommended)).size(10.5).color(color::TEXT_2))
-                .padding([1.0, 6.0])
-                .style(|_theme| shapes::filled(color::ACTIVE, 4.0)),
+            container(
+                text(lang.t(Key::Recommended))
+                    .size(overlan_ui::theme::metrics::TEXT_CAPTION)
+                    .font(font::MEDIUM)
+                    .color(color::ACCENT),
+            )
+            .padding([1.0, 7.0])
+            .style(|_theme| shapes::filled(color::ACCENT_SOFT, 5.0)),
         );
     }
     let action = button(lang.t(option.button))
@@ -296,7 +301,7 @@ fn way_card<'a>(lang: Lang, option: &Option_, index: usize, enabled: bool) -> El
             column![
                 title,
                 text(option.body.clone())
-                    .size(TEXT_SMALL + 0.5)
+                    .size(TEXT_SMALL)
                     .color(color::TEXT_2)
                     .line_height(1.45)
                     .wrapping(text::Wrapping::WordOrGlyph),
@@ -365,7 +370,7 @@ fn details<'a>(state: &'a State, lang: Lang, game: &'a Game, data: Option<&Path>
         }))
         .size(TEXT_BASE)
         .color(if installed && !state.needs_bios(console) {
-            color::TEXT
+            color::SUCCESS
         } else {
             color::WARN
         }),

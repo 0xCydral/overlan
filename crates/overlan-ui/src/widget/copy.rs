@@ -25,7 +25,7 @@ pub fn copy_chip<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let content = row![
         iced::widget::text(value.into())
-            .size(TEXT_SMALL + 0.5)
+            .size(TEXT_SMALL)
             .font(font::MONO)
             .wrapping(Wrapping::None),
         Icon::Copy.view(13.0, color::MUTED),

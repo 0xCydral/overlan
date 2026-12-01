@@ -7,9 +7,9 @@ use crate::style::container as shapes;
 use crate::theme::color;
 use crate::theme::metrics::BORDER_WIDTH;
 
-const TRACK_WIDTH: f32 = 28.0;
-const TRACK_HEIGHT: f32 = 16.0;
-const KNOB: f32 = 12.0;
+const TRACK_WIDTH: f32 = 32.0;
+const TRACK_HEIGHT: f32 = 18.0;
+const KNOB: f32 = 14.0;
 const INSET: f32 = 2.0;
 
 /// A toggle switch showing `is_on`. Pressing it emits `on_toggle(!is_on)`.

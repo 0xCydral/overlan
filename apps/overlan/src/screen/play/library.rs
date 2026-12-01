@@ -141,7 +141,7 @@ pub(super) fn view<'a>(
                 field(lang.t(Key::PlaySearch), &state.query)
                     .on_input(Msg::Search)
                     .width(Length::Fixed(200.0))
-                    .size(TEXT_SMALL + 0.5),
+                    .size(TEXT_SMALL),
                 space::horizontal(),
                 meta(count),
             ]
@@ -244,7 +244,7 @@ fn rooms<'a>(
             space::horizontal(),
             avatar(&member.name, 18.0, None, color::PANEL),
             text(lang.tf(Key::PlayRoomBy, &[("name", &member.name)]))
-                .size(TEXT_SMALL + 0.5)
+                .size(TEXT_SMALL)
                 .color(color::TEXT_2),
             join,
         ]
@@ -303,7 +303,7 @@ fn tile_view<'a>(state: &'a State, lang: Lang, index: usize, game: &'a Game, wid
                         Icon::Download.view(12.0, color::TEXT_2),
                         text(lang.t(Key::TileNotInstalled))
                             .size(TEXT_SMALL)
-                            .color(color::TEXT_2)
+                            .color(color::WARN)
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),

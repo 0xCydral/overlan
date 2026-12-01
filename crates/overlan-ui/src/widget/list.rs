@@ -37,7 +37,7 @@ pub fn nav_item<'a, Message: Clone + 'a>(
     on_press: Message,
 ) -> Element<'a, Message> {
     let tone = if selected { color::TEXT } else { color::TEXT_2 };
-    let icon_tone = if selected { color::TEXT } else { color::MUTED };
+    let icon_tone = if selected { color::ACCENT } else { color::MUTED };
     let mut content = row![
         icon.view(ICON, icon_tone),
         text(label.into())
@@ -47,7 +47,7 @@ pub fn nav_item<'a, Message: Clone + 'a>(
             .wrapping(text::Wrapping::None),
         space::horizontal(),
     ]
-    .spacing(9)
+    .spacing(10)
     .align_y(Alignment::Center);
     match trailing {
         Trailing::None | Trailing::Badge(0) => {}
@@ -72,10 +72,10 @@ pub fn badge<'a, Message: 'a>(n: u32) -> Element<'a, Message> {
         text(label)
             .size(TEXT_CAPTION)
             .font(font::MEDIUM)
-            .color(color::TEXT),
+            .color(color::ON_PRIMARY),
     )
-    .padding([0.0, 5.0])
-    .style(|_theme| shapes::filled(color::ACTIVE, 4.0))
+    .padding([0.0, 6.0])
+    .style(|_theme| shapes::filled(color::PRIMARY, 8.0))
     .into()
 }
 
@@ -191,7 +191,7 @@ pub fn group_header<'a, Message: Clone + 'a>(
     }
     content = content.push(
         text(label.into())
-            .size(TEXT_SMALL + 0.5)
+            .size(TEXT_SMALL)
             .font(font::MEDIUM)
             .color(color::TEXT_2),
     );

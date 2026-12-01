@@ -194,7 +194,7 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
         let current = state.view == view;
         button(
             text(lang.t(key))
-                .size(TEXT_BASE - 0.5)
+                .size(TEXT_BASE)
                 .font(font::MEDIUM)
                 .color(if current { color::TEXT } else { color::TEXT_2 }),
         )
@@ -507,7 +507,7 @@ fn server_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
                             .font(font::MEDIUM)
                             .color(color::TEXT),
                         text(lang.t(Key::MoveExplain))
-                            .size(TEXT_SMALL + 0.5)
+                            .size(TEXT_SMALL)
                             .color(color::MUTED)
                             .wrapping(text::Wrapping::WordOrGlyph),
                         mover,

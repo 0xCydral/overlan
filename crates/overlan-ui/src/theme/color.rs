@@ -98,30 +98,31 @@ pub const TEXT_2: Color = hex(0x9A9DA4);
 /// Muted text: labels, captions, placeholders, disabled labels.
 pub const MUTED: Color = hex(0x62656C);
 
-/// The main action of a view: a light, neutral fill.
-pub const PRIMARY: Color = hex(0xE8E9EB);
+/// The main action of a view: the accent fill.
+pub const PRIMARY: Color = hex(0x5E6AD2);
 /// [`PRIMARY`] when hovered.
-pub const PRIMARY_HOVER: Color = hex(0xFFFFFF);
+pub const PRIMARY_HOVER: Color = hex(0x6F7AE0);
 /// [`PRIMARY`] when pressed.
-pub const PRIMARY_PRESSED: Color = hex(0xC9CBD0);
+pub const PRIMARY_PRESSED: Color = hex(0x5059C0);
 /// Text and icons on [`PRIMARY`].
-pub const ON_PRIMARY: Color = hex(0x0B0C0D);
+pub const ON_PRIMARY: Color = hex(0xFFFFFF);
 
-/// The single accent color: focus, links, unread marks. Used sparingly.
-pub const ACCENT: Color = hex(0x7C83F2);
+/// The single accent color, legible as text and icons: selection, links,
+/// unread marks. Used sparingly.
+pub const ACCENT: Color = hex(0x8B93F8);
 /// Accent hover shade.
-pub const ACCENT_HOVER: Color = hex(0x9298F5);
+pub const ACCENT_HOVER: Color = hex(0xA3AAFA);
 /// Accent pressed shade.
-pub const ACCENT_PRESSED: Color = hex(0x6870E0);
+pub const ACCENT_PRESSED: Color = hex(0x7880EE);
 /// [`ACCENT`] at 14% alpha, for soft fills.
 pub const ACCENT_SOFT: Color = with_alpha(ACCENT, 0.14);
 /// Text and icons on solid danger fills.
 pub const ON_SOLID: Color = hex(0xFFFFFF);
 
 /// Positive state: connected, good latency.
-pub const SUCCESS: Color = hex(0x4CB782);
+pub const SUCCESS: Color = hex(0x4CC38A);
 /// Intermediate state: connecting, medium latency.
-pub const WARN: Color = hex(0xD9A441);
+pub const WARN: Color = hex(0xE5A93D);
 /// Negative state and destructive actions.
 pub const DANGER: Color = hex(0xE5575B);
 /// Danger hover shade for solid fills.

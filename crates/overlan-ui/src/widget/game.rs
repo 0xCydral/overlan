@@ -97,7 +97,7 @@ impl<Message> GameRow<Message> {
     {
         let badge = container(
             iced::widget::text(self.badge)
-                .size(10.5)
+                .size(TEXT_CAPTION)
                 .font(font::SEMIBOLD)
                 .color(color::TEXT_2)
                 .wrapping(iced::widget::text::Wrapping::None),

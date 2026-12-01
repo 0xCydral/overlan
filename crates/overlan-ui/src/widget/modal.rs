@@ -86,7 +86,7 @@ pub fn confirm<'a, Message: Clone + 'a>(
     dialog(
         title,
         iced::widget::text(text.to_owned())
-            .size(TEXT_SMALL + 0.5)
+            .size(TEXT_SMALL)
             .color(color::TEXT_2)
             .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill),

@@ -30,7 +30,7 @@ use crate::validate;
 /// The version of this application.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Width of the list of pages.
-const NAV_WIDTH: f32 = 204.0;
+const NAV_WIDTH: f32 = 228.0;
 
 /// A page of the settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -361,7 +361,7 @@ fn profile_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> 
         rows.push(setting(
             lang.t(Key::PropAddress),
             lang.t(Key::PropAddressHelp),
-            selectable(&me.address.to_string(), TEXT_BASE - 0.5, true, Msg::Noop),
+            selectable(&me.address.to_string(), TEXT_BASE, true, Msg::Noop),
         ));
         let role = match me.role {
             Role::Owner => (Key::RoleOwner, Key::RoleOwnerHelp),
@@ -472,7 +472,7 @@ fn games_page<'a>(
     let folder_detail: Element<'a, Msg> = match folder {
         Some(folder) => selectable(&folder.display().to_string(), TEXT_SMALL, true, Msg::Noop).into(),
         None => text(lang.t(Key::GamesFolderNone))
-            .size(TEXT_SMALL + 0.5)
+            .size(TEXT_SMALL)
             .color(color::MUTED)
             .into(),
     };

@@ -17,7 +17,7 @@ use crate::widget::section::divider;
 use crate::widget::tooltip::{Position, tip};
 
 /// Width of the label column of a property.
-pub const LABEL_WIDTH: f32 = 116.0;
+pub const LABEL_WIDTH: f32 = 136.0;
 /// Smallest height of a property row.
 pub const PROPERTY_HEIGHT: f32 = 30.0;
 
@@ -28,7 +28,7 @@ pub fn help<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let mark: Element<'a, Message> = Icon::Help.view(12.0, color::MUTED).into();
     row![
-        text(label.into()).size(TEXT_BASE).color(color::MUTED),
+        text(label.into()).size(TEXT_SMALL).color(color::MUTED),
         tip(mark, explanation, Position::Top),
     ]
     .spacing(5)
@@ -57,7 +57,20 @@ pub fn property<'a, Message: 'a>(
 
 /// A property label: muted text.
 pub fn label<'a, Message: 'a>(label: impl Into<String>) -> Element<'a, Message> {
-    text(label.into()).size(TEXT_BASE).color(color::MUTED).into()
+    text(label.into()).size(TEXT_SMALL).color(color::MUTED).into()
+}
+
+/// A label above a long value (an address, a path) that gets the whole
+/// width of the panel.
+pub fn stacked<'a, Message: 'a>(
+    label: impl Into<Element<'a, Message>>,
+    value: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    column![label.into(), value.into()]
+        .spacing(4)
+        .padding([6.0, 0.0])
+        .width(Length::Fill)
+        .into()
 }
 
 /// A property value: primary text on one line.
@@ -88,7 +101,7 @@ pub fn setting<'a, Message: 'a>(
     if !description.is_empty() {
         texts = texts.push(
             text(description)
-                .size(TEXT_SMALL + 0.5)
+                .size(TEXT_SMALL)
                 .color(color::MUTED)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill),
@@ -99,7 +112,7 @@ pub fn setting<'a, Message: 'a>(
             .spacing(SPACE_LG)
             .align_y(Alignment::Center),
     )
-    .padding([SPACE_MD, 14.0])
+    .padding([14.0, 16.0])
     .width(Length::Fill)
     .into()
 }
@@ -126,7 +139,7 @@ pub fn setting_with<'a, Message: 'a>(
         .spacing(SPACE_LG)
         .align_y(Alignment::Center),
     )
-    .padding([SPACE_MD, 14.0])
+    .padding([14.0, 16.0])
     .width(Length::Fill)
     .into()
 }

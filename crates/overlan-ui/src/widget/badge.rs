@@ -32,7 +32,7 @@ pub fn label(count: u32) -> String {
 pub fn badge<'a, Message: 'a>(count: u32) -> Element<'a, Message> {
     container(
         iced::widget::text(label(count))
-            .size(10.5)
+            .size(crate::theme::metrics::TEXT_CAPTION)
             .font(font::SEMIBOLD)
             .color(color::ON_SOLID),
     )

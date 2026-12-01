@@ -26,7 +26,7 @@ use overlan_ui::widget::field::selectable;
 use overlan_ui::widget::input::field;
 use overlan_ui::widget::list::{Crumb, group_header, list_row, top_bar};
 use overlan_ui::widget::menu::{more_button, right_click};
-use overlan_ui::widget::property::{help, label, property, value};
+use overlan_ui::widget::property::{help, label, property, stacked, value};
 use overlan_ui::widget::scroll::scroll;
 use overlan_ui::widget::section::divider;
 use overlan_ui::widget::skeleton::skeleton;
@@ -464,7 +464,8 @@ fn member_row<'a>(state: &State, lang: Lang, member: &'a Member, now: u64) -> El
     let ping: Element<'a, Msg> = if member.online {
         let ms = member.quality.rtt_ms;
         let tone = match ms.map(Quality::from_ping_ms) {
-            Some(Quality::Good) | None => color::TEXT_2,
+            Some(Quality::Good) => color::SUCCESS,
+            None => color::TEXT_2,
             Some(Quality::Mid) => color::WARN,
             Some(Quality::Bad) => color::DANGER_TEXT,
         };
@@ -485,7 +486,7 @@ fn member_row<'a>(state: &State, lang: Lang, member: &'a Member, now: u64) -> El
         (true, Some(kind)) => {
             let (icon, key) = route_look(kind);
             row![
-                icon.view(13.0, color::MUTED),
+                icon.view(14.0, route_tone(kind)),
                 text(lang.t(key))
                     .size(TEXT_BASE)
                     .color(color::TEXT_2)
@@ -531,6 +532,25 @@ const fn route_look(kind: PathKind) -> (Icon, Key) {
     }
 }
 
+/// A ping in the color of its quality.
+fn ping_value<'a>(lang: Lang, ms: Option<u32>) -> Element<'a, Msg> {
+    match ms {
+        Some(ms) => text(format!("{ms} ms"))
+            .size(TEXT_BASE)
+            .color(Quality::from_ping_ms(ms).color())
+            .into(),
+        None => value(lang.t(Key::Measuring)),
+    }
+}
+
+/// The color of a route's icon: the direct ones stand out.
+const fn route_tone(kind: PathKind) -> iced::Color {
+    match kind {
+        PathKind::Direct | PathKind::Shortcut => color::ACCENT,
+        PathKind::Relay => color::TEXT_2,
+    }
+}
+
 /// How steady a connection is, from its loss and jitter.
 fn stability(quality: LinkQuality) -> Option<(Key, iced::Color)> {
     match (quality.loss_pct, quality.jitter_ms) {
@@ -543,7 +563,7 @@ fn stability(quality: LinkQuality) -> Option<(Key, iced::Color)> {
             } else if loss > 0 || jitter >= 10 {
                 (Key::StabilityGood, color::TEXT)
             } else {
-                (Key::StabilityExcellent, color::TEXT)
+                (Key::StabilityExcellent, color::SUCCESS)
             })
         }
     }
@@ -570,7 +590,7 @@ fn panel_header<'a>(name: &str, online: bool, line: String) -> Element<'a, Msg> 
 
 fn paragraph<'a>(body: String) -> Element<'a, Msg> {
     text(body)
-        .size(TEXT_SMALL + 0.5)
+        .size(TEXT_SMALL)
         .color(color::TEXT_2)
         .line_height(1.5)
         .wrapping(text::Wrapping::WordOrGlyph)
@@ -650,17 +670,12 @@ fn member_panel<'a>(
 
     let mut props = column![property(
         help(lang.t(Key::PropAddress), lang.t(Key::PropAddressHelp)),
-        selectable(&member.address.to_string(), TEXT_BASE - 0.5, true, Msg::Noop),
+        selectable(&member.address.to_string(), TEXT_BASE, true, Msg::Noop),
     )];
     if member.online {
         props = props.push(property(
             label(lang.t(Key::ColumnPing)),
-            value(
-                member
-                    .quality
-                    .rtt_ms
-                    .map_or_else(|| lang.t(Key::Measuring).to_owned(), |ms| format!("{ms} ms")),
-            ),
+            ping_value(lang, member.quality.rtt_ms),
         ));
         if let Some((key, tone)) = stability(member.quality) {
             props = props.push(property(
@@ -672,7 +687,7 @@ fn member_panel<'a>(
             let (icon, key) = route_look(kind);
             props = props.push(property(
                 help(lang.t(Key::ColumnRoute), lang.t(Key::RouteHelp)),
-                row![icon.view(13.0, color::TEXT_2), value(lang.t(key))]
+                row![icon.view(14.0, route_tone(kind)), value(lang.t(key))]
                     .spacing(6)
                     .align_y(Alignment::Center),
             ));
@@ -696,7 +711,9 @@ fn member_panel<'a>(
     }
     if let Some(up_to_date) = member.up_to_date {
         let shown = if up_to_date {
-            text(lang.t(Key::AppCurrent)).size(TEXT_BASE).color(color::TEXT)
+            text(lang.t(Key::AppCurrent))
+                .size(TEXT_BASE)
+                .color(color::SUCCESS)
         } else {
             text(lang.t(Key::AppOlder)).size(TEXT_BASE).color(color::WARN)
         };
@@ -866,16 +883,12 @@ fn self_panel<'a>(state: &State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Eleme
     let quality = snapshot.server_quality;
     let mut props = column![property(
         help(lang.t(Key::PropAddress), lang.t(Key::PropAddressHelp)),
-        selectable(&me.address.to_string(), TEXT_BASE - 0.5, true, Msg::Noop),
+        selectable(&me.address.to_string(), TEXT_BASE, true, Msg::Noop),
     )];
     if matches!(snapshot.status, Status::Connected | Status::Connecting) {
         props = props.push(property(
             help(lang.t(Key::ServerLabel), lang.t(Key::QualityTip)),
-            value(
-                quality
-                    .rtt_ms
-                    .map_or_else(|| lang.t(Key::Measuring).to_owned(), |ms| format!("{ms} ms")),
-            ),
+            ping_value(lang, quality.rtt_ms),
         ));
         if let Some((key, tone)) = stability(quality) {
             props = props.push(property(
@@ -921,13 +934,13 @@ fn self_panel<'a>(state: &State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Eleme
             ));
         }
         if let Some(addr) = snapshot.public_address {
-            list = list.push(property(
+            list = list.push(stacked(
                 help(lang.t(Key::PublicAddress), lang.t(Key::PublicAddressHelp)),
                 selectable(&addr.to_string(), TEXT_SMALL, true, Msg::Noop),
             ));
         }
         if let Some(addr) = snapshot.server_address {
-            list = list.push(property(
+            list = list.push(stacked(
                 label(lang.t(Key::ServerAddress)),
                 selectable(&addr.to_string(), TEXT_SMALL, true, Msg::Noop),
             ));

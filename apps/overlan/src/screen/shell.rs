@@ -60,6 +60,11 @@ pub(crate) const fn status_color(status: Status) -> iced::Color {
     }
 }
 
+/// The color of a ping: green when good, amber, then red.
+fn ping_tone(ms: u32) -> iced::Color {
+    overlan_ui::widget::status::Quality::from_ping_ms(ms).color()
+}
+
 /// The two letters standing for the network.
 fn initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
@@ -94,7 +99,7 @@ fn network<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Message> {
         .unwrap_or_else(|| "Overlan".to_owned());
     let mark = container(
         text(initials(&name))
-            .size(10.5)
+            .size(TEXT_CAPTION)
             .font(font::SEMIBOLD)
             .color(color::TEXT),
     )
@@ -106,7 +111,7 @@ fn network<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Message> {
         (Status::Connecting | Status::Joining, _) => spinner(11.0, color::MUTED, ctx.seconds).into(),
         (Status::Connected, Some(ms)) => row![
             dot(color::SUCCESS),
-            text(format!("{ms} ms")).size(TEXT_SMALL).color(color::MUTED)
+            text(format!("{ms} ms")).size(TEXT_SMALL).color(ping_tone(ms))
         ]
         .spacing(5)
         .align_y(Alignment::Center)
@@ -148,7 +153,7 @@ fn search<'a>(ctx: &Ctx<'_>) -> Element<'a, Message> {
     let content = row![
         Icon::Search.view(13.0, color::MUTED),
         text(ctx.lang.t(Key::SearchPlaceholder))
-            .size(TEXT_BASE - 0.5)
+            .size(TEXT_BASE)
             .color(color::MUTED),
         space::horizontal(),
         kbd("Ctrl K"),
@@ -449,7 +454,7 @@ fn banner(
     let line = row![
         icon.view(14.0, tone),
         text(message)
-            .size(TEXT_BASE - 0.5)
+            .size(TEXT_BASE)
             .color(color::TEXT)
             .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::Fill),

@@ -63,7 +63,7 @@ pub fn avatar<'a, Message: 'a>(
 
 /// A keyboard key or shortcut ("Ctrl K").
 pub fn kbd<'a, Message: 'a>(keys: impl Into<String>) -> Element<'a, Message> {
-    container(text(keys.into()).size(10.5).color(color::MUTED))
+    container(text(keys.into()).size(11.0).color(color::MUTED))
         .padding([0.0, 4.0])
         .style(shapes::key)
         .into()

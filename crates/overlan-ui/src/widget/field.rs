@@ -104,8 +104,8 @@ where
 {
     pick_list(options, selected, on_select)
         .width(Length::Shrink)
-        .text_size(TEXT_BASE - 0.5)
-        .padding(Padding::from([5.0, 9.0]))
+        .text_size(TEXT_BASE)
+        .padding(Padding::from([6.0, 11.0]))
         .style(select_style)
         .menu_style(menu_style)
         .into()
@@ -130,7 +130,7 @@ where
         .width(Length::Shrink)
         .text_size(TEXT_SMALL)
         .font(font::MEDIUM)
-        .padding(Padding::from([3.0, 6.0]))
+        .padding(Padding::from([5.0, 8.0]))
         .style(bare_select_style)
         .menu_style(menu_style);
     container(
@@ -142,7 +142,7 @@ where
         .spacing(5)
         .align_y(Alignment::Center),
     )
-    .padding(Padding::from([0.0, 0.0]).left(8.0))
+    .padding(Padding::from([0.0, 0.0]).left(10.0))
     .style(|_theme| container::Style {
         border: Border {
             color: color::BORDER_STRONG,
@@ -173,7 +173,7 @@ pub fn slider<'a, Message: Clone + 'a>(
             iced::widget::slider::Style {
                 rail: iced::widget::slider::Rail {
                     backgrounds: (
-                        Background::Color(color::PRIMARY_PRESSED),
+                        Background::Color(color::PRIMARY),
                         Background::Color(color::BORDER_STRONG),
                     ),
                     width: 4.0,

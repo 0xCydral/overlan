@@ -167,7 +167,7 @@ fn group_view<'a>(lang: Lang, group: &[&'a ChatMessage], my_id: Option<u32>, now
             text(name.clone())
                 .size(TEXT_BASE)
                 .font(font::MEDIUM)
-                .color(color::TEXT),
+                .color(if mine { color::ACCENT } else { color::TEXT }),
             text(when).size(TEXT_SMALL).color(color::MUTED),
         ]
         .spacing(SPACE_SM)

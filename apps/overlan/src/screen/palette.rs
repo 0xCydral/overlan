@@ -8,7 +8,7 @@ use overlan_ui::icon::Icon;
 use overlan_ui::style::button as button_style;
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
-use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_CAPTION, TEXT_SMALL};
+use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_CAPTION, TEXT_LARGE, TEXT_SMALL};
 use overlan_ui::widget::avatar::kbd;
 use overlan_ui::widget::section::divider;
 
@@ -261,7 +261,7 @@ pub(crate) fn view<'a>(
             .id(INPUT)
             .on_input(|q| Message::Palette(Msg::Query(q)))
             .on_submit(Message::Palette(Msg::Submit))
-            .size(TEXT_BASE + 1.0)
+            .size(TEXT_LARGE)
             .padding(0)
             .style(overlan_ui::style::input::plain),
     ]
@@ -295,7 +295,7 @@ pub(crate) fn view<'a>(
         let selected = index == state.selected;
         let line = row![
             item.icon
-                .view(14.0, if selected { color::TEXT } else { color::TEXT_2 }),
+                .view(15.0, if selected { color::ACCENT } else { color::TEXT_2 }),
             text(item.title)
                 .size(TEXT_BASE)
                 .color(color::TEXT)
