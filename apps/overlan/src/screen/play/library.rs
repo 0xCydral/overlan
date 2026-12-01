@@ -77,6 +77,7 @@ fn sort_choices(lang: Lang) -> Vec<Choice<Sort>> {
     .collect()
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn view<'a>(
     state: &'a State,
     ctx: &Ctx<'_>,

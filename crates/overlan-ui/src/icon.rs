@@ -265,6 +265,7 @@ impl Icon {
     /// The SVG document of the icon (black strokes on a transparent
     /// background).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub const fn source(self) -> &'static str {
         match self {
             Self::Power => stroke_svg!(r#"<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>"#),

@@ -117,6 +117,7 @@ fn matches(text: &str, query: &[String]) -> bool {
 }
 
 /// The results for `query`, best groups first.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn items(lang: Lang, query: &str, games: &[Game], members: &[Member], owner: bool) -> Vec<Item> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut items = Vec::new();
@@ -244,6 +245,7 @@ const fn group_key(group: Group) -> Key {
 }
 
 /// The menu.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn view<'a>(
     state: &'a State,
     ctx: &Ctx<'_>,

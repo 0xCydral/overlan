@@ -407,6 +407,7 @@ fn columns_header<'a>(lang: Lang) -> Element<'a, Msg> {
 }
 
 /// One member: avatar, name and address, activity, ping, route and menu.
+#[allow(clippy::too_many_lines)]
 fn member_row<'a>(state: &State, lang: Lang, member: &'a Member, now: u64) -> Element<'a, Msg> {
     let node = member.node_id;
     let selected = state.selected == Some(node);
@@ -606,6 +607,7 @@ fn tech<'a>(name: &str, shown: String) -> Element<'a, Msg> {
 }
 
 /// The panel of a member.
+#[allow(clippy::too_many_lines)]
 fn member_panel<'a>(
     state: &State,
     ctx: &Ctx<'_>,
