@@ -89,6 +89,7 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             .and_then(|e| e.to_str())
             .and_then(Console::for_extension)
         {
+            Some(Console::Ps1) if disc::is_gamecube(&path) => Console::GameCube,
             Some(Console::Ps1) if disc::is_ps2(&path) => Console::Ps2,
             Some(console) => console,
             None => continue,

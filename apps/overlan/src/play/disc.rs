@@ -1,4 +1,7 @@
-//! Tells PS1 and PS2 discs apart.
+//! Tells PS1, PS2 and GameCube discs apart.
+//!
+//! A GameCube disc says so in its header: the magic word `C2339F3D` at
+//! byte 0x1C.
 //!
 //! Both are dumped as `.iso`, `.cue`/`.bin` or `.chd`, so the extension is
 //! not enough. A disc names its boot program in `SYSTEM.CNF`: `BOOT2` on a
@@ -20,6 +23,26 @@ const PRIMARY_VOLUME: u64 = 16;
 const MAX_READ: u32 = 64 * 1024;
 /// Discs bigger than a CD are DVDs: PS2 (when nothing else tells).
 const CD_BYTES: u64 = 900 * 1024 * 1024;
+
+/// The GameCube disc magic, at byte 0x1C of the disc.
+const GAMECUBE_MAGIC: [u8; 4] = [0xC2, 0x33, 0x9F, 0x3D];
+
+/// Whether the `.iso` at `path` is a GameCube disc.
+pub(crate) fn is_gamecube(path: &Path) -> bool {
+    let is_iso = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+    let mut magic = [0u8; 4];
+    is_iso
+        && File::open(path)
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(0x1C))?;
+                file.read_exact(&mut magic)
+            })
+            .is_ok()
+        && magic == GAMECUBE_MAGIC
+}
 
 /// Whether the disc image at `path` is a PS2 game.
 pub(crate) fn is_ps2(path: &Path) -> bool {
@@ -259,6 +282,21 @@ mod tests {
         std::fs::write(&cd, chd(b"CHT2"))?;
         assert!(!is_ps2(&cd));
         Ok(())
+    }
+
+    #[test]
+    fn gamecube_discs_are_known_by_their_magic() -> io::Result<()> {
+        let cube = temp("Kart.iso");
+        let mut header = vec![0u8; 0x40];
+        header[..6].copy_from_slice(b"GM4E01");
+        header[0x1C..0x20].copy_from_slice(&GAMECUBE_MAGIC);
+        std::fs::write(&cube, &header)?;
+        assert!(is_gamecube(&cube));
+        let other = temp("Other.iso");
+        std::fs::write(&other, vec![0u8; 0x40])?;
+        assert!(!is_gamecube(&other));
+        std::fs::remove_file(&cube)?;
+        std::fs::remove_file(&other)
     }
 
     #[test]

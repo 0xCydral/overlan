@@ -64,6 +64,7 @@ const fn repositories(console: Console) -> &'static [&'static str] {
         Console::Gba => &["Nintendo_-_Game_Boy_Advance"],
         Console::Ps1 => &["Sony_-_PlayStation"],
         Console::N64 => &["Nintendo_-_Nintendo_64"],
+        Console::GameCube => &["Nintendo_-_GameCube"],
         Console::Ps2 => &["Sony_-_PlayStation_2"],
         // The collection has no Switch games.
         Console::Switch => &[],

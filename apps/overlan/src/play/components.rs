@@ -9,7 +9,10 @@
 //! - an emulator that is a program of its own (the Switch's) is unpacked
 //!   from its archive into a folder named after the archive, and counts as
 //!   installed when the folder holds the mark written after unpacking, with
-//!   the pinned hash in it.
+//!   the pinned hash in it;
+//! - a core that needs files of its own in the system folder (Dolphin's
+//!   `Sys`) has them unpacked into `<data>/system`, with a mark written
+//!   last, and counts as installed only with both.
 //!
 //! Everything is written under a temporary name first, so a half-finished
 //! download or unpacking never looks installed.
@@ -66,36 +69,80 @@ fn folder_name(file: &str) -> &str {
 pub(crate) fn is_installed(data: &Path, console: Console) -> bool {
     let pin = console.core().file();
     let path = core_path(data, console);
-    match console.core().packaging {
+    let emulator = match console.core().packaging {
         Packaging::Core => fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == pin.size),
         Packaging::Program { .. } => {
             fs::read_to_string(path.join(COMPLETE)).is_ok_and(|mark| mark.trim() == pin.sha256)
         }
-    }
+    };
+    emulator
+        && console
+            .core()
+            .system
+            .is_none_or(|system| has_system(data, system))
 }
 
-/// Downloads and installs the console's emulator (blocking: run it off the
-/// UI thread).
+/// The mark of a system archive unpacked into `<data>/system`.
+fn system_mark(data: &Path, system: Pinned) -> PathBuf {
+    data.join("system")
+        .join(format!(".overlan-{}.complete", system.file))
+}
+
+fn has_system(data: &Path, system: Pinned) -> bool {
+    fs::read_to_string(system_mark(data, system)).is_ok_and(|mark| mark.trim() == system.sha256)
+}
+
+/// Downloads and installs the console's emulator and the system files it
+/// needs (blocking: run it off the UI thread).
 pub(crate) fn install(data: &Path, console: Console) -> Result<(), InstallError> {
-    let pin = console.core().file();
+    if let Some(system) = console.core().system
+        && !has_system(data, system)
+    {
+        install_system(data, system)?;
+    }
+    install_emulator(data, console)
+}
+
+/// Downloads a system archive and unpacks it into `<data>/system`; the
+/// mark is written last.
+fn install_system(data: &Path, system: Pinned) -> Result<(), InstallError> {
+    let folder = data.join("system");
+    fs::create_dir_all(&folder).map_err(|_| InstallError::Disk)?;
+    let partial = dir(data).join(format!("{}.part", system.file));
+    fs::create_dir_all(dir(data)).map_err(|_| InstallError::Disk)?;
+    let result = (|| {
+        download(system, &partial)?;
+        unzip(&partial, &folder)?;
+        fs::write(system_mark(data, system), system.sha256).map_err(|_| InstallError::Disk)
+    })();
+    let _ = fs::remove_file(&partial);
+    result
+}
+
+/// Downloads a pinned file to `to`, checking its size and hash.
+fn download(pin: Pinned, to: &Path) -> Result<(), InstallError> {
     let digest = pin.digest().ok_or(InstallError::Damaged)?;
+    let mut file = File::create(to).map_err(|_| InstallError::Disk)?;
+    overlan_update::Client::default()
+        .download_pinned(&pin.url(), pin.size, &digest, &mut file)
+        .map_err(|error| {
+            tracing::warn!(%error, file = pin.file, "component download failed");
+            match error {
+                overlan_update::Error::Mismatch => InstallError::Damaged,
+                overlan_update::Error::Io(_) => InstallError::Disk,
+                _ => InstallError::Network,
+            }
+        })?;
+    file.sync_all().map_err(|_| InstallError::Disk)
+}
+
+fn install_emulator(data: &Path, console: Console) -> Result<(), InstallError> {
+    let pin = console.core().file();
     let target = core_path(data, console);
     fs::create_dir_all(dir(data)).map_err(|_| InstallError::Disk)?;
     let partial = dir(data).join(format!("{}.part", pin.file));
     let result = (|| {
-        let mut file = File::create(&partial).map_err(|_| InstallError::Disk)?;
-        overlan_update::Client::default()
-            .download_pinned(&pin.url(), pin.size, &digest, &mut file)
-            .map_err(|error| {
-                tracing::warn!(%error, core = pin.file, "component download failed");
-                match error {
-                    overlan_update::Error::Mismatch => InstallError::Damaged,
-                    overlan_update::Error::Io(_) => InstallError::Disk,
-                    _ => InstallError::Network,
-                }
-            })?;
-        file.sync_all().map_err(|_| InstallError::Disk)?;
-        drop(file);
+        download(pin, &partial)?;
         match console.core().packaging {
             Packaging::Core => fs::rename(&partial, &target).map_err(|_| InstallError::Disk),
             Packaging::Program { .. } => unpack(&partial, &target, pin),
@@ -130,9 +177,14 @@ fn unpack(archive: &Path, target: &Path, pin: Pinned) -> Result<(), InstallError
     result
 }
 
-/// Unpacks a `.zip` (names that would leave the folder are skipped).
+/// Unpacks a program's archive: a `.zip` on Windows.
 #[cfg(windows)]
 fn extract(archive: &Path, into: &Path) -> Result<(), InstallError> {
+    unzip(archive, into)
+}
+
+/// Unpacks a `.zip` (names that would leave the folder are skipped).
+fn unzip(archive: &Path, into: &Path) -> Result<(), InstallError> {
     let file = File::open(archive).map_err(|_| InstallError::Disk)?;
     let mut zip = zip::ZipArchive::new(file).map_err(|_| InstallError::Damaged)?;
     for index in 0..zip.len() {
@@ -221,6 +273,21 @@ mod tests {
         assert!(program(&data, Console::Switch).is_some_and(|p| p.starts_with(&folder)));
         remove(&data, Console::Switch)?;
         assert!(!is_installed(&data, Console::Switch));
+        fs::remove_dir_all(&data)
+    }
+
+    #[test]
+    fn a_core_with_system_files_needs_both() -> io::Result<()> {
+        let data = temp("system");
+        fs::create_dir_all(dir(&data))?;
+        let core = Console::GameCube.core();
+        let size = usize::try_from(core.file().size).unwrap_or_default();
+        fs::write(core_path(&data, Console::GameCube), vec![0u8; size])?;
+        assert!(!is_installed(&data, Console::GameCube), "no Sys folder yet");
+        let system = core.system.unwrap_or_else(|| unreachable!());
+        fs::create_dir_all(data.join("system"))?;
+        fs::write(system_mark(&data, system), system.sha256)?;
+        assert!(is_installed(&data, Console::GameCube));
         fs::remove_dir_all(&data)
     }
 

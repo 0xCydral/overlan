@@ -1,0 +1,2 @@
+# Product names that are written in CamelCase and are not code.
+doc-valid-idents = ["GameCube", ".."]

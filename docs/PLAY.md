@@ -11,7 +11,7 @@ service, server and protocol do not change for it.
 | --- | --- | --- | --- |
 | Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5) |
 | Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
-| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64 and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
+| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
 | Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
 | Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles) |
 
@@ -163,7 +163,7 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | Game Boy Advance | mGBA, built in (together); gpSP (alone) | Linked GBAs | 4 |
 | PlayStation | PCSX ReARMed | Screen share (`.cue`, `.chd`, `.pbp`, `.iso`) | 4 (multitap) |
 | Nintendo 64 | Mupen64Plus-Next (OpenGL) | Screen share | 4 |
-| GameCube | Dolphin | Not yet: the core freezes in this frontend (needs shared OpenGL contexts) | |
+| GameCube | Dolphin (`.rvz`, `.gcz`, `.ciso`, `.gcm`, `.iso`) | Screen share | 4 |
 | PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share | 4 (multitap) |
 | Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`) | Local network | 8 consoles |
 
@@ -172,7 +172,17 @@ Every console can also be played alone.
 PS1 and PS2 discs share extensions (`.iso`, `.cue`, `.chd`), so the library
 looks inside: a disc whose `SYSTEM.CNF` names a `BOOT2` program is a PS2
 game; a `.chd` says whether it holds a CD or a DVD. `.cso`/`.zso` are PS2
-only, `.pbp` PS1 only.
+only, `.pbp` PS1 only. A GameCube `.iso` has the magic `C2339F3D` at byte
+0x1C of its header.
+
+GameCube: the Dolphin core comes with Dolphin's `Sys` folder (a pinned
+`dolphin-sys.zip` unpacked into `<data>/system/dolphin-emu`), and runs with
+ubershaders (`dolphin_shader_compilation_mode=1`): Dolphin compiles shaders
+in the background only with contexts shared by the frontend, which Overlan
+Play does not create, so specialized shaders would stall the game whenever
+something new appears. Dolphin keeps a whole `User` folder (memory cards,
+its settings, caches) in the saves folder, which for the other consoles is
+the game's own folder; GameCube games get `<data>/saves/gc` instead.
 
 ### BIOS files
 
@@ -289,8 +299,14 @@ interfaces are provided because some cores use them unchecked.
 Core-profile contexts are asked for at the newest version first (4.6, 4.5,
 4.3, then what the core requested): some drivers give exactly the version
 asked for, and PS2's renderer needs 4.3 features its 3.3 request does not
-name. Between frames the core's framebuffer stays bound with a viewport of
-its size, because some cores (PS2) take the drawing size from that state.
+name. The core's framebuffer is bound with a viewport of its size before
+the core first draws, because some cores (PS2) take the drawing size from
+that state. Showing or reading a frame changes OpenGL state the core shares
+(framebuffer bindings, viewport, scissor, clear colour, texture and pixel
+store); all of it is put back exactly as the core left it, because cores
+track their own state: Dolphin remembers the framebuffer it left bound and
+draws into whatever is bound, so a frontend that binds something else in
+between gets black frames.
 
 The core's log messages are formatted with their first four integer or
 string arguments (the variadic arguments travel like ordinary ones on the

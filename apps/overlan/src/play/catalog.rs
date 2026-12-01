@@ -39,6 +39,7 @@ pub(crate) enum Console {
     Gba,
     Ps1,
     N64,
+    GameCube,
     Ps2,
     Switch,
 }
@@ -96,6 +97,11 @@ pub(crate) struct Core {
     pub(crate) packaging: Packaging,
     windows: Pinned,
     linux: Pinned,
+    /// A `.zip` of files the core needs in its system folder (the same for
+    /// every platform), unpacked into `<data>/system`.
+    pub(crate) system: Option<Pinned>,
+    /// Core options it always runs with.
+    pub(crate) options: &'static [(&'static str, &'static str)],
 }
 
 impl Core {
@@ -114,7 +120,7 @@ impl Core {
 }
 
 impl Console {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Nes,
         Self::Snes,
         Self::Genesis,
@@ -122,6 +128,7 @@ impl Console {
         Self::Gba,
         Self::Ps1,
         Self::N64,
+        Self::GameCube,
         Self::Ps2,
         Self::Switch,
     ];
@@ -136,6 +143,7 @@ impl Console {
             Self::Gba => "gba",
             Self::Ps1 => "ps1",
             Self::N64 => "n64",
+            Self::GameCube => "gc",
             Self::Ps2 => "ps2",
             Self::Switch => "switch",
         }
@@ -155,6 +163,7 @@ impl Console {
             Self::Gba => "Game Boy Advance",
             Self::Ps1 => "PlayStation",
             Self::N64 => "Nintendo 64",
+            Self::GameCube => "GameCube",
             Self::Ps2 => "PlayStation 2",
             Self::Switch => "Nintendo Switch",
         }
@@ -170,14 +179,15 @@ impl Console {
             Self::Gba => "GBA",
             Self::Ps1 => "PS1",
             Self::N64 => "N64",
+            Self::GameCube => "GC",
             Self::Ps2 => "PS2",
             Self::Switch => "NSW",
         }
     }
 
-    /// File extensions of its games (lowercase). PS2 discs also come as
-    /// `.iso`, `.cue` and `.chd`: those are listed under PS1 and the library
-    /// looks inside them (see [`super::disc`]).
+    /// File extensions of its games (lowercase). PS2 and GameCube discs
+    /// also come as `.iso` (PS2: `.cue` and `.chd` too): those are listed
+    /// under PS1 and the library looks inside them (see [`super::disc`]).
     pub(crate) const fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Nes => &["nes"],
@@ -188,6 +198,7 @@ impl Console {
             // Disc images; a `.bin` track is reached through its `.cue`.
             Self::Ps1 => &["cue", "chd", "pbp", "iso"],
             Self::N64 => &["n64", "z64", "v64"],
+            Self::GameCube => &["rvz", "gcz", "ciso", "gcm"],
             Self::Ps2 => &["cso", "zso"],
             Self::Switch => &["nsp", "xci"],
         }
@@ -210,7 +221,8 @@ impl Console {
             // loads a state a frame late; Genesis Plus GX and PCSX ReARMed
             // keep timing out of their states), so rollback would desync;
             // PCSX2 is far too heavy to rewind.
-            Self::Genesis | Self::Ps1 | Self::N64 | Self::Ps2 => Together::Share,
+            // Dolphin: far too heavy to rewind.
+            Self::Genesis | Self::Ps1 | Self::N64 | Self::GameCube | Self::Ps2 => Together::Share,
             // Ryubing takes the games' own local wireless play over the
             // Overlan network (its "ldn_mitm" LAN mode).
             Self::Switch => Together::Lan,
@@ -231,7 +243,7 @@ impl Console {
             // Eight consoles in one local wireless game.
             Self::Switch => 8,
             Self::Snes => 5,
-            Self::Nes | Self::Genesis | Self::Ps1 | Self::N64 | Self::Ps2 | Self::Gba => 4,
+            Self::Nes | Self::Genesis | Self::Ps1 | Self::N64 | Self::GameCube | Self::Ps2 | Self::Gba => 4,
             Self::GameBoy => 1,
         }
     }
@@ -271,6 +283,8 @@ impl Console {
                     size: 4_482_968,
                     sha256: "e70c02642f77ad62063da90dbe5767027ee0948a0d9a59e6348c6ec46cc51168",
                 },
+                system: None,
+                options: &[],
             },
             Self::Snes => Core {
                 name: "Snes9x",
@@ -286,6 +300,8 @@ impl Console {
                     size: 2_952_800,
                     sha256: "8bb52159e8f0b4b2c5ab78c4d0ceeb3b308be4763b1277616d3218bd0f5c21ee",
                 },
+                system: None,
+                options: &[],
             },
             Self::Genesis => Core {
                 name: "Genesis Plus GX",
@@ -301,6 +317,8 @@ impl Console {
                     size: 12_845_240,
                     sha256: "9e33e2056fad1896444bf9c6ade6ed9d5615d2d5e2e21ee9c332e053e992d654",
                 },
+                system: None,
+                options: &[],
             },
             Self::GameBoy => Core {
                 name: "Gambatte",
@@ -316,6 +334,8 @@ impl Console {
                     size: 4_802_872,
                     sha256: "b4b6cc98a89fffd8eeab6608bdc77b6024256bb15c5b1e1e368e908590dde99f",
                 },
+                system: None,
+                options: &[],
             },
             Self::Ps1 => Core {
                 name: "PCSX ReARMed",
@@ -331,6 +351,8 @@ impl Console {
                     size: 2_254_376,
                     sha256: "7f1ec5cf78f7ed77c2a989a10ae14cf685c0e7de0ee187f8fb53240f3db3cd2a",
                 },
+                system: None,
+                options: &[],
             },
             Self::N64 => Core {
                 name: "Mupen64Plus-Next",
@@ -346,6 +368,8 @@ impl Console {
                     size: 7_554_344,
                     sha256: "f8cd37ebb40a614bb0a787dd9ab6e402ebe6966b44b45c936b71bbabbbdc7f41",
                 },
+                system: None,
+                options: &[],
             },
             Self::Ps2 => Core {
                 name: "LRPS2 (PCSX2)",
@@ -361,6 +385,8 @@ impl Console {
                     size: 10_788_352,
                     sha256: "9e10e198dc3da73cfaa97dabbbda387a338a77c281986ebdd9d131955415c41b",
                 },
+                system: None,
+                options: &[],
             },
             Self::Gba => Core {
                 name: "gpSP",
@@ -376,6 +402,34 @@ impl Console {
                     size: 864_952,
                     sha256: "a00f440870471afffbe72a78536aaef1163816d6e16d6f740121296a262a7d13",
                 },
+                system: None,
+                options: &[],
+            },
+            Self::GameCube => Core {
+                name: "Dolphin",
+                license: "GPL-2.0-or-later",
+                packaging: Packaging::Core,
+                windows: Pinned {
+                    file: "dolphin_libretro.dll",
+                    size: 18_736_060,
+                    sha256: "7b25a5417a2a33e6e2feea373a601af0295b409433b0998719d6d18f07701710",
+                },
+                linux: Pinned {
+                    file: "dolphin_libretro.so",
+                    size: 15_615_208,
+                    sha256: "5b57b03eaefd1d69ca28fa35e3cf3971d96bfb67cc25f207e5ccc206e4531a34",
+                },
+                // Dolphin's `Sys` folder (fonts, game settings, shaders).
+                system: Some(Pinned {
+                    file: "dolphin-sys.zip",
+                    size: 3_199_886,
+                    sha256: "8e6a2b1f8aa41eb050fc57e4c675714f54a52930fbd478f9035e8784a5ee1fcb",
+                }),
+                // Shaders compiled while playing stall the game for a moment
+                // whenever something new appears (Dolphin's background
+                // compiling needs contexts Overlan Play does not share);
+                // ubershaders never stall.
+                options: &[("dolphin_shader_compilation_mode", "1")],
             },
             // The archives Ryubing publishes, unchanged.
             Self::Switch => Core {
@@ -395,6 +449,8 @@ impl Console {
                     size: 36_609_688,
                     sha256: "a1fba9f2036af5bb8550b92b8aeaf3e5aba3ff5cdab9438bc64236a19307eeb9",
                 },
+                system: None,
+                options: &[],
             },
         }
     }
@@ -408,7 +464,7 @@ mod tests {
     fn every_pin_is_a_valid_sha256() {
         for console in Console::ALL {
             let core = console.core();
-            for pin in [core.windows, core.linux] {
+            for pin in [core.windows, core.linux].into_iter().chain(core.system) {
                 assert!(pin.digest().is_some(), "{}", pin.file);
                 assert!(pin.size > 0);
                 assert!(pin.url().ends_with(pin.file));

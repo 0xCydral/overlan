@@ -121,6 +121,17 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
+    for (key, value) in game.console.core().options {
+        args.extend(["--option".into(), format!("{key}={value}").into()]);
+    }
+    // Dolphin keeps a whole folder (memory cards, its settings, caches) in
+    // the saves folder, which is otherwise the game's own folder.
+    if game.console == Console::GameCube {
+        args.extend([
+            "--save-dir".into(),
+            data.join("saves").join(game.console.id()).into(),
+        ]);
+    }
     // Saves made by other emulators sit next to the game as `<name>.sav`.
     let sav = game.path.with_extension("sav");
     if sav.is_file() {
@@ -237,6 +248,36 @@ mod tests {
         assert_eq!(&join[join.len() - 2..], ["--join", "10.88.0.5"]);
         let share = text(&arguments(data, &game(), Way::Share, ME));
         assert_eq!(&share[share.len() - 3..], ["--host", "--mode", "share"]);
+    }
+
+    #[test]
+    fn gamecube_runs_with_ubershaders_and_its_own_saves() {
+        let data = Path::new("data");
+        let cube = Game {
+            console: Console::GameCube,
+            ..game()
+        };
+        let args = text(&arguments(data, &cube, Way::Share, ME));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--option", "dolphin_shader_compilation_mode=1"])
+        );
+        let saves = args
+            .iter()
+            .position(|a| a == "--save-dir")
+            .map(|i| args[i + 1].clone());
+        assert_eq!(
+            saves,
+            Some(
+                Path::new("data")
+                    .join("saves")
+                    .join("gc")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        let snes = text(&arguments(data, &game(), Way::Alone, ME));
+        assert!(!snes.iter().any(|a| a == "--option" || a == "--save-dir"));
     }
 
     #[test]
