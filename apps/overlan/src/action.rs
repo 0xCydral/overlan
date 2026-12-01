@@ -4,6 +4,7 @@
 //! `update` returns an [`Action`] and the application carries it out, which
 //! keeps every screen a plain state machine.
 
+use iced::Point;
 use overlan_ipc::RequestKind;
 
 use crate::i18n::Lang;
@@ -43,15 +44,28 @@ pub(crate) enum Dialog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Tab {
     #[default]
+    Library,
     Members,
-    Play,
     Chat,
     Manage,
     Settings,
 }
 
+/// What a context menu is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MenuTarget {
+    /// A member of the network, by node id.
+    Member(u32),
+    /// A game of the library, by its index.
+    Game(usize),
+    /// A pending invite, by id.
+    Invite(u32),
+    /// The network this device is in (from the sidebar).
+    Network,
+}
+
 /// A request from a screen to the application.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
     /// Send a command to the service.
     Send(RequestKind, Purpose),
@@ -65,4 +79,10 @@ pub(crate) enum Action {
     SetAdvanced(bool),
     /// Overlan Play work, in order.
     Play(Vec<crate::screen::play::Request>),
+    /// Open the context menu of `MenuTarget` at a window position.
+    OpenMenu(Point, MenuTarget),
+    /// Go to another section.
+    Navigate(Tab),
+    /// Fetch cover art for the library, or stop.
+    SetCovers(bool),
 }

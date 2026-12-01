@@ -1,48 +1,55 @@
 //! Application state, update loop and view dispatch.
 
+mod menus;
 mod playing;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iced::widget::column;
-use iced::{Element, Size, Subscription, Task, Theme, clipboard, window};
+use iced::keyboard::{self, key::Named};
+use iced::widget::{column, container};
+use iced::{Element, Event, Length, Point, Size, Subscription, Task, Theme, clipboard, event, window};
 use overlan_ipc::{
     AdminCommand, ChatMessage, Endpoint, Event as ServiceEvent, Failure, FailureCode, InviteInfo,
     RequestKind, Response, Role, ServerStats, ServiceMessage, Snapshot, Status, UpdateInfo,
 };
 use overlan_ui::anim::{self, Clock};
 use overlan_ui::theme;
-use overlan_ui::theme::metrics::SPACE_SM;
+use overlan_ui::widget::menu::menu_layer;
 use overlan_ui::widget::modal::{confirm, modal};
 use overlan_ui::widget::toast::{self, toast_layer};
 
-use crate::action::{Action, Dialog, Purpose, Tab};
+use crate::action::{Action, Dialog, MenuTarget, Purpose, Tab};
 use crate::i18n::{Key, Lang};
 use crate::ipc::{self, Handle, LinkIssue, Tracker};
 use crate::play::bios::BiosError;
 use crate::play::catalog::Console;
 use crate::play::components::InstallError;
+use crate::play::covers::Cover;
 use crate::play::launch::Way;
 use crate::play::library::Game;
+use crate::play::settings::PlaySettings;
 use crate::prefs::{self, Prefs};
-use crate::screen::{self, Ctx, admin, chat, home, onboarding, play, settings};
+use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, settings};
 
 use self::playing::{JoinError, Joinable, Running};
 
 /// How long a toast stays visible.
-const TOAST_DURATION: Duration = Duration::from_millis(2500);
+const TOAST_DURATION: Duration = Duration::from_millis(2800);
+/// The size the window opens at.
+const WINDOW_SIZE: Size = Size::new(1180.0, 740.0);
 
 /// Opens the window and runs the application until it closes.
 pub(crate) fn run() -> iced::Result {
-    iced::application(App::new, App::update, App::view)
-        .title("Overlan")
+    let mut application = iced::application(App::new, App::update, App::view)
+        .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
+        .default_font(theme::font::REGULAR)
         .window(window::Settings {
-            size: Size::new(440.0, 700.0),
-            min_size: Some(Size::new(420.0, 640.0)),
+            size: WINDOW_SIZE,
+            min_size: Some(Size::new(940.0, 600.0)),
             icon: overlan_ui::brand::window_icon(),
             // Matches `StartupWMClass` of the Linux menu entry.
             #[cfg(target_os = "linux")]
@@ -51,8 +58,11 @@ pub(crate) fn run() -> iced::Result {
                 ..window::settings::PlatformSpecific::default()
             },
             ..window::Settings::default()
-        })
-        .run()
+        });
+    for file in theme::font::FILES {
+        application = application.font(file);
+    }
+    application.run()
 }
 
 #[derive(Debug, Clone)]
@@ -60,11 +70,12 @@ pub(crate) enum Message {
     Frame(Instant),
     Ipc(ipc::Event),
     Onboarding(onboarding::Msg),
-    Home(home::Msg),
+    Members(members::Msg),
     Chat(chat::Msg),
     Admin(admin::Msg),
     Settings(settings::Msg),
     Play(play::Msg),
+    Palette(palette::Msg),
     /// The folder dialog closed.
     FolderPicked(Option<PathBuf>),
     PlayInstalled(Console, Result<(), InstallError>),
@@ -73,9 +84,27 @@ pub(crate) enum Message {
     JoinResolved(IpAddr, Result<Joinable, JoinError>),
     /// A game kept in an archive was unpacked (or could not be).
     GameUnpacked(Box<Game>, Way, Result<PathBuf, String>),
+    /// The games folder was scanned.
+    LibraryScanned(Vec<Game>),
+    /// A game's cover was fetched (or it has none).
+    CoverFetched(PathBuf, Option<Cover>),
     /// Checks whether the running game has closed.
     PlayTick,
     Navigate(Tab),
+    /// Open a member's details in Members.
+    ShowMember(u32),
+    /// Copy a text to the clipboard.
+    CopyText(String),
+    OpenMenu(Point, MenuTarget),
+    CloseMenu,
+    OpenPalette,
+    /// Connect or disconnect this device.
+    TogglePower,
+    /// Close the running game.
+    StopGame,
+    /// A key the focused widget did not use.
+    Key(keyboard::Key, keyboard::Modifiers),
+    Resized(Size),
     /// Forget a removed membership.
     LeaveRemoved,
     ConfirmDialog,
@@ -123,6 +152,13 @@ struct Toast {
     text: String,
 }
 
+/// A context menu that is open.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OpenMenu {
+    at: Point,
+    target: MenuTarget,
+}
+
 pub(crate) struct App {
     lang: Lang,
     prefs: Prefs,
@@ -134,14 +170,19 @@ pub(crate) struct App {
     snapshot: Option<Snapshot>,
     pending: Tracker<Purpose>,
     tab: Tab,
+    window: Size,
     onboarding: onboarding::State,
-    home: home::State,
+    members: members::State,
     chat: chat::State,
     admin: admin::State,
     settings: settings::State,
     play: play::State,
+    palette: Option<palette::State>,
+    menu: Option<OpenMenu>,
     /// Overlan Play's per-user data folder.
     play_data: Option<PathBuf>,
+    /// Overlan Play's own settings (sound, shared picture).
+    play_settings: PlaySettings,
     running: Option<Running>,
     /// A friend's game to join once its console is installed.
     pending_join: Option<(Game, IpAddr)>,
@@ -160,6 +201,8 @@ impl App {
     pub(crate) fn new() -> (Self, Task<Message>) {
         let prefs_path = prefs::default_path();
         let prefs = prefs_path.as_deref().map(Prefs::load_from).unwrap_or_default();
+        let play_data = crate::play::data_dir();
+        let play_settings = play_data.as_deref().map(PlaySettings::load).unwrap_or_default();
         let mut app = Self {
             lang: prefs.language.unwrap_or_else(Lang::detect),
             prefs,
@@ -171,13 +214,17 @@ impl App {
             snapshot: None,
             pending: Tracker::new(),
             tab: Tab::default(),
+            window: WINDOW_SIZE,
             onboarding: onboarding::State::new(),
-            home: home::State::default(),
+            members: members::State::default(),
             chat: chat::State::default(),
             admin: admin::State::default(),
             settings: settings::State::default(),
             play: play::State::default(),
-            play_data: crate::play::data_dir(),
+            palette: None,
+            menu: None,
+            play_data,
+            play_settings,
             running: None,
             pending_join: None,
             unpacking: false,
@@ -192,13 +239,24 @@ impl App {
         (app, task)
     }
 
+    fn title(&self) -> String {
+        match self.snapshot.as_ref().and_then(|s| s.network_name.as_deref()) {
+            Some(network) if self.route() == Route::Main => format!("{network} \u{2014} Overlan"),
+            _ => "Overlan".to_owned(),
+        }
+    }
+
     fn theme(_state: &Self) -> Theme {
         theme::overlan()
     }
 
     fn subscription(&self) -> Subscription<Message> {
         let service = ipc::subscription(&self.endpoint).map(Message::Ipc);
-        let mut subscriptions = vec![service];
+        let mut subscriptions = vec![
+            service,
+            event::listen_with(key_event),
+            window::resize_events().map(|(_id, size)| Message::Resized(size)),
+        ];
         if self.animating() {
             subscriptions.push(anim::frames().map(Message::Frame));
         }
@@ -213,7 +271,7 @@ impl App {
     fn animating(&self) -> bool {
         let busy_status = matches!(self.status(), Some(Status::Connecting | Status::Joining));
         let screen_animates = matches!(self.route(), Route::Loading | Route::Unavailable(_));
-        screen_animates || busy_status || self.pending.any(|_| true) || self.play.busy()
+        screen_animates || busy_status || self.pending.any(|_| true) || self.play.busy() || self.unpacking
     }
 
     fn status(&self) -> Option<Status> {
@@ -242,7 +300,22 @@ impl App {
 
     // ----- update -------------------------------------------------------
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        // Anything the user does closes an open context menu.
+        if !matches!(
+            message,
+            Message::Frame(_)
+                | Message::Ipc(_)
+                | Message::PlayTick
+                | Message::Resized(_)
+                | Message::ToastExpired(_)
+                | Message::CoverFetched(..)
+                | Message::LibraryScanned(_)
+                | Message::OpenMenu(..)
+        ) {
+            self.menu = None;
+        }
         match message {
             Message::Frame(now) => {
                 self.clock.tick(now);
@@ -253,9 +326,9 @@ impl App {
                 let action = self.onboarding.update(msg);
                 self.perform_all(action)
             }
-            Message::Home(msg) => {
+            Message::Members(msg) => {
                 let status = self.status().unwrap_or(Status::NotJoined);
-                let action = self.home.update(msg, status);
+                let action = self.members.update(msg, status);
                 self.perform_all(action)
             }
             Message::Chat(msg) => {
@@ -266,21 +339,53 @@ impl App {
                 let action = self.admin.update(msg, self.lang);
                 self.perform_all(action)
             }
-            Message::Settings(msg) => {
-                let action = self.settings.update(msg, self.snapshot.as_ref());
-                self.perform_all(action)
-            }
+            Message::Settings(msg) => self.settings_message(msg),
             Message::Play(msg) => {
                 let action = self.play.update(msg);
                 self.perform_all(action)
             }
+            Message::Palette(palette::Msg::Close) => {
+                self.palette = None;
+                Task::none()
+            }
+            Message::Palette(msg) => self.palette_message(msg),
             Message::FolderPicked(folder) => self.folder_picked(folder),
             Message::PlayInstalled(console, result) => self.installed(console, result),
             Message::BiosAdded(console, result) => self.bios_added(console, result),
             Message::JoinResolved(address, result) => self.join_resolved(address, result),
             Message::GameUnpacked(game, way, result) => self.game_unpacked(*game, way, result),
+            Message::LibraryScanned(games) => self.library_scanned(games),
+            Message::CoverFetched(path, cover) => {
+                self.play
+                    .update(play::Msg::Event(play::Event::Cover(path, cover)));
+                Task::none()
+            }
             Message::PlayTick => self.play_tick(),
             Message::Navigate(tab) => self.navigate(tab),
+            Message::ShowMember(node) => {
+                self.members.select(Some(node));
+                self.navigate(Tab::Members)
+            }
+            Message::CopyText(text) => self.perform(Action::Copy(text)),
+            Message::OpenMenu(at, target) => {
+                self.menu = Some(OpenMenu { at, target });
+                Task::none()
+            }
+            Message::CloseMenu => Task::none(),
+            Message::OpenPalette => self.open_palette(),
+            Message::TogglePower => match self.status() {
+                Some(Status::Connected | Status::Connecting) => {
+                    self.send(RequestKind::Disconnect, Purpose::Disconnect)
+                }
+                Some(Status::Disconnected) => self.send(RequestKind::Connect, Purpose::Connect),
+                _ => Task::none(),
+            },
+            Message::StopGame => self.play_request(play::Request::Stop),
+            Message::Key(key, modifiers) => self.on_key(&key, modifiers),
+            Message::Resized(size) => {
+                self.window = size;
+                Task::none()
+            }
             Message::LeaveRemoved => self.send(RequestKind::Leave, Purpose::Leave),
             Message::ConfirmDialog => self.confirm_dialog(),
             Message::CloseDialog => {
@@ -307,6 +412,112 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    /// Keyboard shortcuts: Ctrl+K opens the command menu, Escape closes
+    /// whatever is on top, the arrows move in the command menu.
+    fn on_key(&mut self, key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Task<Message> {
+        if self.route() != Route::Main {
+            return Task::none();
+        }
+        match key {
+            keyboard::Key::Character(c) if modifiers.command() && c.as_str().eq_ignore_ascii_case("k") => {
+                if self.palette.is_some() {
+                    self.palette = None;
+                    Task::none()
+                } else {
+                    self.open_palette()
+                }
+            }
+            keyboard::Key::Named(Named::Escape) => {
+                if self.palette.take().is_some() || self.dialog.take().is_some() {
+                    return Task::none();
+                }
+                self.play.update(play::Msg::Back);
+                Task::none()
+            }
+            keyboard::Key::Named(Named::ArrowDown) if self.palette.is_some() => {
+                self.palette_message(palette::Msg::Move(1))
+            }
+            keyboard::Key::Named(Named::ArrowUp) if self.palette.is_some() => {
+                self.palette_message(palette::Msg::Move(-1))
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn open_palette(&mut self) -> Task<Message> {
+        if self.route() != Route::Main {
+            return Task::none();
+        }
+        self.palette = Some(palette::State::default());
+        iced::widget::operation::focus(palette::INPUT)
+    }
+
+    fn palette_message(&mut self, msg: palette::Msg) -> Task<Message> {
+        let owner = self.is_owner();
+        let Some(state) = &mut self.palette else {
+            return Task::none();
+        };
+        let items = palette::items(
+            self.lang,
+            state.query(),
+            &self.play.games,
+            self.snapshot.as_ref().map_or(&[][..], |s| s.members.as_slice()),
+            owner,
+        );
+        match state.update(msg, items.len()) {
+            None => Task::none(),
+            Some(choice) => {
+                self.palette = None;
+                match items.get(choice) {
+                    Some(item) => self.run_palette(item.target),
+                    None => Task::none(),
+                }
+            }
+        }
+    }
+
+    fn run_palette(&mut self, target: palette::Target) -> Task<Message> {
+        match target {
+            palette::Target::Tab(tab) => self.navigate(tab),
+            palette::Target::Game(index) => {
+                self.play.update(play::Msg::Open(index));
+                self.navigate(Tab::Library)
+            }
+            palette::Target::Member(node) => {
+                self.members.select(Some(node));
+                self.navigate(Tab::Members)
+            }
+            palette::Target::Settings(page) => {
+                self.settings.open(page);
+                self.navigate(Tab::Settings)
+            }
+            palette::Target::Invite => {
+                self.admin.focus_invite();
+                self.navigate(Tab::Manage)
+            }
+            palette::Target::CopyAddress => match self.snapshot.as_ref().and_then(|s| s.me.as_ref()) {
+                Some(me) => self.perform(Action::Copy(me.address.to_string())),
+                None => Task::none(),
+            },
+            palette::Target::CheckUpdates => self.send(RequestKind::CheckForUpdates, Purpose::CheckUpdate),
+            palette::Target::ChooseFolder => self.play_request(play::Request::PickFolder),
+            palette::Target::Rescan => self.play_request(play::Request::Rescan),
+        }
+    }
+
+    fn settings_message(&mut self, msg: settings::Msg) -> Task<Message> {
+        let action = self
+            .settings
+            .update(msg, self.snapshot.as_ref(), &mut self.play_settings);
+        if self.settings.take_play_changed()
+            && let Some(data) = &self.play_data
+            && let Err(error) = self.play_settings.store(data)
+        {
+            tracing::warn!(%error, "cannot save the game settings");
+        }
+        self.perform_all(action)
     }
 
     fn perform_all(&mut self, actions: impl IntoIterator<Item = Action>) -> Task<Message> {
@@ -338,6 +549,16 @@ impl App {
                 let tasks: Vec<_> = requests.into_iter().map(|r| self.play_request(r)).collect();
                 Task::batch(tasks)
             }
+            Action::OpenMenu(at, target) => {
+                self.menu = Some(OpenMenu { at, target });
+                Task::none()
+            }
+            Action::Navigate(tab) => self.navigate(tab),
+            Action::SetCovers(on) => {
+                self.prefs.covers = on;
+                self.save_prefs();
+                self.load_covers()
+            }
         }
     }
 
@@ -347,7 +568,7 @@ impl App {
         self.save_prefs();
     }
 
-    fn save_prefs(&self) {
+    pub(super) fn save_prefs(&self) {
         if let Some(path) = &self.prefs_path
             && let Err(error) = self.prefs.save_to(path)
         {
@@ -365,9 +586,13 @@ impl App {
             Tab::Manage => self.perform_all(admin::State::refresh()),
             Tab::Settings => {
                 self.settings.sync(self.snapshot.as_ref());
+                // The player changes these from its own menu too.
+                if let Some(data) = &self.play_data {
+                    self.play_settings = PlaySettings::load(data);
+                }
                 Task::none()
             }
-            Tab::Members | Tab::Play => Task::none(),
+            Tab::Members | Tab::Library => Task::none(),
         }
     }
 
@@ -417,6 +642,8 @@ impl App {
                 self.handle = None;
                 self.pending.drain();
                 self.dialog = None;
+                self.menu = None;
+                self.palette = None;
                 self.link = Link::Down(issue);
                 Task::none()
             }
@@ -546,10 +773,12 @@ impl App {
     /// Resets everything that belongs to a network the device just left.
     fn forget_network(&mut self) {
         self.tab = Tab::default();
-        self.home = home::State::default();
+        self.members = members::State::default();
         self.chat = chat::State::default();
         self.admin = admin::State::default();
         self.unread_chat = 0;
+        self.menu = None;
+        self.palette = None;
     }
 
     fn on_chat(&mut self, message: ChatMessage) {
@@ -590,6 +819,7 @@ impl App {
             seconds: self.clock.seconds(),
             advanced: self.prefs.advanced,
             pending: &self.pending,
+            window: self.window,
         }
     }
 
@@ -599,9 +829,33 @@ impl App {
             .as_ref()
             .map(|toast| toast::toast(toast.kind, toast.text.clone()));
         let base = match (self.route(), &self.snapshot) {
-            // The toast floats above the page but below the toolbar.
-            (Route::Main, Some(snapshot)) => self.main_view(&self.ctx(), snapshot, toast),
-            _ => toast_layer(self.standalone_screen(), toast),
+            (Route::Main, Some(snapshot)) => self.main_view(&self.ctx(), snapshot),
+            _ => self.standalone_screen(),
+        };
+        let base = toast_layer(base, toast);
+        let menu = self
+            .menu
+            .and_then(|open| self.menu_entries(open.target).map(|entries| (open.at, entries)));
+        let base = menu_layer(base, menu, self.window, Message::CloseMenu);
+        let base = match &self.palette {
+            Some(state) => {
+                let menu = palette::view(
+                    state,
+                    &self.ctx(),
+                    &self.play.games,
+                    self.snapshot.as_ref().map_or(&[][..], |s| s.members.as_slice()),
+                    self.is_owner(),
+                );
+                let scrim = iced::widget::mouse_area(
+                    container(iced::widget::space())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(overlan_ui::style::container::scrim),
+                )
+                .on_press(Message::Palette(palette::Msg::Close));
+                iced::widget::stack![base, iced::widget::opaque(scrim), menu].into()
+            }
+            None => base,
         };
         modal(base, self.dialog_view(), Some(Message::CloseDialog))
     }
@@ -609,7 +863,7 @@ impl App {
     /// The screens that fill the whole window.
     fn standalone_screen(&self) -> Element<'_, Message> {
         let ctx = self.ctx();
-        match (self.route(), &self.snapshot) {
+        let screen = match (self.route(), &self.snapshot) {
             (Route::Unavailable(issue), _) => screen::unavailable::view(&ctx, issue),
             (Route::Onboarding, Some(snapshot)) => {
                 let joining = snapshot.status == Status::Joining || self.pending.any(|p| *p == Purpose::Join);
@@ -620,19 +874,26 @@ impl App {
                 screen::removed::view(&ctx, leaving, Message::LeaveRemoved)
             }
             _ => screen::loading::view(&ctx),
-        }
+        };
+        container(screen)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(overlan_ui::style::container::window)
+            .into()
     }
 
-    fn main_view<'a>(
-        &'a self,
-        ctx: &Ctx<'_>,
-        snapshot: &'a Snapshot,
-        toast: Option<Element<'a, Message>>,
-    ) -> Element<'a, Message> {
+    fn main_view<'a>(&'a self, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Message> {
         let tab = self.current_tab();
         let page: Element<'a, Message> = match tab {
-            Tab::Members => home::view(&self.home, ctx, snapshot).map(Message::Home),
-            Tab::Play => play::view(&self.play, ctx, snapshot, self.play_setup()).map(Message::Play),
+            Tab::Library => play::view(
+                &self.play,
+                ctx,
+                snapshot,
+                self.play_setup(),
+                self.play_data.as_deref(),
+            )
+            .map(Message::Play),
+            Tab::Members => members::view(&self.members, ctx, snapshot).map(Message::Members),
             Tab::Chat => chat::view(&self.chat, ctx, snapshot).map(Message::Chat),
             Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
             Tab::Settings => settings::view(
@@ -640,38 +901,44 @@ impl App {
                 ctx,
                 snapshot,
                 &self.play,
+                &self.play_settings,
                 self.prefs.games_dir.as_deref(),
+                self.prefs.covers,
             )
             .map(Message::Settings),
         };
-        let problem = snapshot
+        let mut banners = Vec::new();
+        if let Some(code) = snapshot
             .problem
             .filter(|code| self.dismissed_problem != Some(*code))
-            .map(|code| screen::shell::problem(ctx, code, Message::DismissProblem));
-        let update = snapshot
+        {
+            banners.push(screen::shell::problem(ctx, code));
+        }
+        if let Some(update) = snapshot
             .update
             .as_ref()
             .filter(|update| update.ready && self.dismissed_update.as_ref() != Some(&update.version))
-            .map(|update| {
-                let installing = self.pending.any(|p| *p == Purpose::ApplyUpdate);
-                screen::shell::update_ready(
-                    ctx,
-                    update,
-                    installing,
-                    Message::InstallUpdate,
-                    Message::DismissUpdate,
-                )
-            });
-        let notices: Vec<Element<'a, Message>> = [problem, update].into_iter().flatten().collect();
-        let notices = (!notices.is_empty()).then(|| column(notices).spacing(SPACE_SM).into());
-        let toolbar = screen::shell::toolbar(ctx, tab, self.is_owner(), self.unread_chat, Message::Navigate);
-
-        screen::shell::frame(
-            screen::shell::header(ctx, snapshot),
-            notices,
-            toast_layer(page, toast),
-            toolbar,
-        )
+        {
+            let installing = self.pending.any(|p| *p == Purpose::ApplyUpdate);
+            banners.push(screen::shell::update_ready(ctx, update, installing));
+        }
+        let sidebar = screen::shell::sidebar(
+            ctx,
+            snapshot,
+            screen::shell::Sidebar {
+                tab,
+                is_owner: self.is_owner(),
+                unread_chat: self.unread_chat,
+                games: self.play.games.len(),
+                running: self.running.as_ref().map(|r| (r.title.as_str(), r.hosting)),
+            },
+        );
+        let frame = screen::shell::frame(sidebar, banners, page);
+        container(column![frame])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(overlan_ui::style::container::window)
+            .into()
     }
 
     fn dialog_view(&self) -> Option<Element<'_, Message>> {
@@ -718,6 +985,22 @@ impl App {
             Message::ConfirmDialog,
         ))
     }
+}
+
+/// Keys the app reacts to wherever the focus is.
+fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
+        return None;
+    };
+    let wanted = match &key {
+        keyboard::Key::Character(c) => modifiers.command() && c.as_str().eq_ignore_ascii_case("k"),
+        keyboard::Key::Named(Named::Escape | Named::ArrowDown | Named::ArrowUp) => true,
+        _ => false,
+    };
+    // Arrows that moved a cursor in a field were for the field, except in
+    // the command menu, whose field takes no arrows of its own.
+    let _ = status;
+    wanted.then_some(Message::Key(key, modifiers))
 }
 
 fn admin_command(request: AdminCommand) -> RequestKind {

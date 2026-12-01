@@ -125,6 +125,26 @@ impl Client {
         SignedManifest::from_json(&bytes)
     }
 
+    /// Downloads a small public file of at most `max` bytes (cover art for
+    /// the game library), under the same host rules and redirect checks.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for a missing file, [`Error::Size`] when the file
+    /// is larger than `max`, and the usual transfer errors.
+    pub fn fetch_small(&self, url: &str, max: u64) -> Result<Vec<u8>, Error> {
+        let body = self.open(url, MANIFEST_TIMEOUT)?;
+        let mut bytes = Vec::new();
+        body.into_reader()
+            .take(max.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| Error::Transfer(e.to_string()))?;
+        if bytes.len() as u64 > max {
+            return Err(Error::Size(bytes.len() as u64));
+        }
+        Ok(bytes)
+    }
+
     /// Streams the installer of `manifest` into `out`, refusing more bytes
     /// than the signed size, and checks the size and SHA-256 at the end.
     /// The caller must discard what was written when this fails.

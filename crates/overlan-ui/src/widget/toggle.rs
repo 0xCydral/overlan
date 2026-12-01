@@ -7,10 +7,10 @@ use crate::style::container as shapes;
 use crate::theme::color;
 use crate::theme::metrics::BORDER_WIDTH;
 
-const TRACK_WIDTH: f32 = 34.0;
-const TRACK_HEIGHT: f32 = 20.0;
-const KNOB: f32 = 14.0;
-const INSET: f32 = 3.0;
+const TRACK_WIDTH: f32 = 28.0;
+const TRACK_HEIGHT: f32 = 16.0;
+const KNOB: f32 = 12.0;
+const INSET: f32 = 2.0;
 
 /// A toggle switch showing `is_on`. Pressing it emits `on_toggle(!is_on)`.
 pub fn toggle<'a, Message: Clone + 'a>(
@@ -30,7 +30,7 @@ fn build<'a, Message: Clone + 'a>(is_on: bool, press: Option<Message>) -> Elemen
 
     let knob_color = match (enabled, is_on) {
         (false, _) => color::MUTED,
-        (true, true) => color::ON_SOLID,
+        (true, true) => color::ON_PRIMARY,
         (true, false) => color::TEXT_2,
     };
     let knob = container("")
@@ -60,8 +60,8 @@ fn track(is_on: bool, status: button::Status) -> button::Style {
     let (fill, border) = match (status, is_on) {
         (button::Status::Disabled, true) => (color::ACTIVE, color::BORDER),
         (button::Status::Disabled, false) => (color::RAISED, color::BORDER),
-        (_, true) if hovered => (color::ACCENT_HOVER, color::ACCENT_HOVER),
-        (_, true) => (color::ACCENT, color::ACCENT),
+        (_, true) if hovered => (color::PRIMARY_HOVER, color::PRIMARY_HOVER),
+        (_, true) => (color::PRIMARY, color::PRIMARY),
         (_, false) if hovered => (color::HOVER, color::BORDER_STRONGER),
         (_, false) => (color::ACTIVE, color::BORDER_STRONG),
     };

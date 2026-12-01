@@ -68,58 +68,71 @@ pub fn parse_hex(input: &str) -> Option<Color> {
     }
 }
 
-/// Window background.
-pub const BG: Color = hex(0x111317);
-/// Panels and cards sitting on [`BG`].
-pub const SURFACE: Color = hex(0x16191E);
-/// Raised controls: inputs, secondary buttons, popovers.
-pub const RAISED: Color = hex(0x1C1F25);
+/// Window background: the sidebar and the frame around the main panel.
+pub const BG: Color = hex(0x090A0B);
+/// The inset main panel that holds the current page.
+pub const PANEL: Color = hex(0x0F1012);
+/// Group headers and bars sitting on [`PANEL`].
+pub const BAND: Color = hex(0x121316);
+/// Lists, cards and fields sitting on [`PANEL`].
+pub const SURFACE: Color = hex(0x151619);
+/// Popovers: menus, tooltips, dialogs and the command menu.
+pub const RAISED: Color = hex(0x18191C);
 /// Hover background for rows and controls.
-pub const HOVER: Color = hex(0x21252C);
-/// Pressed / active background.
-pub const ACTIVE: Color = hex(0x262B33);
-/// Selected row background (tinted with the accent hue).
-pub const SELECT: Color = hex(0x1F2B40);
-/// Default 1px border.
-pub const BORDER: Color = hex(0x252930);
+pub const HOVER: Color = hex(0x1A1B1E);
+/// Pressed / active background, and the highlighted menu item.
+pub const ACTIVE: Color = hex(0x24252A);
+/// Selected row or navigation item.
+pub const SELECT: Color = hex(0x1E1F23);
+/// Default 1px border and dividers.
+pub const BORDER: Color = hex(0x1F2023);
 /// Border for interactive controls and popovers.
-pub const BORDER_STRONG: Color = hex(0x323843);
-/// Strongest neutral, used by the extended palette for scroll thumbs (derived).
-pub const BORDER_STRONGER: Color = hex(0x3D4450);
+pub const BORDER_STRONG: Color = hex(0x2C2D31);
+/// Strongest neutral: focused fields, scroll thumbs.
+pub const BORDER_STRONGER: Color = hex(0x3D3F45);
 
 /// Primary text.
-pub const TEXT: Color = hex(0xE6E8EB);
-/// Secondary text.
-pub const TEXT_2: Color = hex(0xA9AFB9);
-/// Muted text: captions, placeholders, disabled labels.
-pub const MUTED: Color = hex(0x737A85);
+pub const TEXT: Color = hex(0xEDEEF0);
+/// Secondary text: values, descriptions.
+pub const TEXT_2: Color = hex(0x9A9DA4);
+/// Muted text: labels, captions, placeholders, disabled labels.
+pub const MUTED: Color = hex(0x62656C);
 
-/// The single accent color.
-pub const ACCENT: Color = hex(0x3D7EFF);
+/// The main action of a view: a light, neutral fill.
+pub const PRIMARY: Color = hex(0xE8E9EB);
+/// [`PRIMARY`] when hovered.
+pub const PRIMARY_HOVER: Color = hex(0xFFFFFF);
+/// [`PRIMARY`] when pressed.
+pub const PRIMARY_PRESSED: Color = hex(0xC9CBD0);
+/// Text and icons on [`PRIMARY`].
+pub const ON_PRIMARY: Color = hex(0x0B0C0D);
+
+/// The single accent color: focus, links, unread marks. Used sparingly.
+pub const ACCENT: Color = hex(0x7C83F2);
 /// Accent hover shade.
-pub const ACCENT_HOVER: Color = hex(0x538DFF);
-/// Accent pressed shade (derived: slightly darker than [`ACCENT`]).
-pub const ACCENT_PRESSED: Color = hex(0x336BD9);
+pub const ACCENT_HOVER: Color = hex(0x9298F5);
+/// Accent pressed shade.
+pub const ACCENT_PRESSED: Color = hex(0x6870E0);
 /// [`ACCENT`] at 14% alpha, for soft fills.
 pub const ACCENT_SOFT: Color = with_alpha(ACCENT, 0.14);
-/// Text and icons on solid accent / danger fills.
+/// Text and icons on solid danger fills.
 pub const ON_SOLID: Color = hex(0xFFFFFF);
 
 /// Positive state: connected, good latency.
-pub const SUCCESS: Color = hex(0x2FB37A);
+pub const SUCCESS: Color = hex(0x4CB782);
 /// Intermediate state: connecting, medium latency.
-pub const WARN: Color = hex(0xD6A23D);
+pub const WARN: Color = hex(0xD9A441);
 /// Negative state and destructive actions.
-pub const DANGER: Color = hex(0xE5484D);
-/// Danger hover shade for solid fills (derived).
-pub const DANGER_HOVER: Color = hex(0xEC5E63);
-/// Danger pressed shade for solid fills (derived).
-pub const DANGER_PRESSED: Color = hex(0xC93C41);
+pub const DANGER: Color = hex(0xE5575B);
+/// Danger hover shade for solid fills.
+pub const DANGER_HOVER: Color = hex(0xEC6C70);
+/// Danger pressed shade for solid fills.
+pub const DANGER_PRESSED: Color = hex(0xC9474B);
 /// Danger color legible as text on dark backgrounds.
-pub const DANGER_TEXT: Color = hex(0xF2777B);
+pub const DANGER_TEXT: Color = hex(0xEE7B7E);
 
-/// Modal backdrop: flat black at 60% alpha.
-pub const SCRIM: Color = with_alpha(hex(0x000000), 0.6);
+/// Modal backdrop: flat black at 55% alpha.
+pub const SCRIM: Color = with_alpha(hex(0x000000), 0.55);
 
 #[cfg(test)]
 mod tests {
@@ -134,9 +147,9 @@ mod tests {
 
     #[test]
     fn parses_all_supported_forms() {
-        assert_eq!(parse_hex("#3d7eff"), Some(ACCENT));
-        assert_eq!(parse_hex("3D7EFF"), Some(ACCENT));
-        assert_eq!(parse_hex("  #3d7eff "), Some(ACCENT));
+        assert_eq!(parse_hex("#3d7eff"), Some(hex(0x3D7EFF)));
+        assert_eq!(parse_hex("3D7EFF"), Some(hex(0x3D7EFF)));
+        assert_eq!(parse_hex("  #3d7eff "), Some(hex(0x3D7EFF)));
         assert_eq!(parse_hex("#fff"), Some(Color::WHITE));
         assert_eq!(parse_hex("#0f0"), Some(Color::from_rgb8(0, 255, 0)));
 

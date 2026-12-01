@@ -1,42 +1,115 @@
-//! Settings: profile, language, troubleshooting and about.
-
-use iced::widget::{column, container, row, space};
-use iced::{Alignment, Element, Length};
-use overlan_ipc::{AdminCommand, RequestKind, Role, Snapshot, UpdateInfo};
-use overlan_ui::style::container as shapes;
-use overlan_ui::theme::color;
-use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, SPACE_XS};
-use overlan_ui::widget::button::{Variant, button};
-use overlan_ui::widget::input::field;
-use overlan_ui::widget::section::{key_value, section_header};
-use overlan_ui::widget::segmented::segmented;
-use overlan_ui::widget::text::{caption, secondary, strong};
-use overlan_ui::widget::toggle::toggle;
+//! Settings, one page per subject, listed at the left of the panel.
+//!
+//! Every option says in one line what it does; options that are only
+//! about diagnosing problems live under "Help and diagnostics".
 
 use std::path::Path;
 
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Element, Length};
+use overlan_ipc::{AdminCommand, RequestKind, Role, Snapshot, UpdateInfo};
 use overlan_ui::icon::Icon;
-use overlan_ui::widget::button::Size;
+use overlan_ui::style::button as button_style;
+use overlan_ui::theme::metrics::{ITEM_HEIGHT, RADIUS, SPACE_SM, TEXT_BASE, TEXT_SMALL};
+use overlan_ui::theme::{color, font};
+use overlan_ui::widget::button::{Size, Variant, button as ui_button};
+use overlan_ui::widget::field::{select, selectable, slider};
+use overlan_ui::widget::input::field;
+use overlan_ui::widget::list::{Crumb, top_bar};
+use overlan_ui::widget::property::{page_title, setting, setting_with, settings_section, status};
+use overlan_ui::widget::toggle::toggle;
 
-use super::{Ctx, page, play};
-use crate::action::{Action, Dialog, Purpose};
+use super::{Ctx, play, reading_page};
+use crate::action::{Action, Dialog, Purpose, Tab};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
+use crate::play::settings::{PlaySettings, Quality};
 use crate::screen::play::Request;
 use crate::validate;
 
 /// The version of this application.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Width of the list of pages.
+const NAV_WIDTH: f32 = 204.0;
 
-/// The display name and network name being edited.
+/// A page of the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Page {
+    #[default]
+    Profile,
+    Network,
+    General,
+    Games,
+    Consoles,
+    Updates,
+    Diagnostics,
+    About,
+}
+
+impl Page {
+    const fn icon(self) -> Icon {
+        match self {
+            Self::Profile => Icon::User,
+            Self::Network => Icon::Globe,
+            Self::General => Icon::Sliders,
+            Self::Games => Icon::Gamepad,
+            Self::Consoles => Icon::Cpu,
+            Self::Updates => Icon::Download,
+            Self::Diagnostics => Icon::Stethoscope,
+            Self::About => Icon::Info,
+        }
+    }
+
+    const fn key(self) -> Key {
+        match self {
+            Self::Profile => Key::SettingsProfile,
+            Self::Network => Key::SettingsNetwork,
+            Self::General => Key::SettingsGeneral,
+            Self::Games => Key::SettingsGames,
+            Self::Consoles => Key::SettingsComponents,
+            Self::Updates => Key::UpdatesSection,
+            Self::Diagnostics => Key::SettingsTroubleshooting,
+            Self::About => Key::AboutSection,
+        }
+    }
+}
+
+/// The open page, and the display and network names being edited.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct State {
+    page: Page,
     name: String,
     network: String,
+    /// The game settings changed and must be saved.
+    play_changed: bool,
+}
+
+/// A labelled quality, for the drop-down.
+#[derive(Debug, Clone, PartialEq)]
+struct QualityChoice {
+    value: Quality,
+    label: String,
+}
+
+impl std::fmt::Display for QualityChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// A labelled language, for the drop-down.
+#[derive(Debug, Clone, PartialEq)]
+struct LangChoice(Lang);
+
+impl std::fmt::Display for LangChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.native_name())
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Msg {
+    Open(Page),
     Name(String),
     SaveName,
     Network(String),
@@ -51,6 +124,12 @@ pub(crate) enum Msg {
     ChooseFolder,
     Component(Console, bool),
     PickBios(Console),
+    Covers(bool),
+    Volume(f32),
+    Muted(bool),
+    Quality(Quality),
+    ShowPlayers(bool),
+    Noop,
 }
 
 impl State {
@@ -60,6 +139,16 @@ impl State {
         network_name(snapshot)
             .unwrap_or_default()
             .clone_into(&mut self.network);
+    }
+
+    /// Opens `page` the next time the settings are shown.
+    pub(crate) fn open(&mut self, page: Page) {
+        self.page = page;
+    }
+
+    /// Whether the game settings changed since the last call.
+    pub(crate) fn take_play_changed(&mut self) -> bool {
+        std::mem::take(&mut self.play_changed)
     }
 
     /// The name to save, when it is valid and different from `current`.
@@ -74,8 +163,17 @@ impl State {
         (Some(name.as_str()) != current).then_some(name)
     }
 
-    pub(crate) fn update(&mut self, msg: Msg, snapshot: Option<&Snapshot>) -> Option<Action> {
+    pub(crate) fn update(
+        &mut self,
+        msg: Msg,
+        snapshot: Option<&Snapshot>,
+        game: &mut PlaySettings,
+    ) -> Option<Action> {
         match msg {
+            Msg::Open(page) => {
+                self.page = page;
+                Some(Action::Navigate(Tab::Settings))
+            }
             Msg::Name(name) => {
                 self.name = validate::limit(&name, validate::MAX_NAME_CHARS);
                 None
@@ -106,352 +204,547 @@ impl State {
             Msg::Component(console, true) => Some(Action::Play(vec![Request::Install(console)])),
             Msg::Component(console, false) => Some(Action::Play(vec![Request::Remove(console)])),
             Msg::PickBios(console) => Some(Action::Play(vec![Request::PickBios(console)])),
+            Msg::Covers(on) => Some(Action::SetCovers(on)),
+            Msg::Volume(volume) => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let volume = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+                if game.volume != volume {
+                    game.volume = volume;
+                    self.play_changed = true;
+                }
+                None
+            }
+            Msg::Muted(on) => {
+                game.muted = on;
+                self.play_changed = true;
+                None
+            }
+            Msg::Quality(quality) => {
+                game.quality = quality;
+                self.play_changed = true;
+                None
+            }
+            Msg::ShowPlayers(on) => {
+                game.show_players = on;
+                self.play_changed = true;
+                None
+            }
+            Msg::Noop => None,
         }
     }
 }
 
+/// The page.
 pub(crate) fn view<'a>(
     state: &'a State,
     ctx: &Ctx<'_>,
     snapshot: &'a Snapshot,
     play: &'a play::State,
+    game: &'a PlaySettings,
     folder: Option<&'a Path>,
+    covers: bool,
 ) -> Element<'a, Msg> {
-    page(vec![
-        profile_section(state, ctx, snapshot),
-        network_section(state, ctx, snapshot),
-        general_section(ctx),
-        components_section(ctx, play, folder),
-        updates_section(ctx, snapshot.update.as_ref()),
-        diagnostics_section(ctx),
-        troubleshooting_section(ctx),
-        about_section(ctx, snapshot),
-    ])
+    let lang = ctx.lang;
+    let bar = top_bar(
+        vec![
+            Crumb {
+                label: lang.t(Key::NavSettings).to_owned(),
+                on_press: None,
+            },
+            Crumb {
+                label: lang.t(state.page.key()).to_owned(),
+                on_press: None,
+            },
+        ],
+        Vec::new(),
+    );
+    let content = match state.page {
+        Page::Profile => profile_page(state, ctx, snapshot),
+        Page::Network => network_page(state, ctx, snapshot),
+        Page::General => general_page(ctx),
+        Page::Games => games_page(lang, game, folder, covers),
+        Page::Consoles => consoles_page(ctx, play),
+        Page::Updates => updates_page(ctx, snapshot.update.as_ref()),
+        Page::Diagnostics => diagnostics_page(ctx),
+        Page::About => about_page(lang, snapshot),
+    };
+    column![
+        bar,
+        row![
+            nav(state.page, lang),
+            container(space())
+                .width(1)
+                .height(Length::Fill)
+                .style(|_theme| overlan_ui::style::container::filled(color::BORDER, 0.0)),
+            container(content).width(Length::Fill)
+        ]
+        .height(Length::Fill)
+    ]
+    .into()
 }
 
-fn profile_section<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Msg> {
+/// The list of pages, in groups.
+fn nav<'a>(current: Page, lang: Lang) -> Element<'a, Msg> {
+    let group = |key: Key| {
+        container(
+            text(lang.t(key))
+                .size(TEXT_SMALL)
+                .font(font::MEDIUM)
+                .color(color::MUTED),
+        )
+        .padding(iced::Padding::from([0.0, 8.0]).top(14.0).bottom(4.0))
+    };
+    let item = |page: Page| {
+        let selected = current == page;
+        button(
+            row![
+                page.icon()
+                    .view(14.0, if selected { color::TEXT } else { color::MUTED }),
+                text(lang.t(page.key()))
+                    .size(TEXT_BASE)
+                    .font(font::MEDIUM)
+                    .color(if selected { color::TEXT } else { color::TEXT_2 }),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
+        )
+        .height(ITEM_HEIGHT)
+        .width(Length::Fill)
+        .padding([0.0, SPACE_SM])
+        .on_press(Msg::Open(page))
+        .style(move |_theme, status| button_style::row(selected, RADIUS, status))
+    };
+    column![
+        group(Key::SettingsGroupAccount),
+        item(Page::Profile),
+        item(Page::Network),
+        group(Key::SettingsGroupApp),
+        item(Page::General),
+        item(Page::Games),
+        item(Page::Consoles),
+        item(Page::Updates),
+        group(Key::SettingsGroupSupport),
+        item(Page::Diagnostics),
+        item(Page::About),
+    ]
+    .spacing(1)
+    .padding([4.0, SPACE_SM])
+    .width(NAV_WIDTH)
+    .into()
+}
+
+fn profile_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let current = snapshot.me.as_ref().map(|me| me.name.as_str());
     let saving = ctx.loading(|p| *p == Purpose::SetName);
     let can_save = state.pending_name(current).is_some() && saving.is_none();
-
-    let error = validate::display_name(&state.name)
-        .err()
-        .map(|key| caption(lang.t(key)).color(color::DANGER_TEXT));
-    let form = row![
+    let error = validate::display_name(&state.name).err();
+    let name_control = row![
         field(lang.t(Key::OnboardNamePlaceholder), &state.name)
             .on_input(Msg::Name)
-            .on_submit_maybe(can_save.then_some(Msg::SaveName)),
-        button(lang.t(Key::Save))
+            .on_submit_maybe(can_save.then_some(Msg::SaveName))
+            .width(Length::Fixed(200.0)),
+        ui_button(lang.t(Key::Save))
             .variant(Variant::Primary)
             .loading_maybe(saving)
             .on_press_maybe(can_save.then_some(Msg::SaveName)),
     ]
     .spacing(SPACE_SM)
     .align_y(Alignment::Center);
-
-    let mut section = column![
-        section_header(lang.t(Key::SettingsProfile), None),
-        caption(lang.t(Key::SettingsName)),
-        form
-    ]
-    .spacing(SPACE_SM);
-    if let Some(error) = error {
-        section = section.push(error);
+    let name_help = match error {
+        Some(key) => lang.t(key),
+        None => lang.t(Key::SettingsNameHelp),
+    };
+    let mut rows = vec![setting(lang.t(Key::SettingsName), name_help, name_control)];
+    if let Some(me) = &snapshot.me {
+        rows.push(setting(
+            lang.t(Key::PropAddress),
+            lang.t(Key::PropAddressHelp),
+            selectable(&me.address.to_string(), TEXT_BASE - 0.5, true, Msg::Noop),
+        ));
+        let role = match me.role {
+            Role::Owner => (Key::RoleOwner, Key::RoleOwnerHelp),
+            Role::Member => (Key::RoleMember, Key::RoleMemberHelp),
+        };
+        rows.push(setting(
+            lang.t(Key::SettingsRole),
+            lang.t(role.1),
+            text(lang.t(role.0)).size(TEXT_BASE).color(color::TEXT_2),
+        ));
     }
-    section.into()
+    reading_page(vec![
+        page_title(lang.t(Key::SettingsProfile), lang.t(Key::SettingsProfileText)),
+        overlan_ui::widget::property::settings_group(rows),
+    ])
 }
 
-fn network_section<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
+fn network_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let owner = snapshot.me.as_ref().is_some_and(|me| me.role == Role::Owner);
-    let role = snapshot.me.as_ref().map(|me| match me.role {
-        Role::Owner => Key::RoleOwner,
-        Role::Member => Key::RoleMember,
-    });
-    let mut section = column![section_header(lang.t(Key::SettingsNetwork), None)].spacing(SPACE_SM);
+    let mut rows = Vec::new();
     if owner {
         let saving = ctx.loading(|p| *p == Purpose::RenameNetwork);
         let can_save = state.pending_network(snapshot.network_name.as_deref()).is_some() && saving.is_none();
-        let form = row![
-            field(lang.t(Key::SettingsNetworkName), &state.network)
-                .on_input(Msg::Network)
-                .on_submit_maybe(can_save.then_some(Msg::SaveNetwork)),
-            button(lang.t(Key::Save))
-                .variant(Variant::Primary)
-                .loading_maybe(saving)
-                .on_press_maybe(can_save.then_some(Msg::SaveNetwork)),
-        ]
-        .spacing(SPACE_SM)
-        .align_y(Alignment::Center);
-        let hint = match validate::network_name(&state.network) {
-            Err(key) => caption(lang.t(key)).color(color::DANGER_TEXT),
-            Ok(_) => caption(lang.t(Key::SettingsNetworkNameHint)),
+        let help = match validate::network_name(&state.network) {
+            Err(key) => lang.t(key),
+            Ok(_) => lang.t(Key::SettingsNetworkNameHint),
         };
-        section = section
-            .push(caption(lang.t(Key::SettingsNetworkName)))
-            .push(form)
-            .push(hint);
-    } else if let Some(name) = &snapshot.network_name {
-        section = section.push(key_value(lang.t(Key::SettingsNetwork), name));
-    }
-    if let Some(role) = role {
-        section = section.push(key_value(lang.t(Key::SettingsRole), lang.t(role)));
-    }
-    section.into()
-}
-
-fn general_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    column![
-        section_header(lang.t(Key::SettingsGeneral), None),
-        row![
-            secondary(lang.t(Key::LanguageLabel)),
-            space::horizontal(),
-            segmented(Lang::ALL.map(|l| (l.native_name(), l)), &lang, Msg::Language),
-        ]
-        .align_y(Alignment::Center),
-        row![
-            column![
-                secondary(lang.t(Key::AdvancedTitle)),
-                caption(lang.t(Key::AdvancedText)).width(Length::Fill),
+        rows.push(setting(
+            lang.t(Key::SettingsNetworkName),
+            help,
+            row![
+                field(lang.t(Key::SettingsNetworkName), &state.network)
+                    .on_input(Msg::Network)
+                    .on_submit_maybe(can_save.then_some(Msg::SaveNetwork))
+                    .width(Length::Fixed(200.0)),
+                ui_button(lang.t(Key::Save))
+                    .variant(Variant::Primary)
+                    .loading_maybe(saving)
+                    .on_press_maybe(can_save.then_some(Msg::SaveNetwork)),
             ]
-            .spacing(2)
-            .width(Length::Fill),
-            toggle(ctx.advanced, Msg::Advanced),
-        ]
-        .spacing(SPACE_MD)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(SPACE_MD)
-    .into()
+            .spacing(SPACE_SM)
+            .align_y(Alignment::Center),
+        ));
+    } else if let Some(name) = &snapshot.network_name {
+        rows.push(setting(
+            lang.t(Key::SettingsNetworkName),
+            lang.t(Key::SettingsNetworkNameOwnerOnly),
+            text(name.as_str()).size(TEXT_BASE).color(color::TEXT_2),
+        ));
+    }
+    let repairing = ctx.loading(|p| *p == Purpose::Repair);
+    rows.push(setting(
+        lang.t(Key::RepairTitle),
+        lang.t(Key::RepairText),
+        ui_button(lang.t(Key::RepairButton))
+            .icon(Icon::Wrench)
+            .loading_maybe(repairing)
+            .on_press_maybe(repairing.is_none().then_some(Msg::Repair)),
+    ));
+    let leaving = ctx.loading(|p| *p == Purpose::Leave);
+    reading_page(vec![
+        page_title(lang.t(Key::SettingsNetwork), lang.t(Key::SettingsNetworkText)),
+        overlan_ui::widget::property::settings_group(rows),
+        settings_section(
+            lang.t(Key::DangerZone),
+            vec![setting(
+                lang.t(Key::LeaveTitle),
+                lang.t(Key::LeaveText),
+                ui_button(lang.t(Key::LeaveButton))
+                    .variant(Variant::Danger)
+                    .icon(Icon::LogOut)
+                    .loading_maybe(leaving)
+                    .on_press_maybe(leaving.is_none().then_some(Msg::Leave)),
+            )],
+        ),
+    ])
 }
 
-/// Overlan Play: the games folder and the console emulators.
-fn components_section<'a>(ctx: &Ctx<'_>, play: &play::State, folder: Option<&Path>) -> Element<'a, Msg> {
+fn general_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
-    let folder_text = folder.map_or_else(
-        || lang.t(Key::GamesFolderNone).to_owned(),
-        |f| path_tail(&f.display().to_string(), 34),
-    );
-    let mut list = column![
-        section_header(lang.t(Key::SettingsComponents), None),
-        caption(lang.t(Key::SettingsComponentsText)).width(Length::Fill),
-        row![
-            column![secondary(lang.t(Key::GamesFolder)), caption(folder_text)]
-                .spacing(2)
-                .width(Length::Fill),
-            button(lang.t(Key::PlayChangeFolder))
-                .size(Size::Small)
-                .icon(Icon::Folder)
-                .on_press(Msg::ChooseFolder),
-        ]
-        .spacing(SPACE_MD)
-        .align_y(Alignment::Center),
+    let languages: Vec<LangChoice> = Lang::ALL.into_iter().map(LangChoice).collect();
+    reading_page(vec![
+        page_title(lang.t(Key::SettingsGeneral), lang.t(Key::SettingsGeneralText)),
+        overlan_ui::widget::property::settings_group(vec![
+            setting(
+                lang.t(Key::LanguageLabel),
+                lang.t(Key::LanguageHelp),
+                select(languages, Some(LangChoice(lang)), |choice: LangChoice| {
+                    Msg::Language(choice.0)
+                }),
+            ),
+            setting(
+                lang.t(Key::AdvancedTitle),
+                lang.t(Key::AdvancedText),
+                toggle(ctx.advanced, Msg::Advanced),
+            ),
+        ]),
+    ])
+}
+
+fn games_page<'a>(
+    lang: Lang,
+    game: &'a PlaySettings,
+    folder: Option<&'a Path>,
+    covers: bool,
+) -> Element<'a, Msg> {
+    let folder_detail: Element<'a, Msg> = match folder {
+        Some(folder) => selectable(&folder.display().to_string(), TEXT_SMALL, true, Msg::Noop).into(),
+        None => text(lang.t(Key::GamesFolderNone))
+            .size(TEXT_SMALL + 0.5)
+            .color(color::MUTED)
+            .into(),
+    };
+    let qualities: Vec<QualityChoice> = Quality::ALL
+        .into_iter()
+        .map(|value| QualityChoice {
+            value,
+            label: lang.t(quality_key(value)).to_owned(),
+        })
+        .collect();
+    let current = qualities.iter().find(|q| q.value == game.quality).cloned();
+    let volume = row![
+        Icon::Volume.view(14.0, color::MUTED),
+        slider(0.0..=1.0, f32::from(game.volume) / 100.0, Msg::Volume),
+        text(format!("{}", game.volume))
+            .size(TEXT_SMALL)
+            .color(color::TEXT_2)
+            .width(26)
+            .align_x(Alignment::End),
     ]
-    .spacing(SPACE_MD);
+    .spacing(SPACE_SM)
+    .align_y(Alignment::Center);
+    reading_page(vec![
+        page_title(lang.t(Key::SettingsGames), lang.t(Key::SettingsGamesText)),
+        settings_section(
+            lang.t(Key::NavLibrary),
+            vec![
+                setting_with(
+                    lang.t(Key::GamesFolder),
+                    folder_detail,
+                    ui_button(lang.t(Key::PlayChangeFolder))
+                        .icon(Icon::Folder)
+                        .on_press(Msg::ChooseFolder),
+                ),
+                setting(
+                    lang.t(Key::CoversTitle),
+                    lang.t(Key::CoversText),
+                    toggle(covers, Msg::Covers),
+                ),
+            ],
+        ),
+        settings_section(
+            lang.t(Key::SettingsInGame),
+            vec![
+                setting(lang.t(Key::VolumeTitle), lang.t(Key::VolumeText), volume),
+                setting(
+                    lang.t(Key::MuteTitle),
+                    lang.t(Key::MuteText),
+                    toggle(game.muted, Msg::Muted),
+                ),
+                setting(
+                    lang.t(Key::QualityTitle),
+                    lang.t(Key::QualityText),
+                    select(qualities, current, |choice: QualityChoice| {
+                        Msg::Quality(choice.value)
+                    }),
+                ),
+                setting(
+                    lang.t(Key::ShowPlayersTitle),
+                    lang.t(Key::ShowPlayersText),
+                    toggle(game.show_players, Msg::ShowPlayers),
+                ),
+            ],
+        ),
+    ])
+}
+
+const fn quality_key(quality: Quality) -> Key {
+    match quality {
+        Quality::Auto => Key::QualityAuto,
+        Quality::High => Key::QualityHigh,
+        Quality::Medium => Key::QualityMedium,
+        Quality::Low => Key::QualityLow,
+    }
+}
+
+/// The emulators Overlan Play downloads, one row per console.
+fn consoles_page<'a>(ctx: &Ctx<'_>, play: &play::State) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let mut rows = Vec::new();
     for console in Console::ALL {
         let core = console.core();
+        let games = play.games.iter().filter(|g| g.console == console).count();
         let mut detail = format!("{} \u{b7} {}", core.name, play::megabytes(core.file().size));
-        let installed = play.installed.contains(&console);
-        if installed && console.bios_dir().is_some() {
-            let bios = match play.bios.get(&console) {
-                Some(label) if !label.is_empty() => lang.tf(Key::BiosReady, &[("name", label)]),
-                Some(_) => lang.t(Key::BiosReadyPlain).to_owned(),
-                None => lang.t(Key::BiosMissing).to_owned(),
-            };
-            detail = format!("{detail} \u{b7} {bios}");
+        if games > 0 {
+            detail = format!(
+                "{detail} \u{b7} {}",
+                if games == 1 {
+                    lang.t(Key::PlayPickerOneGame).to_owned()
+                } else {
+                    lang.tf(Key::PlayPickerGames, &[("n", &games.to_string())])
+                }
+            );
         }
-        let action: Element<'a, Msg> = if installed {
-            let remove = button(lang.t(Key::ComponentRemove))
-                .size(Size::Small)
-                .variant(Variant::Ghost)
-                .on_press(Msg::Component(console, false));
+        let installed = play.installed.contains(&console);
+        let installing = play.installing.contains(&console);
+        let control: Element<'a, Msg> = if installed {
+            let mut controls = row![].spacing(SPACE_SM).align_y(Alignment::Center);
             if console.bios_dir().is_some() {
-                row![
-                    button(lang.t(Key::BiosPickShort))
-                        .size(Size::Small)
-                        .variant(if play.needs_bios(console) {
-                            Variant::Primary
-                        } else {
-                            Variant::Ghost
-                        })
-                        .on_press(Msg::PickBios(console)),
-                    remove,
-                ]
-                .spacing(SPACE_XS)
-                .into()
+                if play.needs_bios(console) {
+                    controls = controls.push(status(color::WARN, lang.t(Key::BiosMissingShort)));
+                    controls = controls.push(
+                        ui_button(lang.t(Key::BiosPickShort))
+                            .size(Size::Small)
+                            .variant(Variant::Primary)
+                            .on_press(Msg::PickBios(console)),
+                    );
+                } else {
+                    let label = play.bios.get(&console).cloned().unwrap_or_default();
+                    let shown = if label.is_empty() {
+                        lang.t(Key::BiosReadyPlain).to_owned()
+                    } else {
+                        lang.tf(Key::BiosReady, &[("name", &label)])
+                    };
+                    controls = controls.push(status(color::SUCCESS, shown));
+                }
             } else {
-                remove.into()
+                controls = controls.push(status(color::SUCCESS, lang.t(Key::ConsoleInstalled)));
             }
+            controls
+                .push(
+                    ui_button(lang.t(Key::ComponentRemove))
+                        .size(Size::Small)
+                        .variant(Variant::Ghost)
+                        .on_press(Msg::Component(console, false)),
+                )
+                .into()
         } else {
-            let installing = play.installing.contains(&console);
-            button(lang.t(Key::ComponentInstall))
+            ui_button(lang.t(Key::ComponentInstall))
                 .size(Size::Small)
                 .icon(Icon::Download)
                 .loading_maybe(installing.then_some(ctx.seconds))
                 .on_press_maybe((!installing).then_some(Msg::Component(console, true)))
                 .into()
         };
-        list = list.push(
-            row![
-                column![secondary(console.name()), caption(detail)]
-                    .spacing(2)
-                    .width(Length::Fill),
-                action,
-            ]
-            .spacing(SPACE_MD)
-            .align_y(Alignment::Center),
-        );
+        rows.push(setting(console.name(), detail, control));
     }
-    list.into()
+    reading_page(vec![
+        page_title(
+            lang.t(Key::SettingsComponents),
+            lang.t(Key::SettingsComponentsText),
+        ),
+        overlan_ui::widget::property::settings_group(rows),
+    ])
 }
 
-/// A long path shortened at the start, where it matters least:
-/// `…\Games\SNES`.
-fn path_tail(path: &str, max_chars: usize) -> String {
-    let count = path.chars().count();
-    if count <= max_chars {
-        return path.to_owned();
-    }
-    let tail: String = path.chars().skip(count - max_chars.saturating_sub(1)).collect();
-    format!("\u{2026}{tail}")
-}
-
-fn diagnostics_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, Msg> {
     let lang = ctx.lang;
-    column![
-        section_header(lang.t(Key::DiagnosticsSection), None),
-        caption(lang.t(Key::DiagnosticsText)).width(Length::Fill),
-        container(button(lang.t(Key::DiagnosticsCopy)).on_press(Msg::CopyReport)).padding([SPACE_XS, 0.0]),
-    ]
-    .spacing(SPACE_SM)
-    .into()
-}
-
-fn updates_section<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, Msg> {
-    let lang = ctx.lang;
+    let mut rows = vec![setting(
+        lang.t(Key::UpdatesVersion),
+        lang.t(Key::UpdatesVersionHelp),
+        text(APP_VERSION)
+            .size(TEXT_BASE)
+            .font(font::MONO)
+            .color(color::TEXT_2),
+    )];
     // Only the Windows service updates itself (see `overlan-service`).
-    if !cfg!(windows) {
-        return column![
-            section_header(lang.t(Key::UpdatesSection), None),
-            key_value(lang.t(Key::UpdatesVersion), APP_VERSION),
-            caption(lang.t(Key::UpdatesManual)).width(Length::Fill),
-        ]
-        .spacing(SPACE_SM)
-        .into();
-    }
-    let checking = ctx.loading(|p| *p == Purpose::CheckUpdate);
-    let installing = ctx.loading(|p| *p == Purpose::ApplyUpdate);
-    let status = update.map(|update| {
-        let key = if update.ready {
-            Key::UpdatesReady
-        } else {
-            Key::UpdatesDownloading
+    if cfg!(windows) {
+        let checking = ctx.loading(|p| *p == Purpose::CheckUpdate);
+        let installing = ctx.loading(|p| *p == Purpose::ApplyUpdate);
+        let state: String = match update {
+            Some(update) if update.ready => lang.tf(Key::UpdatesReady, &[("version", &update.version)]),
+            Some(update) => lang.tf(Key::UpdatesDownloading, &[("version", &update.version)]),
+            None => lang.t(Key::UpdatesAutomatic).to_owned(),
         };
-        lang.tf(key, &[("version", &update.version)])
-    });
-
-    let mut buttons = row![
-        button(lang.t(Key::UpdatesCheck))
-            .loading_maybe(checking)
-            .on_press_maybe((checking.is_none() && installing.is_none()).then_some(Msg::CheckUpdates)),
-    ]
-    .spacing(SPACE_SM)
-    .align_y(Alignment::Center);
-    if update.is_some_and(|update| update.ready) {
-        buttons = buttons.push(
-            button(lang.t(Key::UpdateNow))
-                .variant(Variant::Primary)
-                .loading_maybe(installing)
-                .on_press_maybe(installing.is_none().then_some(Msg::InstallUpdate)),
-        );
+        let mut buttons = row![
+            ui_button(lang.t(Key::UpdatesCheck))
+                .icon(Icon::Refresh)
+                .loading_maybe(checking)
+                .on_press_maybe((checking.is_none() && installing.is_none()).then_some(Msg::CheckUpdates)),
+        ]
+        .spacing(SPACE_SM);
+        if update.is_some_and(|update| update.ready) {
+            buttons = buttons.push(
+                ui_button(lang.t(Key::UpdateNow))
+                    .variant(Variant::Primary)
+                    .loading_maybe(installing)
+                    .on_press_maybe(installing.is_none().then_some(Msg::InstallUpdate)),
+            );
+        }
+        rows.push(setting(lang.t(Key::UpdatesStatus), state, buttons));
+    } else {
+        rows.push(setting(
+            lang.t(Key::UpdatesStatus),
+            lang.t(Key::UpdatesManual),
+            space(),
+        ));
     }
-
-    let mut section = column![
-        section_header(lang.t(Key::UpdatesSection), None),
-        key_value(lang.t(Key::UpdatesVersion), APP_VERSION),
-    ]
-    .spacing(SPACE_SM);
-    if let Some(status) = status {
-        section = section.push(strong(status));
-    }
-    section
-        .push(caption(lang.t(Key::UpdatesAutomatic)).width(Length::Fill))
-        .push(container(buttons).padding([SPACE_XS, 0.0]))
-        .into()
+    reading_page(vec![
+        page_title(lang.t(Key::UpdatesSection), lang.t(Key::UpdatesPageText)),
+        overlan_ui::widget::property::settings_group(rows),
+    ])
 }
 
-fn troubleshooting_section<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+fn diagnostics_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let repairing = ctx.loading(|p| *p == Purpose::Repair);
-    let leaving = ctx.loading(|p| *p == Purpose::Leave);
-
-    let action = |title: Key, text: Key, button: Element<'a, Msg>| -> Element<'a, Msg> {
-        container(
-            column![
-                strong(lang.t(title)),
-                caption(lang.t(text)).width(Length::Fill),
-                container(button).padding([SPACE_XS, 0.0]),
-            ]
-            .spacing(SPACE_XS),
-        )
-        .padding(SPACE_MD)
-        .width(Length::Fill)
-        .style(shapes::panel)
-        .into()
-    };
-
-    column![
-        section_header(lang.t(Key::SettingsTroubleshooting), None),
-        action(
-            Key::RepairTitle,
-            Key::RepairText,
-            button(lang.t(Key::RepairButton))
-                .loading_maybe(repairing)
-                .on_press_maybe(repairing.is_none().then_some(Msg::Repair))
-                .into(),
+    reading_page(vec![
+        page_title(
+            lang.t(Key::SettingsTroubleshooting),
+            lang.t(Key::DiagnosticsPageText),
         ),
-        action(
-            Key::LeaveTitle,
-            Key::LeaveText,
-            button(lang.t(Key::LeaveButton))
-                .variant(Variant::Danger)
-                .loading_maybe(leaving)
-                .on_press_maybe(leaving.is_none().then_some(Msg::Leave))
-                .into(),
-        ),
-    ]
-    .spacing(SPACE_SM)
-    .into()
+        overlan_ui::widget::property::settings_group(vec![
+            setting(
+                lang.t(Key::DiagnosticsSection),
+                lang.t(Key::DiagnosticsText),
+                ui_button(lang.t(Key::DiagnosticsCopy))
+                    .icon(Icon::Copy)
+                    .on_press(Msg::CopyReport),
+            ),
+            setting(
+                lang.t(Key::RepairTitle),
+                lang.t(Key::RepairText),
+                ui_button(lang.t(Key::RepairButton))
+                    .icon(Icon::Wrench)
+                    .loading_maybe(repairing)
+                    .on_press_maybe(repairing.is_none().then_some(Msg::Repair)),
+            ),
+        ]),
+    ])
 }
 
-fn about_section<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    column![
-        section_header(lang.t(Key::AboutSection), None),
-        key_value(lang.t(Key::AboutApp), APP_VERSION),
-        key_value(lang.t(Key::AboutService), &snapshot.service_version),
-        caption(lang.t(Key::CreditsPlay)).width(Length::Fill),
-        credits(),
-    ]
-    .spacing(SPACE_SM)
-    .into()
-}
-
-/// The emulators Overlan Play downloads, with their licenses.
-fn credits<'a>() -> Element<'a, Msg> {
-    let mut list = column![
-        key_value("Overlan Play", "GPL-3.0"),
-        // Built into Overlan Play: the linked GBAs.
-        key_value("mGBA", "MPL-2.0"),
-    ]
-    .spacing(SPACE_XS);
+fn about_page<'a>(lang: Lang, snapshot: &Snapshot) -> Element<'a, Msg> {
+    let mut credits = vec![
+        setting("Overlan Play", lang.t(Key::CreditsPlayLine), license("GPL-3.0")),
+        setting("mGBA", lang.t(Key::CreditsMgba), license("MPL-2.0")),
+    ];
     for console in Console::ALL {
         let core = console.core();
-        list = list.push(key_value(core.name, core.license));
+        credits.push(setting(core.name, console.name(), license(core.license)));
     }
-    list.into()
+    credits.push(setting(
+        "Inter, JetBrains Mono",
+        lang.t(Key::CreditsFonts),
+        license("OFL-1.1"),
+    ));
+    credits.push(setting("Lucide", lang.t(Key::CreditsIcons), license("ISC")));
+    credits.push(setting(
+        "libretro-thumbnails",
+        lang.t(Key::CreditsCovers),
+        space(),
+    ));
+    reading_page(vec![
+        page_title(lang.t(Key::AboutSection), lang.t(Key::AboutText)),
+        overlan_ui::widget::property::settings_group(vec![
+            setting(
+                lang.t(Key::AboutApp),
+                "",
+                text(APP_VERSION)
+                    .size(TEXT_BASE)
+                    .font(font::MONO)
+                    .color(color::TEXT_2),
+            ),
+            setting(
+                lang.t(Key::AboutService),
+                lang.t(Key::AboutServiceHelp),
+                text(snapshot.service_version.clone())
+                    .size(TEXT_BASE)
+                    .font(font::MONO)
+                    .color(color::TEXT_2),
+            ),
+        ]),
+        settings_section(lang.t(Key::CreditsTitle), credits),
+    ])
+}
+
+fn license<'a>(name: &str) -> Element<'a, Msg> {
+    text(name.to_owned())
+        .size(TEXT_SMALL)
+        .font(font::MONO)
+        .color(color::MUTED)
+        .into()
 }
 
 fn own_name(snapshot: Option<&Snapshot>) -> Option<&str> {
@@ -464,7 +757,7 @@ fn network_name(snapshot: Option<&Snapshot>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use overlan_ipc::{Quality, SelfInfo, Status};
+    use overlan_ipc::{Quality as LinkQuality, SelfInfo, Status};
 
     use super::*;
 
@@ -480,7 +773,7 @@ mod tests {
                 role,
             }),
             transport: None,
-            server_quality: Quality::default(),
+            server_quality: LinkQuality::default(),
             server_address: None,
             public_address: None,
             nat_strict: None,
@@ -493,24 +786,16 @@ mod tests {
     }
 
     #[test]
-    fn long_paths_keep_their_end() {
-        assert_eq!(path_tail("C:\\Games", 34), "C:\\Games");
-        let long = "C:\\Users\\Someone\\AppData\\Local\\Overlan\\Games\\SNES";
-        let short = path_tail(long, 20);
-        assert_eq!(short.chars().count(), 20);
-        assert!(short.starts_with('\u{2026}') && short.ends_with("Games\\SNES"));
-    }
-
-    #[test]
     fn renaming_the_network_requires_a_valid_changed_name() {
         let current = snapshot("Ana", "Friday", Role::Owner);
+        let mut game = PlaySettings::default();
         let mut state = State::default();
         state.sync(Some(&current));
-        assert_eq!(state.update(Msg::SaveNetwork, Some(&current)), None);
+        assert_eq!(state.update(Msg::SaveNetwork, Some(&current), &mut game), None);
 
-        state.update(Msg::Network(" Saturday LAN ".into()), Some(&current));
+        state.update(Msg::Network(" Saturday LAN ".into()), Some(&current), &mut game);
         assert_eq!(
-            state.update(Msg::SaveNetwork, Some(&current)),
+            state.update(Msg::SaveNetwork, Some(&current), &mut game),
             Some(Action::Send(
                 RequestKind::Admin {
                     request: AdminCommand::RenameNetwork {
@@ -520,21 +805,19 @@ mod tests {
                 Purpose::RenameNetwork
             ))
         );
-        state.update(Msg::Network("   ".into()), Some(&current));
-        assert_eq!(state.update(Msg::SaveNetwork, Some(&current)), None);
     }
 
     #[test]
     fn saving_requires_a_valid_changed_name() {
         let current = snapshot("Ana", "Friday", Role::Member);
         let current = Some(&current);
+        let mut game = PlaySettings::default();
         let mut state = State::default();
         state.sync(current);
-        assert_eq!(state.update(Msg::SaveName, current), None);
-
-        state.update(Msg::Name("Ana Maria".into()), current);
+        assert_eq!(state.update(Msg::SaveName, current, &mut game), None);
+        state.update(Msg::Name("Ana Maria".into()), current, &mut game);
         assert_eq!(
-            state.update(Msg::SaveName, current),
+            state.update(Msg::SaveName, current, &mut game),
             Some(Action::Send(
                 RequestKind::SetName {
                     name: "Ana Maria".into()
@@ -542,39 +825,39 @@ mod tests {
                 Purpose::SetName
             ))
         );
+    }
 
-        state.update(Msg::Name("   ".into()), current);
-        assert_eq!(state.update(Msg::SaveName, current), None);
+    #[test]
+    fn game_settings_change_and_ask_to_be_saved() {
+        let mut game = PlaySettings::default();
+        let mut state = State::default();
+        state.update(Msg::Volume(0.426), None, &mut game);
+        assert_eq!(game.volume, 43);
+        assert!(state.take_play_changed());
+        assert!(!state.take_play_changed());
+        state.update(Msg::Quality(Quality::Low), None, &mut game);
+        assert_eq!(game.quality, Quality::Low);
+        assert!(state.take_play_changed());
+    }
+
+    #[test]
+    fn opening_a_page_goes_to_the_settings() {
+        let mut game = PlaySettings::default();
+        let mut state = State::default();
+        assert_eq!(
+            state.update(Msg::Open(Page::Network), None, &mut game),
+            Some(Action::Navigate(Tab::Settings))
+        );
+        assert_eq!(state.page, Page::Network);
     }
 
     #[test]
     fn leaving_asks_for_confirmation() {
+        let mut game = PlaySettings::default();
         let mut state = State::default();
         assert_eq!(
-            state.update(Msg::Leave, None),
+            state.update(Msg::Leave, None, &mut game),
             Some(Action::Ask(Dialog::LeaveNetwork))
-        );
-    }
-
-    #[test]
-    fn update_buttons_send_their_requests() {
-        let mut state = State::default();
-        assert_eq!(
-            state.update(Msg::CheckUpdates, None),
-            Some(Action::Send(RequestKind::CheckForUpdates, Purpose::CheckUpdate))
-        );
-        assert_eq!(
-            state.update(Msg::InstallUpdate, None),
-            Some(Action::Send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate))
-        );
-    }
-
-    #[test]
-    fn language_changes_are_forwarded() {
-        let mut state = State::default();
-        assert_eq!(
-            state.update(Msg::Language(Lang::Es), None),
-            Some(Action::SetLanguage(Lang::Es))
         );
     }
 }

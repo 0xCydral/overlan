@@ -38,12 +38,14 @@ pub use crate::style::button::Variant;
 /// Size of a button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Size {
-    /// 30px high.
+    /// 28px high.
     #[default]
     Normal,
-    /// 26px high, 12px text.
+    /// 24px high, 12px text.
     Small,
-    /// 36px high and as wide as its container.
+    /// 32px high: the main action of a page.
+    Large,
+    /// 32px high and as wide as its container.
     Block,
 }
 
@@ -52,29 +54,30 @@ impl Size {
         match self {
             Self::Normal => CONTROL_HEIGHT,
             Self::Small => CONTROL_HEIGHT_SMALL,
-            Self::Block => CONTROL_HEIGHT_BLOCK,
+            Self::Large | Self::Block => CONTROL_HEIGHT_BLOCK,
         }
     }
 
     const fn text(self) -> f32 {
         match self {
             Self::Small => TEXT_SMALL,
-            Self::Normal | Self::Block => TEXT_BASE,
+            Self::Normal => TEXT_BASE - 0.5,
+            Self::Large | Self::Block => TEXT_BASE,
         }
     }
 
     const fn icon(self) -> f32 {
         match self {
-            Self::Small => 14.0,
-            Self::Normal | Self::Block => 16.0,
+            Self::Small => 13.0,
+            Self::Normal | Self::Large | Self::Block => 14.0,
         }
     }
 
     const fn padding(self) -> f32 {
         match self {
-            Self::Small => 9.0,
-            Self::Normal => 12.0,
-            Self::Block => 14.0,
+            Self::Small => 8.0,
+            Self::Normal => 10.0,
+            Self::Large | Self::Block => 14.0,
         }
     }
 }
@@ -178,7 +181,8 @@ impl<Message> Button<Message> {
             return color::MUTED;
         }
         match self.variant {
-            Variant::Primary | Variant::DangerSolid => color::ON_SOLID,
+            Variant::Primary => color::ON_PRIMARY,
+            Variant::DangerSolid => color::ON_SOLID,
             Variant::Secondary => color::TEXT,
             Variant::Ghost => color::TEXT_2,
             Variant::Danger => color::DANGER_TEXT,
@@ -207,7 +211,7 @@ impl<Message> Button<Message> {
             content = content.push(
                 iced::widget::text(label)
                     .size(size.text())
-                    .font(font::REGULAR)
+                    .font(font::MEDIUM)
                     .wrapping(iced::widget::text::Wrapping::None),
             );
         }

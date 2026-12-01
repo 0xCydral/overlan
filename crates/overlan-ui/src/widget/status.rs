@@ -122,6 +122,32 @@ pub fn status_dot<'a, Message: 'a>(dot: impl Into<Dot>) -> Container<'a, Message
         })
 }
 
+/// Four small bars standing for a round-trip time: all four in the
+/// secondary color when it is good, fewer and tinted as it gets worse, none
+/// lit while it is unknown.
+pub fn signal_bars<'a, Message: 'a>(ping_ms: Option<u32>) -> iced::Element<'a, Message> {
+    let (lit, tone) = match ping_ms.map(Quality::from_ping_ms) {
+        None => (0, color::MUTED),
+        Some(Quality::Good) => (4, color::TEXT_2),
+        Some(Quality::Mid) => (2, color::WARN),
+        Some(Quality::Bad) => (1, color::DANGER),
+    };
+    let mut bars = iced::widget::row![].spacing(1.5).align_y(iced::Alignment::End);
+    for (index, height) in [4.0, 6.5, 9.0, 11.5].into_iter().enumerate() {
+        let fill = if index < lit { tone } else { color::BORDER_STRONG };
+        bars = bars.push(
+            container("")
+                .width(Length::Fixed(2.5))
+                .height(Length::Fixed(height))
+                .style(move |_theme| shapes::filled(fill, 1.0)),
+        );
+    }
+    container(bars)
+        .height(Length::Fixed(12.0))
+        .align_y(iced::Alignment::End)
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

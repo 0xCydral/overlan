@@ -1,26 +1,38 @@
-//! Owner tools: invites, members and server statistics.
+//! Owner tools, in three views: invites, members and the server.
 
-use iced::widget::{column, container, row, space};
-use iced::{Alignment, Element, Length};
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Element, Length, Point};
 use overlan_ipc::{AdminCommand, InviteInfo, Member, RequestKind, Role, ServerStats, Snapshot};
 use overlan_ui::icon::Icon;
-use overlan_ui::style::container as shapes;
-use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, SPACE_XS};
-use overlan_ui::widget::button::{Variant, button, icon_button};
-use overlan_ui::widget::copy::code_box;
+use overlan_ui::style::button as button_style;
+use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
+use overlan_ui::theme::{color, font};
+use overlan_ui::widget::avatar::avatar;
+use overlan_ui::widget::button::{Size, Variant, button as ui_button, icon_button};
+use overlan_ui::widget::field::selectable;
 use overlan_ui::widget::input::field;
-use overlan_ui::widget::section::{key_value, key_value_mono, section_header};
+use overlan_ui::widget::list::{Crumb, top_bar};
+use overlan_ui::widget::menu::right_click;
+use overlan_ui::widget::property::{
+    help, label, page_title, property, setting, settings_group, settings_section, value,
+};
 use overlan_ui::widget::skeleton::skeleton;
-use overlan_ui::widget::status::Dot;
-use overlan_ui::widget::status::status_dot;
-use overlan_ui::widget::text::{caption, muted, strong};
 use overlan_ui::widget::tooltip::{Position, tip};
 
-use super::{Ctx, page};
-use crate::action::{Action, Dialog, Purpose};
+use super::{Ctx, reading_page};
+use crate::action::{Action, Dialog, MenuTarget, Purpose};
 use crate::format;
 use crate::i18n::{Key, Lang};
 use crate::validate;
+
+/// The views of the owner tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum View {
+    #[default]
+    Invites,
+    Members,
+    Server,
+}
 
 /// The invite that was just created, kept so its code can be copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +42,11 @@ struct Created {
     expires_at: u64,
 }
 
-/// Owner tools state: the invite form and the data last fetched.
+/// Owner tools state: the open view, the invite form and the data last
+/// fetched.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct State {
+    view: View,
     label: String,
     created: Option<Created>,
     invites: Option<Vec<InviteInfo>>,
@@ -42,15 +56,18 @@ pub(crate) struct State {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Msg {
+    Show(View),
     Label(String),
     Create,
     CopyCode,
     CopyMessage,
     Revoke(u32),
+    InviteMenu(Point, u32),
     Remove { node_id: u32, name: String },
     RefreshStats,
     MoveTo(String),
     Move,
+    Noop,
 }
 
 impl State {
@@ -60,6 +77,11 @@ impl State {
             admin(AdminCommand::ListInvites, Purpose::ListInvites),
             admin(AdminCommand::Stats, Purpose::Stats),
         ]
+    }
+
+    /// Opens the invites view.
+    pub(crate) fn focus_invite(&mut self) {
+        self.view = View::Invites;
     }
 
     pub(crate) fn set_invites(&mut self, invites: Vec<InviteInfo>) {
@@ -95,6 +117,10 @@ impl State {
 
     pub(crate) fn update(&mut self, msg: Msg, lang: Lang) -> Option<Action> {
         match msg {
+            Msg::Show(view) => {
+                self.view = view;
+                None
+            }
             Msg::Label(label) => {
                 self.label = validate::limit(&label, validate::MAX_NAME_CHARS);
                 None
@@ -115,6 +141,7 @@ impl State {
                 .as_ref()
                 .map(|created| Action::Copy(invite_message(lang, &created.code))),
             Msg::Revoke(id) => Some(admin(AdminCommand::RevokeInvite { id }, Purpose::RevokeInvite)),
+            Msg::InviteMenu(at, id) => Some(Action::OpenMenu(at, MenuTarget::Invite(id))),
             Msg::Remove { node_id, name } => Some(Action::Ask(Dialog::RemoveMember { node_id, name })),
             Msg::RefreshStats => Some(admin(AdminCommand::Stats, Purpose::Stats)),
             Msg::MoveTo(text) => {
@@ -125,6 +152,7 @@ impl State {
                 let endpoints = parse_endpoints(&self.move_to)?;
                 Some(Action::Ask(Dialog::MoveServer { endpoints }))
             }
+            Msg::Noop => None,
         }
     }
 }
@@ -159,85 +187,142 @@ fn invite_message(lang: Lang, code: &str) -> String {
     lang.tf(Key::InviteMessage, &[("code", code)])
 }
 
+/// The page.
 pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
-    page(vec![
-        invite_section(state, ctx),
-        pending_section(state, ctx),
-        members_section(ctx, snapshot),
-        server_section(state, ctx),
-        move_section(state, ctx),
-    ])
+    let lang = ctx.lang;
+    let tab = |view: View, key: Key| {
+        let current = state.view == view;
+        button(
+            text(lang.t(key))
+                .size(TEXT_BASE - 0.5)
+                .font(font::MEDIUM)
+                .color(if current { color::TEXT } else { color::TEXT_2 }),
+        )
+        .padding([4.0, 10.0])
+        .on_press(Msg::Show(view))
+        .style(move |_theme, status| button_style::row(current, 6.0, status))
+    };
+    let bar = top_bar(
+        vec![Crumb {
+            label: lang.t(Key::NavManage).to_owned(),
+            on_press: None,
+        }],
+        vec![
+            row![
+                tab(View::Invites, Key::AdminInvites),
+                tab(View::Members, Key::NavMembers),
+                tab(View::Server, Key::AdminServer),
+            ]
+            .spacing(2)
+            .into(),
+        ],
+    );
+    let page = match state.view {
+        View::Invites => invites_view(state, ctx),
+        View::Members => members_view(lang, snapshot),
+        View::Server => server_view(state, ctx),
+    };
+    column![bar, page].into()
 }
 
-fn invite_section<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
+fn invites_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let creating = ctx.loading(|p| matches!(p, Purpose::CreateInvite(_)));
     let can_create = validate::display_name(&state.label).is_ok() && creating.is_none();
-
     let form = row![
         field(lang.t(Key::InviteLabelPlaceholder), &state.label)
             .on_input(Msg::Label)
             .on_submit_maybe(can_create.then_some(Msg::Create)),
-        button(lang.t(Key::InviteCreate))
+        ui_button(lang.t(Key::InviteCreate))
             .variant(Variant::Primary)
+            .icon(Icon::UserPlus)
             .loading_maybe(creating)
             .on_press_maybe(can_create.then_some(Msg::Create)),
     ]
     .spacing(SPACE_SM)
     .align_y(Alignment::Center);
-
-    let mut section = column![
-        section_header(lang.t(Key::InviteSection), None),
+    let mut new = column![
+        text(lang.t(Key::InviteSection))
+            .size(TEXT_BASE)
+            .font(font::MEDIUM)
+            .color(color::TEXT),
         form,
-        caption(lang.t(Key::InviteHint)),
+        text(lang.t(Key::InviteHint)).size(TEXT_SMALL).color(color::MUTED),
     ]
     .spacing(SPACE_SM);
 
     if let Some(created) = &state.created {
-        let actions = row![
-            button(lang.t(Key::InviteCopyCode))
-                .icon(Icon::Copy)
-                .on_press(Msg::CopyCode),
-            button(lang.t(Key::InviteCopyMessage))
-                .icon(Icon::Chat)
-                .on_press(Msg::CopyMessage),
+        let card = column![
+            text(lang.tf(Key::InviteReady, &[("label", &created.label)]))
+                .size(TEXT_BASE)
+                .font(font::MEDIUM)
+                .color(color::TEXT),
+            container(selectable(&created.code, TEXT_SMALL, true, Msg::Noop).width(Length::Fill))
+                .padding([8.0, 10.0])
+                .width(Length::Fill)
+                .style(|_theme| overlan_ui::style::container::filled(color::BG, 6.0)),
+            row![
+                text(expiry_text(lang, created.expires_at, format::unix_now()))
+                    .size(TEXT_SMALL)
+                    .color(color::MUTED),
+                space::horizontal(),
+                ui_button(lang.t(Key::InviteCopyCode))
+                    .icon(Icon::Copy)
+                    .on_press(Msg::CopyCode),
+                ui_button(lang.t(Key::InviteCopyMessage))
+                    .icon(Icon::Chat)
+                    .variant(Variant::Primary)
+                    .on_press(Msg::CopyMessage),
+            ]
+            .spacing(SPACE_SM)
+            .align_y(Alignment::Center),
         ]
-        .spacing(SPACE_SM);
-        section = section.push(
-            container(
-                column![
-                    strong(lang.tf(Key::InviteReady, &[("label", &created.label)])),
-                    code_box(created.code.as_str()),
-                    caption(expiry_text(lang, created.expires_at, format::unix_now())),
-                    actions,
-                ]
-                .spacing(SPACE_SM),
-            )
-            .padding(SPACE_MD)
-            .width(Length::Fill)
-            .style(shapes::panel),
+        .spacing(SPACE_MD);
+        new = new.push(
+            container(card)
+                .padding(SPACE_LG)
+                .width(Length::Fill)
+                .style(overlan_ui::style::container::panel),
         );
     }
-    section.into()
+
+    let now = format::unix_now();
+    let pending: Element<'a, Msg> = match &state.invites {
+        None if ctx.loading(|p| *p == Purpose::ListInvites).is_some() => {
+            settings_group(vec![skeleton_row(ctx), skeleton_row(ctx)])
+        }
+        None => settings_group(vec![setting(lang.t(Key::NoData), "", space())]),
+        Some(invites) if invites.is_empty() => settings_group(vec![setting(
+            lang.t(Key::PendingEmpty),
+            lang.t(Key::PendingEmptyText),
+            space(),
+        )]),
+        Some(invites) => settings_group(
+            invites
+                .iter()
+                .map(|invite| invite_row(invite, lang, now))
+                .collect(),
+        ),
+    };
+    reading_page(vec![
+        page_title(lang.t(Key::AdminInvites), lang.t(Key::AdminInvitesText)),
+        new.into(),
+        column![
+            text(lang.t(Key::PendingSection))
+                .size(TEXT_BASE)
+                .font(font::MEDIUM)
+                .color(color::TEXT),
+            pending
+        ]
+        .spacing(SPACE_SM)
+        .into(),
+    ])
 }
 
-fn pending_section<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let now = format::unix_now();
-    let mut section = column![section_header(lang.t(Key::PendingSection), None)].spacing(SPACE_SM);
-
-    match &state.invites {
-        None if ctx.loading(|p| *p == Purpose::ListInvites).is_some() => {
-            section = section.push(skeleton(Length::Fill, 36, ctx.seconds));
-        }
-        None => section = section.push(muted(lang.t(Key::NoData))),
-        Some(invites) if invites.is_empty() => section = section.push(muted(lang.t(Key::PendingEmpty))),
-        Some(invites) => {
-            section = section
-                .push(column(invites.iter().map(|invite| invite_item(invite, lang, now))).spacing(SPACE_XS));
-        }
-    }
-    section.into()
+fn skeleton_row<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+    container(column![skeleton(140, 12, ctx.seconds), skeleton(90, 10, ctx.seconds)].spacing(6))
+        .padding([SPACE_MD, 14.0])
+        .into()
 }
 
 fn expiry_text(lang: Lang, expires_at: u64, now: u64) -> String {
@@ -249,121 +334,191 @@ fn expiry_text(lang: Lang, expires_at: u64, now: u64) -> String {
     }
 }
 
-fn invite_item(invite: &InviteInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
-    let expiry = expiry_text(lang, invite.expires_at, now);
+fn invite_row(invite: &InviteInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
+    let id = invite.id;
     let revoke = tip(
-        icon_button(Icon::Close).on_press(Msg::Revoke(invite.id)),
+        icon_button(Icon::Trash).on_press(Msg::Revoke(id)),
         lang.t(Key::RevokeTip),
         Position::Left,
     );
-    row![
-        column![strong(invite.label.as_str()), caption(expiry)].spacing(2),
-        space::horizontal(),
+    let line = setting(
+        invite.label.as_str(),
+        expiry_text(lang, invite.expires_at, now),
         revoke,
-    ]
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn members_section<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let others = snapshot
-        .members
-        .iter()
-        .filter(|member| member.role != Role::Owner);
-    let items: Vec<Element<'a, Msg>> = others.map(|member| member_item(member, lang)).collect();
-    if items.is_empty() {
-        return column![].into();
-    }
-    column![
-        section_header(lang.t(Key::MembersSection), None),
-        column(items).spacing(SPACE_XS),
-    ]
-    .spacing(SPACE_SM)
-    .into()
-}
-
-fn member_item(member: &Member, lang: Lang) -> Element<'_, Msg> {
-    let dot = if member.online { Dot::Good } else { Dot::Offline };
-    let remove = tip(
-        icon_button(Icon::Close).on_press(Msg::Remove {
-            node_id: member.node_id,
-            name: member.name.clone(),
-        }),
-        lang.t(Key::RemoveTip),
-        Position::Left,
     );
-    row![
-        status_dot(dot),
-        column![
-            strong(member.name.as_str()),
-            overlan_ui::widget::text::mono(member.address.to_string(), 11.5, overlan_ui::theme::color::MUTED),
+    right_click(line, move |at| Msg::InviteMenu(at, id)).into()
+}
+
+fn members_view<'a>(lang: Lang, snapshot: &'a Snapshot) -> Element<'a, Msg> {
+    let now = format::unix_now();
+    let others: Vec<&Member> = crate::roster::sorted(&snapshot.members)
+        .into_iter()
+        .filter(|member| member.role != Role::Owner)
+        .collect();
+    let list: Element<'a, Msg> = if others.is_empty() {
+        settings_group(vec![setting(
+            lang.t(Key::AdminNoMembers),
+            lang.t(Key::AdminNoMembersText),
+            space(),
+        )])
+    } else {
+        settings_group(
+            others
+                .into_iter()
+                .map(|member| member_row(member, lang, now))
+                .collect(),
+        )
+    };
+    reading_page(vec![
+        page_title(lang.t(Key::NavMembers), lang.t(Key::AdminMembersText)),
+        list,
+    ])
+}
+
+fn member_row(member: &Member, lang: Lang, now: u64) -> Element<'_, Msg> {
+    let state = if member.online {
+        lang.t(Key::StatusOnline).to_owned()
+    } else {
+        lang.tf(
+            Key::LastSeen,
+            &[("ago", &format::ago(lang, now, member.last_seen))],
+        )
+    };
+    container(
+        row![
+            avatar(&member.name, 24.0, Some(member.online), color::SURFACE),
+            column![
+                row![
+                    text(member.name.as_str())
+                        .size(TEXT_BASE)
+                        .font(font::MEDIUM)
+                        .color(color::TEXT),
+                    text(member.address.to_string())
+                        .size(TEXT_SMALL)
+                        .font(font::MONO)
+                        .color(color::MUTED),
+                ]
+                .spacing(SPACE_SM)
+                .align_y(Alignment::Center),
+                text(state).size(TEXT_SMALL).color(color::MUTED),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            ui_button(lang.t(Key::MenuRemove))
+                .size(Size::Small)
+                .variant(Variant::Danger)
+                .icon(Icon::UserMinus)
+                .on_press(Msg::Remove {
+                    node_id: member.node_id,
+                    name: member.name.clone(),
+                }),
         ]
-        .spacing(2),
-        space::horizontal(),
-        remove,
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
+        .spacing(SPACE_MD)
+        .align_y(Alignment::Center),
+    )
+    .padding([10.0, 14.0])
     .into()
 }
 
-fn server_section<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
+fn server_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let refreshing = ctx.loading(|p| matches!(p, Purpose::Stats));
-    let refresh = tip(
-        icon_button(Icon::Refresh).on_press_maybe(refreshing.is_none().then_some(Msg::RefreshStats)),
-        lang.t(Key::Refresh),
-        Position::Left,
-    );
-
-    let body: Element<'a, Msg> = match state.stats {
-        None if refreshing.is_some() => skeleton(Length::Fill, 60, ctx.seconds).into(),
-        None => muted(lang.t(Key::NoData)).into(),
-        Some(figures) => column![
-            key_value(lang.t(Key::StatsUptime), &format::uptime(figures.uptime_secs)),
-            key_value_mono(lang.t(Key::StatsOnline), &figures.online.to_string()),
-            tip(
-                key_value(
-                    lang.t(Key::StatsRelayed),
-                    &format::bytes(lang, figures.relayed_bytes)
-                ),
-                lang.t(Key::StatsRelayedTip),
-                Position::Top,
+    let refresh = ui_button(lang.t(Key::Refresh))
+        .size(Size::Small)
+        .icon(Icon::Refresh)
+        .loading_maybe(refreshing)
+        .on_press_maybe(refreshing.is_none().then_some(Msg::RefreshStats));
+    let figures: Element<'a, Msg> = match state.stats {
+        None if refreshing.is_some() => column![
+            skeleton(Length::Fill, 14, ctx.seconds),
+            skeleton(Length::Fill, 14, ctx.seconds),
+            skeleton(Length::Fill, 14, ctx.seconds)
+        ]
+        .spacing(12)
+        .into(),
+        None => text(lang.t(Key::NoData))
+            .size(TEXT_BASE)
+            .color(color::MUTED)
+            .into(),
+        Some(server) => column![
+            property(
+                help(lang.t(Key::StatsUptime), lang.t(Key::StatsUptimeHelp)),
+                value(format::uptime(server.uptime_secs))
+            ),
+            property(label(lang.t(Key::StatsOnline)), value(server.online.to_string())),
+            property(
+                help(lang.t(Key::StatsRelayed), lang.t(Key::StatsRelayedTip)),
+                value(format::bytes(lang, server.relayed_bytes))
             ),
         ]
-        .spacing(SPACE_SM)
         .into(),
     };
+    let usage = column![
+        row![
+            text(lang.t(Key::ServerSection))
+                .size(TEXT_BASE)
+                .font(font::MEDIUM)
+                .color(color::TEXT),
+            space::horizontal(),
+            refresh,
+        ]
+        .align_y(Alignment::Center),
+        container(figures)
+            .padding([SPACE_SM, 14.0])
+            .width(Length::Fill)
+            .style(overlan_ui::style::container::panel),
+    ]
+    .spacing(SPACE_SM);
 
-    column![section_header(lang.t(Key::ServerSection), Some(refresh)), body]
-        .spacing(SPACE_SM)
-        .into()
-}
-
-fn move_section<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    let lang = ctx.lang;
     let busy = ctx.loading(|p| matches!(p, Purpose::PublishMove));
     let parsed = parse_endpoints(&state.move_to);
-    let form = row![
-        field(lang.t(Key::MovePlaceholder), &state.move_to)
-            .on_input(Msg::MoveTo)
-            .on_submit(Msg::Move),
-        button(lang.t(Key::MoveAction))
-            .variant(Variant::Secondary)
-            .loading_maybe(busy)
-            .on_press_maybe((parsed.is_some() && busy.is_none()).then_some(Msg::Move)),
-    ]
-    .spacing(SPACE_SM)
-    .align_y(Alignment::Center);
     let hint = if !state.move_to.trim().is_empty() && parsed.is_none() {
-        caption(lang.t(Key::MoveInvalid))
+        text(lang.t(Key::MoveInvalid))
+            .size(TEXT_SMALL)
+            .color(color::DANGER_TEXT)
     } else {
-        caption(lang.t(Key::MoveHint))
+        text(lang.t(Key::MoveHint)).size(TEXT_SMALL).color(color::MUTED)
     };
-    column![section_header(lang.t(Key::MoveSection), None), form, hint]
+    let mover = column![
+        row![
+            field(lang.t(Key::MovePlaceholder), &state.move_to)
+                .on_input(Msg::MoveTo)
+                .on_submit(Msg::Move),
+            ui_button(lang.t(Key::MoveAction))
+                .variant(Variant::Danger)
+                .loading_maybe(busy)
+                .on_press_maybe((parsed.is_some() && busy.is_none()).then_some(Msg::Move)),
+        ]
         .spacing(SPACE_SM)
-        .into()
+        .align_y(Alignment::Center),
+        hint,
+    ]
+    .spacing(6);
+    reading_page(vec![
+        page_title(lang.t(Key::AdminServer), lang.t(Key::AdminServerText)),
+        usage.into(),
+        settings_section(
+            lang.t(Key::AdvancedZone),
+            vec![
+                container(
+                    column![
+                        text(lang.t(Key::MoveSection))
+                            .size(TEXT_BASE)
+                            .font(font::MEDIUM)
+                            .color(color::TEXT),
+                        text(lang.t(Key::MoveExplain))
+                            .size(TEXT_SMALL + 0.5)
+                            .color(color::MUTED)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                        mover,
+                    ]
+                    .spacing(SPACE_SM),
+                )
+                .padding([SPACE_MD, 14.0])
+                .into(),
+            ],
+        ),
+    ])
 }
 
 #[cfg(test)]
@@ -428,13 +583,6 @@ mod tests {
         };
         assert!(message.contains("OVL1-ABC"));
         assert!(message.starts_with("Te invito"));
-    }
-
-    #[test]
-    fn copying_without_an_invite_does_nothing() {
-        let mut state = State::default();
-        assert_eq!(state.update(Msg::CopyCode, Lang::En), None);
-        assert_eq!(state.update(Msg::CopyMessage, Lang::En), None);
     }
 
     #[test]

@@ -1,0 +1,544 @@
+//! Play: the game library, each game's page, friends' open games and the
+//! first-run console picker.
+//!
+//! The screen keeps what it shows (the library, the covers, what is being
+//! installed, the open game, the filters); the application does the slow
+//! work (folder dialog, scanning, downloads, covers, starting Overlan Play)
+//! and reports back through [`Event`]s.
+
+mod game;
+mod library;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use iced::widget::{column, container, row, space, text};
+use iced::{Alignment, Element, Length, Point};
+use overlan_ipc::{Member, Snapshot};
+use overlan_ui::icon::Icon;
+use overlan_ui::theme::color;
+use overlan_ui::theme::font;
+use overlan_ui::theme::metrics::TEXT_SMALL;
+use overlan_ui::widget::button::{Variant, button};
+use overlan_ui::widget::list::{Crumb, top_bar};
+use overlan_ui::widget::property::{page_title, setting, settings_group};
+use overlan_ui::widget::toggle::toggle;
+
+use super::{Ctx, empty_state, reading_page};
+use crate::action::{Action, MenuTarget};
+use crate::i18n::{Key, Lang};
+use crate::play::catalog::Console;
+use crate::play::components::InstallError;
+use crate::play::covers::Cover;
+use crate::play::launch::Way;
+use crate::play::library::Game;
+
+/// What the screen asks the application to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Request {
+    /// Open the folder dialog.
+    PickFolder,
+    /// Scan the games folder again.
+    Rescan,
+    Install(Console),
+    Remove(Console),
+    /// Ask for the console's BIOS file.
+    PickBios(Console),
+    Start(Box<Game>, Way),
+    /// Join the game room of a member.
+    Join {
+        address: IpAddr,
+    },
+    /// Close the running game.
+    Stop,
+    /// The first-run console picker is done.
+    FinishSetup,
+    /// Show a file in the system's file manager.
+    Reveal(PathBuf),
+}
+
+/// Results of the application's work.
+#[derive(Debug, Clone)]
+pub(crate) enum Event {
+    Scanning,
+    Scanned(Vec<Game>),
+    Installing(Console),
+    Installed(Console, Result<(), InstallError>),
+    Removed(Console),
+    /// The console's BIOS is in place (with a short description).
+    BiosAdded(Console, String),
+    Joining(Option<IpAddr>),
+    /// The cover of the game at a path, or `None` when it has none.
+    Cover(PathBuf, Option<Cover>),
+}
+
+/// The order of the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Sort {
+    #[default]
+    Name,
+    Console,
+    Players,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Msg {
+    PickFolder,
+    Rescan,
+    Search(String),
+    Filter(Option<Console>),
+    Sort(Sort),
+    /// Open a game's page.
+    Open(usize),
+    /// Back to the library from a game's page.
+    Back,
+    Menu(Point, usize),
+    Pick(Console, bool),
+    ConfirmPicker,
+    SkipPicker,
+    Install(Console),
+    PickBios(Console),
+    Start(usize, Way),
+    Reveal(usize),
+    Join(IpAddr),
+    Event(Event),
+}
+
+/// What the application knows that the screen shows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Setup<'a> {
+    pub(crate) folder: Option<&'a Path>,
+    /// The first-run console picker was answered.
+    pub(crate) picked: bool,
+    /// The running game, if any, and whether its room is open.
+    pub(crate) running: Option<(&'a str, bool)>,
+    /// A game is being unpacked from its archive.
+    pub(crate) unpacking: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct State {
+    pub(crate) games: Vec<Game>,
+    pub(crate) installed: BTreeSet<Console>,
+    pub(crate) installing: BTreeSet<Console>,
+    /// Consoles that need the user's BIOS and have it (with a description).
+    pub(crate) bios: BTreeMap<Console, String>,
+    /// Fetched covers, by game file.
+    pub(crate) covers: BTreeMap<PathBuf, Cover>,
+    scanning: bool,
+    /// The game whose page is open.
+    open: Option<usize>,
+    query: String,
+    filter: Option<Console>,
+    sort: Sort,
+    /// The picker's selection; `None` until it is first shown.
+    picks: Option<BTreeSet<Console>>,
+    joining: Option<IpAddr>,
+}
+
+impl State {
+    pub(crate) fn update(&mut self, msg: Msg) -> Option<Action> {
+        let request = match msg {
+            Msg::PickFolder => Request::PickFolder,
+            Msg::Rescan => Request::Rescan,
+            Msg::Search(query) => {
+                self.query = query.chars().take(60).collect();
+                return None;
+            }
+            Msg::Filter(console) => {
+                self.filter = console;
+                return None;
+            }
+            Msg::Sort(sort) => {
+                self.sort = sort;
+                return None;
+            }
+            Msg::Open(index) => {
+                self.open = (index < self.games.len()).then_some(index);
+                return None;
+            }
+            Msg::Back => {
+                self.open = None;
+                return None;
+            }
+            Msg::Menu(at, index) => return Some(Action::OpenMenu(at, MenuTarget::Game(index))),
+            Msg::Pick(console, on) => {
+                let current = self.picks();
+                let picks = self.picks.get_or_insert(current);
+                if on {
+                    picks.insert(console);
+                } else {
+                    picks.remove(&console);
+                }
+                return None;
+            }
+            Msg::ConfirmPicker => {
+                let picks = self.picks.take().unwrap_or_default();
+                let mut actions: Vec<Request> = picks
+                    .into_iter()
+                    .filter(|c| !self.installed.contains(c))
+                    .map(Request::Install)
+                    .collect();
+                actions.push(Request::FinishSetup);
+                return Some(Action::Play(actions));
+            }
+            Msg::SkipPicker => Request::FinishSetup,
+            Msg::Install(console) => Request::Install(console),
+            Msg::PickBios(console) => Request::PickBios(console),
+            Msg::Start(index, way) => {
+                let game = self.games.get(index)?.clone();
+                Request::Start(Box::new(game), way)
+            }
+            Msg::Reveal(index) => Request::Reveal(self.games.get(index)?.path.clone()),
+            Msg::Join(address) => Request::Join { address },
+            Msg::Event(event) => {
+                self.apply(event);
+                return None;
+            }
+        };
+        Some(Action::Play(vec![request]))
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::Scanning => self.scanning = true,
+            Event::Scanned(games) => {
+                self.scanning = false;
+                // Keep the open page on the same game when it is still there.
+                let open = self.open.and_then(|i| self.games.get(i)).map(|g| g.path.clone());
+                self.games = games;
+                self.open = open.and_then(|path| self.games.iter().position(|g| g.path == path));
+                if self
+                    .filter
+                    .is_some_and(|c| !self.games.iter().any(|g| g.console == c))
+                {
+                    self.filter = None;
+                }
+            }
+            Event::Installing(console) => {
+                self.installing.insert(console);
+            }
+            Event::Installed(console, result) => {
+                self.installing.remove(&console);
+                if result.is_ok() {
+                    self.installed.insert(console);
+                }
+            }
+            Event::Removed(console) => {
+                self.installed.remove(&console);
+            }
+            Event::BiosAdded(console, label) => {
+                self.bios.insert(console, label);
+            }
+            Event::Joining(address) => self.joining = address,
+            Event::Cover(path, cover) => {
+                if let Some(cover) = cover {
+                    self.covers.insert(path, cover);
+                }
+            }
+        }
+    }
+
+    /// The console needs the user's BIOS and does not have it yet.
+    pub(crate) fn needs_bios(&self, console: Console) -> bool {
+        console.bios_dir().is_some() && !self.bios.contains_key(&console)
+    }
+
+    /// Something is downloading or a game room is being looked into (the
+    /// buttons show a spinner).
+    pub(crate) fn busy(&self) -> bool {
+        !self.installing.is_empty() || self.joining.is_some() || self.scanning
+    }
+
+    /// The picker's selection: what the user chose, or the consoles that
+    /// have games.
+    fn picks(&self) -> BTreeSet<Console> {
+        self.picks
+            .clone()
+            .unwrap_or_else(|| self.games.iter().map(|g| g.console).collect())
+    }
+
+    /// The games shown, by index, after the search, filter and order.
+    fn shown(&self) -> Vec<usize> {
+        let query = self.query.trim().to_lowercase();
+        let mut shown: Vec<usize> = (0..self.games.len())
+            .filter(|&i| {
+                let game = &self.games[i];
+                self.filter.is_none_or(|c| c == game.console)
+                    && (query.is_empty() || game.title.to_lowercase().contains(&query))
+            })
+            .collect();
+        let games = &self.games;
+        match self.sort {
+            Sort::Name => shown.sort_by_key(|&i| games[i].title.to_lowercase()),
+            Sort::Console => shown.sort_by_key(|&i| (games[i].console, games[i].title.to_lowercase())),
+            Sort::Players => shown.sort_by_key(|&i| {
+                (
+                    std::cmp::Reverse(games[i].console.max_players()),
+                    games[i].title.to_lowercase(),
+                )
+            }),
+        }
+        shown
+    }
+}
+
+/// The page.
+pub(crate) fn view<'a>(
+    state: &'a State,
+    ctx: &Ctx<'_>,
+    snapshot: &'a Snapshot,
+    setup: Setup<'a>,
+    data: Option<&Path>,
+) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    if let Some(index) = state.open
+        && let Some(game) = state.games.get(index)
+    {
+        return game::view(state, ctx, index, game, setup, data);
+    }
+    let crumbs = vec![Crumb {
+        label: lang.t(Key::NavLibrary).to_owned(),
+        on_press: None,
+    }];
+    match setup.folder {
+        None => column![
+            top_bar(crumbs, Vec::new()),
+            empty_state(
+                Icon::Gamepad,
+                lang.t(Key::PlayIntroTitle),
+                lang.t(Key::PlayIntroText),
+                Some(
+                    button(lang.t(Key::PlayChooseFolder))
+                        .variant(Variant::Primary)
+                        .icon(Icon::Folder)
+                        .on_press(Msg::PickFolder)
+                        .into()
+                ),
+            )
+        ]
+        .into(),
+        Some(_) if !setup.picked && !state.games.is_empty() => picker(state, lang),
+        Some(_) => library::view(state, ctx, snapshot, setup),
+    }
+}
+
+/// Whether a member has an Overlan Play room open.
+pub(crate) fn has_room(member: &Member) -> bool {
+    member.online
+        && member
+            .hosting
+            .as_ref()
+            .is_some_and(|h| h.port == Some(overlan_lobby::ROOM_PORT))
+}
+
+/// The first-run choice of consoles to install.
+fn picker(state: &State, lang: Lang) -> Element<'_, Msg> {
+    let picks = state.picks();
+    let mut rows = Vec::new();
+    let mut total = 0;
+    for console in Console::ALL {
+        let games = state.games.iter().filter(|g| g.console == console).count();
+        let size = console.core().file().size;
+        let on = picks.contains(&console);
+        if on && !state.installed.contains(&console) {
+            total += size;
+        }
+        let detail = match games {
+            0 => megabytes(size),
+            1 => format!("{} \u{b7} {}", lang.t(Key::PlayPickerOneGame), megabytes(size)),
+            n => format!(
+                "{} \u{b7} {}",
+                lang.tf(Key::PlayPickerGames, &[("n", &n.to_string())]),
+                megabytes(size)
+            ),
+        };
+        let control: Element<'_, Msg> = if state.installed.contains(&console) {
+            text(lang.t(Key::ConsoleInstalled))
+                .size(TEXT_SMALL)
+                .color(color::MUTED)
+                .into()
+        } else {
+            toggle(on, move |on| Msg::Pick(console, on))
+        };
+        rows.push(setting(console.name(), detail, control));
+    }
+    let actions = row![
+        button(lang.t(Key::PlayPickerSkip))
+            .variant(Variant::Ghost)
+            .on_press(Msg::SkipPicker),
+        space::horizontal(),
+        button(lang.tf(Key::PlayPickerDownload, &[("size", &megabytes(total))]))
+            .variant(Variant::Primary)
+            .icon(Icon::Download)
+            .on_press(Msg::ConfirmPicker),
+    ]
+    .align_y(Alignment::Center);
+    column![
+        top_bar(
+            vec![Crumb {
+                label: lang.t(Key::NavLibrary).to_owned(),
+                on_press: None,
+            }],
+            Vec::new()
+        ),
+        reading_page(vec![
+            page_title(lang.t(Key::PlayPickerTitle), lang.t(Key::PlayPickerText)),
+            settings_group(rows),
+            actions.into(),
+        ]),
+    ]
+    .into()
+}
+
+/// A short line explaining why the play buttons are off.
+fn busy_note<'a>(lang: Lang, setup: Setup<'_>) -> Option<Element<'a, Msg>> {
+    let key = if setup.running.is_some() {
+        Key::PlayBusy
+    } else if setup.unpacking {
+        Key::PlayUnpacking
+    } else {
+        return None;
+    };
+    Some(
+        row![
+            Icon::Info.view(13.0, color::MUTED),
+            text(lang.t(key)).size(TEXT_SMALL).color(color::MUTED)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+/// A console badge drawn in place of a missing cover.
+fn badge<'a>(console: Console, size: f32) -> Element<'a, Msg> {
+    container(
+        text(console.badge())
+            .size(size)
+            .font(font::SEMIBOLD)
+            .color(color::MUTED),
+    )
+    .center(Length::Fill)
+    .into()
+}
+
+/// A download size for people: whole megabytes, at least 1.
+pub(crate) fn megabytes(bytes: u64) -> String {
+    format!("{} MB", bytes.div_ceil(1024 * 1024).max(1))
+}
+
+/// The folder a picked path should be remembered as.
+pub(crate) fn remembered(folder: Option<PathBuf>) -> Option<PathBuf> {
+    folder.filter(|p| p.is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(title: &str, console: Console) -> Game {
+        Game {
+            path: PathBuf::from(title),
+            title: title.into(),
+            console,
+            size: 1,
+            together: console.together(),
+            archive: None,
+        }
+    }
+
+    #[test]
+    fn the_picker_starts_with_the_consoles_that_have_games() {
+        let mut state = State::default();
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Zelda", Console::Snes),
+            game("Emerald", Console::Gba),
+        ])));
+        assert_eq!(state.picks(), BTreeSet::from([Console::Snes, Console::Gba]));
+        state.update(Msg::Pick(Console::Gba, false));
+        state.update(Msg::Pick(Console::Nes, true));
+        assert_eq!(state.picks(), BTreeSet::from([Console::Nes, Console::Snes]));
+    }
+
+    #[test]
+    fn confirming_the_picker_installs_what_is_missing() {
+        let mut state = State::default();
+        state.installed.insert(Console::Snes);
+        state.update(Msg::Pick(Console::Snes, true));
+        state.update(Msg::Pick(Console::Gba, true));
+        assert_eq!(
+            state.update(Msg::ConfirmPicker),
+            Some(Action::Play(vec![
+                Request::Install(Console::Gba),
+                Request::FinishSetup
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_game_page_opens_follows_a_rescan_and_closes() {
+        let mut state = State::default();
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Zelda", Console::Snes),
+            game("Contra", Console::Nes),
+        ])));
+        state.update(Msg::Open(1));
+        assert_eq!(state.open, Some(1));
+        state.update(Msg::Event(Event::Scanned(vec![game("Contra", Console::Nes)])));
+        assert_eq!(state.open, Some(0));
+        state.update(Msg::Back);
+        assert_eq!(state.open, None);
+        state.update(Msg::Open(7));
+        assert_eq!(state.open, None);
+    }
+
+    #[test]
+    fn search_filter_and_order_pick_the_games_shown() {
+        let mut state = State::default();
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Zelda", Console::Snes),
+            game("Contra", Console::Nes),
+            game("Mario Kart", Console::Snes),
+        ])));
+        assert_eq!(state.shown(), vec![1, 2, 0]);
+        state.update(Msg::Filter(Some(Console::Snes)));
+        assert_eq!(state.shown(), vec![2, 0]);
+        state.update(Msg::Search("zel".into()));
+        assert_eq!(state.shown(), vec![0]);
+        state.update(Msg::Search(String::new()));
+        state.update(Msg::Filter(None));
+        state.update(Msg::Sort(Sort::Players));
+        assert_eq!(state.shown(), vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn starting_sends_the_game() {
+        let mut state = State::default();
+        state.update(Msg::Event(Event::Scanned(vec![game("Zelda", Console::Snes)])));
+        assert_eq!(
+            state.update(Msg::Start(0, Way::Host)),
+            Some(Action::Play(vec![Request::Start(
+                Box::new(game("Zelda", Console::Snes)),
+                Way::Host
+            )]))
+        );
+        assert_eq!(state.update(Msg::Start(5, Way::Host)), None);
+    }
+
+    #[test]
+    fn ps2_needs_its_bios_until_one_is_added() {
+        let mut state = State::default();
+        assert!(state.needs_bios(Console::Ps2));
+        assert!(!state.needs_bios(Console::Snes));
+        state.update(Msg::Event(Event::BiosAdded(Console::Ps2, "PAL v2.00".into())));
+        assert!(!state.needs_bios(Console::Ps2));
+    }
+
+    #[test]
+    fn sizes_round_up_to_whole_megabytes() {
+        assert_eq!(megabytes(848_384), "1 MB");
+        assert_eq!(megabytes(8_942_011), "9 MB");
+    }
+}

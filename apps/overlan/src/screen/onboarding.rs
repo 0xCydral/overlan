@@ -1,6 +1,6 @@
 //! First-run screen: join a network with an invite code.
 
-use iced::widget::{column, container, row, space};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length};
 use overlan_ipc::{FailureCode, RequestKind};
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_SM, SPACE_XS};
@@ -173,7 +173,23 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, joining: bool) -> Elemen
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
-    centered(column![form, container(footer).padding([SPACE_LG, 0.0])].spacing(SPACE_LG))
+    let mark = container(text("O").size(15).font(font::SEMIBOLD).color(color::TEXT))
+        .width(32)
+        .height(32)
+        .center(32)
+        .style(|_theme| overlan_ui::style::container::filled(color::ACTIVE, 8.0));
+    centered(
+        column![
+            mark,
+            container(form)
+                .padding(28)
+                .width(Length::Fill)
+                .style(overlan_ui::style::container::main_panel),
+            container(footer).padding([0.0, 4.0]),
+        ]
+        .spacing(SPACE_LG)
+        .align_x(Alignment::Center),
+    )
 }
 
 /// A labelled field with its help text, replaced by `error` when there is one.

@@ -14,7 +14,7 @@ use crate::i18n::Lang;
 const FILE_NAME: &str = "ui.json";
 
 /// Preferences of the interface.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Prefs {
     /// The language the user picked, if any.
@@ -25,6 +25,20 @@ pub(crate) struct Prefs {
     pub(crate) games_dir: Option<std::path::PathBuf>,
     /// The first-run console picker of Overlan Play was answered.
     pub(crate) play_picked: bool,
+    /// Fetch cover art for the games (only their names go out).
+    pub(crate) covers: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            language: None,
+            advanced: false,
+            games_dir: None,
+            play_picked: false,
+            covers: true,
+        }
+    }
 }
 
 impl Prefs {
@@ -89,6 +103,7 @@ mod tests {
             advanced: true,
             games_dir: Some(PathBuf::from("games")),
             play_picked: true,
+            covers: false,
         };
         prefs.save_to(&path).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(Prefs::load_from(&path), prefs);

@@ -76,7 +76,7 @@ pub(crate) struct Player<'a> {
 }
 
 /// Overlan Play's own settings file (volume, shared picture quality).
-fn settings_file(data: &Path) -> PathBuf {
+pub(crate) fn settings_file(data: &Path) -> PathBuf {
     data.join("play-settings.json")
 }
 

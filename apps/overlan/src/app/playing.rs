@@ -19,6 +19,7 @@ use crate::i18n::Key;
 use crate::play::bios::{self, BiosError};
 use crate::play::catalog::Console;
 use crate::play::components::{self, InstallError};
+use crate::play::covers;
 use crate::play::launch::{self, Stopped, Way};
 use crate::play::library::{self, Game};
 use crate::screen::play::{self as screen, Event, Request};
@@ -106,6 +107,10 @@ impl App {
                 }
                 Task::none()
             }
+            Request::Reveal(path) => {
+                reveal(&path);
+                Task::none()
+            }
             Request::FinishSetup => {
                 self.prefs.play_picked = true;
                 self.save_prefs();
@@ -129,8 +134,54 @@ impl App {
         };
         self.play.update(screen::Msg::Event(Event::Scanning));
         Task::perform(blocking(move || library::scan(&folder)), |games| {
-            Message::Play(screen::Msg::Event(Event::Scanned(games.unwrap_or_default())))
+            Message::LibraryScanned(games.unwrap_or_default())
         })
+    }
+
+    /// Shows the scanned library and its covers.
+    pub(super) fn library_scanned(&mut self, games: Vec<Game>) -> Task<Message> {
+        self.play.update(screen::Msg::Event(Event::Scanned(games)));
+        self.load_covers()
+    }
+
+    /// Shows the covers already fetched and fetches the missing ones, when
+    /// the user allows it.
+    pub(super) fn load_covers(&mut self) -> Task<Message> {
+        let Some(data) = self.play_data.clone() else {
+            return Task::none();
+        };
+        if !self.prefs.covers {
+            self.play.covers.clear();
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for game in &self.play.games {
+            if self.play.covers.contains_key(&game.path) {
+                continue;
+            }
+            if let Some(cover) = covers::cached(&data, game) {
+                self.play.covers.insert(game.path.clone(), cover);
+            } else if covers::wanted(&data, game) {
+                let data = data.clone();
+                let game = game.clone();
+                let path = game.path.clone();
+                tasks.push(Task::perform(
+                    blocking(move || covers::fetch(&data, &game)),
+                    move |result| {
+                        let cover = match result {
+                            Some(Ok(cover)) => Some(cover),
+                            Some(Err(covers::CoverError::Failed(error))) => {
+                                tracing::debug!(%error, "cannot fetch a cover");
+                                None
+                            }
+                            Some(Err(covers::CoverError::Missing)) | None => None,
+                        };
+                        Message::CoverFetched(path.clone(), cover)
+                    },
+                ));
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn install(&mut self, console: Console) -> Task<Message> {
@@ -475,7 +526,25 @@ impl App {
             folder: self.prefs.games_dir.as_deref(),
             picked: self.prefs.play_picked,
             running: self.running.as_ref().map(|r| (r.title.as_str(), r.hosting)),
+            unpacking: self.unpacking,
         }
+    }
+}
+
+/// Shows `path` in the system's file manager.
+fn reveal(path: &Path) {
+    #[cfg(windows)]
+    let result = {
+        let mut select = std::ffi::OsString::from("/select,");
+        select.push(path.as_os_str());
+        std::process::Command::new("explorer").arg(select).spawn()
+    };
+    #[cfg(not(windows))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
+    if let Err(error) = result {
+        tracing::warn!(%error, "cannot open the file manager");
     }
 }
 

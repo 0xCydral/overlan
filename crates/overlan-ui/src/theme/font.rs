@@ -1,68 +1,45 @@
-//! Font tokens.
+//! Font tokens and the bundled font files.
 //!
-//! The UI uses the platform sans-serif font for text and the platform
-//! monospace font for IP addresses. No font files are bundled.
+//! The interface uses Inter (text) and `JetBrains Mono` (addresses and other
+//! technical values), both under the SIL Open Font License and bundled so the
+//! app looks the same on every system. Load [`FILES`] into the application
+//! and make [`REGULAR`] its default font.
 
 use iced::Font;
-use iced::font::Weight;
+use iced::font::{Family, Weight};
+
+/// The font files to load at start-up.
+pub const FILES: [&[u8]; 4] = [
+    include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
+];
+
+const INTER: Family = Family::Name("Inter");
 
 /// Regular UI font.
-pub const REGULAR: Font = Font::DEFAULT;
+pub const REGULAR: Font = Font {
+    family: INTER,
+    ..Font::DEFAULT
+};
 
-/// Semibold UI font, for titles and emphasis.
+/// Medium UI font: labels of controls, names, navigation.
+pub const MEDIUM: Font = Font {
+    family: INTER,
+    weight: Weight::Medium,
+    ..Font::DEFAULT
+};
+
+/// Semibold UI font: titles.
 pub const SEMIBOLD: Font = Font {
+    family: INTER,
     weight: Weight::Semibold,
     ..Font::DEFAULT
 };
 
 /// Monospace font, for IP addresses and technical values.
-pub const MONO: Font = Font::MONOSPACE;
-
-/// Points the generic sans-serif family at the desktop's UI font.
-///
-/// The text engine assumes "Open Sans", which most Linux desktops lack; text
-/// then falls back to whichever installed font has the closest weight, so
-/// titles can come out in a serif face. This asks fontconfig for the
-/// configured sans-serif family and otherwise takes the first common one that
-/// is installed. Call it once, before the first frame.
-#[cfg(target_os = "linux")]
-pub fn use_system_sans_serif() {
-    use iced::advanced::graphics::text::font_system;
-
-    const COMMON: [&str; 7] = [
-        "Noto Sans",
-        "Adwaita Sans",
-        "Cantarell",
-        "Ubuntu",
-        "DejaVu Sans",
-        "Liberation Sans",
-        "Open Sans",
-    ];
-
-    let configured = std::process::Command::new("fc-match")
-        .args(["--format=%{family[0]}", "sans-serif"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|family| family.trim().to_owned())
-        .filter(|family| !family.is_empty());
-
-    let Ok(mut system) = font_system().write() else {
-        return;
-    };
-    let db = system.raw().db_mut();
-    let installed = |family: &str| {
-        db.faces()
-            .any(|face| face.families.iter().any(|(name, _)| name == family))
-    };
-    let choice = configured.filter(|family| installed(family)).or_else(|| {
-        COMMON
-            .into_iter()
-            .find(|family| installed(family))
-            .map(str::to_owned)
-    });
-    if let Some(family) = choice {
-        db.set_sans_serif_family(family);
-    }
-}
+pub const MONO: Font = Font {
+    family: Family::Name("JetBrains Mono"),
+    ..Font::MONOSPACE
+};

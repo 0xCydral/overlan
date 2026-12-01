@@ -1,20 +1,42 @@
-//! Tooltip helper with consistent styling.
+//! Tooltips with consistent styling.
+//!
+//! Short labels name an icon button; longer ones explain a term. Both wrap
+//! at [`MAX_WIDTH`].
 
 use std::time::Duration;
 
-use iced::widget::{container, tooltip as iced_tooltip};
+use iced::widget::text::Wrapping;
+use iced::widget::{column, container, text, tooltip as iced_tooltip};
 use iced::{Element, Padding};
 
 use crate::style::container as shapes;
-use crate::theme::color;
-use crate::theme::metrics::TEXT_CAPTION;
+use crate::theme::metrics::TEXT_SMALL;
+use crate::theme::{color, font};
 
 pub use iced::widget::tooltip::Position;
 
 /// Delay before a tooltip appears.
-pub const DELAY: Duration = Duration::from_millis(400);
+pub const DELAY: Duration = Duration::from_millis(350);
+/// Widest a tooltip grows before it wraps.
+pub const MAX_WIDTH: f32 = 290.0;
 
-/// Wraps `content` with a styled tooltip showing `label`.
+fn bubble<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding(Padding::from([6.0, 9.0]))
+        .max_width(MAX_WIDTH)
+        .style(shapes::tooltip)
+        .into()
+}
+
+fn line<'a>(label: String, tone: iced::Color) -> iced::widget::Text<'a> {
+    text(label)
+        .size(TEXT_SMALL)
+        .color(tone)
+        .line_height(1.45)
+        .wrapping(Wrapping::WordOrGlyph)
+}
+
+/// Wraps `content` with a tooltip showing `label`.
 ///
 /// ```
 /// use overlan_ui::icon::Icon;
@@ -35,15 +57,27 @@ pub fn tip<'a, Message: 'a>(
     label: impl Into<String>,
     position: Position,
 ) -> Element<'a, Message> {
-    let bubble = container(
-        iced::widget::text(label.into())
-            .size(TEXT_CAPTION)
-            .color(color::TEXT),
-    )
-    .padding(Padding::from([4.0, 8.0]))
-    .style(shapes::tooltip);
+    iced_tooltip(content, bubble(line(label.into(), color::TEXT)), position)
+        .gap(6)
+        .delay(DELAY)
+        .snap_within_viewport(true)
+        .into()
+}
 
-    iced_tooltip(content, bubble, position)
+/// Wraps `content` with a tooltip that explains a term: `title` in bold,
+/// then `explanation`.
+pub fn explain<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    title: impl Into<String>,
+    explanation: impl Into<String>,
+    position: Position,
+) -> Element<'a, Message> {
+    let body = column![
+        line(title.into(), color::TEXT).font(font::MEDIUM),
+        line(explanation.into(), color::TEXT_2),
+    ]
+    .spacing(2);
+    iced_tooltip(content, bubble(body), position)
         .gap(6)
         .delay(DELAY)
         .snap_within_viewport(true)

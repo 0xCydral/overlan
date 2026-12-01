@@ -8,7 +8,7 @@ use crate::style::input as style;
 use crate::theme::metrics::TEXT_BASE;
 
 /// Line height that, with the vertical padding below, gives a 30px control.
-const LINE_HEIGHT: f32 = 18.0;
+const LINE_HEIGHT: f32 = 16.0;
 
 /// Height of a multiline input, in pixels.
 pub const AREA_HEIGHT: f32 = 88.0;
@@ -22,7 +22,7 @@ pub fn field<'a, Message: Clone + 'a>(placeholder: &str, value: &str) -> TextInp
     text_input(placeholder, value)
         .size(TEXT_BASE)
         .line_height(Pixels(LINE_HEIGHT))
-        .padding(Padding::from([6.0, 10.0]))
+        .padding(Padding::from([5.0, 9.0]))
         .style(style::input)
 }
 

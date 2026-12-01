@@ -1,10 +1,10 @@
 //! Icon set.
 //!
-//! Icons are small inline SVG documents (24x24 viewBox, 1.75 stroke, round
-//! caps and joins, Lucide-style geometry) embedded in the binary as strings.
-//! They are turned into widgets with [`svg::Handle::from_memory`] and
-//! recolored at draw time through the SVG widget's color filter, so a single
-//! black-stroked source serves every state and color:
+//! Icons are small inline SVG documents (24x24 viewBox, 1.5 stroke, round
+//! caps and joins, Lucide geometry) embedded in the binary as strings. They
+//! are turned into widgets with [`svg::Handle::from_memory`] and recolored at
+//! draw time through the SVG widget's color filter, so a single black-stroked
+//! source serves every state and color:
 //!
 //! ```
 //! use overlan_ui::icon::Icon;
@@ -19,7 +19,7 @@
 //! alpha, which is also how the translucent track of the
 //! [spinner](crate::widget::spinner) is drawn.
 //!
-//! Shapes follow the open [Lucide](https://lucide.dev) icon style (ISC
+//! Shapes are from the open [Lucide](https://lucide.dev) icon set (ISC
 //! license).
 
 use iced::widget::svg::{self, Svg};
@@ -30,7 +30,7 @@ macro_rules! stroke_svg {
     ($shapes:expr) => {
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" "#,
-            r##"stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">"##,
+            r##"stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"##,
             $shapes,
             "</svg>"
         )
@@ -54,8 +54,10 @@ pub enum Icon {
     Copy,
     /// Left arrow.
     Back,
-    /// Filled play triangle.
+    /// Play triangle.
     Play,
+    /// Left chevron.
+    ChevronLeft,
     /// Right chevron.
     ChevronRight,
     /// Chevron pointing down (an open disclosure).
@@ -66,12 +68,18 @@ pub enum Icon {
     Refresh,
     /// Check mark.
     Check,
-    /// Letter "i" in a circle.
+    /// Letter i in a circle.
     Info,
     /// Exclamation mark in a triangle.
     Alert,
     /// Two people.
     Users,
+    /// One person.
+    User,
+    /// A person with a plus sign.
+    UserPlus,
+    /// A person with a minus sign.
+    UserMinus,
     /// Cross.
     Close,
     /// Two stacked server units.
@@ -86,11 +94,61 @@ pub enum Icon {
     Gamepad,
     /// Folder.
     Folder,
+    /// Four squares: a library of games.
+    Library,
+    /// Magnifying glass.
+    Search,
+    /// Three lines of decreasing length.
+    Filter,
+    /// Arrows up and down.
+    Sort,
+    /// Three dots in a row.
+    More,
+    /// A screen on a stand.
+    Monitor,
+    /// Two arrows in opposite directions: a direct path.
+    Route,
+    /// Two chain links.
+    Link,
+    /// A chip.
+    Cpu,
+    /// A clock face.
+    Clock,
+    /// A globe.
+    Globe,
+    /// A speaker with sound waves.
+    Volume,
+    /// A bin.
+    Trash,
+    /// A key.
+    Key,
+    /// A wrench.
+    Wrench,
+    /// An arrow leaving a door.
+    LogOut,
+    /// Lines of a list.
+    List,
+    /// A pulse line.
+    Activity,
+    /// A plus sign.
+    Plus,
+    /// A box.
+    Archive,
+    /// A keyboard.
+    Keyboard,
+    /// A padlock.
+    Lock,
+    /// A balance: licenses.
+    Scale,
+    /// Sliders: general preferences.
+    Sliders,
+    /// A stethoscope: diagnostics.
+    Stethoscope,
 }
 
 impl Icon {
     /// Every icon, in declaration order. Handy for galleries and tests.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 52] = [
         Self::Power,
         Self::Chat,
         Self::Help,
@@ -99,6 +157,7 @@ impl Icon {
         Self::Copy,
         Self::Back,
         Self::Play,
+        Self::ChevronLeft,
         Self::ChevronRight,
         Self::ChevronDown,
         Self::Send,
@@ -107,6 +166,9 @@ impl Icon {
         Self::Info,
         Self::Alert,
         Self::Users,
+        Self::User,
+        Self::UserPlus,
+        Self::UserMinus,
         Self::Close,
         Self::Server,
         Self::Download,
@@ -114,6 +176,31 @@ impl Icon {
         Self::Signal,
         Self::Gamepad,
         Self::Folder,
+        Self::Library,
+        Self::Search,
+        Self::Filter,
+        Self::Sort,
+        Self::More,
+        Self::Monitor,
+        Self::Route,
+        Self::Link,
+        Self::Cpu,
+        Self::Clock,
+        Self::Globe,
+        Self::Volume,
+        Self::Trash,
+        Self::Key,
+        Self::Wrench,
+        Self::LogOut,
+        Self::List,
+        Self::Activity,
+        Self::Plus,
+        Self::Archive,
+        Self::Keyboard,
+        Self::Lock,
+        Self::Scale,
+        Self::Sliders,
+        Self::Stethoscope,
     ];
 
     /// A short human-readable name.
@@ -128,6 +215,7 @@ impl Icon {
             Self::Copy => "copy",
             Self::Back => "back",
             Self::Play => "play",
+            Self::ChevronLeft => "chevron-left",
             Self::ChevronRight => "chevron-right",
             Self::ChevronDown => "chevron-down",
             Self::Send => "send",
@@ -136,6 +224,9 @@ impl Icon {
             Self::Info => "info",
             Self::Alert => "alert",
             Self::Users => "users",
+            Self::User => "user",
+            Self::UserPlus => "user-plus",
+            Self::UserMinus => "user-minus",
             Self::Close => "close",
             Self::Server => "server",
             Self::Download => "download",
@@ -143,6 +234,31 @@ impl Icon {
             Self::Signal => "signal",
             Self::Gamepad => "gamepad",
             Self::Folder => "folder",
+            Self::Library => "library",
+            Self::Search => "search",
+            Self::Filter => "filter",
+            Self::Sort => "sort",
+            Self::More => "more",
+            Self::Monitor => "monitor",
+            Self::Route => "route",
+            Self::Link => "link",
+            Self::Cpu => "cpu",
+            Self::Clock => "clock",
+            Self::Globe => "globe",
+            Self::Volume => "volume",
+            Self::Trash => "trash",
+            Self::Key => "key",
+            Self::Wrench => "wrench",
+            Self::LogOut => "log-out",
+            Self::List => "list",
+            Self::Activity => "activity",
+            Self::Plus => "plus",
+            Self::Archive => "archive",
+            Self::Keyboard => "keyboard",
+            Self::Lock => "lock",
+            Self::Scale => "scale",
+            Self::Sliders => "sliders",
+            Self::Stethoscope => "stethoscope",
         }
     }
 
@@ -152,9 +268,7 @@ impl Icon {
     pub const fn source(self) -> &'static str {
         match self {
             Self::Power => stroke_svg!(r#"<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>"#),
-            Self::Chat => {
-                stroke_svg!(r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#)
-            }
+            Self::Chat => stroke_svg!(r#"<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>"#),
             Self::Help => stroke_svg!(
                 r#"<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#
             ),
@@ -168,7 +282,8 @@ impl Icon {
                 r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#
             ),
             Self::Back => stroke_svg!(r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#),
-            Self::Play => stroke_svg!(r##"<polygon points="7 4 20 12 7 20 7 4" fill="#000"/>"##),
+            Self::Play => stroke_svg!(r#"<polygon points="6 3 20 12 6 21 6 3"/>"#),
+            Self::ChevronLeft => stroke_svg!(r#"<path d="m15 18-6-6 6-6"/>"#),
             Self::ChevronRight => stroke_svg!(r#"<path d="m9 18 6-6-6-6"/>"#),
             Self::ChevronDown => stroke_svg!(r#"<path d="m6 9 6 6 6-6"/>"#),
             Self::Send => stroke_svg!(
@@ -186,6 +301,15 @@ impl Icon {
             ),
             Self::Users => stroke_svg!(
                 r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>"#
+            ),
+            Self::User => stroke_svg!(
+                r#"<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>"#
+            ),
+            Self::UserPlus => stroke_svg!(
+                r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" x2="19" y1="8" y2="14"/><line x1="22" x2="16" y1="11" y2="11"/>"#
+            ),
+            Self::UserMinus => stroke_svg!(
+                r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="22" x2="16" y1="11" y2="11"/>"#
             ),
             Self::Close => stroke_svg!(r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#),
             Self::Server => stroke_svg!(
@@ -205,6 +329,75 @@ impl Icon {
             ),
             Self::Folder => stroke_svg!(
                 r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#
+            ),
+            Self::Library => stroke_svg!(
+                r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>"#
+            ),
+            Self::Search => stroke_svg!(r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#),
+            Self::Filter => stroke_svg!(r#"<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>"#),
+            Self::Sort => stroke_svg!(
+                r#"<path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/>"#
+            ),
+            Self::More => stroke_svg!(
+                r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#
+            ),
+            Self::Monitor => stroke_svg!(
+                r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#
+            ),
+            Self::Route => stroke_svg!(
+                r#"<path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/>"#
+            ),
+            Self::Link => stroke_svg!(
+                r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>"#
+            ),
+            Self::Cpu => stroke_svg!(
+                r#"<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>"#
+            ),
+            Self::Clock => {
+                stroke_svg!(r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#)
+            }
+            Self::Globe => stroke_svg!(
+                r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#
+            ),
+            Self::Volume => stroke_svg!(
+                r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>"#
+            ),
+            Self::Trash => stroke_svg!(
+                r#"<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>"#
+            ),
+            Self::Key => stroke_svg!(
+                r#"<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>"#
+            ),
+            Self::Wrench => stroke_svg!(
+                r#"<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>"#
+            ),
+            Self::LogOut => stroke_svg!(
+                r#"<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>"#
+            ),
+            Self::List => stroke_svg!(
+                r#"<path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M3 6h.01"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M8 6h13"/>"#
+            ),
+            Self::Activity => stroke_svg!(
+                r#"<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>"#
+            ),
+            Self::Plus => stroke_svg!(r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#),
+            Self::Archive => stroke_svg!(
+                r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>"#
+            ),
+            Self::Keyboard => stroke_svg!(
+                r#"<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>"#
+            ),
+            Self::Lock => stroke_svg!(
+                r#"<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>"#
+            ),
+            Self::Scale => stroke_svg!(
+                r#"<path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="M7 21h10"/><path d="M12 3v18"/><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/>"#
+            ),
+            Self::Sliders => stroke_svg!(
+                r#"<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>"#
+            ),
+            Self::Stethoscope => stroke_svg!(
+                r#"<path d="M11 2v2"/><path d="M5 2v2"/><path d="M5 3H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1"/><path d="M8 15a6 6 0 0 0 12 0v-3"/><circle cx="20" cy="10" r="2"/>"#
             ),
         }
     }
@@ -246,7 +439,7 @@ mod tests {
             assert!(source.starts_with("<svg "), "{}", icon.name());
             assert!(source.ends_with("</svg>"), "{}", icon.name());
             assert!(source.contains(r#"viewBox="0 0 24 24""#), "{}", icon.name());
-            assert!(source.contains(r#"stroke-width="1.75""#), "{}", icon.name());
+            assert!(source.contains(r#"stroke-width="1.5""#), "{}", icon.name());
         }
     }
 

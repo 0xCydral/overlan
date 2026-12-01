@@ -13,7 +13,7 @@ use crate::theme::metrics::{BORDER_WIDTH, RADIUS};
 /// Visual variant of a button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Variant {
-    /// Solid accent fill: the main action of a view.
+    /// Light neutral fill: the main action of a view.
     Primary,
     /// Raised neutral fill with a border: the default.
     #[default]
@@ -40,15 +40,20 @@ pub fn style(variant: Variant, status: Status) -> Style {
 
     match variant {
         Variant::Primary => solid(
-            pick(status, color::ACCENT, color::ACCENT_HOVER, color::ACCENT_PRESSED),
-            color::ON_SOLID,
+            pick(
+                status,
+                color::PRIMARY,
+                color::PRIMARY_HOVER,
+                color::PRIMARY_PRESSED,
+            ),
+            color::ON_PRIMARY,
         ),
         Variant::DangerSolid => solid(
             pick(status, color::DANGER, color::DANGER_HOVER, color::DANGER_PRESSED),
             color::ON_SOLID,
         ),
         Variant::Secondary => outlined(
-            pick(status, color::RAISED, color::HOVER, color::ACTIVE),
+            pick(status, color::SURFACE, color::HOVER, color::ACTIVE),
             color::BORDER_STRONG,
             color::TEXT,
         ),
@@ -111,7 +116,7 @@ fn disabled(variant: Variant) -> Style {
             ..Style::default()
         };
     }
-    outlined(color::RAISED, color::BORDER, color::MUTED)
+    outlined(color::SURFACE, color::BORDER, color::MUTED)
 }
 
 fn solid(background: Color, text: Color) -> Style {
@@ -145,6 +150,30 @@ fn outlined(background: Color, border: Color, text: Color) -> Style {
 pub fn bare(_theme: &Theme, _status: Status) -> Style {
     Style {
         text_color: color::TEXT,
+        ..Style::default()
+    }
+}
+
+/// Style of a list row, navigation or menu item: transparent, a soft fill
+/// when hovered, and the selection fill when `selected`.
+#[must_use]
+pub fn row(selected: bool, radius: f32, status: Status) -> Style {
+    let background = if selected {
+        Some(color::SELECT)
+    } else {
+        match status {
+            Status::Hovered => Some(color::HOVER),
+            Status::Pressed => Some(color::ACTIVE),
+            Status::Active | Status::Disabled => None,
+        }
+    };
+    Style {
+        background: background.map(Background::Color),
+        text_color: color::TEXT,
+        border: Border {
+            radius: radius.into(),
+            ..Border::default()
+        },
         ..Style::default()
     }
 }
@@ -183,7 +212,7 @@ mod tests {
             if variant != Variant::Ghost {
                 assert_eq!(
                     style.background,
-                    Some(Background::Color(color::RAISED)),
+                    Some(Background::Color(color::SURFACE)),
                     "{variant:?}"
                 );
             }
@@ -191,13 +220,13 @@ mod tests {
     }
 
     #[test]
-    fn primary_uses_accent_shades() {
+    fn primary_uses_the_light_fill() {
         let bg = |status| style(Variant::Primary, status).background;
-        assert_eq!(bg(Status::Active), Some(Background::Color(color::ACCENT)));
-        assert_eq!(bg(Status::Hovered), Some(Background::Color(color::ACCENT_HOVER)));
+        assert_eq!(bg(Status::Active), Some(Background::Color(color::PRIMARY)));
+        assert_eq!(bg(Status::Hovered), Some(Background::Color(color::PRIMARY_HOVER)));
         assert_eq!(
             bg(Status::Pressed),
-            Some(Background::Color(color::ACCENT_PRESSED))
+            Some(Background::Color(color::PRIMARY_PRESSED))
         );
     }
 

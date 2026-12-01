@@ -73,5 +73,5 @@ pub fn scrollable(_theme: &Theme, status: Status) -> Style {
 #[must_use]
 pub fn direction() -> iced::widget::scrollable::Direction {
     use iced::widget::scrollable::{Direction, Scrollbar};
-    Direction::Vertical(Scrollbar::new().width(6).scroller_width(6).margin(2))
+    Direction::Vertical(Scrollbar::new().width(5).scroller_width(5).margin(2))
 }

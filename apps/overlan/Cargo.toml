@@ -32,6 +32,8 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 sha2.workspace = true
 # Games kept in .7z archives (extracted once before playing).
 sevenz-rust2 = { version = "0.20", default-features = false, features = ["util"] }
+# Cover art: decoded once, scaled and turned into a blurred backdrop.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [build-dependencies]
 # Embeds the icon and the version information (Windows).
