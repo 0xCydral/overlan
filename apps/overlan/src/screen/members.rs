@@ -22,7 +22,7 @@ use overlan_ui::widget::field::selectable;
 use overlan_ui::widget::input::field;
 use overlan_ui::widget::kit::{
     Stat, Tone, back_button, bordered, column_name, page_header, pill, section_title, stat_label, stat_strip,
-    stat_value, table_header,
+    stat_value, table_frame, table_header,
 };
 use overlan_ui::widget::list::list_row;
 use overlan_ui::widget::menu::{more_button, right_click};
@@ -417,7 +417,7 @@ fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
                 .view(),
             );
         }
-        return bordered(rows).into();
+        return table_frame(rows);
     }
     let members = roster::sorted(&snapshot.members);
     if members.is_empty() {
@@ -459,19 +459,19 @@ fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     head = head.push(space().width(END_WIDTH));
 
     let now = format::unix_now();
-    let mut table = column![table_header(head.into())];
+    let mut table = column![table_header(head.into())].spacing(2);
     let count = members.len();
     for (position, member) in members.into_iter().enumerate() {
         table = table.push(member_row(lang, cols, member, now, position + 1 == count));
     }
-    bordered(table).into()
+    table_frame(table)
 }
 
 /// One member: avatar and name, status, activity, ping, route, address.
 fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64, last: bool) -> Element<'a, Msg> {
     let node = member.node_id;
     let mut name = row![
-        avatar(&member.name, 26.0, Some(member.online), color::SURFACE),
+        avatar(&member.name, 24.0, Some(member.online), color::SURFACE),
         text(member.name.as_str())
             .size(TEXT_BASE)
             .font(font::SEMIBOLD)
@@ -563,7 +563,7 @@ fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64, last:
     line = line.push(container(chevron).width(END_WIDTH));
     let item = list_row(line)
         .divider(!last)
-        .height(50.0)
+        .height(44.0)
         .on_press(Msg::Select(Some(node)))
         .view();
     right_click(item, move |at| Msg::Menu(at, node)).into()
@@ -627,7 +627,7 @@ fn member_page<'a>(ctx: &Ctx<'_>, me: &str, member: &'a Member, members: &'a [Me
     actions = actions.push(more_button(move |at| Msg::Menu(at, node)));
 
     let head = row![
-        avatar(&member.name, 48.0, Some(member.online), color::BG),
+        avatar(&member.name, 42.0, Some(member.online), color::BG),
         column![
             text(member.name.as_str())
                 .size(TEXT_TITLE)

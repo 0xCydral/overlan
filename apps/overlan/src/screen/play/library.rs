@@ -17,8 +17,8 @@ use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::{Variant, button as ui_button, icon_button};
 use overlan_ui::widget::field::{filter, search_box};
 use overlan_ui::widget::kit::{
-    Choice as ViewChoice, bordered, column_name, page_header, pill, player_dots, section_title, table_header,
-    view_switch,
+    Choice as ViewChoice, bordered, column_name, page_header, pill, player_dots, section_title, table_frame,
+    table_header, view_switch,
 };
 use overlan_ui::widget::list::list_row;
 use overlan_ui::widget::menu::right_click;
@@ -258,7 +258,7 @@ fn rooms<'a>(
             .iter()
             .find(|g| g.title.eq_ignore_ascii_case(game_title));
         let art: Element<'a, Msg> = match local {
-            Some(game) => thumb(state, game, 36.0, 46.0),
+            Some(game) => thumb(state, game, 30.0, 38.0),
             None => container(Icon::Gamepad.view(16.0, color::TEXT_2))
                 .width(36)
                 .height(46)
@@ -296,10 +296,10 @@ fn rooms<'a>(
         ]
         .spacing(SPACE_MD)
         .align_y(Alignment::Center);
-        list = list.push(list_row(line).height(60.0).divider(position + 1 < count).view());
+        list = list.push(list_row(line).height(54.0).divider(position + 1 < count).view());
     }
     Some(
-        column![section_title(lang.t(Key::PlayRooms)), bordered(list)]
+        column![section_title(lang.t(Key::PlayRooms)), table_frame(list)]
             .spacing(12)
             .into(),
     )
@@ -312,7 +312,7 @@ fn compact<'a>(state: &'a State, lang: Lang, shown: &[usize]) -> Element<'a, Msg
     for &index in shown {
         let game = &state.games[index];
         let line = row![
-            thumb(state, game, 30.0, 38.0),
+            thumb(state, game, 26.0, 33.0),
             column![
                 text(game.title.as_str())
                     .size(TEXT_BASE)
@@ -347,13 +347,13 @@ fn compact<'a>(state: &'a State, lang: Lang, shown: &[usize]) -> Element<'a, Msg
         .spacing(SPACE_LG)
         .align_y(Alignment::Center);
         let item = list_row(line)
-            .height(48.0)
+            .height(42.0)
             .divider(Some(index) != final_index)
             .on_press(Msg::Open(index))
             .view();
         list = list.push(right_click(item, move |at| Msg::Menu(at, index)));
     }
-    bordered(list).into()
+    table_frame(list)
 }
 
 /// The list view: a table with every detail.
@@ -373,13 +373,13 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
     if wide {
         head = head.push(container(column_name(lang.t(Key::PropSize))).width(70));
     }
-    let mut list = column![table_header(head.into())];
+    let mut list = column![table_header(head.into())].spacing(2);
     let final_index = shown.last().copied();
     for &index in shown {
         let game = &state.games[index];
         let max = game.console.max_players();
         let mut line = row![
-            thumb(state, game, 36.0, 46.0),
+            thumb(state, game, 30.0, 38.0),
             container(
                 text(game.title.as_str())
                     .size(TEXT_BASE)
@@ -420,13 +420,13 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
             );
         }
         let item = list_row(line)
-            .height(52.0)
+            .height(46.0)
             .divider(Some(index) != final_index)
             .on_press(Msg::Open(index))
             .view();
         list = list.push(right_click(item, move |at| Msg::Menu(at, index)));
     }
-    bordered(list).into()
+    table_frame(list)
 }
 
 /// The cards view: large covers in as many columns as fit.
@@ -552,5 +552,5 @@ fn rows_skeleton<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
             .view(),
         );
     }
-    bordered(list).into()
+    table_frame(list)
 }

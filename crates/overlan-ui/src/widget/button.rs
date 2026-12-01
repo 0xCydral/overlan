@@ -74,9 +74,9 @@ impl Size {
 
     const fn padding(self) -> f32 {
         match self {
-            Self::Small => 10.0,
-            Self::Normal => 13.0,
-            Self::Large | Self::Block => 18.0,
+            Self::Small => 9.0,
+            Self::Normal => 11.0,
+            Self::Large | Self::Block => 14.0,
         }
     }
 }
@@ -200,7 +200,7 @@ impl<Message> Button<Message> {
         let loading = self.loading.is_some();
         let icon_only = self.label.is_none();
 
-        let mut content = row![].spacing(8).align_y(Alignment::Center);
+        let mut content = row![].spacing(7).align_y(Alignment::Center);
         if let Some(seconds) = self.loading {
             content = content.push(spinner(size.icon(), tone, seconds));
         } else if let Some(icon) = self.icon {

@@ -73,13 +73,13 @@ pub const BG: Color = hex(0x0F1013);
 /// The inset main panel that holds the current page.
 pub const PANEL: Color = hex(0x0F1013);
 /// Group headers and bars sitting on [`PANEL`].
-pub const BAND: Color = hex(0x1B1C21);
+pub const BAND: Color = hex(0x1A1B20);
 /// Lists, cards and fields sitting on [`PANEL`].
 pub const SURFACE: Color = hex(0x16171B);
 /// Popovers: menus, tooltips, dialogs and the command menu.
 pub const RAISED: Color = hex(0x1D1E23);
 /// Hover background for rows and controls.
-pub const HOVER: Color = hex(0x1D1F25);
+pub const HOVER: Color = hex(0x1C1D22);
 /// Pressed / active background, and the highlighted menu item.
 pub const ACTIVE: Color = hex(0x25272E);
 /// Selected row or navigation item.

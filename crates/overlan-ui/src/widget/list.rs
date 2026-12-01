@@ -11,7 +11,7 @@ use crate::icon::Icon;
 use crate::style::button as button_style;
 use crate::style::container as shapes;
 use crate::theme::metrics::{
-    GROUP_HEIGHT, ICON, ICON_SMALL, ITEM_HEIGHT, RADIUS, ROW_HEIGHT, SPACE_LG, SPACE_SM, TEXT_BASE,
+    GROUP_HEIGHT, ICON, ICON_SMALL, ITEM_HEIGHT, RADIUS, ROW_HEIGHT, SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE,
     TEXT_CAPTION, TEXT_SMALL, TOP_BAR_HEIGHT,
 };
 use crate::theme::{color, font};
@@ -143,7 +143,7 @@ impl<'a, Message: Clone + 'a> Row<'a, Message> {
         let body = container(self.content)
             .height(Length::Fill)
             .width(Length::Fill)
-            .padding([0.0, SPACE_LG])
+            .padding([0.0, SPACE_MD])
             .align_y(Alignment::Center);
         let item: Element<'a, Message> = match self.on_press {
             Some(message) => button(body)
@@ -151,14 +151,14 @@ impl<'a, Message: Clone + 'a> Row<'a, Message> {
                 .width(Length::Fill)
                 .padding(0)
                 .on_press(message)
-                .style(move |_theme, status| button_style::row(selected, 0.0, status))
+                .style(move |_theme, status| button_style::row(selected, RADIUS, status))
                 .into(),
             None => container(body)
                 .height(self.height)
                 .width(Length::Fill)
                 .style(move |_theme| {
                     if selected {
-                        shapes::filled(color::SELECT, 0.0)
+                        shapes::filled(color::SELECT, RADIUS)
                     } else {
                         iced::widget::container::Style::default()
                     }
@@ -166,7 +166,8 @@ impl<'a, Message: Clone + 'a> Row<'a, Message> {
                 .into(),
         };
         if self.divider {
-            column![item, divider()].into()
+            // Inset, so a highlighted row's rounded corners stay clear of it.
+            column![item, container(divider()).padding([0.0, SPACE_MD])].into()
         } else {
             item
         }

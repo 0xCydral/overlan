@@ -191,7 +191,7 @@ pub fn stat_value<'a, Message: 'a>(value: impl Into<String>, tone: Color) -> Ele
 
 /// Height of a [`stat_strip`]: cells and their dividers share it, so the
 /// dividers run from edge to edge.
-const STRIP_HEIGHT: f32 = 64.0;
+const STRIP_HEIGHT: f32 = 56.0;
 
 /// A bordered strip of values side by side, split by thin lines.
 pub fn stat_strip<'a, Message: 'a>(stats: Vec<Stat<'a, Message>>) -> Element<'a, Message> {
@@ -200,7 +200,7 @@ pub fn stat_strip<'a, Message: 'a>(stats: Vec<Stat<'a, Message>>) -> Element<'a,
     for (index, stat) in stats.into_iter().enumerate() {
         strip = strip.push(
             container(column![stat.label, stat.value].spacing(4))
-                .padding([0.0, 16.0])
+                .padding([0.0, 14.0])
                 .height(STRIP_HEIGHT)
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
@@ -237,16 +237,19 @@ pub fn bordered<'a, Message: 'a>(
 
 /// The header row of a table: muted column names on a band.
 pub fn table_header<'a, Message: 'a>(cells: Element<'a, Message>) -> Element<'a, Message> {
-    column![
-        container(cells)
-            .height(36)
-            .width(Length::Fill)
-            .padding([0.0, 16.0])
-            .align_y(Alignment::Center)
-            .style(|_theme| shapes::filled(color::BAND, 0.0)),
-        crate::widget::section::divider(),
-    ]
-    .into()
+    container(cells)
+        .height(32)
+        .width(Length::Fill)
+        .padding([0.0, 12.0])
+        .align_y(Alignment::Center)
+        .style(|_theme| shapes::filled(color::BAND, RADIUS))
+        .into()
+}
+
+/// The frame of a table or list: a bordered block with a little room
+/// inside, so rows highlight as rounded blocks clear of the border.
+pub fn table_frame<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    bordered(container(content).padding(4).width(Length::Fill)).into()
 }
 
 /// A column name for [`table_header`].

@@ -87,9 +87,9 @@ pub(crate) const PAGE: &str = "page";
 pub(crate) fn centered_page<'a, M: 'a>(blocks: Vec<Element<'a, M>>) -> Element<'a, M> {
     scroll(
         container(
-            container(column(blocks).spacing(20))
+            container(column(blocks).spacing(16))
                 .max_width(CONTENT_WIDTH + GUTTER * 2.0)
-                .padding(Padding::from([24.0, GUTTER]).bottom(40.0))
+                .padding(Padding::from([20.0, GUTTER]).bottom(32.0))
                 .width(Length::Fill),
         )
         .width(Length::Fill)
@@ -105,7 +105,7 @@ pub(crate) fn centered_fill<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> El
     container(
         container(content)
             .max_width(CONTENT_WIDTH + GUTTER * 2.0)
-            .padding(Padding::from([24.0, GUTTER]))
+            .padding(Padding::from([20.0, GUTTER]))
             .width(Length::Fill)
             .height(Length::Fill),
     )
@@ -116,7 +116,7 @@ pub(crate) fn centered_fill<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> El
 }
 
 fn logo<'a>() -> Element<'a, Message> {
-    overlan_ui::brand::logo(26.0).into()
+    overlan_ui::brand::logo(24.0).into()
 }
 
 fn slash<'a>() -> Element<'a, Message> {
@@ -270,7 +270,7 @@ pub(crate) fn header<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, bar: Header<'_>)
     let mut top = row![logo(), slash(), network(ctx, snapshot), space::horizontal()]
         .spacing(10)
         .align_y(Alignment::Center)
-        .height(52);
+        .height(48);
     if let Some((title, _)) = bar.running {
         top = top.push(now_playing(ctx, title));
     }
