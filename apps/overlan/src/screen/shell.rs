@@ -116,12 +116,7 @@ pub(crate) fn centered_fill<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> El
 }
 
 fn logo<'a>() -> Element<'a, Message> {
-    container(text("O").size(13).font(font::BOLD).color(color::ON_PRIMARY))
-        .width(26)
-        .height(26)
-        .center(26)
-        .style(|_theme| shapes::filled(color::PRIMARY, 7.0))
-        .into()
+    overlan_ui::brand::logo(26.0).into()
 }
 
 fn slash<'a>() -> Element<'a, Message> {

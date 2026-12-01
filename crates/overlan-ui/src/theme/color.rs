@@ -83,7 +83,7 @@ pub const HOVER: Color = hex(0x1D1F25);
 /// Pressed / active background, and the highlighted menu item.
 pub const ACTIVE: Color = hex(0x25272E);
 /// Selected row or navigation item.
-pub const SELECT: Color = hex(0x211F33);
+pub const SELECT: Color = hex(0x182235);
 /// Default 1px border and dividers.
 pub const BORDER: Color = hex(0x25272D);
 /// Border for interactive controls and popovers.
@@ -98,22 +98,22 @@ pub const TEXT_2: Color = hex(0xA3A6AF);
 /// Muted text: labels, captions, placeholders, disabled labels.
 pub const MUTED: Color = hex(0x6E727C);
 
-/// The main action of a view: the violet accent fill.
-pub const PRIMARY: Color = hex(0x7C5CFF);
+/// The main action of a view: the logo's blue.
+pub const PRIMARY: Color = hex(0x3D7EFF);
 /// [`PRIMARY`] when hovered.
-pub const PRIMARY_HOVER: Color = hex(0x8C70FF);
+pub const PRIMARY_HOVER: Color = hex(0x5590FF);
 /// [`PRIMARY`] when pressed.
-pub const PRIMARY_PRESSED: Color = hex(0x6A4AEB);
+pub const PRIMARY_PRESSED: Color = hex(0x2F6BE6);
 /// Text and icons on [`PRIMARY`].
 pub const ON_PRIMARY: Color = hex(0xFFFFFF);
 
 /// The single accent color, legible as text and icons: selection, links,
 /// unread marks. Used sparingly.
-pub const ACCENT: Color = hex(0xA28BFF);
+pub const ACCENT: Color = hex(0x6FA0FF);
 /// Accent hover shade.
-pub const ACCENT_HOVER: Color = hex(0xB4A1FF);
+pub const ACCENT_HOVER: Color = hex(0x8AB3FF);
 /// Accent pressed shade.
-pub const ACCENT_PRESSED: Color = hex(0x8F75FF);
+pub const ACCENT_PRESSED: Color = hex(0x5590FF);
 /// [`ACCENT`] at 14% alpha, for soft fills.
 pub const ACCENT_SOFT: Color = with_alpha(ACCENT, 0.14);
 /// Text and icons on solid danger fills.

@@ -60,8 +60,10 @@ pub const SPACE_XL: f32 = 24.0;
 pub const SPACE_XXL: f32 = 32.0;
 
 /// Widest the content of a page grows, centered in the window.
-pub const CONTENT_WIDTH: f32 = 1160.0;
+pub const CONTENT_WIDTH: f32 = 1080.0;
 /// Space between the content and the window edges.
 pub const GUTTER: f32 = 28.0;
 /// Height of the tab row under the header.
 pub const TABS_HEIGHT: f32 = 42.0;
+/// Widest a form or a list of settings grows.
+pub const FORM_WIDTH: f32 = 760.0;

@@ -273,7 +273,11 @@ pub(crate) fn view<'a>(
 
 /// The blocks of a settings page, stacked.
 fn page_blocks(blocks: Vec<Element<'_, Msg>>) -> Element<'_, Msg> {
-    column(blocks).spacing(28).width(Length::Fill).into()
+    column(blocks)
+        .spacing(24)
+        .width(Length::Fill)
+        .max_width(overlan_ui::theme::metrics::FORM_WIDTH)
+        .into()
 }
 
 /// The title and description of a settings page.
