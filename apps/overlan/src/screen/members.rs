@@ -257,7 +257,7 @@ fn self_strip<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
         },
         Stat {
             label: stat_help(lang.t(Key::PropAddress), lang.t(Key::PropAddressHelp)),
-            value: selectable(&me.address.to_string(), 19.0, true, Msg::Noop).into(),
+            value: selectable(&me.address.to_string(), 17.0, true, Msg::Noop).into(),
         },
     ];
     if matches!(snapshot.status, Status::Connected | Status::Connecting) {
@@ -470,7 +470,7 @@ fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
 fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64) -> Element<'a, Msg> {
     let node = member.node_id;
     let mut name = row![
-        avatar(&member.name, 32.0, Some(member.online), color::SURFACE),
+        avatar(&member.name, 28.0, Some(member.online), color::SURFACE),
         text(member.name.as_str())
             .size(TEXT_BASE)
             .font(font::SEMIBOLD)
@@ -561,7 +561,7 @@ fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64) -> El
     let chevron: Element<'a, Msg> = Icon::ChevronRight.view(16.0, color::MUTED).into();
     line = line.push(container(chevron).width(END_WIDTH));
     let item = list_row(line)
-        .height(64.0)
+        .height(54.0)
         .on_press(Msg::Select(Some(node)))
         .view();
     right_click(item, move |at| Msg::Menu(at, node)).into()
@@ -625,7 +625,7 @@ fn member_page<'a>(ctx: &Ctx<'_>, me: &str, member: &'a Member, members: &'a [Me
     actions = actions.push(more_button(move |at| Msg::Menu(at, node)));
 
     let head = row![
-        avatar(&member.name, 56.0, Some(member.online), color::BG),
+        avatar(&member.name, 48.0, Some(member.online), color::BG),
         column![
             text(member.name.as_str())
                 .size(TEXT_TITLE)
@@ -880,35 +880,35 @@ fn technical<'a>(lang: Lang, member: &'a Member, members: &'a [Member]) -> Eleme
             paths = paths.push(divider());
         }
     }
-    let mut facts = column![
+    let mut facts: Vec<Element<'a, Msg>> = vec![
         property(
             label(lang.t(Key::DetailDirect)),
-            value(direct_text(lang, member.direct))
+            value(direct_text(lang, member.direct)),
         ),
         property(
             help(lang.t(Key::TheirRouter), lang.t(Key::RouterHelp)),
-            value(lang.t(nat_key(member.nat_strict)))
+            value(lang.t(nat_key(member.nat_strict))),
         ),
     ];
     if let Some(ms) = member.server_rtt_ms {
-        facts = facts.push(property(
+        facts.push(property(
             label(lang.t(Key::TheirServerPing)),
             value(format!("{ms} ms")),
         ));
     }
     if let Some(jitter) = member.quality.jitter_ms {
-        facts = facts.push(property(
+        facts.push(property(
             help(lang.t(Key::StatJitter), lang.t(Key::JitterHelp)),
             value(format!("{jitter} ms")),
         ));
     }
     if let Some(route) = &member.route {
-        facts = facts.push(property(
+        facts.push(property(
             label(lang.t(Key::PathChanges)),
             value(route.recent_switches.to_string()),
         ));
         if let Some(secs) = route.since_switch_secs {
-            facts = facts.push(property(
+            facts.push(property(
                 label(lang.t(Key::OnPathFor)),
                 value(format::span(u64::from(secs))),
             ));
@@ -918,17 +918,24 @@ fn technical<'a>(lang: Lang, member: &'a Member, members: &'a [Member]) -> Eleme
         } else {
             lang.tf(Key::Seconds, &[("n", &route.hold_left_secs.to_string())])
         };
-        facts = facts.push(property(
+        facts.push(property(
             help(lang.t(Key::NextSwitch), lang.t(Key::NextSwitchHelp)),
             value(next),
         ));
     }
-    row![
-        bordered(container(paths).padding([4.0, 18.0])).width(Length::FillPortion(1)),
-        bordered(container(facts).padding([8.0, 18.0])).width(Length::FillPortion(1)),
+    // Two columns, filled top to bottom.
+    let half = facts.len().div_ceil(2);
+    let right_half = facts.split_off(half);
+    let facts = row![
+        column(facts).width(Length::Fill),
+        column(right_half).width(Length::Fill)
     ]
-    .spacing(16)
-    .align_y(Alignment::Start)
+    .spacing(32);
+    column![
+        bordered(container(paths).padding([2.0, 18.0])),
+        bordered(container(facts).padding([6.0, 18.0])),
+    ]
+    .spacing(12)
     .into()
 }
 

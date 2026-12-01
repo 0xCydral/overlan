@@ -15,8 +15,7 @@ use overlan_ui::theme::metrics::{
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::{Variant, button as ui_button, icon_button};
-use overlan_ui::widget::field::filter;
-use overlan_ui::widget::input::field;
+use overlan_ui::widget::field::{filter, search_box};
 use overlan_ui::widget::kit::{
     Choice as ViewChoice, bordered, column_name, page_header, pill, player_dots, section_title, table_header,
     view_switch,
@@ -144,9 +143,7 @@ pub(super) fn view<'a>(
         },
     ]);
     let toolbar = row![
-        field(lang.t(Key::PlaySearch), &state.query)
-            .on_input(Msg::Search)
-            .width(Length::Fill),
+        search_box(lang.t(Key::PlaySearch), &state.query, Msg::Search),
         filter(
             Icon::Filter,
             lang.t(Key::FilterConsole),
@@ -298,7 +295,7 @@ fn rooms<'a>(
         ]
         .spacing(SPACE_MD)
         .align_y(Alignment::Center);
-        list = list.push(list_row(line).height(70.0).view());
+        list = list.push(list_row(line).height(60.0).view());
     }
     Some(
         column![section_title(lang.t(Key::PlayRooms)), bordered(list)]
@@ -347,7 +344,7 @@ fn compact<'a>(state: &'a State, lang: Lang, shown: &[usize]) -> Element<'a, Msg
         ]
         .spacing(SPACE_LG)
         .align_y(Alignment::Center);
-        let item = list_row(line).height(58.0).on_press(Msg::Open(index)).view();
+        let item = list_row(line).height(50.0).on_press(Msg::Open(index)).view();
         list = list.push(right_click(item, move |at| Msg::Menu(at, index)));
     }
     bordered(list).into()
@@ -415,7 +412,7 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
                 .width(70),
             );
         }
-        let item = list_row(line).height(66.0).on_press(Msg::Open(index)).view();
+        let item = list_row(line).height(56.0).on_press(Msg::Open(index)).view();
         list = list.push(right_click(item, move |at| Msg::Menu(at, index)));
     }
     bordered(list).into()
@@ -540,7 +537,7 @@ fn rows_skeleton<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
                 .spacing(SPACE_LG)
                 .align_y(Alignment::Center),
             )
-            .height(58.0)
+            .height(50.0)
             .view(),
         );
     }

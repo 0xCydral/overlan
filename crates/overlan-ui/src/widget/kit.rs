@@ -130,10 +130,10 @@ pub fn tab_bar<'a, Message: Clone + 'a>(tabs: Vec<Tab<Message>>) -> Element<'a, 
                     .color(color::ON_SOLID),
                 )
                 .padding([1.0, 6.0])
-                .style(|_theme| shapes::filled(color::ACCENT_PRESSED, 999.0)),
+                .style(|_theme| shapes::filled(color::PRIMARY, 999.0)),
             );
         }
-        let line = color::TEXT;
+        let line = color::PRIMARY;
         let underline = container(space())
             .width(Length::Fill)
             .height(2)
@@ -182,7 +182,7 @@ pub fn stat_label<'a, Message: 'a>(label: impl Into<String>) -> Element<'a, Mess
 /// A large value for a [`Stat`], in `tone`.
 pub fn stat_value<'a, Message: 'a>(value: impl Into<String>, tone: Color) -> Element<'a, Message> {
     text(value.into())
-        .size(TEXT_LARGE + 4.0)
+        .size(TEXT_LARGE + 2.0)
         .font(font::SEMIBOLD)
         .color(tone)
         .wrapping(text::Wrapping::None)
@@ -195,15 +195,15 @@ pub fn stat_strip<'a, Message: 'a>(stats: Vec<Stat<'a, Message>>) -> Element<'a,
     let mut strip = row![].height(Length::Shrink);
     for (index, stat) in stats.into_iter().enumerate() {
         strip = strip.push(
-            container(column![stat.label, stat.value].spacing(8))
-                .padding([16.0, 20.0])
+            container(column![stat.label, stat.value].spacing(6))
+                .padding([12.0, 16.0])
                 .width(Length::Fill),
         );
         if index + 1 < count {
             strip = strip.push(
                 container(space())
                     .width(1)
-                    .height(Length::Fixed(76.0))
+                    .height(Length::Fixed(62.0))
                     .style(|_theme| shapes::filled(color::BORDER, 0.0)),
             );
         }
@@ -233,7 +233,7 @@ pub fn bordered<'a, Message: 'a>(
 pub fn table_header<'a, Message: 'a>(cells: Element<'a, Message>) -> Element<'a, Message> {
     column![
         container(cells)
-            .height(40)
+            .height(36)
             .width(Length::Fill)
             .padding([0.0, 16.0])
             .align_y(Alignment::Center)

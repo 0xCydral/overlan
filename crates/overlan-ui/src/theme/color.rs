@@ -69,51 +69,51 @@ pub fn parse_hex(input: &str) -> Option<Color> {
 }
 
 /// Window background: the sidebar and the frame around the main panel.
-pub const BG: Color = hex(0x000000);
+pub const BG: Color = hex(0x0F1013);
 /// The inset main panel that holds the current page.
-pub const PANEL: Color = hex(0x000000);
+pub const PANEL: Color = hex(0x0F1013);
 /// Group headers and bars sitting on [`PANEL`].
-pub const BAND: Color = hex(0x0A0A0A);
+pub const BAND: Color = hex(0x15161A);
 /// Lists, cards and fields sitting on [`PANEL`].
-pub const SURFACE: Color = hex(0x0A0A0A);
+pub const SURFACE: Color = hex(0x15161A);
 /// Popovers: menus, tooltips, dialogs and the command menu.
-pub const RAISED: Color = hex(0x111111);
+pub const RAISED: Color = hex(0x1B1D22);
 /// Hover background for rows and controls.
-pub const HOVER: Color = hex(0x161616);
+pub const HOVER: Color = hex(0x1D1F25);
 /// Pressed / active background, and the highlighted menu item.
-pub const ACTIVE: Color = hex(0x1F1F1F);
+pub const ACTIVE: Color = hex(0x25272E);
 /// Selected row or navigation item.
-pub const SELECT: Color = hex(0x1A1A1A);
+pub const SELECT: Color = hex(0x211F33);
 /// Default 1px border and dividers.
-pub const BORDER: Color = hex(0x1F1F1F);
+pub const BORDER: Color = hex(0x25272D);
 /// Border for interactive controls and popovers.
-pub const BORDER_STRONG: Color = hex(0x2E2E2E);
+pub const BORDER_STRONG: Color = hex(0x30333A);
 /// Strongest neutral: focused fields, scroll thumbs.
-pub const BORDER_STRONGER: Color = hex(0x454545);
+pub const BORDER_STRONGER: Color = hex(0x444851);
 
 /// Primary text.
-pub const TEXT: Color = hex(0xEDEDED);
+pub const TEXT: Color = hex(0xEEEFF2);
 /// Secondary text: values, descriptions.
-pub const TEXT_2: Color = hex(0xA1A1A1);
+pub const TEXT_2: Color = hex(0xA3A6AF);
 /// Muted text: labels, captions, placeholders, disabled labels.
-pub const MUTED: Color = hex(0x737373);
+pub const MUTED: Color = hex(0x6E727C);
 
-/// The main action of a view: a white fill with black text.
-pub const PRIMARY: Color = hex(0xEDEDED);
+/// The main action of a view: the violet accent fill.
+pub const PRIMARY: Color = hex(0x7C5CFF);
 /// [`PRIMARY`] when hovered.
-pub const PRIMARY_HOVER: Color = hex(0xFFFFFF);
+pub const PRIMARY_HOVER: Color = hex(0x8C70FF);
 /// [`PRIMARY`] when pressed.
-pub const PRIMARY_PRESSED: Color = hex(0xCCCCCC);
+pub const PRIMARY_PRESSED: Color = hex(0x6A4AEB);
 /// Text and icons on [`PRIMARY`].
-pub const ON_PRIMARY: Color = hex(0x000000);
+pub const ON_PRIMARY: Color = hex(0xFFFFFF);
 
 /// The single accent color, legible as text and icons: selection, links,
 /// unread marks. Used sparingly.
-pub const ACCENT: Color = hex(0x3291FF);
+pub const ACCENT: Color = hex(0xA28BFF);
 /// Accent hover shade.
-pub const ACCENT_HOVER: Color = hex(0x52A8FF);
+pub const ACCENT_HOVER: Color = hex(0xB4A1FF);
 /// Accent pressed shade.
-pub const ACCENT_PRESSED: Color = hex(0x0070F3);
+pub const ACCENT_PRESSED: Color = hex(0x8F75FF);
 /// [`ACCENT`] at 14% alpha, for soft fills.
 pub const ACCENT_SOFT: Color = with_alpha(ACCENT, 0.14);
 /// Text and icons on solid danger fills.

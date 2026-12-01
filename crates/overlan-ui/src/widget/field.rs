@@ -47,14 +47,15 @@ pub fn selectable<'a, Message: Clone + 'a>(
 
 fn select_style(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     let border = match status {
-        pick_list::Status::Hovered | pick_list::Status::Opened { .. } => color::BORDER_STRONGER,
+        pick_list::Status::Opened { .. } => color::PRIMARY,
+        pick_list::Status::Hovered => color::BORDER_STRONGER,
         pick_list::Status::Active => color::BORDER_STRONG,
     };
     pick_list::Style {
         text_color: color::TEXT,
         placeholder_color: color::MUTED,
         handle_color: color::MUTED,
-        background: Background::Color(color::SURFACE),
+        background: Background::Color(color::RAISED),
         border: Border {
             color: border,
             width: BORDER_WIDTH,
@@ -144,6 +145,7 @@ where
     )
     .padding(Padding::from([0.0, 0.0]).left(10.0))
     .style(|_theme| container::Style {
+        background: Some(Background::Color(color::RAISED)),
         border: Border {
             color: color::BORDER_STRONG,
             width: BORDER_WIDTH,
@@ -191,4 +193,37 @@ pub fn slider<'a, Message: Clone + 'a>(
             }
         })
         .into()
+}
+
+/// A search box: a magnifier, then the text field, in one bordered box.
+pub fn search_box<'a, Message: Clone + 'a>(
+    placeholder: &str,
+    value: &str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    let glass: Element<'a, Message> = Icon::Search.view(15.0, color::MUTED).into();
+    container(
+        row![
+            glass,
+            text_input(placeholder, value)
+                .on_input(on_input)
+                .size(TEXT_BASE)
+                .padding(Padding::from([7.0, 0.0]))
+                .style(input_style::plain),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding::from([0.0, 12.0]))
+    .width(Length::Fill)
+    .style(|_theme| container::Style {
+        background: Some(Background::Color(color::RAISED)),
+        border: Border {
+            color: color::BORDER_STRONG,
+            width: BORDER_WIDTH,
+            radius: RADIUS.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
 }

@@ -383,6 +383,8 @@ impl App {
                 Task::none()
             }
             Message::PlayTick => self.play_tick(),
+            // Pressing the current tab again goes back to its list.
+            Message::Navigate(tab) if tab == self.current_tab() => self.go_back(),
             Message::Navigate(tab) => self.navigate(tab),
             Message::ShowMember(node) => {
                 self.members.select(Some(node));

@@ -26,7 +26,7 @@ use crate::screen::Ctx;
 use crate::screen::shell::centered_page;
 
 /// Width of the cover column.
-const COVER_WIDTH: f32 = 300.0;
+const COVER_WIDTH: f32 = 240.0;
 
 /// One way to play, as offered on the page.
 struct Option_ {

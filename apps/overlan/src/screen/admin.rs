@@ -315,7 +315,7 @@ fn invites_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
     };
     column_blocks(vec![
         intro(lang.t(Key::AdminInvitesText)),
-        new.into(),
+        overlan_ui::widget::kit::bordered(container(new).padding([16.0, 18.0])).into(),
         column![
             text(lang.t(Key::PendingSection))
                 .size(TEXT_BASE)

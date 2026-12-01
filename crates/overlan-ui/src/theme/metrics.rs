@@ -10,30 +10,30 @@ pub const RADIUS_SMALL: f32 = 6.0;
 pub const BORDER_WIDTH: f32 = 1.0;
 
 /// Height of a regular control (button, input, select).
-pub const CONTROL_HEIGHT: f32 = 36.0;
+pub const CONTROL_HEIGHT: f32 = 34.0;
 /// Height of a small control.
-pub const CONTROL_HEIGHT_SMALL: f32 = 30.0;
+pub const CONTROL_HEIGHT_SMALL: f32 = 28.0;
 /// Height of a large control (the main action of a page).
-pub const CONTROL_HEIGHT_BLOCK: f32 = 40.0;
+pub const CONTROL_HEIGHT_BLOCK: f32 = 38.0;
 /// Height of a list row.
-pub const ROW_HEIGHT: f32 = 56.0;
+pub const ROW_HEIGHT: f32 = 52.0;
 /// Height of a navigation or menu item.
-pub const ITEM_HEIGHT: f32 = 34.0;
+pub const ITEM_HEIGHT: f32 = 32.0;
 /// Height of a group header in a list.
 pub const GROUP_HEIGHT: f32 = 40.0;
 /// Height of the bar at the top of the main panel.
-pub const TOP_BAR_HEIGHT: f32 = 64.0;
+pub const TOP_BAR_HEIGHT: f32 = 56.0;
 /// Width of the sidebar.
 pub const SIDEBAR_WIDTH: f32 = 240.0;
 /// Width of the properties panel at the right of a page.
 pub const PROPERTIES_WIDTH: f32 = 320.0;
 
 /// Page title size.
-pub const TEXT_TITLE: f32 = 28.0;
+pub const TEXT_TITLE: f32 = 24.0;
 /// Large title size (a game's name).
-pub const TEXT_DISPLAY: f32 = 30.0;
+pub const TEXT_DISPLAY: f32 = 26.0;
 /// Emphasized size (dialog titles, panel names).
-pub const TEXT_LARGE: f32 = 16.0;
+pub const TEXT_LARGE: f32 = 15.0;
 /// Base font size.
 pub const TEXT_BASE: f32 = 14.0;
 /// Small font size, for secondary lines.
@@ -60,8 +60,8 @@ pub const SPACE_XL: f32 = 24.0;
 pub const SPACE_XXL: f32 = 32.0;
 
 /// Widest the content of a page grows, centered in the window.
-pub const CONTENT_WIDTH: f32 = 1200.0;
+pub const CONTENT_WIDTH: f32 = 1160.0;
 /// Space between the content and the window edges.
-pub const GUTTER: f32 = 32.0;
+pub const GUTTER: f32 = 28.0;
 /// Height of the tab row under the header.
-pub const TABS_HEIGHT: f32 = 46.0;
+pub const TABS_HEIGHT: f32 = 42.0;
