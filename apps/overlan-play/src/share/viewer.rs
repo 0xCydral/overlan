@@ -268,6 +268,7 @@ impl ShareViewer {
 
     fn play(&mut self, rate: u32, block: &[u8]) {
         if rate != self.rate && (8_000..=192_000).contains(&rate) {
+            tracing::info!(rate, "sound from the host");
             self.rate = rate;
             let mut info = Self::initial_av();
             info.timing.sample_rate = f64::from(rate);
