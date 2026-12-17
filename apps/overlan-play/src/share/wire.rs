@@ -27,6 +27,18 @@ const KIND_PING: u8 = 7;
 const KIND_PONG: u8 = 8;
 const KIND_NACK: u8 = 9;
 const KIND_REPORT: u8 = 10;
+/// Opus sound. Unknown to v0.14.x, which ignores packets of a kind it does
+/// not know, so it is sent only to viewers that announced they can play it.
+const KIND_AUDIO_OPUS: u8 = 11;
+
+/// What a viewer can do beyond what v0.14.x could, announced in the byte after
+/// [`Packet::Hello`]'s kind (v0.14.x ignores bytes after a `Hello`, and sends
+/// none, which reads as no capabilities here). The packet version stays 3.
+pub(crate) const CAP_OPUS: u8 = 1;
+
+/// Most Opus frames one datagram carries (the newest and the copies of the
+/// ones before it).
+pub(crate) const MAX_OPUS_FRAMES: usize = 4;
 
 /// Size of the video fragment header after the common header.
 pub(crate) const VIDEO_HEADER: usize = 4 + 2 + 2 + 1 + 1 + 2 + 2 + 2 + 4 + 4;
@@ -80,6 +92,15 @@ pub(crate) enum Packet<'a> {
         rate: u32,
         data: &'a [u8],
     },
+    /// Opus sound at 48 kHz stereo: `frames` are consecutive Opus frames
+    /// (oldest first, the last one is `seq`), so a lost datagram is made up
+    /// for by the next one.
+    AudioOpus {
+        seq: u32,
+        /// When the host had made the newest frame's sound ([`wall_ms`]).
+        stamp: u32,
+        frames: Vec<&'a [u8]>,
+    },
     /// The viewer's controls (sent every frame; the newest `seq` wins).
     Input {
         seq: u32,
@@ -89,8 +110,10 @@ pub(crate) enum Packet<'a> {
     },
     /// The viewer lost a frame for good and needs a fresh key frame.
     KeyRequest,
-    /// The viewer is still there.
-    Hello,
+    /// The viewer is still there, and what it can do ([`CAP_OPUS`]...).
+    Hello {
+        caps: u8,
+    },
     /// The viewer leaves.
     Bye,
     /// Asks for a [`Packet::Pong`] with the same stamp (both ways): the
@@ -151,7 +174,23 @@ impl Packet<'_> {
                 out.extend_from_slice(&stamp.to_le_bytes());
             }
             Self::KeyRequest => out.push(KIND_KEY_REQUEST),
-            Self::Hello => out.push(KIND_HELLO),
+            Self::Hello { caps } => {
+                out.push(KIND_HELLO);
+                out.push(*caps);
+            }
+            Self::AudioOpus { seq, stamp, frames } => {
+                out.push(KIND_AUDIO_OPUS);
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&stamp.to_le_bytes());
+                let frames = &frames[..frames.len().min(MAX_OPUS_FRAMES)];
+                #[allow(clippy::cast_possible_truncation)] // at most MAX_OPUS_FRAMES
+                out.push(frames.len() as u8);
+                for frame in frames {
+                    let len = u16::try_from(frame.len()).unwrap_or(u16::MAX);
+                    out.extend_from_slice(&len.to_le_bytes());
+                    out.extend_from_slice(&frame[..usize::from(len)]);
+                }
+            }
             Self::Bye => out.push(KIND_BYE),
             Self::Ping { stamp } => {
                 out.push(KIND_PING);
@@ -238,7 +277,27 @@ impl Packet<'_> {
                 stamp: u32_at(10)?,
             },
             KIND_KEY_REQUEST => Packet::KeyRequest,
-            KIND_HELLO => Packet::Hello,
+            KIND_HELLO => Packet::Hello {
+                caps: body.first().copied().unwrap_or(0),
+            },
+            KIND_AUDIO_OPUS => {
+                let count = usize::from(*body.get(8)?);
+                if count == 0 || count > MAX_OPUS_FRAMES {
+                    return None;
+                }
+                let mut frames = Vec::with_capacity(count);
+                let mut at = 9;
+                for _ in 0..count {
+                    let len = usize::from(u16_at(at)?);
+                    frames.push(body.get(at + 2..at + 2 + len)?);
+                    at += 2 + len;
+                }
+                Packet::AudioOpus {
+                    seq: u32_at(0)?,
+                    stamp: u32_at(4)?,
+                    frames,
+                }
+            }
             KIND_BYE => Packet::Bye,
             KIND_PING => Packet::Ping { stamp: u32_at(0)? },
             KIND_PONG => Packet::Pong { stamp: u32_at(0)? },
@@ -431,8 +490,14 @@ mod tests {
                 stamp: 99,
             },
             Packet::KeyRequest,
-            Packet::Hello,
+            Packet::Hello { caps: 0 },
+            Packet::Hello { caps: CAP_OPUS },
             Packet::Bye,
+            Packet::AudioOpus {
+                seq: 9,
+                stamp: 123,
+                frames: vec![&[1, 2, 3], &[], &[4; 200]],
+            },
             Packet::Ping { stamp: 77 },
             Packet::Pong { stamp: u32::MAX },
             Packet::Audio {
@@ -470,6 +535,86 @@ mod tests {
         for packet in packets {
             assert_eq!(Packet::decode(&packet.encode()), Some(packet.clone()));
         }
+    }
+
+    #[test]
+    fn v0_14_x_peers_ignore_what_they_do_not_know_and_still_hear_adpcm() {
+        use super::super::wire_v0_14_1 as old;
+        // The packet version is the same: nothing is refused.
+        assert_eq!(VERSION, 3);
+        // A new viewer's Hello, with its capabilities, is a plain Hello to a
+        // v0.14.x host (which only checks the kind), so the viewer still counts.
+        let hello = Packet::Hello { caps: CAP_OPUS }.encode();
+        assert!(matches!(old::Packet::decode(&hello), Some(old::Packet::Hello)));
+        // A new host's Opus sound is ignored by a v0.14.x viewer.
+        let opus = Packet::AudioOpus {
+            seq: 4,
+            stamp: 1,
+            frames: vec![&[1, 2, 3], &[4, 5]],
+        }
+        .encode();
+        assert!(old::Packet::decode(&opus).is_none());
+        // ADPCM sound is the same bytes in both versions.
+        let adpcm = Packet::Audio {
+            seq: 8,
+            rate: 32_040,
+            data: &[9, 9, 9],
+        }
+        .encode();
+        assert!(matches!(
+            old::Packet::decode(&adpcm),
+            Some(old::Packet::Audio {
+                seq: 8,
+                rate: 32_040,
+                ..
+            })
+        ));
+        assert_eq!(
+            old::Packet::Audio {
+                seq: 8,
+                rate: 32_040,
+                data: &[9, 9, 9],
+            }
+            .encode(),
+            adpcm
+        );
+        // A v0.14.x viewer's Hello has no capabilities.
+        assert_eq!(
+            Packet::decode(&old::Packet::Hello.encode()),
+            Some(Packet::Hello { caps: 0 })
+        );
+        // Every other packet is understood both ways, as before.
+        for packet in [
+            Packet::KeyRequest,
+            Packet::Bye,
+            Packet::Ping { stamp: 5 },
+            Packet::Pong { stamp: 6 },
+        ] {
+            assert!(old::Packet::decode(&packet.encode()).is_some());
+        }
+    }
+
+    #[test]
+    fn malformed_opus_packets_are_ignored() {
+        let good = Packet::AudioOpus {
+            seq: 1,
+            stamp: 2,
+            frames: vec![&[7; 10], &[8; 12]],
+        }
+        .encode();
+        assert!(Packet::decode(&good).is_some());
+        for cut in 0..good.len() {
+            if cut >= good.len() - 1 {
+                continue;
+            }
+            assert_eq!(Packet::decode(&good[..cut]), None, "cut at {cut}");
+        }
+        let mut none = good.clone();
+        none[12] = 0; // no frames
+        assert_eq!(Packet::decode(&none), None);
+        let mut many = good.clone();
+        many[12] = 200;
+        assert_eq!(Packet::decode(&many), None);
     }
 
     #[test]

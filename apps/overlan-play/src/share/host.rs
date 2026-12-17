@@ -15,6 +15,7 @@ use overlan_lobby::{FrameRate, Heard, Listener, Room};
 
 use super::adpcm;
 use super::encoder::VideoEncoder;
+use super::opus;
 use super::quality::{self, Quality, Rate};
 use super::stats::{self, Spread, Timing};
 use super::wire::{self, Packet, Picture};
@@ -64,6 +65,9 @@ struct Viewer {
     keyed: Option<Instant>,
     /// Their seat in the room: closes when they quit.
     seat: Option<Listener>,
+    /// They announced they can play Opus sound; until then (and always for a
+    /// v0.14.x viewer, which cannot) they get ADPCM.
+    opus: bool,
 }
 
 /// A shared game.
@@ -83,6 +87,9 @@ pub(crate) struct ShareHost {
     sent: VecDeque<(u32, Vec<Vec<u8>>)>,
     audio: adpcm::Encoder,
     audio_seq: u32,
+    /// Opus sound, for the viewers that can play it (none: it was not
+    /// started, or could not be).
+    opus: Option<opus::Sender>,
     last_alive: Option<Instant>,
     last_ping: Option<Instant>,
     epoch: Instant,
@@ -113,6 +120,8 @@ struct Figures {
     resent: u32,
     /// Bytes sent to all viewers (pictures, sound and the rest).
     bytes: u64,
+    /// Of which sound.
+    audio_bytes: u64,
     encode: Timing,
     /// Viewer controls: from being read there to being played here (only
     /// meaningful when both clocks agree, as in tests on one PC).
@@ -130,9 +139,42 @@ impl Figures {
             nacks: 0,
             resent: 0,
             bytes: 0,
+            audio_bytes: 0,
             encode: Timing::default(),
             input: Spread::default(),
             parity_group: 0,
+        }
+    }
+}
+
+/// Whether a viewer that announced `caps` gets Opus: it must say it can play it
+/// (a v0.14.x viewer says nothing) and this host must have an Opus encoder.
+fn plays_opus(caps: u8, host_has_opus: bool) -> bool {
+    caps & wire::CAP_OPUS != 0 && host_has_opus
+}
+
+/// The Opus sender, unless it cannot start or the test knob `OVERLAN_PLAY_SHARE_ADPCM`
+/// asks for the old sound only.
+fn new_opus() -> Option<opus::Sender> {
+    if std::env::var_os("OVERLAN_PLAY_SHARE_ADPCM").is_some() {
+        return None;
+    }
+    // Test knob: the frame length in milliseconds.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few hundred samples
+    let frame = std::env::var("OVERLAN_PLAY_OPUS_MS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or(opus::FRAME, |ms| (ms * 48.0).max(0.0) as usize);
+    let made = if frame == opus::FRAME {
+        opus::Sender::new()
+    } else {
+        opus::Sender::with_frame(frame)
+    };
+    match made {
+        Ok(sender) => Some(sender),
+        Err(error) => {
+            tracing::warn!(%error, "no Opus sound, using the old one");
+            None
         }
     }
 }
@@ -158,6 +200,7 @@ impl ShareHost {
             sent: VecDeque::new(),
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
+            opus: new_opus(),
             last_alive: None,
             last_ping: None,
             epoch: Instant::now(),
@@ -258,6 +301,7 @@ impl ShareHost {
                 loss: None,
                 keyed: None,
                 seat,
+                opus: false,
             });
             self.key = true;
         }
@@ -373,20 +417,22 @@ impl ShareHost {
         if self.viewers.is_empty() {
             return Ok(());
         }
+        // The sound first: it is small, and encoding the picture takes
+        // longer than the sound should wait.
+        self.send_sound(sample_rate, sound);
         if let Some((frame, aspect)) = picture {
             self.shown = self.shown.wrapping_add(1);
             if self.shown.is_multiple_of(self.rate.send_every()) || self.key {
                 self.send_picture(frame, aspect)?;
             }
         }
-        self.send_sound(sample_rate, sound);
         let now = Instant::now();
         if self
             .last_alive
             .is_none_or(|t| now.duration_since(t) >= ALIVE_EVERY)
         {
             self.last_alive = Some(now);
-            self.broadcast(&Packet::Hello.encode());
+            self.broadcast(&Packet::Hello { caps: 0 }.encode());
         }
         if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
             self.last_ping = Some(now);
@@ -411,6 +457,8 @@ impl ShareHost {
             nacks = figures.nacks,
             resent = figures.resent,
             kbps = stats::kbps(figures.bytes, figures.since, now),
+            audio_kbps = stats::kbps(figures.audio_bytes, figures.since, now),
+            opus_viewers = self.viewers.iter().filter(|v| v.opus).count(),
             encode_ms = figures.encode.show(),
             encoder = self.encoder.as_ref().map_or("-", VideoEncoder::label),
             input_ms = figures.input.show(),
@@ -489,6 +537,9 @@ impl ShareHost {
                 }
                 Some(Packet::Ping { stamp }) => {
                     let _ = self.socket.send_to(&Packet::Pong { stamp }.encode(), from);
+                }
+                Some(Packet::Hello { caps }) => {
+                    viewer.opus = plays_opus(caps, self.opus.is_some());
                 }
                 Some(Packet::Pong { stamp }) => {
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
@@ -605,18 +656,48 @@ impl ShareHost {
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // sample rates fit
         let rate = sample_rate.round() as u32;
-        // One block per datagram.
-        for chunk in samples.chunks((wire::MAX_PAYLOAD - 16) * 2) {
-            let block = self.audio.encode(chunk);
-            self.audio_seq = self.audio_seq.wrapping_add(1);
-            let packet = Packet::Audio {
-                seq: self.audio_seq,
-                rate,
-                data: &block,
+        if self.viewers.iter().any(|v| !v.opus) {
+            // Viewers that did not announce Opus (v0.14.x ones) get ADPCM,
+            // one block per datagram.
+            for chunk in samples.chunks((wire::MAX_PAYLOAD - 16) * 2) {
+                let block = self.audio.encode(chunk);
+                self.audio_seq = self.audio_seq.wrapping_add(1);
+                let packet = Packet::Audio {
+                    seq: self.audio_seq,
+                    rate,
+                    data: &block,
+                }
+                .encode();
+                self.broadcast_to(&packet, false);
             }
-            .encode();
-            self.broadcast(&packet);
         }
+        if self.viewers.iter().any(|v| v.opus) {
+            let Some(sender) = &mut self.opus else {
+                return;
+            };
+            let now = wire::wall_ms();
+            for datagram in sender.push(rate, samples) {
+                let packet = Packet::AudioOpus {
+                    seq: datagram.seq,
+                    stamp: now,
+                    frames: datagram.frames.iter().map(Vec::as_slice).collect(),
+                }
+                .encode();
+                self.broadcast_to(&packet, true);
+            }
+        }
+    }
+
+    /// Sends `datagram` to the viewers that play Opus (`opus`) or those that
+    /// do not, counting it as sound.
+    fn broadcast_to(&mut self, datagram: &[u8], opus: bool) {
+        let mut sent = 0u64;
+        for viewer in self.viewers.iter().filter(|v| v.opus == opus) {
+            let _ = self.socket.send_to(datagram, viewer.addr);
+            sent += datagram.len() as u64;
+        }
+        self.figures.bytes += sent;
+        self.figures.audio_bytes += sent;
     }
 
     fn broadcast(&mut self, datagram: &[u8]) {
@@ -662,5 +743,31 @@ impl ShareHost {
 
     pub(crate) fn take_news(&mut self) -> Vec<News> {
         std::mem::take(&mut self.news)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_viewers_that_announce_opus_get_it() {
+        // A v0.14.x viewer's hello carries nothing: it keeps getting ADPCM.
+        assert!(!plays_opus(0, true));
+        assert!(plays_opus(wire::CAP_OPUS, true));
+        // Capabilities this version does not know are ignored.
+        assert!(plays_opus(wire::CAP_OPUS | 0x80, true));
+        assert!(!plays_opus(0x80, true));
+        // A host that could not start its encoder falls back for everyone.
+        assert!(!plays_opus(wire::CAP_OPUS, false));
+    }
+
+    #[test]
+    fn a_viewer_without_opus_support_is_asked_for_nothing_new() {
+        // What a v0.14.x viewer sends is what a new host reads as "no Opus".
+        let hello = Packet::Hello { caps: 0 }.encode();
+        assert_eq!(Packet::decode(&hello), Some(Packet::Hello { caps: 0 }));
+        let old_style = &hello[..4]; // the Hello kind with no body at all
+        assert_eq!(Packet::decode(old_style), Some(Packet::Hello { caps: 0 }));
     }
 }

@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use overlan_lobby::{FrameRate, Heard, Listener};
 
 use super::adpcm;
+use super::opus;
 use super::repair::{Counts, Repair};
 use super::stats::{self, Spread, Timing};
 use super::video::VideoDecoder;
@@ -83,6 +84,8 @@ pub(crate) struct ShareViewer {
     started: Instant,
     last_hello: Option<Instant>,
     seq: u32,
+    /// What this viewer announces it can do (see [`wire::CAP_OPUS`]).
+    caps: u8,
     rate: u32,
     status: Status,
     /// The seat in the host's room: closes when the host stops sharing.
@@ -111,6 +114,21 @@ impl std::fmt::Debug for ShareViewer {
     }
 }
 
+/// The Opus decoder, unless it cannot start or the test knob
+/// `OVERLAN_PLAY_SHARE_ADPCM` says this viewer is to behave like v0.14.x.
+fn new_opus() -> Option<opus::Receiver> {
+    if std::env::var_os("OVERLAN_PLAY_SHARE_ADPCM").is_some() {
+        return None;
+    }
+    match opus::Receiver::new() {
+        Ok(receiver) => Some(receiver),
+        Err(error) => {
+            tracing::warn!(%error, "no Opus sound, asking for the old one");
+            None
+        }
+    }
+}
+
 fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
     inbox.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -128,12 +146,14 @@ impl ShareViewer {
         tracing::info!(%host, port, "watching a shared game");
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let opus = new_opus();
+        let caps = if opus.is_some() { wire::CAP_OPUS } else { 0 };
         let worker = {
             let (inbox, stop) = (inbox.clone(), stop.clone());
             let decoder = VideoDecoder::new()?;
             thread::Builder::new()
                 .name("share-viewer".into())
-                .spawn(move || Receiver::new(receiving, host, decoder, inbox).run(&stop))?
+                .spawn(move || Receiver::new(receiving, host, decoder, opus, inbox).run(&stop))?
         };
         Ok(Self {
             socket,
@@ -144,6 +164,7 @@ impl ShareViewer {
             started: Instant::now(),
             last_hello: None,
             seq: 0,
+            caps,
             rate: 0,
             status: Status::Connecting,
             seat: Listener::new(seat)
@@ -234,7 +255,7 @@ impl ShareViewer {
             .is_none_or(|t| now.duration_since(t) >= HELLO_EVERY)
         {
             self.last_hello = Some(now);
-            self.send(&Packet::Hello);
+            self.send(&Packet::Hello { caps: self.caps });
         }
         self.watch_seat(now);
         self.collect();
@@ -384,9 +405,33 @@ struct Receiver {
     /// How late pictures arrive (see [`Delays`]).
     delays: Delays,
     sound: Gaps,
+    /// Decodes Opus sound (none: this viewer announced it cannot).
+    opus: Option<opus::Receiver>,
+    audio: AudioFigures,
     last_report: Instant,
     reported: Counts,
     figures: Figures,
+}
+
+/// What the viewer logs about the sound every [`stats::EVERY`].
+#[derive(Debug, Default)]
+struct AudioFigures {
+    packets: u32,
+    bytes: u64,
+    /// Sound packets that did not arrive and were not made up.
+    lost: u32,
+    /// Lost packets whose sound came again in the next one (Opus).
+    recovered: u32,
+    /// Lost frames Opus made up.
+    concealed: u32,
+    /// From the host making the sound to it being decoded, in milliseconds
+    /// (only meaningful when both clocks agree, as in tests on one PC).
+    latency: Spread,
+    /// The loudest sample decoded: tells sound from silence in a muted test.
+    peak: u16,
+    /// Whether Opus or ADPCM was heard in this window.
+    opus_heard: bool,
+    adpcm_heard: bool,
 }
 
 /// What the viewer logs every [`stats::EVERY`].
@@ -504,7 +549,13 @@ impl Gaps {
 }
 
 impl Receiver {
-    fn new(socket: UdpSocket, host: SocketAddr, decoder: VideoDecoder, inbox: Arc<Mutex<Inbox>>) -> Self {
+    fn new(
+        socket: UdpSocket,
+        host: SocketAddr,
+        decoder: VideoDecoder,
+        opus: Option<opus::Receiver>,
+        inbox: Arc<Mutex<Inbox>>,
+    ) -> Self {
         let now = Instant::now();
         Self {
             socket,
@@ -519,6 +570,8 @@ impl Receiver {
             broken: false,
             delays: Delays::default(),
             sound: Gaps::default(),
+            opus,
+            audio: AudioFigures::default(),
             last_report: now,
             reported: Counts::default(),
             figures: Figures::new(now, Counts::default(), None),
@@ -557,12 +610,30 @@ impl Receiver {
                     tracing::debug!("sound block lost");
                     return;
                 }
-                let mut inbox = lock(&self.inbox);
-                inbox.rate = rate;
-                self.sound.receive(seq, &block, &mut inbox.sound);
-                // Never let sound pile up while the window is not reading.
-                let excess = inbox.sound.len().saturating_sub(48_000);
-                inbox.sound.drain(..excess - excess % 2);
+                self.audio.packets += 1;
+                self.audio.bytes += datagram.len() as u64;
+                self.audio.adpcm_heard = true;
+                let mut sound = Vec::with_capacity(block.len() * 2);
+                self.sound.receive(seq, &block, &mut sound);
+                self.deliver(rate, &sound);
+            }
+            Some(Packet::AudioOpus { seq, stamp, frames }) => {
+                let Some(opus) = &mut self.opus else {
+                    return; // not announced, so not expected
+                };
+                let mut sound = Vec::with_capacity(opus::FRAME * 4);
+                let outcome = opus.receive(seq, &frames, &mut sound);
+                #[allow(clippy::cast_possible_wrap)] // a small difference, either sign
+                let latency = wire::wall_ms().wrapping_sub(stamp) as i32;
+                let audio = &mut self.audio;
+                audio.packets += 1;
+                audio.bytes += datagram.len() as u64;
+                audio.lost += outcome.lost;
+                audio.recovered += outcome.recovered;
+                audio.concealed += outcome.concealed;
+                audio.opus_heard = true;
+                audio.latency.add(f64::from(latency));
+                self.deliver(opus::RATE, &sound);
             }
             Some(Packet::Ping { stamp }) => self.send(&Packet::Pong { stamp }),
             Some(Packet::Pong { stamp }) => {
@@ -572,6 +643,24 @@ impl Receiver {
             }
             _ => {}
         }
+    }
+
+    /// Plays `sound` (interleaved stereo at `rate` Hz): straight into the
+    /// sound queue, so it does not wait for the window's next frame; or, with
+    /// no sound device to take it, to the window to drop.
+    fn deliver(&mut self, rate: u32, sound: &[i16]) {
+        let peak = sound.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        self.audio.peak = self.audio.peak.max(peak);
+        let live = !sound.is_empty() && crate::audio::push_live(f64::from(rate), sound);
+        let mut inbox = lock(&self.inbox);
+        inbox.rate = rate;
+        if sound.is_empty() || live {
+            return;
+        }
+        inbox.sound.extend_from_slice(sound);
+        // Never let sound pile up while the window is not reading.
+        let excess = inbox.sound.len().saturating_sub(48_000);
+        inbox.sound.drain(..excess - excess % 2);
     }
 
     /// Decodes every frame that is complete and next in line; the newest
@@ -703,6 +792,26 @@ impl Receiver {
             ping_ms = ?self.ping_ms,
             "share viewer figures"
         );
+        let audio = std::mem::take(&mut self.audio);
+        if audio.packets > 0 {
+            tracing::info!(
+                codec = if audio.opus_heard && audio.adpcm_heard {
+                    "mixed"
+                } else if audio.opus_heard {
+                    "opus"
+                } else {
+                    "adpcm"
+                },
+                packets = audio.packets,
+                kbps = stats::kbps(audio.bytes, figures.since, now),
+                lost = audio.lost,
+                recovered = audio.recovered,
+                concealed = audio.concealed,
+                latency_ms = audio.latency.show(),
+                peak = audio.peak,
+                "share audio"
+            );
+        }
         self.figures = Figures::new(now, counts, figures.last_shown);
     }
 

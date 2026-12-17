@@ -1,334 +1,456 @@
-//! Sound output: resamples the core's audio to the device rate and keeps a
-//! short buffer, gently speeding up or slowing down the resampling so the
-//! buffer neither runs dry nor grows (dynamic rate control).
+//! Sound output: resamples the core's audio to the device rate and keeps the
+//! shortest queue that plays without glitches.
+//!
+//! The game pushes a video frame's sound at a time ([`Audio::push`]); the
+//! device pulls a few milliseconds at a time. Between them sits a lock-free
+//! ring ([`ring`]). The queue is held at "what the device pulls per callback
+//! plus a margin" by bending the resampling ratio by a few thousandths
+//! ([`rate`]), and the margin itself grows after a glitch and shrinks while
+//! the sound plays cleanly, so a strong PC gets the lowest latency and a weak
+//! one a safe one. On Windows the device is opened through `IAudioClient3`
+//! for the driver's shortest period ([`wasapi`]); elsewhere (or when that
+//! fails) through cpal with a small fixed buffer where the device allows.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+mod rate;
+mod ring;
+#[cfg(windows)]
+mod wasapi;
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
-/// How much the resampling rate may bend to steer the buffer (0.5%).
-const MAX_RATE_BEND: f64 = 0.005;
-/// Buffered sound the controller aims for, in video frames.
-const TARGET_FRAMES: f64 = 3.0;
-/// Never buffer more than this, in seconds (older sound is dropped).
-const MAX_SECONDS: f64 = 0.2;
-/// Sound queued beyond this many times the target is cut back to it.
-const PILE_UP: f64 = 2.5;
+use rate::RateControl;
+pub(crate) use rate::Resampler;
+use ring::{Player, Ring};
 
-type Shared = Arc<Mutex<VecDeque<f32>>>;
+/// The callback size assumed until the device's first one (milliseconds).
+const FIRST_CALLBACK_MS: f64 = 10.0;
+/// The buffer asked of cpal devices that allow it (milliseconds).
+const CPAL_BUFFER_MS: f64 = 5.0;
+/// Pushes this far apart are a pause, not a stall.
+const PAUSE: Duration = Duration::from_millis(250);
+/// Pushes this far apart still count as the game running (a glitch while
+/// the game ran is the queue's fault; one while it did not is not).
+const RUNNING: Duration = Duration::from_millis(100);
+/// Breaks closer together than this are one episode: the margin grows once.
+const GLITCH_EPISODE: Duration = Duration::from_secs(1);
+/// After the sound starts (or resumes from a pause) breaks are expected, as
+/// decoders and caches warm up, and do not make the queue longer.
+const GRACE: Duration = Duration::from_secs(3);
+/// The least margin of a stream over a network (milliseconds); more is learnt
+/// from the glitches it has.
+const LIVE_FLOOR_MS: f64 = 6.0;
+/// How long to wait before opening a device that failed again.
+const REOPEN_AFTER: Duration = Duration::from_secs(2);
 
-/// Device callbacks that found the buffer short (sound broke up).
-static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
-/// Times the sound went silent and waited to refill (each a single gap
-/// instead of a run of crackles).
-static BREAKS: AtomicU64 = AtomicU64::new(0);
-/// Samples (both channels) to gather again before playing after a break.
-static REFILL: AtomicUsize = AtomicUsize::new(0);
+/// What keeps the device playing; dropping it stops the sound.
+#[allow(dead_code)] // held for its Drop
+enum Backend {
+    Cpal(cpal::Stream),
+    #[cfg(windows)]
+    Wasapi(wasapi::Stream),
+}
 
-/// The sound device and the resampler feeding it.
+/// The sound device. The game pushes into it ([`Audio::push`]); the sound of
+/// a shared game's viewer arrives on its own thread and goes in through
+/// [`push_live`] instead, without waiting for the next video frame.
 pub(crate) struct Audio {
-    stream: Option<cpal::Stream>,
-    buffer: Shared,
+    backend: Option<Backend>,
+    feed: Arc<Mutex<Feed>>,
+    last_open: Instant,
+}
+
+/// The sound being queued for the device: everything that is not the device.
+struct Feed {
+    /// A device is playing.
+    ready: bool,
+    ring: Arc<Ring>,
     out_rate: f64,
+    in_rate: f64,
     resampler: Resampler,
-    target: f64,
-    limit: usize,
+    control: RateControl,
     /// Volume, 0.0 to 1.0.
     gain: f32,
+    /// The gain the last block ended with (it ramps to the wanted one).
+    gain_now: f32,
     /// How much longer than usual frames take now (see [`Audio::set_pace`]).
     pace: f64,
-    scaled: Vec<i16>,
+    scratch: Vec<f32>,
+    last_push: Option<Instant>,
+    /// Breaks the ring had at the last push.
+    seen_breaks: u64,
+    /// When the margin last grew (one episode counts once).
+    last_glitch: Option<Instant>,
+    /// When the sound last started (or resumed after a pause).
+    started: Option<Instant>,
 }
+
+/// The one [`Audio`] of this process, for [`push_live`].
+static LIVE: Mutex<Weak<Mutex<Feed>>> = Mutex::new(Weak::new());
 
 impl std::fmt::Debug for Audio {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Audio")
-            .field("out_rate", &self.out_rate)
-            .finish_non_exhaustive()
+        f.debug_struct("Audio").finish_non_exhaustive()
     }
+}
+
+fn locked(feed: &Mutex<Feed>) -> MutexGuard<'_, Feed> {
+    feed.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Queues sound from any thread (a viewer's receiver) for the device, as
+/// soon as it arrives. `false` when there is no device to take it: the
+/// caller then hands it to the frame loop instead.
+pub(crate) fn push_live(rate: f64, samples: &[i16]) -> bool {
+    let feed = LIVE.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
+    let Some(feed) = feed else {
+        return false;
+    };
+    let mut feed = locked(&feed);
+    if !feed.ready {
+        return false;
+    }
+    feed.set_input_rate(rate);
+    feed.push(samples, true);
+    true
 }
 
 impl Audio {
     /// Opens the default output device. Without one the game runs silent.
-    pub(crate) fn new(in_rate: f64, fps: f64) -> Self {
-        let buffer: Shared = Arc::new(Mutex::new(VecDeque::new()));
-        let (stream, out_rate) = match open(&buffer) {
-            Ok(opened) => (Some(opened.0), opened.1),
+    pub(crate) fn new(in_rate: f64, _fps: f64) -> Self {
+        let ring = Arc::new(Ring::new());
+        let (backend, out_rate) = match open(&ring) {
+            Ok((backend, rate)) => (Some(backend), rate),
             Err(error) => {
                 tracing::warn!(%error, "no sound output");
                 (None, 48_000.0)
             }
         };
-        let frame = out_rate / fps.max(1.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // small positive values
-        REFILL.store((frame * TARGET_FRAMES) as usize * 2, Ordering::Relaxed);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // small positive values
-        let limit = (out_rate * MAX_SECONDS) as usize * 2;
-        Self {
-            stream,
-            buffer,
+        let feed = Arc::new(Mutex::new(Feed {
+            ready: backend.is_some(),
+            ring,
             out_rate,
+            in_rate,
             resampler: Resampler::new(in_rate, out_rate),
-            target: frame * TARGET_FRAMES,
-            limit,
+            control: RateControl::default(),
             gain: 1.0,
+            gain_now: 1.0,
             pace: 1.0,
-            scaled: Vec::new(),
+            scratch: Vec::new(),
+            last_push: None,
+            seen_breaks: 0,
+            last_glitch: None,
+            started: None,
+        }));
+        *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&feed);
+        Self {
+            backend,
+            feed,
+            last_open: Instant::now(),
         }
     }
 
     /// The core changed its sample rate.
     pub(crate) fn set_input_rate(&mut self, in_rate: f64) {
-        self.resampler = Resampler::new(in_rate, self.out_rate);
+        locked(&self.feed).set_input_rate(in_rate);
     }
 
     /// Frames take `pace` times as long as usual for now (a netplay game
     /// letting the others catch up): the sound is stretched to match, so
     /// it slows down a touch instead of running dry and crackling.
     pub(crate) fn set_pace(&mut self, pace: f64) {
-        self.pace = pace.clamp(0.8, 1.25);
+        locked(&self.feed).pace = pace.clamp(0.8, 1.25);
     }
 
     /// Sets the volume (0.0 to 1.0).
     pub(crate) fn set_gain(&mut self, gain: f32) {
-        self.gain = gain.clamp(0.0, 1.0);
+        locked(&self.feed).gain = gain.clamp(0.0, 1.0);
     }
 
     /// Device callbacks that came up short and breaks in the sound since the
     /// last call, and the sound queued now in milliseconds.
     pub(crate) fn take_stats(&self) -> (u64, u64, f64) {
-        let queued = self.buffer.lock().unwrap_or_else(PoisonError::into_inner).len() / 2;
-        #[allow(clippy::cast_precision_loss)] // small buffer sizes
-        let ms = queued as f64 * 1000.0 / self.out_rate;
-        (
-            UNDERRUNS.swap(0, Ordering::Relaxed),
-            BREAKS.swap(0, Ordering::Relaxed),
-            ms,
-        )
+        let feed = locked(&self.feed);
+        let queue_ms = feed.frames_to_ms(feed.ring.queued_frames());
+        let callback_ms = feed.callback_ms();
+        tracing::debug!(
+            queue_ms = format!("{queue_ms:.1}"),
+            device_ms = format!("{:.1}", f64::from(feed.ring.device_micros()) / 1000.0),
+            callback_ms = format!("{callback_ms:.1}"),
+            target_ms = format!("{:.1}", feed.control.target_ms(callback_ms)),
+            margin_ms = format!("{:.1}", feed.control.margin_ms()),
+            "sound latency"
+        );
+        let (underruns, breaks) = feed.ring.take_trouble();
+        (underruns, breaks, queue_ms)
     }
 
     /// Queues interleaved stereo samples from the core.
     pub(crate) fn push(&mut self, samples: &[i16]) {
-        if self.stream.is_none() || samples.is_empty() {
+        let broken = locked(&self.feed).ring.is_broken();
+        if broken {
+            self.reopen();
+        }
+        if samples.len() < 2 || self.backend.is_none() {
             return;
         }
-        let samples = if self.gain < 1.0 {
-            // A curve, so the low half of the slider is still audible.
-            let gain = self.gain * self.gain;
-            self.scaled.clear();
-            #[allow(clippy::cast_possible_truncation)] // scaled down, always in range
-            self.scaled
-                .extend(samples.iter().map(|&s| (f32::from(s) * gain) as i16));
-            &self.scaled[..]
-        } else {
-            samples
-        };
-        let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-        #[allow(clippy::cast_precision_loss)] // buffer sizes are tiny
-        let queued = (buffer.len() / 2) as f64;
-        let error = ((self.target - queued) / self.target).clamp(-1.0, 1.0);
-        self.resampler
-            .process(samples, (1.0 - MAX_RATE_BEND * error) / self.pace, &mut buffer);
-        // Far more than the target (sound that piled up while nothing
-        // played, or a burst from the network): skip to the target at once
-        // instead of bending for many seconds with the sound lagging behind.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // small sizes
-        let target = self.target as usize * 2;
-        let limit = if queued > self.target * PILE_UP {
-            target
-        } else {
-            self.limit
-        };
-        let excess = buffer.len().saturating_sub(limit);
-        buffer.drain(..excess - excess % 2);
+        locked(&self.feed).push(samples, false);
     }
-}
 
-impl Drop for Audio {
-    fn drop(&mut self) {
-        if let Some(stream) = &self.stream {
-            let _ = stream.pause();
+    /// The device failed (unplugged, or the default changed): tries again
+    /// now and then.
+    fn reopen(&mut self) {
+        if self.last_open.elapsed() < REOPEN_AFTER {
+            return;
+        }
+        self.last_open = Instant::now();
+        self.backend = None; // stops the old stream
+        let ring = Arc::new(Ring::new());
+        let opened = open(&ring);
+        let mut feed = locked(&self.feed);
+        match opened {
+            Ok((backend, rate)) => {
+                tracing::info!(rate, "sound output reopened");
+                self.backend = Some(backend);
+                feed.ready = true;
+                feed.ring = ring;
+                feed.out_rate = rate;
+                feed.resampler = Resampler::new(feed.in_rate, rate);
+                feed.seen_breaks = 0;
+                feed.last_push = None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no sound output");
+                // Stay broken: the next try comes after the pause.
+                feed.ready = false;
+                feed.ring = ring;
+                feed.ring.set_broken();
+            }
         }
     }
 }
 
-fn open(buffer: &Shared) -> anyhow::Result<(cpal::Stream, f64)> {
+impl Feed {
+    fn set_input_rate(&mut self, in_rate: f64) {
+        if (in_rate - self.in_rate).abs() >= 0.5 {
+            self.in_rate = in_rate;
+            self.resampler = Resampler::new(in_rate, self.out_rate);
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)] // small buffer sizes
+    fn frames_to_ms(&self, frames: usize) -> f64 {
+        frames as f64 * 1000.0 / self.out_rate
+    }
+
+    /// What the device pulls at a time, in milliseconds.
+    fn callback_ms(&self) -> f64 {
+        self.ring
+            .callback_frames()
+            .map_or(FIRST_CALLBACK_MS, |frames| self.frames_to_ms(frames))
+    }
+
+    /// Queues interleaved stereo samples; `live` ones come over a network, in
+    /// blocks that arrive when they please.
+    fn push(&mut self, samples: &[i16], live: bool) {
+        let now = Instant::now();
+        let gap = self.last_push.replace(now).map(|last| now.duration_since(last));
+        let breaks = self.ring.break_total();
+        if breaks != self.seen_breaks {
+            self.seen_breaks = breaks;
+            // Running dry because the game paused is not a reason to buffer
+            // more; because it was late is.
+            let running = gap.is_some_and(|gap| gap < RUNNING);
+            tracing::debug!(
+                running,
+                queue_ms = format!("{:.1}", self.frames_to_ms(self.ring.queued_frames())),
+                margin_ms = format!("{:.1}", self.control.margin_ms()),
+                "sound broke up"
+            );
+            let settled = self.started.is_some_and(|t| now.duration_since(t) >= GRACE);
+            if running
+                && settled
+                && self
+                    .last_glitch
+                    .is_none_or(|t| now.duration_since(t) >= GLITCH_EPISODE)
+            {
+                self.last_glitch = Some(now);
+                let late = self
+                    .ring
+                    .since_break()
+                    .map_or(0.0, |ago| ago.as_secs_f64() * 1000.0);
+                self.control.glitch(late);
+            }
+        }
+        let callback_ms = self.callback_ms();
+        let queue_ms = self.frames_to_ms(self.ring.queued_frames());
+        #[allow(clippy::cast_precision_loss)] // a frame's worth of samples
+        let block_ms = (samples.len() / 2) as f64 * 1000.0 / self.in_rate.max(1.0);
+        if gap.is_none_or(|gap| gap >= PAUSE) {
+            // Starting or resuming: what the queue held before says nothing.
+            self.control.restart();
+            self.started = Some(now);
+        }
+        if live {
+            // Over a network sound arrives when it pleases: keep a little more.
+            self.control.set_floor(LIVE_FLOOR_MS);
+        }
+        let steer = self.control.steer(queue_ms, callback_ms, block_ms);
+        if steer.cut_ms > 0.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few thousand samples
+            self.ring
+                .skip((steer.cut_ms * self.out_rate / 1000.0) as usize * 2);
+        }
+        // A curve, so the low half of the slider is still audible.
+        let gain_to = self.gain * self.gain;
+        self.scratch.clear();
+        self.resampler.process(
+            samples,
+            steer.bend / self.pace,
+            (self.gain_now, gain_to),
+            &mut self.scratch,
+        );
+        self.gain_now = gain_to;
+        // After running dry (or at the start) wait for the target plus one
+        // block: that is what the queue holds just after a push when it is
+        // right before the next one.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few hundred frames
+        self.ring.set_refill(
+            ((self.control.target_ms(callback_ms) + block_ms / self.pace) * self.out_rate / 1000.0) as usize,
+        );
+        self.ring.push(&self.scratch);
+    }
+}
+
+/// Opens the best output there is: the low-latency one on Windows, else (or
+/// when it fails) cpal's default device.
+fn open(ring: &Arc<Ring>) -> anyhow::Result<(Backend, f64)> {
+    #[cfg(windows)]
+    if std::env::var_os("OVERLAN_PLAY_CPAL_AUDIO").is_none() {
+        // Test knob: a period in frames instead of the shortest.
+        let period = std::env::var("OVERLAN_PLAY_AUDIO_PERIOD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        match wasapi::Stream::open(ring.clone(), period) {
+            Ok((stream, opened)) => {
+                tracing::info!(
+                    rate = opened.rate,
+                    channels = opened.channels,
+                    period_frames = opened.period_frames,
+                    period_ms = format!("{:.2}", f64::from(opened.period_frames) * 1000.0 / opened.rate),
+                    shortest_frames = opened.min_period_frames,
+                    buffer_frames = opened.buffer_frames,
+                    fill_frames = opened.fill_frames,
+                    buffer_ms = format!("{:.2}", f64::from(opened.buffer_frames) * 1000.0 / opened.rate),
+                    "sound output (low latency)"
+                );
+                return Ok((Backend::Wasapi(stream), opened.rate));
+            }
+            Err(error) => tracing::info!(%error, "no low-latency sound output, using the standard one"),
+        }
+    }
+    open_cpal(ring)
+}
+
+fn open_cpal(ring: &Arc<Ring>) -> anyhow::Result<(Backend, f64)> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| anyhow::anyhow!("no output device"))?;
     let supported = device.default_output_config()?;
     let format = supported.sample_format();
+    let range = *supported.buffer_size();
     let config: StreamConfig = supported.into();
     let rate = f64::from(config.sample_rate);
-    let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, config, buffer.clone())?,
-        SampleFormat::I16 => build::<i16>(&device, config, buffer.clone())?,
-        SampleFormat::U16 => build::<u16>(&device, config, buffer.clone())?,
-        SampleFormat::I32 => build::<i32>(&device, config, buffer.clone())?,
-        other => anyhow::bail!("unsupported sample format {other}"),
+    // A small fixed buffer where the device lets us choose one.
+    let small = match range {
+        cpal::SupportedBufferSize::Range { min, max } => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few hundred frames
+            let wanted = (rate * CPAL_BUFFER_MS / 1000.0) as u32;
+            Some(wanted.clamp(min, max))
+        }
+        cpal::SupportedBufferSize::Unknown => None,
     };
-    stream.play()?;
-    Ok((stream, rate))
+    let attempts = small
+        .map(|frames| StreamConfig {
+            buffer_size: cpal::BufferSize::Fixed(frames),
+            ..config
+        })
+        .into_iter()
+        .chain(std::iter::once(config));
+    let mut last_error = None;
+    for attempt in attempts {
+        let fixed = matches!(attempt.buffer_size, cpal::BufferSize::Fixed(_));
+        let built = match format {
+            SampleFormat::F32 => build::<f32>(&device, attempt, ring.clone()),
+            SampleFormat::I16 => build::<i16>(&device, attempt, ring.clone()),
+            SampleFormat::U16 => build::<u16>(&device, attempt, ring.clone()),
+            SampleFormat::I32 => build::<i32>(&device, attempt, ring.clone()),
+            other => anyhow::bail!("unsupported sample format {other}"),
+        };
+        match built.and_then(|stream| {
+            stream.play()?;
+            Ok(stream)
+        }) {
+            Ok(stream) => {
+                tracing::info!(rate, fixed_buffer = fixed, "sound output (standard)");
+                return Ok((Backend::Cpal(stream), rate));
+            }
+            Err(error) => {
+                tracing::debug!(%error, fixed, "sound output attempt failed");
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no sound output")))
 }
 
-fn build<T>(device: &cpal::Device, config: StreamConfig, buffer: Shared) -> anyhow::Result<cpal::Stream>
+fn build<T>(device: &cpal::Device, config: StreamConfig, ring: Arc<Ring>) -> anyhow::Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let channels = usize::from(config.channels);
-    let mut playback = Playback::default();
+    let channels = usize::from(config.channels).max(1);
+    let mut player = Player::default();
+    let mut scratch: Vec<f32> = Vec::new();
+    let broken = ring.clone();
     let stream = device.build_output_stream(
         config,
-        move |data: &mut [T], _| {
-            let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-            let wanted = data.len() / channels.max(1) * 2;
-            let play = playback.play(buffer.len(), wanted, REFILL.load(Ordering::Relaxed));
-            if !play {
-                data.fill(T::from_sample(0.0));
-                return;
-            }
-            for frame in data.chunks_mut(channels) {
-                let (left, right) = match (buffer.pop_front(), buffer.pop_front()) {
-                    (Some(left), Some(right)) => (left, right),
-                    _ => (0.0, 0.0),
-                };
+        move |data: &mut [T], info| {
+            let frames = data.len() / channels;
+            scratch.clear();
+            scratch.resize(frames * 2, 0.0);
+            player.render(&ring, &mut scratch);
+            ring.set_callback_frames(frames);
+            for (frame, sound) in data.chunks_exact_mut(channels).zip(scratch.as_chunks::<2>().0) {
                 for (i, sample) in frame.iter_mut().enumerate() {
-                    let value = match i {
-                        0 => left,
-                        1 => right,
+                    *sample = T::from_sample(match i {
+                        0 => sound[0],
+                        1 => sound[1],
                         _ => 0.0,
-                    };
-                    *sample = T::from_sample(value);
+                    });
                 }
             }
+            let time = info.timestamp();
+            let ahead = time.playback.duration_since(time.callback);
+            #[allow(clippy::cast_possible_truncation)] // a few milliseconds
+            ring.set_device_micros(ahead.as_micros().min(u128::from(u32::MAX)) as u32);
         },
-        |error| tracing::warn!(%error, "sound output error"),
+        move |error| {
+            tracing::warn!(%error, "sound output error");
+            broken.set_broken();
+        },
         None,
     )?;
     Ok(stream)
 }
 
-/// When the device may play: after running short it stays silent until the
-/// queue is back at the target, so a stall costs one short gap rather than
-/// a run of crackles as every sample is played the moment it arrives.
-#[derive(Debug, Default)]
-struct Playback {
-    /// Sound came at least once: running short from then on is a break.
-    fed: bool,
-    starved: bool,
-}
-
-impl Playback {
-    /// A callback wants `wanted` samples with `queued` in the buffer and
-    /// `refill` to gather after a break: whether to play now.
-    fn play(&mut self, queued: usize, wanted: usize, refill: usize) -> bool {
-        self.fed |= queued > 0;
-        if !self.fed {
-            return true;
+impl Drop for Audio {
+    fn drop(&mut self) {
+        if let Some(Backend::Cpal(stream)) = &self.backend {
+            let _ = stream.pause();
         }
-        if queued < wanted {
-            UNDERRUNS.fetch_add(1, Ordering::Relaxed);
-            if !self.starved {
-                self.starved = true;
-                BREAKS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        if self.starved && queued >= wanted.max(refill) {
-            self.starved = false;
-        }
-        !self.starved
-    }
-}
-
-/// Linear stereo resampler that carries its position across calls.
-#[derive(Debug)]
-struct Resampler {
-    step: f64,
-    position: f64,
-    last: [f32; 2],
-}
-
-impl Resampler {
-    fn new(in_rate: f64, out_rate: f64) -> Self {
-        Self {
-            step: in_rate.max(1.0) / out_rate.max(1.0),
-            position: 0.0,
-            last: [0.0; 2],
-        }
-    }
-
-    /// Resamples `samples` (interleaved stereo `i16`), stretching the output
-    /// by `1 / bend`, and appends the result to `out`.
-    fn process(&mut self, samples: &[i16], bend: f64, out: &mut VecDeque<f32>) {
-        let frames: Vec<[f32; 2]> = std::iter::once(self.last)
-            .chain(
-                samples
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&[l, r]| [f32::from(l) / 32768.0, f32::from(r) / 32768.0]),
-            )
-            .collect();
-        #[allow(clippy::cast_precision_loss)] // a few thousand frames at most
-        let end = (frames.len() - 1) as f64;
-        let step = self.step * bend;
-        while self.position < end {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 <= position < end
-            let index = self.position as usize;
-            #[allow(clippy::cast_possible_truncation)] // a fraction in 0..1
-            let t = (self.position - self.position.floor()) as f32;
-            let (a, b) = (frames[index], frames[index + 1]);
-            out.push_back(a[0] + (b[0] - a[0]) * t);
-            out.push_back(a[1] + (b[1] - a[1]) * t);
-            self.position += step;
-        }
-        self.position -= end;
-        if let Some(&last) = frames.last() {
-            self.last = last;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn after_running_short_the_sound_waits_to_refill() {
-        let mut playback = Playback::default();
-        // Nothing ever came: silence is not a break.
-        assert!(playback.play(0, 960, 4800));
-        assert!(playback.play(9600, 960, 4800));
-        // Short: one break, then silence until the target is back, even
-        // when one callback's worth has arrived.
-        assert!(!playback.play(500, 960, 4800));
-        assert!(!playback.play(1000, 960, 4800));
-        assert!(!playback.play(4000, 960, 4800));
-        assert!(playback.play(4800, 960, 4800));
-        assert!(playback.play(3840, 960, 4800));
-    }
-
-    #[test]
-    fn resampling_keeps_the_duration() {
-        let mut resampler = Resampler::new(32_000.0, 48_000.0);
-        let mut out = VecDeque::new();
-        let second = vec![1000i16; 32_000 * 2];
-        resampler.process(&second, 1.0, &mut out);
-        let produced = out.len() / 2;
-        assert!((47_990..=48_010).contains(&produced), "{produced}");
-    }
-
-    #[test]
-    fn bending_changes_the_output_length() {
-        let mut slow = Resampler::new(48_000.0, 48_000.0);
-        let mut fast = Resampler::new(48_000.0, 48_000.0);
-        let (mut a, mut b) = (VecDeque::new(), VecDeque::new());
-        let chunk = vec![0i16; 4800 * 2];
-        slow.process(&chunk, 0.995, &mut a);
-        fast.process(&chunk, 1.005, &mut b);
-        assert!(a.len() > b.len());
     }
 }
