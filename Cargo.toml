@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "tools/*"]
+# Frozen copies of released crates, used only by the cross-version tests.
+exclude = ["crates/overlan-compat/v0.13.0"]
 
 [workspace.package]
 version = "0.13.0"

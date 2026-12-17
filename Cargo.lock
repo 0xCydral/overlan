@@ -3678,12 +3678,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "overlan-compat"
+version = "0.13.0"
+dependencies = [
+ "overlan-core",
+ "overlan-core-v013",
+ "overlan-crypto",
+ "overlan-crypto-v013",
+ "overlan-proto",
+ "overlan-proto-v013",
+ "overlan-server",
+ "overlan-server-v013",
+ "rand 0.8.8",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "overlan-core"
 version = "0.13.0"
 dependencies = [
  "overlan-crypto",
  "overlan-proto",
  "overlan-server",
+ "rand 0.8.8",
+ "tracing",
+]
+
+[[package]]
+name = "overlan-core-v013"
+version = "0.13.0"
+dependencies = [
+ "overlan-crypto-v013",
+ "overlan-proto-v013",
  "rand 0.8.8",
  "tracing",
 ]
@@ -3697,6 +3724,24 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "overlan-proto",
+ "rand 0.8.8",
+ "serde",
+ "snow",
+ "subtle",
+ "thiserror 2.0.21",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "overlan-crypto-v013"
+version = "0.13.0"
+dependencies = [
+ "argon2",
+ "blake2",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "overlan-proto-v013",
  "rand 0.8.8",
  "serde",
  "snow",
@@ -3777,6 +3822,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "overlan-proto-v013"
+version = "0.13.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "overlan-server"
 version = "0.13.0"
 dependencies = [
@@ -3791,6 +3845,21 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "overlan-server-v013"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "overlan-crypto-v013",
+ "overlan-proto-v013",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

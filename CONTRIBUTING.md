@@ -30,6 +30,12 @@ Example: `feat(crypto): add sliding replay window`
 - Unit tests next to the code (`#[cfg(test)] mod tests`).
 - Cross-crate behaviour in `tests/` integration tests.
 - Protocol parsers get round-trip tests and malformed-input tests.
+- Network behaviour is tested on the deterministic simulator in
+  `crates/overlan-core/tests/support` (loss, NATs, restarts, sleep).
+- Members update at different times: `crates/overlan-compat` runs the last
+  release (frozen in `crates/overlan-compat/v0.13.0`) and this build together,
+  around either server, and a mixed pair must do as well as a pair of the
+  sending member's version. A change that breaks it breaks real games.
 
 ## Branches
 
