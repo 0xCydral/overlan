@@ -54,6 +54,15 @@ pub(crate) struct Captured {
     pub(crate) arrived: Instant,
     /// How long cutting it out and copying it to memory took.
     pub(crate) copy: Duration,
+    /// Since the program presented it (only pictures the program hands over).
+    pub(crate) age: Option<Duration>,
+    /// How long the program itself took from presenting to having it ready.
+    pub(crate) fork: Option<Duration>,
+    /// When the program presented it (clock ticks, see `frames`).
+    pub(crate) present: Option<i64>,
+    /// When the compositor composed the window's picture, in 100 ns since
+    /// boot (a window capture only; for comparing it with the program's own).
+    pub(crate) composed: Option<i64>,
 }
 
 /// The newest picture, waiting to be taken.
@@ -146,6 +155,7 @@ impl Capture {
                 let start = Instant::now();
                 let picture = gpu.read(&frame);
                 let copy = start.elapsed();
+                let composed = frame.SystemRelativeTime().ok().map(|t| t.Duration);
                 let size = frame.ContentSize()?;
                 if size != gpu.pool_size && size.Width > 0 && size.Height > 0 {
                     gpu.pool_size = size;
@@ -157,6 +167,10 @@ impl Capture {
                         frame,
                         arrived: start,
                         copy,
+                        age: None,
+                        fork: None,
+                        present: None,
+                        composed,
                     }),
                     Ok(None) => {}
                     Err(error) => tracing::debug!(%error, "cannot read a captured picture"),

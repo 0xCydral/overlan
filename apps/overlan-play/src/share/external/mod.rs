@@ -12,6 +12,9 @@
 mod capture;
 // Used by the Windows host only; tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
+mod frames;
+// Used by the Windows host only; tested everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod pads;
 #[cfg(windows)]
 mod sound;
@@ -59,17 +62,23 @@ pub(crate) fn run(_shared: &Shared<'_>, _settings: &Settings) -> Result<()> {
 
 #[cfg(windows)]
 mod host {
+    use std::collections::VecDeque;
+    use std::fmt::Write as _;
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
-    use overlan_lobby::{Mode, Room, Table};
+    use overlan_lobby::{Mode as RoomMode, Room, Table};
+    use rand::RngCore as _;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
 
     use super::Shared;
     use super::capture::{Capture, Captured};
+    use super::frames::{COMMAND_STOP, COMMAND_USE_PIXELS, Frames, Message, Mode, Setup};
     use super::pads::{LAST_PLAYER, PadBridge};
     use super::sound::{SAMPLE_RATE, Sound};
     use super::{usage, window};
@@ -91,6 +100,7 @@ mod host {
     /// How often the speed is logged.
     const LOG_EVERY: Duration = Duration::from_secs(5);
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn run(shared: &Shared<'_>, settings: &Settings) -> Result<()> {
         // Window positions in real pixels, whatever the display scaling.
         // SAFETY: a process-wide setting made before any window exists.
@@ -100,7 +110,8 @@ mod host {
         let mut pads = PadBridge::open().context("cannot open the controls connection")?;
         let mut share = open_room(shared, settings, players)?;
 
-        let mut child = start_program(shared, &pads, players)?;
+        let secret = frames_secret();
+        let mut child = start_program(shared, &pads, players, secret.as_deref())?;
         let sound = Sound::start(child.id())
             .inspect_err(|error| tracing::warn!("{error:#}; sharing without sound"))
             .ok();
@@ -109,6 +120,7 @@ mod host {
         let mut last: Option<(Frame, Instant)> = None;
         let mut samples = Vec::new();
         let mut speed = Speed::new(&child);
+        let mut source = Source::new(secret);
         loop {
             if let Some(status) = child.try_wait()? {
                 tracing::info!(%status, "the shared program closed");
@@ -117,6 +129,7 @@ mod host {
                 }
                 bail!("the shared program stopped unexpectedly ({status})");
             }
+            source.hear(&mut pads, &child);
             if capture
                 .as_ref()
                 .is_some_and(|c| c.closed() || !c.target().render.alive())
@@ -124,7 +137,11 @@ mod host {
                 tracing::info!("the program's game window closed");
                 capture = None;
             }
-            if capture.is_none() && last_look.is_none_or(|t| t.elapsed() >= LOOK_EVERY) {
+            // The window is captured until the program's own pictures flow
+            // (and again whenever they stop: loading screens, a paused game).
+            if source.live() && !source.compare {
+                capture = None;
+            } else if capture.is_none() && last_look.is_none_or(|t| t.elapsed() >= LOOK_EVERY) {
                 last_look = Some(Instant::now());
                 capture = window::find(child.id()).and_then(|target| {
                     Capture::start(target)
@@ -132,12 +149,30 @@ mod host {
                         .ok()
                 });
             }
-            let captured = match &capture {
-                Some(capture) if !capture.target().minimized() => capture.next(WAIT),
+            let program = source.next(WAIT);
+            let window = match &capture {
+                Some(capture) if !capture.target().minimized() => {
+                    // Waits only when the program has no pictures to wait for.
+                    let wait = if source.waiting() { Duration::ZERO } else { WAIT };
+                    capture.next(wait)
+                }
                 _ => {
-                    std::thread::sleep(WAIT);
+                    if !source.waiting() {
+                        std::thread::sleep(WAIT);
+                    }
                     None
                 }
+            };
+            if let Some(window) = &window
+                && let Some((age, compose)) = source.window_latency(window)
+            {
+                speed.window_measured(age, compose);
+            }
+            let captured = match program {
+                Some(picture) => Some((picture, Via::Program)),
+                // (Comparing the two ways, the window only measures.)
+                None if source.compare && source.live() => None,
+                None => window.map(|picture| (picture, Via::Window)),
             };
 
             share.poll();
@@ -146,8 +181,19 @@ mod host {
             // A new picture goes out; so does the last one again when a
             // viewer waits for a key frame and the screen stands still.
             let mut new = None;
-            if let Some(Captured { frame, arrived, copy }) = captured {
-                speed.captured(copy);
+            if let Some((
+                Captured {
+                    frame,
+                    arrived,
+                    copy,
+                    age,
+                    fork,
+                    ..
+                },
+                via,
+            )) = captured
+            {
+                speed.captured(copy, via, age, fork);
                 new = Some(arrived);
                 last = Some((frame, Instant::now()));
             } else if share.wants_key()
@@ -174,8 +220,189 @@ mod host {
             if !block.is_empty() {
                 samples.clear();
             }
-            if let Some(report) = speed.report(&child, capture.as_ref(), pads.connected()) {
+            if let Some(report) = speed.report(&child, capture.as_ref(), pads.connected(), &source) {
                 tracing::info!("{report}");
+            }
+        }
+    }
+
+    /// The secret the program hands its pictures over under: random, unless
+    /// `OVERLAN_PLAY_FRAMES=off` says to capture the window as before (a
+    /// switch for comparing the two ways).
+    fn frames_secret() -> Option<String> {
+        if std::env::var("OVERLAN_PLAY_FRAMES").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
+            tracing::info!(
+                "the program's own pictures are off (OVERLAN_PLAY_FRAMES=off): capturing its window"
+            );
+            return None;
+        }
+        let mut bytes = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        Some(bytes.iter().fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        }))
+    }
+
+    /// The latest of `presents` (ascending) not after `composed`.
+    fn latest_before(presents: &VecDeque<i64>, composed: i64) -> Option<i64> {
+        presents.iter().rev().find(|&&p| p <= composed).copied()
+    }
+
+    /// Where a picture came from.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Via {
+        Program,
+        Window,
+    }
+
+    /// The program's own pictures: asked for at its start, announced over
+    /// the controls connection, opened here, and given up (for the window
+    /// capture) when they cannot be opened or stop coming.
+    #[allow(clippy::struct_excessive_bools)]
+    struct Source {
+        secret: Option<String>,
+        frames: Option<Frames>,
+        setup: Option<Setup>,
+        /// The program was asked for pixels already.
+        asked_pixels: bool,
+        /// No more pictures from the program this run.
+        off: bool,
+        last_picture: Option<Instant>,
+        silent_logged: bool,
+        /// `OVERLAN_PLAY_FRAMES=compare`: the window is captured as well, only to
+        /// measure how much later than the program's own pictures it delivers.
+        compare: bool,
+        /// When the program presented its latest pictures (clock ticks).
+        presents: VecDeque<i64>,
+        clock_offset: i64,
+    }
+
+    /// The program's pictures count as flowing for this long after the last.
+    const SILENT_AFTER: Duration = Duration::from_millis(1500);
+
+    impl Source {
+        fn new(secret: Option<String>) -> Self {
+            Self {
+                off: secret.is_none(),
+                secret,
+                frames: None,
+                setup: None,
+                asked_pixels: false,
+                last_picture: None,
+                silent_logged: false,
+                compare: std::env::var("OVERLAN_PLAY_FRAMES")
+                    .is_ok_and(|v| v.eq_ignore_ascii_case("compare")),
+                presents: VecDeque::new(),
+                clock_offset: i64::MAX,
+            }
+        }
+
+        /// How late the window's picture is (since the program presented what it
+        /// shows, and of that how much the compositor took), when comparing.
+        fn window_latency(&mut self, window: &Captured) -> Option<(Duration, Duration)> {
+            let freq = self.frames.as_ref()?.frequency();
+            let composed = window.composed? * freq / 10_000_000;
+            // The compositor's clock has an offset from this one that is not known:
+            // the quickest delivery seen is taken to have been immediate.
+            let offset = self.clock_offset.min(Frames::now() - composed);
+            self.clock_offset = offset;
+            let composed = composed + offset;
+            let present = latest_before(&self.presents, composed)?;
+            #[allow(clippy::cast_precision_loss)] // ticks of seconds, far below 2^52
+            let ticks = |t: i64| Duration::from_secs_f64(t.max(0) as f64 / freq as f64);
+            Some((ticks(Frames::now() - present), ticks(composed - present)))
+        }
+
+        /// Reads what the program says about its pictures.
+        fn hear(&mut self, pads: &mut PadBridge, child: &Child) {
+            let Some(secret) = self.secret.clone() else {
+                return;
+            };
+            for message in pads.messages() {
+                match message {
+                    Message::Setup(setup) => {
+                        if self.off || (self.frames.is_some() && self.setup.as_ref() == Some(&setup)) {
+                            continue;
+                        }
+                        let process = HANDLE(child.as_raw_handle());
+                        match Frames::open(&secret, &setup, process) {
+                            Ok((frames, records)) => {
+                                for record in &records {
+                                    pads.send_record(record);
+                                }
+                                tracing::info!(
+                                    mode = ?frames.mode(),
+                                    slots = setup.slots,
+                                    "the shared program hands its pictures over"
+                                );
+                                self.frames = Some(frames);
+                                self.setup = Some(setup);
+                                self.last_picture = None;
+                                self.silent_logged = false;
+                            }
+                            Err(error) => {
+                                self.frames = None;
+                                self.setup = None;
+                                if setup.mode == Mode::Texture && !self.asked_pixels {
+                                    tracing::warn!("{error:#}; asking the program for pixels instead");
+                                    self.asked_pixels = true;
+                                    pads.command(COMMAND_USE_PIXELS);
+                                } else {
+                                    tracing::warn!("{error:#}; capturing the program's window instead");
+                                    self.off = true;
+                                    pads.command(COMMAND_STOP);
+                                }
+                            }
+                        }
+                    }
+                    Message::Stopped => {
+                        if !self.off {
+                            tracing::warn!(
+                                "the shared program stopped handing pictures over; capturing its window"
+                            );
+                        }
+                        self.frames = None;
+                        self.off = true;
+                    }
+                }
+            }
+        }
+
+        /// Whether the program's pictures are flowing.
+        fn live(&self) -> bool {
+            self.frames.is_some() && self.last_picture.is_some_and(|t| t.elapsed() < SILENT_AFTER)
+        }
+
+        /// Whether there are program pictures to wait for.
+        fn waiting(&self) -> bool {
+            self.frames.is_some()
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<Captured> {
+            let frames = self.frames.as_mut()?;
+            let picture = frames.next(wait);
+            if let Some(present) = picture.as_ref().and_then(|p| p.present) {
+                self.presents.push_back(present);
+                if self.presents.len() > 256 {
+                    self.presents.pop_front();
+                }
+            }
+            if picture.is_some() {
+                self.last_picture = Some(Instant::now());
+                self.silent_logged = false;
+            } else if !self.silent_logged && self.last_picture.is_some_and(|t| t.elapsed() >= SILENT_AFTER) {
+                self.silent_logged = true;
+                tracing::info!("no picture from the program for a while: its window is captured meanwhile");
+            }
+            picture
+        }
+
+        fn label(&self) -> &'static str {
+            match self.frames.as_ref().map(Frames::mode) {
+                Some(Mode::Texture) => "program texture",
+                Some(Mode::Pixels) => "program pixels",
+                None => "window",
             }
         }
     }
@@ -196,7 +423,7 @@ mod host {
             game: format!("{}:{size}", name(shared.game.file_name())),
             size,
             core: format!("program:{}", name(shared.program.file_stem())),
-            mode: Mode::Share,
+            mode: RoomMode::Share,
             udp_port: shared.udp_port,
             delay: 0,
             options: std::collections::BTreeMap::new(),
@@ -208,7 +435,12 @@ mod host {
         ShareHost::start(room, shared.udp_port, settings.quality, shared.host_name)
     }
 
-    fn start_program(shared: &Shared<'_>, pads: &PadBridge, players: u8) -> Result<Child> {
+    fn start_program(
+        shared: &Shared<'_>,
+        pads: &PadBridge,
+        players: u8,
+        frames: Option<&str>,
+    ) -> Result<Child> {
         let mut command = Command::new(shared.program);
         command
             .arg("--overlan-pads")
@@ -216,7 +448,13 @@ mod host {
             .arg("--overlan-token")
             .arg(pads.token())
             .arg("--overlan-players")
-            .arg(players.to_string())
+            .arg(players.to_string());
+        // Only a program that knows the option takes it; an older one reads it as a
+        // path to open, which the game given last replaces.
+        if let Some(secret) = frames {
+            command.arg("--overlan-frames").arg(secret);
+        }
+        command
             .args(shared.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -244,6 +482,16 @@ mod host {
         latency: Duration,
         own_cpu: Duration,
         program_cpu: Duration,
+        /// Pictures handed over by the program, and how long they took from its
+        /// Present to being in memory here (and in the program alone).
+        handed: u32,
+        age: Duration,
+        age_max: Duration,
+        fork: Duration,
+        /// Comparing: the window's pictures, since the program presented them.
+        window: u32,
+        window_age: Duration,
+        window_compose: Duration,
     }
 
     impl Speed {
@@ -257,12 +505,31 @@ mod host {
                 latency: Duration::ZERO,
                 own_cpu: usage::own(),
                 program_cpu: usage::of(child),
+                handed: 0,
+                age: Duration::ZERO,
+                age_max: Duration::ZERO,
+                fork: Duration::ZERO,
+                window: 0,
+                window_age: Duration::ZERO,
+                window_compose: Duration::ZERO,
             }
         }
 
-        fn captured(&mut self, copy: Duration) {
+        fn captured(&mut self, copy: Duration, via: Via, age: Option<Duration>, fork: Option<Duration>) {
             self.captured += 1;
             self.copy += copy;
+            if via == Via::Program {
+                self.handed += 1;
+                self.age += age.unwrap_or_default();
+                self.age_max = self.age_max.max(age.unwrap_or_default());
+                self.fork += fork.unwrap_or_default();
+            }
+        }
+
+        fn window_measured(&mut self, age: Duration, compose: Duration) {
+            self.window += 1;
+            self.window_age += age;
+            self.window_compose += compose;
         }
 
         fn sent(&mut self, arrived: Instant, encode: Duration) {
@@ -271,7 +538,13 @@ mod host {
             self.latency += arrived.elapsed();
         }
 
-        fn report(&mut self, child: &Child, capture: Option<&Capture>, controls: bool) -> Option<String> {
+        fn report(
+            &mut self,
+            child: &Child,
+            capture: Option<&Capture>,
+            controls: bool,
+            source: &Source,
+        ) -> Option<String> {
             let elapsed = self.since.elapsed();
             if elapsed < LOG_EVERY {
                 return None;
@@ -282,12 +555,24 @@ mod host {
             let cpu = |used: Duration| used.as_secs_f64() * 100.0 / seconds;
             let (own, program) = (usage::own(), usage::of(child));
             let report = format!(
-                "sharing: captured {:.1}/s (copy {:.2} ms, {} replaced), sent {:.1}/s \
+                "sharing [{}]: captured {:.1}/s (copy {:.2} ms, {} replaced; present to encoder {}), sent {:.1}/s \
                  (encode+send {:.2} ms, capture to sent {:.2} ms), cpu: overlan-play {:.0}%, program {:.0}%, \
                  friends' controls {}",
+                source.label(),
                 f64::from(self.captured) / seconds,
                 ms(self.copy, self.captured),
                 capture.map_or(0, Capture::take_dropped),
+                if self.handed == 0 {
+                    "n/a".to_owned()
+                } else {
+                    format!(
+                        "{:.2} ms avg, {:.2} max, {:.2} in the program, {} pictures",
+                        ms(self.age, self.handed),
+                        self.age_max.as_secs_f64() * 1000.0,
+                        ms(self.fork, self.handed),
+                        self.handed
+                    )
+                },
                 f64::from(self.sent) / seconds,
                 ms(self.encode, self.sent),
                 ms(self.latency, self.sent),
@@ -295,6 +580,16 @@ mod host {
                 cpu(program.saturating_sub(self.program_cpu)),
                 if controls { "connected" } else { "waiting" },
             );
+            let report = if self.window == 0 {
+                report
+            } else {
+                format!(
+                    "{report}; window capture for comparison: present to encoder {:.2} ms avg (compositor {:.2} ms), {} pictures",
+                    ms(self.window_age, self.window),
+                    ms(self.window_compose, self.window),
+                    self.window
+                )
+            };
             *self = Self::new(child);
             Some(report)
         }
