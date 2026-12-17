@@ -31,8 +31,9 @@ use rand::rngs::OsRng;
 use tracing::{debug, info};
 
 use crate::api::{
-    Command, DirectStatus, EngineConfig, Event, IndexOwner, MAIN_SOCKET, Output, Path, PathRole, PathView,
-    PeerView, RouteReason, RouteView, ServerTransport, ServerView, SocketId, Transmit,
+    Command, DirectStatus, EngineConfig, Event, IndexOwner, MAIN_SOCKET, Output, Path, PathNote,
+    PathPreference, PathRole, PathView, PeerView, Preferences, RouteReason, RouteView, ServerTransport,
+    ServerView, SocketId, Transmit, TransportPreference,
 };
 use crate::routing::{
     self, Budget, Candidate, FORWARD_COST_MS, RACE_MARGIN_MS, Reason, Route, SWITCH_CONFIRM,
@@ -42,8 +43,32 @@ use crate::stats::{LinkQuality, LinkStats};
 
 // Server link timing.
 const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+/// UDP handshakes per server endpoint before trying the next one (or TCP),
+/// on a network where UDP never worked yet.
 const UDP_ATTEMPTS_PER_ENDPOINT: u32 = 2;
+/// The same once UDP worked in this run: a failure right after waking from
+/// sleep or a network change is most likely the network coming back, not
+/// UDP being blocked.
+const UDP_ATTEMPTS_AFTER_UDP_WORKED: u32 = 5;
+/// The same when the user asked for UDP.
+const UDP_ATTEMPTS_FORCED: u32 = 10;
 const TCP_ATTEMPTS: u32 = 2;
+/// While the server link runs over TCP, a UDP handshake is tried this long
+/// after connecting, then with a doubling pause up to `UDP_PROBE_MAX`. The
+/// TCP session keeps working meanwhile; the first UDP answer moves the link
+/// back to UDP.
+const UDP_PROBE_FIRST: Duration = Duration::from_secs(15);
+const UDP_PROBE_MIN: Duration = Duration::from_secs(30);
+const UDP_PROBE_MAX: Duration = Duration::from_secs(300);
+/// Soon after the local addresses change (another network): UDP may work
+/// there.
+const UDP_PROBE_ON_NETWORK_CHANGE: Duration = Duration::from_secs(2);
+/// A pause in ticks this long means the device slept (or the process was
+/// suspended): connections are checked again right away.
+const RESUME_GAP: Duration = Duration::from_secs(10);
+/// With TCP asked for but reached over UDP (the TCP port did not answer),
+/// TCP is tried again this often.
+const TCP_RETRY_EVERY: Duration = Duration::from_secs(300);
 const SERVER_KEEPALIVE: Duration = Duration::from_secs(15);
 /// The server answers a ping every 2 s, so this much silence means the
 /// session is gone (for example the server restarted) and it is time to
@@ -186,6 +211,7 @@ impl NatCheck {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts about the server link
 struct Link {
     transport: ServerTransport,
     endpoint: usize,
@@ -203,6 +229,26 @@ struct Link {
     next_ping: Instant,
     next_report: Instant,
     reflexive: Option<SocketAddr>,
+    /// A UDP session worked in this run.
+    udp_worked: bool,
+    /// A UDP handshake tried while the session runs over TCP: server
+    /// endpoint index, address, handshake.
+    udp_probe: Option<UdpProbe>,
+    next_udp_probe: Instant,
+    udp_probe_every: Duration,
+    udp_probes: usize,
+    /// A live UDP session is moving to TCP (the user asked for TCP): if the
+    /// TCP connection fails, the link simply stays on UDP.
+    tcp_trial: bool,
+    next_tcp_retry: Instant,
+}
+
+struct UdpProbe {
+    endpoint: usize,
+    addr: SocketAddr,
+    initiator: Initiator,
+    index: SessionIndex,
+    started: Instant,
 }
 
 struct Peer {
@@ -359,6 +405,7 @@ fn select_session<'a>(
 pub struct Engine {
     config: EngineConfig,
     link: Link,
+    prefs: Preferences,
     me: Option<ServerHello>,
     net: Option<Ipv4Net>,
     peers: HashMap<NodeId, Peer>,
@@ -421,7 +468,15 @@ impl Engine {
                 next_ping: now,
                 next_report: now + STATS_REPORT_EVERY,
                 reflexive: None,
+                udp_worked: false,
+                udp_probe: None,
+                next_udp_probe: now,
+                udp_probe_every: UDP_PROBE_MIN,
+                udp_probes: 0,
+                tcp_trial: false,
+                next_tcp_retry: now,
             },
+            prefs: Preferences::default(),
             me: None,
             net: None,
             peers: HashMap::new(),
@@ -470,6 +525,57 @@ impl Engine {
             quality: self.link.stats.quality(),
             reflexive: self.link.reflexive,
             nat_hard: self.nat.hard,
+            preference: self.prefs.transport,
+            udp_retry_in: self.udp_probe_allowed().then(|| {
+                if self.link.udp_probe.is_some() {
+                    Duration::ZERO
+                } else {
+                    self.link.next_udp_probe.saturating_duration_since(self.clock)
+                }
+            }),
+        }
+    }
+
+    /// The user's connection choices.
+    pub fn preferences(&self) -> Preferences {
+        self.prefs
+    }
+
+    /// Whether UDP is tried in the background: connected over TCP and the
+    /// user did not ask for TCP.
+    fn udp_probe_allowed(&self) -> bool {
+        self.link.confirmed
+            && matches!(self.link.transport, ServerTransport::Tcp(_))
+            && !self.link.tcp_trial
+            && self.prefs.transport != TransportPreference::Tcp
+    }
+
+    /// Why traffic to `peer` does not take the path the user asked for.
+    fn path_note(&self, peer: &Peer, path: Option<Path>) -> Option<PathNote> {
+        let path = path?;
+        match self.prefs.path {
+            PathPreference::Auto => None,
+            PathPreference::Direct => {
+                if matches!(path, Path::Direct(_)) {
+                    None
+                } else if !matches!(self.link.transport, ServerTransport::Udp(_)) {
+                    Some(PathNote::DirectServerTcp)
+                } else if self.nat.hard == Some(true) && peer.nat.as_ref().is_some_and(|(hard, _)| *hard) {
+                    Some(PathNote::DirectBothStrict)
+                } else {
+                    Some(PathNote::DirectNotOpen)
+                }
+            }
+            PathPreference::Shortcut => {
+                if matches!(path, Path::Shortcut(_)) {
+                    None
+                } else if peer.features != 0 && !peer.supports(FEATURE_SHORTCUTS) {
+                    Some(PathNote::ShortcutUnsupported)
+                } else {
+                    Some(PathNote::ShortcutNoMember)
+                }
+            }
+            PathPreference::Relay => (path != Path::Relay).then_some(PathNote::RelayServerDown),
         }
     }
 
@@ -480,13 +586,15 @@ impl Engine {
             .values()
             .map(|p| {
                 let via = p.session.as_ref().map(|_| self.via_for(p));
+                let path = via.map(|via| match via {
+                    Via::Direct(addr, _) => Path::Direct(addr),
+                    Via::Relay => Path::Relay,
+                    Via::Through(node) => Path::Shortcut(node),
+                });
                 PeerView {
                     info: p.info.clone(),
-                    path: via.map(|via| match via {
-                        Via::Direct(addr, _) => Path::Direct(addr),
-                        Via::Relay => Path::Relay,
-                        Via::Through(node) => Path::Shortcut(node),
-                    }),
+                    path,
+                    note: self.path_note(p, path),
                     quality: via
                         .and_then(|via| p.stats_for(via))
                         .map_or_else(LinkQuality::default, LinkStats::quality),
@@ -620,16 +728,114 @@ impl Engine {
         if matches!(self.link.transport, ServerTransport::Tcp(_)) {
             self.link.tcp_ready = true;
             self.link.next_attempt = now;
+            if self.link.tcp_trial {
+                // The live session continues over TCP: the server follows
+                // it there with the next datagram.
+                self.link.tcp_trial = false;
+                info!("server link moved to TCP");
+                self.send_server_plain(&[], now);
+                self.out.push_back(Output::Event(Event::PeersChanged));
+            }
         }
     }
 
     /// The TCP connection to the server closed.
     pub fn tcp_closed(&mut self, now: Instant) {
-        if matches!(self.link.transport, ServerTransport::Tcp(_)) {
-            self.link.tcp_ready = false;
-            self.server_lost(now);
-            self.use_udp(0, now);
+        if !matches!(self.link.transport, ServerTransport::Tcp(_)) {
+            return;
         }
+        self.link.tcp_ready = false;
+        if self.link.tcp_trial && self.link.session.is_some() {
+            // TCP was asked for but its port does not answer: the UDP
+            // session never stopped, keep it.
+            info!("TCP to the server failed, staying on UDP");
+            let endpoint = self.link.endpoint;
+            self.link.next_tcp_retry = now + TCP_RETRY_EVERY;
+            self.switch_to_udp(endpoint);
+            return;
+        }
+        if self.prefs.transport == TransportPreference::Tcp {
+            self.link.next_tcp_retry = now + TCP_RETRY_EVERY;
+        }
+        self.server_lost(now);
+        self.use_udp(0, now);
+    }
+
+    /// Points the live server link at UDP endpoint `endpoint` (the session
+    /// itself is unchanged).
+    fn switch_to_udp(&mut self, endpoint: usize) {
+        let Some(addr) = self.config.server_endpoints.get(endpoint).copied() else {
+            return;
+        };
+        self.link.endpoint = endpoint;
+        self.link.transport = ServerTransport::Udp(addr);
+        self.link.tcp_ready = false;
+        self.link.tcp_trial = false;
+        self.out.push_back(Output::UseTransport(self.link.transport));
+        self.out.push_back(Output::Event(Event::PeersChanged));
+    }
+
+    /// Moves a live UDP session to TCP without dropping it: the host opens
+    /// the TCP connection, datagrams queue meanwhile, and the server
+    /// follows the session to the connection it arrives on.
+    fn try_tcp(&mut self, now: Instant) {
+        let addr = self.config.server_endpoints.get(self.link.endpoint).copied();
+        let Some(addr) = addr.or_else(|| self.config.server_endpoints.first().copied()) else {
+            return;
+        };
+        self.cancel_udp_probe();
+        info!(%addr, "moving the server link to TCP");
+        self.link.transport = ServerTransport::Tcp(addr);
+        self.link.tcp_ready = false;
+        self.link.tcp_trial = true;
+        self.link.next_tcp_retry = now + TCP_RETRY_EVERY;
+        self.out.push_back(Output::UseTransport(self.link.transport));
+    }
+
+    fn set_preferences(&mut self, prefs: Preferences, now: Instant) {
+        if prefs == self.prefs {
+            return;
+        }
+        info!(transport = ?prefs.transport, path = ?prefs.path, "connection preferences");
+        let transport_changed = prefs.transport != self.prefs.transport;
+        self.prefs = prefs;
+        if transport_changed {
+            self.link.udp_probe_every = UDP_PROBE_MIN;
+            self.link.next_udp_probe = now;
+            self.link.next_tcp_retry = now;
+            match (prefs.transport, self.link.transport) {
+                (TransportPreference::Tcp, ServerTransport::Udp(_)) => {
+                    if self.link.confirmed {
+                        self.try_tcp(now);
+                    } else {
+                        if let Some((_, index, _)) = self.link.handshake.take() {
+                            self.indices.remove(&index);
+                        }
+                        self.use_tcp(now);
+                    }
+                }
+                (_, ServerTransport::Tcp(_)) if prefs.transport != TransportPreference::Tcp => {
+                    if !self.link.confirmed {
+                        // Not connected yet: start over on UDP.
+                        if let Some((_, index, _)) = self.link.handshake.take() {
+                            self.indices.remove(&index);
+                        }
+                        self.use_udp(0, now);
+                    } else if self.link.tcp_trial {
+                        // The move to TCP has not finished: stay on UDP.
+                        let endpoint = self.link.endpoint;
+                        self.switch_to_udp(endpoint);
+                    }
+                    // Connected over TCP: the UDP probe runs right away.
+                }
+                _ => {}
+            }
+        }
+        // Apply the path choice at the next evaluation, now.
+        for peer in self.peers.values_mut() {
+            peer.next_ping = now;
+        }
+        self.out.push_back(Output::Event(Event::PeersChanged));
     }
 
     /// Executes a host command.
@@ -642,14 +848,19 @@ impl Engine {
             Command::Chat(text) => self.send_server(&ClientMessage::Chat(text), now),
             Command::Admin { id, request } => self.send_server(&ClientMessage::Admin { id, request }, now),
             Command::SetLocalEndpoints(list) => {
+                let changed = !self.locals.is_empty() && list != self.locals;
                 self.locals = list;
                 self.send_server(&ClientMessage::Endpoints(self.locals.clone()), now);
+                if changed {
+                    self.network_changed(now);
+                }
             }
             Command::Reconnect { device_name } => {
                 self.config.device_name = device_name;
                 self.server_lost(now);
                 self.link.next_attempt = now;
             }
+            Command::SetPreferences(prefs) => self.set_preferences(prefs, now),
         }
     }
 
@@ -668,7 +879,10 @@ impl Engine {
         let Ok(parsed) = Datagram::parse(datagram) else {
             return;
         };
-        let from_server = socket == MAIN_SOCKET && self.link.transport == ServerTransport::Udp(from);
+        // Any of the server's endpoints, not only the one in use: while the
+        // link moves between UDP and TCP the server may still answer on the
+        // other one. Everything from it is authenticated by the session.
+        let from_server = socket == MAIN_SOCKET && self.config.server_endpoints.contains(&from);
         let via = Via::Direct(from, socket);
         match parsed {
             Datagram::HandshakeResponse {
@@ -676,7 +890,8 @@ impl Engine {
                 receiver,
                 noise,
             } => {
-                if from_server
+                if socket == MAIN_SOCKET
+                    && self.link.transport == ServerTransport::Udp(from)
                     && self
                         .link
                         .handshake
@@ -684,6 +899,14 @@ impl Engine {
                         .is_some_and(|(_, i, _)| *i == receiver)
                 {
                     self.finish_server_handshake(sender, noise, now);
+                } else if from_server
+                    && self
+                        .link
+                        .udp_probe
+                        .as_ref()
+                        .is_some_and(|p| p.index == receiver && p.addr == from)
+                {
+                    self.finish_udp_probe(sender, noise, now);
                 } else {
                     self.on_peer_response(via, sender, receiver, noise, now);
                 }
@@ -776,9 +999,14 @@ impl Engine {
 
     /// Periodic work; call every 100–250 ms.
     pub fn tick(&mut self, now: Instant) {
+        let gap = now.saturating_duration_since(self.clock);
         self.clock = now;
         if self.removed {
             return;
+        }
+        if gap >= RESUME_GAP {
+            info!(paused_secs = gap.as_secs(), "resumed after a pause");
+            self.network_changed(now);
         }
         self.tick_server(now);
         self.tick_peers(now);
@@ -808,6 +1036,15 @@ impl Engine {
             {
                 info!("server connection lost");
                 self.server_lost(now);
+                // Start over on the transport the user prefers: a TCP
+                // fallback must not outlive the problem that caused it.
+                match (self.prefs.transport, self.link.transport) {
+                    (TransportPreference::Tcp, ServerTransport::Udp(_)) => self.use_tcp(now),
+                    (TransportPreference::Auto | TransportPreference::Udp, ServerTransport::Tcp(_)) => {
+                        self.use_udp(0, now);
+                    }
+                    _ => {}
+                }
                 return;
             }
             let rekey = self
@@ -842,8 +1079,153 @@ impl Engine {
             if now.saturating_duration_since(self.link.last_tx) >= SERVER_KEEPALIVE {
                 self.send_server_plain(&[], now);
             }
+            self.tick_transport_choice(now);
         } else if self.link.handshake.is_none() && now >= self.link.next_attempt {
             self.start_server_handshake(now);
+        }
+    }
+
+    /// While connected: tries UDP in the background when the link runs over
+    /// TCP, and TCP when the user asked for it but the link runs over UDP.
+    fn tick_transport_choice(&mut self, now: Instant) {
+        if let Some(probe) = &self.link.udp_probe
+            && now.saturating_duration_since(probe.started) >= SERVER_HANDSHAKE_TIMEOUT
+        {
+            let index = probe.index;
+            let addr = probe.addr;
+            self.indices.remove(&index);
+            self.link.udp_probe = None;
+            let pause = self.link.udp_probe_every;
+            self.link.next_udp_probe = now + pause;
+            if self.prefs.transport == TransportPreference::Auto {
+                self.link.udp_probe_every = (pause * 2).min(UDP_PROBE_MAX);
+            }
+            debug!(%addr, retry_in_secs = pause.as_secs(), "UDP to the server still blocked");
+            // The server may have heard the probe and moved this device to
+            // UDP while its answers cannot get through: a new handshake over
+            // TCP moves it back.
+            if self.link.handshake.is_none() {
+                self.start_server_handshake(now);
+            }
+        }
+        if self.udp_probe_allowed()
+            && self.link.udp_probe.is_none()
+            && self.link.handshake.is_none()
+            && now >= self.link.next_udp_probe
+        {
+            self.start_udp_probe(now);
+        }
+        if self.prefs.transport == TransportPreference::Tcp
+            && matches!(self.link.transport, ServerTransport::Udp(_))
+            && self.link.handshake.is_none()
+            && now >= self.link.next_tcp_retry
+        {
+            self.try_tcp(now);
+        }
+    }
+
+    /// A UDP handshake with the server while the session runs over TCP.
+    /// It asks for a fresh welcome, so the server sends this device's
+    /// public address and NAT check again for the UDP path.
+    fn start_udp_probe(&mut self, now: Instant) {
+        let count = self.config.server_endpoints.len();
+        if count == 0 {
+            return;
+        }
+        let endpoint = self.link.udp_probes % count;
+        self.link.udp_probes = self.link.udp_probes.wrapping_add(1);
+        let addr = self.config.server_endpoints[endpoint];
+        let Some((initiator, index, datagram)) = self.server_init(true) else {
+            return;
+        };
+        debug!(%addr, "trying UDP to the server");
+        self.link.udp_probe = Some(UdpProbe {
+            endpoint,
+            addr,
+            initiator,
+            index,
+            started: now,
+        });
+        self.out.push_back(Output::Transmit(Transmit::Udp {
+            socket: MAIN_SOCKET,
+            to: addr,
+            datagram,
+        }));
+    }
+
+    fn cancel_udp_probe(&mut self) {
+        if let Some(probe) = self.link.udp_probe.take() {
+            self.indices.remove(&probe.index);
+        }
+    }
+
+    /// The server answered a UDP probe: the link moves to UDP with the new
+    /// session, without dropping anything (the TCP session stays valid for
+    /// its grace period).
+    fn finish_udp_probe(&mut self, sender: SessionIndex, noise: &[u8], now: Instant) {
+        let Some(probe) = self.link.udp_probe.take() else {
+            return;
+        };
+        let Ok((payload, keys)) = probe.initiator.finish(noise) else {
+            self.indices.remove(&probe.index);
+            return;
+        };
+        if ServerHello::decode(&payload).is_err() {
+            self.indices.remove(&probe.index);
+            return;
+        }
+        info!(addr = %probe.addr, "UDP to the server works again, leaving TCP");
+        // A rekey running over TCP would answer on a connection that is
+        // about to close.
+        if let Some((_, index, _)) = self.link.handshake.take() {
+            self.indices.remove(&index);
+        }
+        let session = Session::new(keys, probe.index, sender, now);
+        if let Some(old) = self.link.session.replace(session)
+            && let Some((older, _)) = self.link.previous.replace((old, now + SESSION_GRACE))
+        {
+            self.indices.remove(&older.local_index());
+        }
+        self.link.endpoint = probe.endpoint;
+        self.link.transport = ServerTransport::Udp(probe.addr);
+        self.link.tcp_ready = false;
+        self.link.tcp_trial = false;
+        self.link.attempts = 0;
+        self.link.backoff = Duration::from_secs(1);
+        self.link.udp_worked = true;
+        self.link.udp_probe_every = UDP_PROBE_MIN;
+        self.link.last_rx = now;
+        self.link.stats.reset();
+        // The welcome brings both again for the UDP path.
+        self.link.reflexive = None;
+        self.nat = NatCheck::new(now);
+        self.out.push_back(Output::UseTransport(self.link.transport));
+        // Confirm the session so the server sends the welcome.
+        self.send_server_plain(&[], now);
+        // Direct paths can be opened through the internet now.
+        for peer in self.peers.values_mut() {
+            if peer.direct.is_none() {
+                peer.next_connect = now;
+            }
+        }
+        self.out.push_back(Output::Event(Event::PeersChanged));
+    }
+
+    /// The device woke up or its network changed: try everything that waits
+    /// on a timer again soon.
+    fn network_changed(&mut self, now: Instant) {
+        if !self.link.confirmed && self.link.handshake.is_none() {
+            self.link.next_attempt = now;
+            self.link.backoff = Duration::from_secs(1);
+        }
+        if self.udp_probe_allowed() && self.link.udp_probe.is_none() {
+            self.link.udp_probe_every = UDP_PROBE_MIN;
+            self.link.next_udp_probe = self.link.next_udp_probe.min(now + UDP_PROBE_ON_NETWORK_CHANGE);
+        }
+        for peer in self.peers.values_mut() {
+            if peer.direct.is_none() {
+                peer.next_connect = now;
+            }
         }
     }
 
@@ -854,7 +1236,14 @@ impl Engine {
         }
         match self.link.transport {
             ServerTransport::Udp(_) => {
-                if self.link.attempts >= UDP_ATTEMPTS_PER_ENDPOINT {
+                let limit = if self.prefs.transport == TransportPreference::Udp {
+                    UDP_ATTEMPTS_FORCED
+                } else if self.link.udp_worked {
+                    UDP_ATTEMPTS_AFTER_UDP_WORKED
+                } else {
+                    UDP_ATTEMPTS_PER_ENDPOINT
+                };
+                if self.link.attempts >= limit {
                     let next = self.link.endpoint + 1;
                     if next < self.config.server_endpoints.len() {
                         self.use_udp(next, now);
@@ -868,6 +1257,9 @@ impl Engine {
             }
             ServerTransport::Tcp(_) => {
                 if self.link.attempts >= TCP_ATTEMPTS {
+                    // TCP does not answer either (or was asked for and its
+                    // port is closed): UDP keeps the device online.
+                    self.link.next_tcp_retry = now + TCP_RETRY_EVERY;
                     self.use_udp(0, now);
                     self.link.next_attempt = now + self.link.backoff;
                     self.link.backoff = (self.link.backoff * 2).min(MAX_BACKOFF);
@@ -886,6 +1278,7 @@ impl Engine {
         self.link.transport = ServerTransport::Udp(addr);
         self.link.attempts = 0;
         self.link.tcp_ready = false;
+        self.link.tcp_trial = false;
         self.link.next_attempt = now;
         self.out.push_back(Output::UseTransport(self.link.transport));
     }
@@ -895,10 +1288,16 @@ impl Engine {
         let Some(addr) = addr.or_else(|| self.config.server_endpoints.first().copied()) else {
             return;
         };
-        info!(%addr, "UDP unreachable, falling back to TCP");
+        if self.prefs.transport == TransportPreference::Tcp {
+            info!(%addr, "connecting over TCP");
+        } else {
+            info!(%addr, "UDP unreachable, falling back to TCP");
+        }
+        self.cancel_udp_probe();
         self.link.transport = ServerTransport::Tcp(addr);
         self.link.attempts = 0;
         self.link.tcp_ready = false;
+        self.link.tcp_trial = false;
         self.link.next_attempt = now;
         self.out.push_back(Output::UseTransport(self.link.transport));
     }
@@ -914,6 +1313,8 @@ impl Engine {
         if let Some((_, index, _)) = self.link.handshake.take() {
             self.indices.remove(&index);
         }
+        self.cancel_udp_probe();
+        self.link.tcp_trial = false;
         self.link.confirmed = false;
         self.link.attempts = 0;
         self.link.stats.reset();
@@ -939,6 +1340,16 @@ impl Engine {
         if matches!(self.link.transport, ServerTransport::Tcp(_)) && !self.link.tcp_ready {
             return;
         }
+        let Some((initiator, index, datagram)) = self.server_init(!self.link.confirmed) else {
+            return;
+        };
+        self.link.handshake = Some((initiator, index, now));
+        self.transmit_server(datagram, now);
+    }
+
+    /// A handshake initiation for the server, its index registered. `fresh`
+    /// asks the server for the full welcome (peer list, chat, NAT check).
+    fn server_init(&mut self, fresh: bool) -> Option<(Initiator, SessionIndex, Vec<u8>)> {
         let join = self.config.join.as_ref();
         let hello = ClientHello {
             protocol: PROTOCOL_VERSION,
@@ -946,23 +1357,21 @@ impl Engine {
             device_name: self.config.device_name.clone(),
             join_token: join.map(|j| j.token),
             owner_key: join.and_then(|j| j.owner_key),
-            fresh: !self.link.confirmed,
+            fresh,
         };
         let mut noise = Vec::with_capacity(256);
-        let Ok(initiator) = Initiator::start(
+        let initiator = Initiator::start(
             &self.config.device_key,
             &self.config.server_key,
             &hello.encode(),
             &mut noise,
-        ) else {
-            return;
-        };
+        )
+        .ok()?;
         let index = self.fresh_index();
         self.indices.insert(index, IndexOwner::Server);
-        self.link.handshake = Some((initiator, index, now));
         let mut datagram = Vec::with_capacity(noise.len() + 5);
         write_handshake_init(&mut datagram, index, &noise);
-        self.transmit_server(datagram, now);
+        Some((initiator, index, datagram))
     }
 
     fn finish_server_handshake(&mut self, sender: SessionIndex, noise: &[u8], now: Instant) {
@@ -991,6 +1400,16 @@ impl Engine {
 
         let first = !self.link.confirmed;
         self.link.confirmed = true;
+        match self.link.transport {
+            ServerTransport::Udp(_) => self.link.udp_worked = true,
+            ServerTransport::Tcp(_) if first => {
+                // Try UDP again soon: the reason for the fallback may be
+                // gone already (a network that was still waking up).
+                self.link.udp_probe_every = UDP_PROBE_MIN;
+                self.link.next_udp_probe = now + UDP_PROBE_FIRST;
+            }
+            ServerTransport::Tcp(_) => {}
+        }
         if self.config.join.take().is_some() {
             self.out.push_back(Output::Event(Event::Joined(hello.clone())));
         }
@@ -1590,9 +2009,34 @@ impl Engine {
             });
         }
         let current = peer.route;
+        // The user's choice wins while that path works (a dead path is
+        // never forced: traffic would stop).
+        let forced = match self.prefs.path {
+            PathPreference::Auto => None,
+            PathPreference::Direct => Some(Route::Direct),
+            PathPreference::Relay => Some(Route::Relay),
+            PathPreference::Shortcut => usable
+                .iter()
+                .find(|c| matches!(c.route, Route::Through(_)))
+                .map(|c| c.route),
+        }
+        .filter(|route| {
+            usable
+                .iter()
+                .any(|c| c.route == *route && c.score != Some(routing::UNREACHABLE))
+        });
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
+        if let Some(route) = forced {
+            peer.race = None;
+            if route != current {
+                info!(%node, from = ?current, to = ?route, "path changed (chosen by the user)");
+                peer.route = route;
+                self.out.push_back(Output::Event(Event::PeersChanged));
+            }
+            return;
+        }
         let choice = routing::choose(current, &usable, &mut peer.stability, now);
         let Some(choice) = choice else {
             peer.race = None;
@@ -1630,6 +2074,9 @@ impl Engine {
         let direct = peer.direct.and_then(|_| routing::score(&peer.direct_stats));
         let relay = link_up.then(|| routing::score(&peer.relay_stats)).flatten();
         let others = direct.into_iter().chain(relay).min();
+        // The user asked for shortcuts: one is used whenever possible, not
+        // only when it is faster.
+        let forced = self.prefs.path == PathPreference::Shortcut;
         if let Some(shortcut) = &peer.shortcut {
             let via = shortcut.via;
             let score = routing::score(&shortcut.stats);
@@ -1637,6 +2084,8 @@ impl Engine {
             let usable = self.shortcut_usable(peer, via);
             let (keep, proven) = if !usable {
                 (false, shortcut.proven)
+            } else if forced {
+                (score != Some(routing::UNREACHABLE), shortcut.proven)
             } else if !shortcut.proven {
                 // On trial: it must beat the other paths clearly.
                 let wins =
@@ -1670,8 +2119,10 @@ impl Engine {
         }
         // Look for one: needs a measured path to beat, and a target that
         // understands forwarded traffic.
-        let Some(baseline) = others else {
-            return;
+        let baseline = match others {
+            Some(baseline) => baseline,
+            None if forced => u32::MAX,
+            None => return,
         };
         if !peer.supports(FEATURE_SHORTCUTS) {
             return;
@@ -1694,7 +2145,8 @@ impl Engine {
                 continue;
             };
             let estimate = to_middle + u32::from(onward.rtt_ms) + FORWARD_COST_MS;
-            if estimate.saturating_add(SHORTCUT_GAIN_MS) <= baseline && best.is_none_or(|(_, e)| estimate < e)
+            if (forced || estimate.saturating_add(SHORTCUT_GAIN_MS) <= baseline)
+                && best.is_none_or(|(_, e)| estimate < e)
             {
                 best = Some((via, estimate));
             }

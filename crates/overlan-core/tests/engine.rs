@@ -5,7 +5,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use overlan_core::{
-    Command, Engine, EngineConfig, Event, JoinCredentials, Output, Path, ServerTransport, Transmit,
+    Command, Engine, EngineConfig, Event, JoinCredentials, Output, Path, PathPreference, Preferences,
+    ServerTransport, Transmit, TransportPreference,
 };
 use overlan_crypto::StaticKey;
 use overlan_crypto::sign::OwnerKey;
@@ -24,6 +25,10 @@ struct Node {
     tun: Vec<Vec<u8>>,
     events: Vec<Event>,
     tcp_id: Option<u64>,
+    /// TCP connections opened to the server.
+    tcp_connects: usize,
+    /// When UDP datagrams to the server were sent (blocked or not).
+    udp_to_server: Vec<Instant>,
 }
 
 struct Sim {
@@ -36,6 +41,12 @@ struct Sim {
     block_direct: bool,
     /// Drop UDP between these node indexes and the server (forces TCP).
     block_udp_to_server: Vec<usize>,
+    /// Drop only the server's UDP datagrams to these nodes.
+    block_udp_from_server: Vec<usize>,
+    /// TCP connections from these nodes fail.
+    tcp_down: Vec<usize>,
+    /// These nodes are asleep: no ticks, nothing in or out.
+    asleep: Vec<usize>,
     next_tcp: u64,
     /// Handshake initiations seen between clients: (from, to, datagram).
     captured_inits: Vec<(SocketAddr, usize, Vec<u8>)>,
@@ -59,6 +70,9 @@ impl Sim {
             now,
             block_direct: false,
             block_udp_to_server: Vec::new(),
+            block_udp_from_server: Vec::new(),
+            tcp_down: Vec::new(),
+            asleep: Vec::new(),
             next_tcp: 1,
             captured_inits: Vec::new(),
         };
@@ -82,6 +96,8 @@ impl Sim {
             tun: Vec::new(),
             events: Vec::new(),
             tcp_id: None,
+            tcp_connects: 0,
+            udp_to_server: Vec::new(),
         });
         self.nodes.len() - 1
     }
@@ -98,6 +114,8 @@ impl Sim {
             tun: Vec::new(),
             events: Vec::new(),
             tcp_id: None,
+            tcp_connects: 0,
+            udp_to_server: Vec::new(),
         };
     }
 
@@ -126,7 +144,9 @@ impl Sim {
             self.server.tick(self.now, &mut out);
             self.deliver_server(out);
             for i in 0..self.nodes.len() {
-                self.nodes[i].engine.tick(self.now);
+                if !self.asleep.contains(&i) {
+                    self.nodes[i].engine.tick(self.now);
+                }
             }
             self.pump();
         }
@@ -149,10 +169,14 @@ impl Sim {
 
     fn handle_output(&mut self, i: usize, output: Output) {
         let now = self.now;
+        if self.asleep.contains(&i) && matches!(output, Output::Transmit(_)) {
+            return;
+        }
         match output {
             Output::Transmit(Transmit::Udp { to, datagram, .. }) => {
                 let from = self.nodes[i].addr;
                 if to == self.server_addr {
+                    self.nodes[i].udp_to_server.push(now);
                     if self.block_udp_to_server.contains(&i) {
                         return;
                     }
@@ -161,6 +185,7 @@ impl Sim {
                     self.deliver_server(out);
                 } else if let Some(j) = self.node_by_addr(to)
                     && !self.block_direct
+                    && !self.asleep.contains(&j)
                 {
                     if datagram.first() == Some(&0x01) {
                         self.captured_inits.push((from, j, datagram.clone()));
@@ -178,9 +203,15 @@ impl Sim {
                 }
             }
             Output::UseTransport(ServerTransport::Tcp(_)) => {
+                if self.tcp_down.contains(&i) || self.asleep.contains(&i) {
+                    self.nodes[i].tcp_id = None;
+                    self.nodes[i].engine.tcp_closed(now);
+                    return;
+                }
                 let id = self.next_tcp;
                 self.next_tcp += 1;
                 self.nodes[i].tcp_id = Some(id);
+                self.nodes[i].tcp_connects += 1;
                 self.nodes[i].engine.tcp_connected(now);
             }
             Output::UseTransport(ServerTransport::Udp(_)) => self.nodes[i].tcp_id = None,
@@ -197,6 +228,8 @@ impl Sim {
                 Endpoint::Udp(addr) => {
                     if let Some(j) = self.node_by_addr(addr)
                         && !self.block_udp_to_server.contains(&j)
+                        && !self.block_udp_from_server.contains(&j)
+                        && !self.asleep.contains(&j)
                     {
                         let from = self.server_addr;
                         // Relayed handshake initiation: relay header, then 0x01.
@@ -207,7 +240,9 @@ impl Sim {
                     }
                 }
                 Endpoint::Tcp { id, .. } => {
-                    if let Some(j) = self.nodes.iter().position(|n| n.tcp_id == Some(id)) {
+                    if let Some(j) = self.nodes.iter().position(|n| n.tcp_id == Some(id))
+                        && !self.asleep.contains(&j)
+                    {
                         self.nodes[j].engine.handle_tcp(&item.datagram, now);
                     }
                 }
@@ -562,4 +597,282 @@ fn long_sessions_survive_rekeying() {
             "server link lost at minute {minute}"
         );
     }
+}
+
+fn is_tcp(sim: &Sim, i: usize) -> bool {
+    matches!(sim.nodes[i].engine.server().transport, ServerTransport::Tcp(_))
+}
+
+fn disconnects(sim: &Sim, i: usize) -> usize {
+    sim.nodes[i]
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Disconnected))
+        .count()
+}
+
+/// Puts member 1 on the TCP fallback: UDP to the server stops working
+/// until the caller lifts the block.
+fn member_on_tcp(sim: &mut Sim) {
+    sim.block_udp_to_server.push(1);
+    let took = (0..120).find(|_| {
+        sim.run(Duration::from_millis(500));
+        sim.nodes[1].engine.server().connected && is_tcp(sim, 1)
+    });
+    assert!(took.is_some(), "the member did not fall back to TCP");
+}
+
+#[test]
+fn the_tcp_fallback_moves_back_to_udp_when_it_answers_again() {
+    let mut sim = Sim::pair_with(true);
+    sim.run(Duration::from_secs(5));
+    member_on_tcp(&mut sim);
+    sim.run(Duration::from_secs(5));
+    assert!(sim.delivers(0, 1, b"over tcp"), "relay over TCP does not work");
+    assert!(
+        sim.delivers(1, 0, b"over tcp back"),
+        "relay over TCP does not work"
+    );
+
+    // UDP works again (the network finished waking up).
+    sim.block_udp_to_server.clear();
+    sim.nodes[1].events.clear();
+    let mut moved = None;
+    for second in 0..90 {
+        sim.run(Duration::from_secs(1));
+        assert!(
+            sim.nodes[1].engine.server().connected,
+            "the link dropped at {second} s"
+        );
+        let n = second.to_string();
+        assert!(sim.delivers(0, 1, n.as_bytes()), "relay lost at {second} s");
+        assert!(sim.delivers(1, 0, n.as_bytes()), "relay lost back at {second} s");
+        if moved.is_none() && !is_tcp(&sim, 1) {
+            moved = Some(second);
+        }
+    }
+    let moved = moved.unwrap_or_else(|| panic!("still on TCP after 90 s"));
+    assert!(moved <= 60, "took {moved} s to move back to UDP");
+    assert_eq!(disconnects(&sim, 1), 0, "the move to UDP dropped the connection");
+    assert!(sim.nodes[1].tcp_id.is_none(), "the TCP connection was not closed");
+    // The UDP path gets its public address again (needed for direct paths).
+    assert!(sim.nodes[1].engine.server().reflexive.is_some());
+}
+
+#[test]
+fn with_udp_blocked_for_good_the_link_stays_on_tcp_and_tries_udp_rarely() {
+    let (mut sim, bootstrap) = Sim::new();
+    let owner = sim.add(
+        "203.0.113.10:5000",
+        "Owner",
+        Some(JoinCredentials {
+            token: bootstrap.0,
+            owner_key: Some(OwnerKey::generate().public()),
+        }),
+    );
+    sim.block_udp_to_server.push(owner);
+    sim.run(Duration::from_secs(10));
+    assert!(sim.nodes[owner].engine.server().connected && is_tcp(&sim, owner));
+    let start = sim.now;
+    sim.nodes[owner].udp_to_server.clear();
+    for minute in 0..30 {
+        sim.run(Duration::from_secs(60));
+        let server = sim.nodes[owner].engine.server();
+        assert!(
+            server.connected && is_tcp(&sim, owner),
+            "lost the TCP link at minute {minute}"
+        );
+        assert!(server.udp_retry_in.is_some(), "UDP is no longer retried");
+    }
+    assert_eq!(
+        disconnects(&sim, owner),
+        0,
+        "the UDP probes dropped the connection"
+    );
+    assert_eq!(
+        sim.nodes[owner].tcp_connects, 1,
+        "the TCP connection was reopened"
+    );
+    let probes = &sim.nodes[owner].udp_to_server;
+    assert!(
+        (5..=15).contains(&probes.len()),
+        "{} UDP probes in 30 minutes",
+        probes.len()
+    );
+    assert!(
+        probes[0] - start <= Duration::from_secs(30),
+        "first probe too late"
+    );
+    for pair in probes.windows(2) {
+        assert!(pair[1] - pair[0] >= Duration::from_secs(25), "probes too close");
+    }
+    let last_gap = probes[probes.len() - 1] - probes[probes.len() - 2];
+    assert!(last_gap >= Duration::from_secs(240), "no backoff: {last_gap:?}");
+}
+
+#[test]
+fn a_probe_heard_by_the_server_but_not_answered_keeps_the_tcp_link_working() {
+    let mut sim = Sim::pair_with(true);
+    sim.run(Duration::from_secs(5));
+    member_on_tcp(&mut sim);
+    // Now the member's UDP reaches the server, but nothing comes back.
+    sim.block_udp_to_server.clear();
+    sim.block_udp_from_server.push(1);
+    sim.nodes[1].events.clear();
+    let mut lost = 0;
+    for second in 0..180 {
+        sim.run(Duration::from_secs(1));
+        if !sim.delivers(0, 1, second.to_string().as_bytes()) {
+            lost += 1;
+        }
+    }
+    assert!(sim.nodes[1].engine.server().connected && is_tcp(&sim, 1));
+    assert_eq!(disconnects(&sim, 1), 0);
+    // Only the few seconds while a probe waits for its answer.
+    assert!(lost <= 20, "{lost} of 180 deliveries lost");
+    assert!(sim.delivers(0, 1, b"end"));
+    assert!(sim.delivers(1, 0, b"end back"));
+}
+
+#[test]
+fn after_sleep_a_slow_network_does_not_push_the_link_to_tcp() {
+    let mut sim = Sim::pair();
+    sim.run(Duration::from_secs(5));
+    // The member's PC sleeps for an hour...
+    sim.asleep.push(1);
+    sim.run(Duration::from_secs(3600));
+    sim.asleep.clear();
+    // ...and wakes up on a network whose UDP needs 12 s to work (TCP works
+    // at once), like the real case.
+    sim.block_udp_to_server.push(1);
+    sim.run(Duration::from_secs(12));
+    sim.block_udp_to_server.clear();
+    sim.run(Duration::from_secs(30));
+    assert!(sim.nodes[1].engine.server().connected, "did not reconnect");
+    assert!(!is_tcp(&sim, 1), "fell back to TCP");
+    assert_eq!(sim.nodes[1].tcp_connects, 0, "tried TCP");
+    assert!(sim.delivers(0, 1, b"good morning"));
+    assert!(sim.delivers(1, 0, b"good morning back"));
+}
+
+#[test]
+fn a_server_lost_over_tcp_is_found_again_over_udp() {
+    let mut sim = Sim::pair_with(true);
+    sim.run(Duration::from_secs(5));
+    member_on_tcp(&mut sim);
+    sim.block_udp_to_server.clear();
+    // The server restarts while the member is on TCP: the TCP session is
+    // gone (the sim keeps the connection, like a half-open socket).
+    let state = sim.server.state().clone();
+    sim.server = ServerCore::new(state, sim.now);
+    sim.run(Duration::from_secs(20));
+    assert!(sim.nodes[1].engine.server().connected, "did not reconnect");
+    assert!(!is_tcp(&sim, 1), "stayed on TCP");
+    assert!(sim.delivers(1, 0, b"back"));
+}
+
+#[test]
+fn tcp_chosen_by_the_user_moves_a_live_link_and_back_without_dropping_it() {
+    let mut sim = Sim::pair_with(true);
+    sim.run(Duration::from_secs(5));
+    sim.nodes[1].events.clear();
+    let now = sim.now;
+    sim.nodes[1].engine.command(
+        Command::SetPreferences(Preferences {
+            transport: TransportPreference::Tcp,
+            path: PathPreference::Auto,
+        }),
+        now,
+    );
+    sim.pump();
+    sim.run(Duration::from_secs(1));
+    assert!(is_tcp(&sim, 1), "did not move to TCP");
+    for second in 0..30 {
+        sim.run(Duration::from_secs(1));
+        assert!(sim.delivers(0, 1, b"x"), "relay lost at {second} s on TCP");
+        assert!(sim.delivers(1, 0, b"y"), "relay lost back at {second} s on TCP");
+    }
+    let server = sim.nodes[1].engine.server();
+    assert!(server.connected && is_tcp(&sim, 1));
+    assert_eq!(
+        server.udp_retry_in, None,
+        "UDP must not be tried when TCP is chosen"
+    );
+
+    // Back to automatic: UDP is tried at once.
+    let now = sim.now;
+    sim.nodes[1]
+        .engine
+        .command(Command::SetPreferences(Preferences::default()), now);
+    sim.pump();
+    sim.run(Duration::from_secs(5));
+    assert!(!is_tcp(&sim, 1), "did not move back to UDP");
+    assert!(sim.delivers(0, 1, b"udp again"));
+    assert!(sim.delivers(1, 0, b"udp again back"));
+    assert_eq!(disconnects(&sim, 1), 0);
+}
+
+#[test]
+fn tcp_chosen_but_closed_keeps_the_link_on_udp() {
+    let mut sim = Sim::pair();
+    sim.run(Duration::from_secs(5));
+    sim.tcp_down.push(1);
+    sim.nodes[1].events.clear();
+    let now = sim.now;
+    sim.nodes[1].engine.command(
+        Command::SetPreferences(Preferences {
+            transport: TransportPreference::Tcp,
+            path: PathPreference::Auto,
+        }),
+        now,
+    );
+    sim.pump();
+    sim.run(Duration::from_secs(20));
+    let server = sim.nodes[1].engine.server();
+    assert!(server.connected && !is_tcp(&sim, 1));
+    assert_eq!(server.preference, TransportPreference::Tcp);
+    assert_eq!(disconnects(&sim, 1), 0);
+    assert!(sim.delivers(1, 0, b"still here"));
+}
+
+#[test]
+fn udp_chosen_but_blocked_still_connects_over_tcp() {
+    let (mut sim, bootstrap) = Sim::new();
+    let owner = sim.add(
+        "203.0.113.10:5000",
+        "Owner",
+        Some(JoinCredentials {
+            token: bootstrap.0,
+            owner_key: Some(OwnerKey::generate().public()),
+        }),
+    );
+    let now = sim.now;
+    sim.nodes[owner].engine.command(
+        Command::SetPreferences(Preferences {
+            transport: TransportPreference::Udp,
+            path: PathPreference::Auto,
+        }),
+        now,
+    );
+    sim.block_udp_to_server.push(owner);
+    sim.run(Duration::from_secs(20));
+    assert!(
+        !sim.nodes[owner].engine.server().connected,
+        "gave up on UDP too early"
+    );
+    sim.run(Duration::from_secs(20));
+    let server = sim.nodes[owner].engine.server();
+    assert!(server.connected && is_tcp(&sim, owner), "never fell back to TCP");
+    assert_eq!(server.preference, TransportPreference::Udp);
+    // UDP keeps being tried often while it was asked for.
+    sim.run(Duration::from_secs(300));
+    let probes = sim.nodes[owner]
+        .udp_to_server
+        .iter()
+        .filter(|t| sim.now - **t <= Duration::from_secs(300))
+        .count();
+    assert!(probes >= 8, "only {probes} UDP probes in 5 minutes");
+    sim.block_udp_to_server.clear();
+    sim.run(Duration::from_secs(35));
+    assert!(!is_tcp(&sim, owner), "did not move to UDP once it works");
 }

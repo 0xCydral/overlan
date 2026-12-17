@@ -57,6 +57,62 @@ pub enum ServerTransport {
     Tcp(SocketAddr),
 }
 
+/// How the user wants this device to reach the server. A choice that cannot
+/// be honoured falls back to the other transport so the device stays online.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransportPreference {
+    /// UDP, falling back to TCP while UDP is blocked (and back to UDP as soon
+    /// as it answers again).
+    #[default]
+    Auto,
+    /// UDP; TCP only after a long wait, and UDP is tried again often.
+    Udp,
+    /// TCP; UDP only while the TCP port cannot be reached.
+    Tcp,
+}
+
+/// Which path the user wants traffic to other members to take. A path that
+/// is not available falls back to the automatic choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PathPreference {
+    /// The fastest path, measured all the time.
+    #[default]
+    Auto,
+    /// Direct peer-to-peer.
+    Direct,
+    /// Through another member (a shortcut).
+    Shortcut,
+    /// Through the server relay.
+    Relay,
+}
+
+/// The user's connection choices.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Preferences {
+    /// How to reach the server.
+    pub transport: TransportPreference,
+    /// How to reach other members.
+    pub path: PathPreference,
+}
+
+/// Why traffic to a member does not take the path the user asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathNote {
+    /// Direct asked, but both routers are strict.
+    DirectBothStrict,
+    /// Direct asked, but this device reaches the server over TCP, so no
+    /// direct path can be opened through the internet.
+    DirectServerTcp,
+    /// Direct asked, but the direct path is not open (yet).
+    DirectNotOpen,
+    /// Shortcut asked, but the member's version cannot use shortcuts.
+    ShortcutUnsupported,
+    /// Shortcut asked, but no member has direct paths to both ends.
+    ShortcutNoMember,
+    /// Relay asked, but the server cannot be reached right now.
+    RelayServerDown,
+}
+
 /// How traffic reaches a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Path {
@@ -163,6 +219,9 @@ pub enum Command {
         /// New display name.
         device_name: String,
     },
+    /// Apply the user's connection choices (at once, without dropping the
+    /// connection where possible).
+    SetPreferences(Preferences),
 }
 
 /// A member as seen by this device.
@@ -187,6 +246,8 @@ pub struct PeerView {
     pub nat_hard: Option<bool>,
     /// The peer runs a version with fastest-path features (shortcuts).
     pub modern: bool,
+    /// Why the path the user asked for is not the one in use, if so.
+    pub note: Option<PathNote>,
 }
 
 /// The part a path plays for a peer right now.
@@ -297,6 +358,11 @@ pub struct ServerView {
     /// This device's NAT is strict (a new public port per destination),
     /// once checked.
     pub nat_hard: Option<bool>,
+    /// The transport the user asked for.
+    pub preference: TransportPreference,
+    /// While connected over TCP and UDP is allowed: time until UDP is tried
+    /// again.
+    pub udp_retry_in: Option<Duration>,
 }
 
 /// Identifies who owns a session index.

@@ -7,7 +7,9 @@
 //!
 //! Connectivity strategy:
 //!
-//! 1. Connect to the server over UDP; fall back to TCP when UDP is blocked.
+//! 1. Connect to the server over UDP; fall back to TCP when UDP is blocked,
+//!    and keep trying UDP in the background to move back to it without
+//!    dropping the connection.
 //! 2. Establish an end-to-end encrypted session with every online peer
 //!    through the server relay, so traffic flows immediately.
 //! 3. Exchange candidate endpoints through the server and probe them with
@@ -29,7 +31,8 @@ mod routing;
 pub mod stats;
 
 pub use api::{
-    Command, DirectStatus, EngineConfig, Event, JoinCredentials, MAIN_SOCKET, Output, Path, PathRole,
-    PathView, PeerView, RouteReason, RouteView, ServerTransport, ServerView, SocketId, Transmit,
+    Command, DirectStatus, EngineConfig, Event, JoinCredentials, MAIN_SOCKET, Output, Path, PathNote,
+    PathPreference, PathRole, PathView, PeerView, Preferences, RouteReason, RouteView, ServerTransport,
+    ServerView, SocketId, Transmit, TransportPreference,
 };
 pub use engine::Engine;
