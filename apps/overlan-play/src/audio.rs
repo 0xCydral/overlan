@@ -3,6 +3,7 @@
 //! buffer neither runs dry nor grows (dynamic rate control).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -14,8 +15,18 @@ const MAX_RATE_BEND: f64 = 0.005;
 const TARGET_FRAMES: f64 = 3.0;
 /// Never buffer more than this, in seconds (older sound is dropped).
 const MAX_SECONDS: f64 = 0.2;
+/// Sound queued beyond this many times the target is cut back to it.
+const PILE_UP: f64 = 2.5;
 
 type Shared = Arc<Mutex<VecDeque<f32>>>;
+
+/// Device callbacks that found the buffer short (sound broke up).
+static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+/// Times the sound went silent and waited to refill (each a single gap
+/// instead of a run of crackles).
+static BREAKS: AtomicU64 = AtomicU64::new(0);
+/// Samples (both channels) to gather again before playing after a break.
+static REFILL: AtomicUsize = AtomicUsize::new(0);
 
 /// The sound device and the resampler feeding it.
 pub(crate) struct Audio {
@@ -27,6 +38,8 @@ pub(crate) struct Audio {
     limit: usize,
     /// Volume, 0.0 to 1.0.
     gain: f32,
+    /// How much longer than usual frames take now (see [`Audio::set_pace`]).
+    pace: f64,
     scaled: Vec<i16>,
 }
 
@@ -51,6 +64,8 @@ impl Audio {
         };
         let frame = out_rate / fps.max(1.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // small positive values
+        REFILL.store((frame * TARGET_FRAMES) as usize * 2, Ordering::Relaxed);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // small positive values
         let limit = (out_rate * MAX_SECONDS) as usize * 2;
         Self {
             stream,
@@ -60,6 +75,7 @@ impl Audio {
             target: frame * TARGET_FRAMES,
             limit,
             gain: 1.0,
+            pace: 1.0,
             scaled: Vec::new(),
         }
     }
@@ -69,9 +85,29 @@ impl Audio {
         self.resampler = Resampler::new(in_rate, self.out_rate);
     }
 
+    /// Frames take `pace` times as long as usual for now (a netplay game
+    /// letting the others catch up): the sound is stretched to match, so
+    /// it slows down a touch instead of running dry and crackling.
+    pub(crate) fn set_pace(&mut self, pace: f64) {
+        self.pace = pace.clamp(0.8, 1.25);
+    }
+
     /// Sets the volume (0.0 to 1.0).
     pub(crate) fn set_gain(&mut self, gain: f32) {
         self.gain = gain.clamp(0.0, 1.0);
+    }
+
+    /// Device callbacks that came up short and breaks in the sound since the
+    /// last call, and the sound queued now in milliseconds.
+    pub(crate) fn take_stats(&self) -> (u64, u64, f64) {
+        let queued = self.buffer.lock().unwrap_or_else(PoisonError::into_inner).len() / 2;
+        #[allow(clippy::cast_precision_loss)] // small buffer sizes
+        let ms = queued as f64 * 1000.0 / self.out_rate;
+        (
+            UNDERRUNS.swap(0, Ordering::Relaxed),
+            BREAKS.swap(0, Ordering::Relaxed),
+            ms,
+        )
     }
 
     /// Queues interleaved stereo samples from the core.
@@ -95,8 +131,18 @@ impl Audio {
         let queued = (buffer.len() / 2) as f64;
         let error = ((self.target - queued) / self.target).clamp(-1.0, 1.0);
         self.resampler
-            .process(samples, 1.0 - MAX_RATE_BEND * error, &mut buffer);
-        let excess = buffer.len().saturating_sub(self.limit);
+            .process(samples, (1.0 - MAX_RATE_BEND * error) / self.pace, &mut buffer);
+        // Far more than the target (sound that piled up while nothing
+        // played, or a burst from the network): skip to the target at once
+        // instead of bending for many seconds with the sound lagging behind.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // small sizes
+        let target = self.target as usize * 2;
+        let limit = if queued > self.target * PILE_UP {
+            target
+        } else {
+            self.limit
+        };
+        let excess = buffer.len().saturating_sub(limit);
         buffer.drain(..excess - excess % 2);
     }
 }
@@ -133,10 +179,17 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = usize::from(config.channels);
+    let mut playback = Playback::default();
     let stream = device.build_output_stream(
         config,
         move |data: &mut [T], _| {
             let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            let wanted = data.len() / channels.max(1) * 2;
+            let play = playback.play(buffer.len(), wanted, REFILL.load(Ordering::Relaxed));
+            if !play {
+                data.fill(T::from_sample(0.0));
+                return;
+            }
             for frame in data.chunks_mut(channels) {
                 let (left, right) = match (buffer.pop_front(), buffer.pop_front()) {
                     (Some(left), Some(right)) => (left, right),
@@ -156,6 +209,38 @@ where
         None,
     )?;
     Ok(stream)
+}
+
+/// When the device may play: after running short it stays silent until the
+/// queue is back at the target, so a stall costs one short gap rather than
+/// a run of crackles as every sample is played the moment it arrives.
+#[derive(Debug, Default)]
+struct Playback {
+    /// Sound came at least once: running short from then on is a break.
+    fed: bool,
+    starved: bool,
+}
+
+impl Playback {
+    /// A callback wants `wanted` samples with `queued` in the buffer and
+    /// `refill` to gather after a break: whether to play now.
+    fn play(&mut self, queued: usize, wanted: usize, refill: usize) -> bool {
+        self.fed |= queued > 0;
+        if !self.fed {
+            return true;
+        }
+        if queued < wanted {
+            UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+            if !self.starved {
+                self.starved = true;
+                BREAKS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if self.starved && queued >= wanted.max(refill) {
+            self.starved = false;
+        }
+        !self.starved
+    }
 }
 
 /// Linear stereo resampler that carries its position across calls.
@@ -210,6 +295,21 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_running_short_the_sound_waits_to_refill() {
+        let mut playback = Playback::default();
+        // Nothing ever came: silence is not a break.
+        assert!(playback.play(0, 960, 4800));
+        assert!(playback.play(9600, 960, 4800));
+        // Short: one break, then silence until the target is back, even
+        // when one callback's worth has arrived.
+        assert!(!playback.play(500, 960, 4800));
+        assert!(!playback.play(1000, 960, 4800));
+        assert!(!playback.play(4000, 960, 4800));
+        assert!(playback.play(4800, 960, 4800));
+        assert!(playback.play(3840, 960, 4800));
+    }
 
     #[test]
     fn resampling_keeps_the_duration() {

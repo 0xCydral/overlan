@@ -325,21 +325,31 @@ impl Core {
         }
     }
 
-    /// The whole emulated machine, for rollback.
-    pub(crate) fn save_state(&mut self) -> Option<Vec<u8>> {
+    /// The whole emulated machine, for rollback, into `state` (resized as
+    /// needed): rollback saves every frame, and reusing the buffer of an old
+    /// state spares a large allocation each time.
+    pub(crate) fn save_state_into(&mut self, state: &mut Vec<u8>) -> bool {
         let core = match &mut self.engine {
             Engine::Libretro(core) => core,
-            Engine::Gba(link) => return link.save_state(),
+            Engine::Gba(link) => {
+                return match link.save_state() {
+                    Some(saved) => {
+                        *state = saved;
+                        true
+                    }
+                    None => false,
+                };
+            }
         };
         // SAFETY: the buffer has the size the core asked for.
         unsafe {
             let size = (core.api.serialize_size)();
-            let mut state = vec![0u8; size];
-            (core.api.serialize)(state.as_mut_ptr().cast(), size).then_some(state)
+            state.resize(size, 0);
+            (core.api.serialize)(state.as_mut_ptr().cast(), size)
         }
     }
 
-    /// Restores a state from [`save_state`](Self::save_state).
+    /// Restores a state from [`save_state_into`](Self::save_state_into).
     pub(crate) fn load_state(&mut self, state: &[u8]) -> bool {
         match &mut self.engine {
             // SAFETY: the core only reads `state.len()` bytes.

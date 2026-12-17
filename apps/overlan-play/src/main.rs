@@ -18,6 +18,7 @@
 
 mod app;
 mod audio;
+mod bot;
 mod cli;
 mod gamepad;
 mod gba;
@@ -259,6 +260,13 @@ fn play(
     save: Option<PathBuf>,
 ) -> Result<()> {
     let event_loop = EventLoop::new().context("cannot open a window")?;
+    if let Session::View(viewer) = &session {
+        // Pictures are shown as soon as they are decoded.
+        let proxy = event_loop.create_proxy();
+        viewer.set_waker(Box::new(move || {
+            let _ = proxy.send_event(());
+        }));
+    }
     let mut app = app::App::new(session, core, av, window, save);
     event_loop
         .run_app(&mut app)

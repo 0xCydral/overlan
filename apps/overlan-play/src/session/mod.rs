@@ -4,6 +4,7 @@
 mod link;
 mod lobby;
 mod rollback;
+mod timing;
 
 use anyhow::{Result, bail};
 
@@ -199,6 +200,15 @@ impl Session {
             | Self::SyncTest(_)
             | Self::Share(_)
             | Self::View(_) => 1.0,
+        }
+    }
+
+    /// Picks up a shared screen's newest picture (watching only); `true`
+    /// when there is one to draw.
+    pub(crate) fn collect_picture(&mut self) -> bool {
+        match self {
+            Self::View(viewer) => viewer.collect(),
+            _ => false,
         }
     }
 

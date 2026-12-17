@@ -18,6 +18,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 
 use crate::audio::Audio;
+use crate::bot::Bot;
 use crate::gamepad::Controller;
 use crate::gl::GlPresenter;
 use crate::input::Input;
@@ -113,6 +114,8 @@ pub(crate) struct App {
     speed: Speed,
     /// When the player was last told the game runs slowly.
     slow_warned: Option<Instant>,
+    /// The test player (see [`Bot`]).
+    bot: Option<Bot>,
     error: Option<anyhow::Error>,
 }
 
@@ -122,6 +125,8 @@ struct Speed {
     since: Instant,
     frames: u32,
     busy: Duration,
+    /// The slowest frame.
+    worst: Duration,
 }
 
 impl Speed {
@@ -132,24 +137,31 @@ impl Speed {
             since: Instant::now(),
             frames: 0,
             busy: Duration::ZERO,
+            worst: Duration::ZERO,
         }
     }
 
     /// Counts a frame; every few seconds, returns how many frames a second
     /// really ran.
-    fn frame(&mut self, took: Duration) -> Option<f64> {
+    fn frame(&mut self, took: Duration, audio: &Audio) -> Option<f64> {
         self.frames += 1;
         self.busy += took;
+        self.worst = self.worst.max(took);
         let elapsed = self.since.elapsed();
         if elapsed >= Self::EVERY {
             let fps = f64::from(self.frames) / elapsed.as_secs_f64();
             let per_frame = self.busy.as_secs_f64() * 1000.0 / f64::from(self.frames.max(1));
             let (new, same) = host::with(|h| std::mem::take(&mut h.pictures));
-            tracing::debug!(
+            let (underruns, breaks, queued_ms) = audio.take_stats();
+            tracing::info!(
                 fps = format!("{fps:.1}"),
                 ms_per_frame = format!("{per_frame:.1}"),
+                worst_ms = format!("{:.1}", self.worst.as_secs_f64() * 1000.0),
                 new,
                 same,
+                underruns,
+                breaks,
+                sound_ms = format!("{queued_ms:.0}"),
                 "speed"
             );
             *self = Self::new();
@@ -214,6 +226,7 @@ impl App {
             status_since: Instant::now(),
             speed: Speed::new(),
             slow_warned: None,
+            bot: Bot::from_env(),
             error: None,
         }
     }
@@ -306,6 +319,16 @@ impl App {
             // The menu takes the controls; alone, it also pauses the game.
             let paused = self.menu.is_some() && self.session.can_pause();
             if !paused {
+                let pad = match &mut self.bot {
+                    Some(bot) => {
+                        let auto = bot.next();
+                        Pad {
+                            buttons: pad.buttons | auto.buttons,
+                            ..pad
+                        }
+                    }
+                    None => pad,
+                };
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
                 self.update_touch();
                 let started = Instant::now();
@@ -315,7 +338,7 @@ impl App {
                     event_loop.exit();
                     return;
                 }
-                if let Some(fps) = self.speed.frame(started.elapsed()) {
+                if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio) {
                     self.warn_if_slow(fps, now);
                 }
                 let sound = self.after_frame();
@@ -328,7 +351,9 @@ impl App {
                 // A pause is not slowness.
                 self.speed = Speed::new();
             }
-            self.next_frame += self.frame_time.mul_f64(self.session.pace());
+            let pace = self.session.pace();
+            self.audio.set_pace(pace);
+            self.next_frame += self.frame_time.mul_f64(pace);
             frames += 1;
         }
         if now >= self.next_frame {
@@ -697,6 +722,16 @@ impl ApplicationHandler for App {
             } => self.mouse.button(state == ElementState::Pressed),
             WindowEvent::KeyboardInput { event, .. } => self.key(&event, event_loop),
             _ => {}
+        }
+    }
+
+    /// A shared screen's picture is ready: show it now, not at the next
+    /// frame of this window's clock.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+        if self.session.collect_picture()
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
         }
     }
 

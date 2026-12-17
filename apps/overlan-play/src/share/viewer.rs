@@ -1,17 +1,27 @@
 //! The watching side: shows the host's picture, plays its sound and sends
 //! this player's buttons. No emulator runs here.
+//!
+//! A thread of its own receives, repairs and decodes the pictures as they
+//! arrive and wakes the window ([`ShareViewer::set_waker`]), so a picture is
+//! shown as soon as it is ready rather than at the next frame of the
+//! viewer's own clock. The frame loop only sends the buttons and picks up
+//! what the thread produced.
 
-use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use overlan_lobby::{Heard, Listener};
 
 use super::adpcm;
+use super::repair::{Counts, Repair};
+use super::stats::{self, Spread, Timing};
 use super::video::VideoDecoder;
-use super::wire::{Packet, Reassembler};
-use crate::libretro::host;
+use super::wire::{self, Packet};
+use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
 use crate::pad::Pad;
 use crate::session::{PlayerView, Signal, Status};
@@ -26,31 +36,76 @@ const QUIET_UNSTABLE: Duration = Duration::from_secs(2);
 const QUIET_GONE: Duration = Duration::from_secs(10);
 /// How often the viewer measures its ping.
 const PING_EVERY: Duration = Duration::from_secs(1);
+/// How often the viewer tells the host how the pictures arrive.
+const REPORT_EVERY: Duration = Duration::from_millis(500);
+/// The receiving thread checks for repairs to ask for at least this often.
+const RECEIVE_WAIT: Duration = Duration::from_millis(4);
+/// Ping assumed before it is measured.
+const DEFAULT_PING_MS: u32 = 100;
+
+/// Wakes the window when a picture is ready.
+pub(crate) type Waker = Box<dyn Fn() + Send>;
+
+/// A decoded picture waiting to be shown.
+#[derive(Debug, Default)]
+struct Picture {
+    frame: Frame,
+    aspect_milli: u16,
+    /// When the host made it ([`wire::wall_ms`]).
+    stamp: u32,
+}
+
+/// What the receiving thread hands to the frame loop.
+#[derive(Default)]
+struct Inbox {
+    picture: Option<Picture>,
+    /// A picture's pixels given back, to decode the next one into.
+    spare: Vec<u32>,
+    sound: Vec<i16>,
+    /// The host's sound rate, once heard.
+    rate: u32,
+    last_packet: Option<Instant>,
+    last_picture: Option<Instant>,
+    ping_ms: Option<u32>,
+    waker: Option<Waker>,
+    /// Pictures decoded but replaced by a newer one before being shown.
+    skipped: u32,
+}
 
 /// Watching a shared game.
-#[derive(Debug)]
 pub(crate) struct ShareViewer {
     socket: UdpSocket,
     host: SocketAddr,
-    decoder: VideoDecoder,
-    reassembler: Reassembler,
-    /// Waiting for a key frame (at the start and after a lost frame).
-    need_key: bool,
-    last_key_request: Option<Instant>,
+    inbox: Arc<Mutex<Inbox>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    started: Instant,
     last_hello: Option<Instant>,
-    last_packet: Instant,
-    last_picture: Option<Instant>,
     seq: u32,
     rate: u32,
     status: Status,
-    last_ping: Option<Instant>,
-    ping_ms: Option<u32>,
-    epoch: Instant,
     /// The seat in the host's room: closes when the host stops sharing.
     seat: Option<Listener>,
     host_gone: bool,
     /// The host's name, this player's and their number.
     names: (String, String, u8),
+    /// From the host making a picture to it being handed to the window
+    /// (only meaningful when both clocks agree, as in tests on one PC).
+    latency: Spread,
+    latency_since: Instant,
+}
+
+impl std::fmt::Debug for ShareViewer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareViewer")
+            .field("host", &self.host)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
+    inbox.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ShareViewer {
@@ -59,29 +114,37 @@ impl ShareViewer {
     pub(crate) fn start(host: SocketAddr, port: u16, seat: std::net::TcpStream) -> Result<Self> {
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
-        socket.set_nonblocking(true)?;
+        super::roomy(&socket);
+        let receiving = socket.try_clone()?;
+        receiving.set_read_timeout(Some(RECEIVE_WAIT))?;
         tracing::info!(%host, port, "watching a shared game");
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (inbox, stop) = (inbox.clone(), stop.clone());
+            let decoder = VideoDecoder::new()?;
+            thread::Builder::new()
+                .name("share-viewer".into())
+                .spawn(move || Receiver::new(receiving, host, decoder, inbox).run(&stop))?
+        };
         Ok(Self {
             socket,
             host,
-            decoder: VideoDecoder::new()?,
-            reassembler: Reassembler::default(),
-            need_key: true,
-            last_key_request: None,
+            inbox,
+            stop,
+            worker: Some(worker),
+            started: Instant::now(),
             last_hello: None,
-            last_packet: Instant::now(),
-            last_picture: None,
             seq: 0,
             rate: 0,
             status: Status::Connecting,
-            last_ping: None,
-            ping_ms: None,
-            epoch: Instant::now(),
             seat: Listener::new(seat)
                 .map_err(|error| tracing::warn!(%error, "cannot keep the seat"))
                 .ok(),
             host_gone: false,
             names: (String::new(), String::new(), 2),
+            latency: Spread::default(),
+            latency_since: Instant::now(),
         })
     }
 
@@ -97,9 +160,15 @@ impl ShareViewer {
         self
     }
 
+    /// Wakes the window whenever a new picture is ready.
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        lock(&self.inbox).waker = Some(waker);
+    }
+
     /// The host and this player.
     pub(crate) fn players(&self) -> Vec<PlayerView> {
         let (host, me, number) = &self.names;
+        let ping_ms = lock(&self.inbox).ping_ms;
         vec![
             PlayerView {
                 number: 1,
@@ -107,10 +176,10 @@ impl ShareViewer {
                 me: false,
                 signal: if self.host_gone {
                     Signal::Left
+                } else if self.status == Status::Unstable {
+                    Signal::Unstable
                 } else {
-                    Signal::Good {
-                        ping_ms: self.ping_ms,
-                    }
+                    Signal::Good { ping_ms }
                 },
             },
             PlayerView {
@@ -140,12 +209,14 @@ impl ShareViewer {
         }
     }
 
+    /// Sends this player's buttons and picks up what arrived.
     pub(crate) fn step(&mut self, local: Pad) {
         let now = Instant::now();
         self.seq = self.seq.wrapping_add(1);
         self.send(&Packet::Input {
             seq: self.seq,
             pad: local,
+            stamp: wire::wall_ms(),
         });
         if self
             .last_hello
@@ -154,11 +225,6 @@ impl ShareViewer {
             self.last_hello = Some(now);
             self.send(&Packet::Hello);
         }
-        if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
-            self.last_ping = Some(now);
-            let stamp = self.stamp(now);
-            self.send(&Packet::Ping { stamp });
-        }
         if let Some(seat) = &self.seat
             && std::iter::from_fn(|| seat.next()).any(|h| h == Heard::Gone)
         {
@@ -166,107 +232,36 @@ impl ShareViewer {
             self.seat = None;
             self.host_gone = true;
         }
-        self.receive(now);
-        if self.need_key
-            && self
-                .last_key_request
-                .is_none_or(|t| now.duration_since(t) >= KEY_REQUEST_EVERY)
-        {
-            self.last_key_request = Some(now);
-            self.send(&Packet::KeyRequest);
-        }
-        self.status = if self.host_gone || now.duration_since(self.last_packet) >= QUIET_GONE {
+        self.collect();
+        let (last_packet, last_picture, ping_ms) = {
+            let inbox = lock(&self.inbox);
+            (inbox.last_packet, inbox.last_picture, inbox.ping_ms)
+        };
+        let quiet = now.duration_since(last_packet.unwrap_or(self.started));
+        self.status = if self.host_gone || quiet >= QUIET_GONE {
             Status::HostLeft
-        } else if self
-            .last_picture
-            .is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE)
-        {
+        } else if last_picture.is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE) {
             Status::Unstable
-        } else if self.last_picture.is_some() {
-            Status::Watching {
-                ping_ms: self.ping_ms,
-            }
+        } else if last_picture.is_some() {
+            Status::Watching { ping_ms }
         } else {
             self.status.clone()
         };
-    }
-
-    /// Milliseconds since watching started (ping stamps).
-    fn stamp(&self, now: Instant) -> u32 {
-        u32::try_from(now.duration_since(self.epoch).as_millis()).unwrap_or(u32::MAX)
-    }
-
-    fn receive(&mut self, now: Instant) {
-        let mut buffer = [0u8; 2048];
-        loop {
-            let (len, from) = match self.socket.recv_from(&mut buffer) {
-                Ok(received) => received,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
-                Err(_) => continue,
-            };
-            if from.ip() != self.host.ip() {
-                continue;
-            }
-            self.last_packet = now;
-            match Packet::decode(&buffer[..len]) {
-                Some(Packet::Video {
-                    frame,
-                    index,
-                    count,
-                    key,
-                    picture,
-                    data,
-                }) => {
-                    let lost = self.reassembler.lost;
-                    let assembled = self.reassembler.push(frame, index, count, key, picture, data);
-                    if self.reassembler.lost != lost {
-                        self.need_key = true;
-                    }
-                    let Some(assembled) = assembled else { continue };
-                    if self.need_key && !assembled.key {
-                        continue;
-                    }
-                    self.show(&assembled.bitstream, assembled.picture.aspect_milli, now);
-                }
-                Some(Packet::Audio { rate, data, .. }) => self.play(rate, data),
-                Some(Packet::Ping { stamp }) => self.send(&Packet::Pong { stamp }),
-                Some(Packet::Pong { stamp }) => {
-                    self.ping_ms = Some(self.stamp(now).wrapping_sub(stamp));
-                }
-                _ => {}
-            }
+        if stats::due(self.latency_since, now) {
+            let skipped = std::mem::take(&mut lock(&self.inbox).skipped);
+            tracing::info!(latency_ms = self.latency.show(), skipped, "share viewer display");
+            self.latency = Spread::default();
+            self.latency_since = now;
         }
     }
 
-    fn show(&mut self, bitstream: &[u8], aspect_milli: u16, now: Instant) {
-        let shown = host::with(|h| match self.decoder.decode(bitstream, &mut h.frame) {
-            Ok(true) => {
-                h.frame_ready = true;
-                let (width, height) = (h.frame.width, h.frame.height);
-                h.geometry = Some(GameGeometry {
-                    base_width: width,
-                    base_height: height,
-                    max_width: width,
-                    max_height: height,
-                    aspect_ratio: f32::from(aspect_milli) / 1000.0,
-                });
-                true
-            }
-            Ok(false) => false,
-            Err(error) => {
-                tracing::debug!(%error, "picture lost");
-                false
-            }
-        });
-        if shown {
-            self.need_key = false;
-            self.last_picture = Some(now);
-        } else {
-            self.need_key = true;
-        }
-    }
-
-    fn play(&mut self, rate: u32, block: &[u8]) {
+    /// Moves a decoded picture (and the sound) to the window; `true` when
+    /// there is a new picture to draw.
+    pub(crate) fn collect(&mut self) -> bool {
+        let (picture, sound, rate) = {
+            let mut inbox = lock(&self.inbox);
+            (inbox.picture.take(), std::mem::take(&mut inbox.sound), inbox.rate)
+        };
         if rate != self.rate && (8_000..=192_000).contains(&rate) {
             tracing::info!(rate, "sound from the host");
             self.rate = rate;
@@ -274,11 +269,30 @@ impl ShareViewer {
             info.timing.sample_rate = f64::from(rate);
             host::with(|h| h.av_info = Some(info));
         }
+        if !sound.is_empty() {
+            host::with(|h| h.audio.extend_from_slice(&sound));
+        }
+        let Some(mut picture) = picture else {
+            return false;
+        };
+        #[allow(clippy::cast_possible_wrap)] // a small difference, either sign
+        let latency = wire::wall_ms().wrapping_sub(picture.stamp) as i32;
+        self.latency.add(f64::from(latency));
         host::with(|h| {
-            if !adpcm::decode(block, &mut h.audio) {
-                tracing::debug!("sound block lost");
-            }
+            std::mem::swap(&mut h.frame, &mut picture.frame);
+            h.frame_ready = true;
+            let (width, height) = (h.frame.width, h.frame.height);
+            h.geometry = Some(GameGeometry {
+                base_width: width,
+                base_height: height,
+                max_width: width,
+                max_height: height,
+                aspect_ratio: f32::from(picture.aspect_milli) / 1000.0,
+            });
         });
+        // The old picture's pixels go back for the next one.
+        lock(&self.inbox).spare = std::mem::take(&mut picture.frame.pixels);
+        true
     }
 
     fn send(&self, packet: &Packet<'_>) {
@@ -292,6 +306,391 @@ impl ShareViewer {
 
 impl Drop for ShareViewer {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
         self.send(&Packet::Bye);
+    }
+}
+
+/// The receiving thread.
+struct Receiver {
+    socket: UdpSocket,
+    host: SocketAddr,
+    decoder: VideoDecoder,
+    repair: Repair,
+    inbox: Arc<Mutex<Inbox>>,
+    epoch: Instant,
+    ping_ms: Option<u32>,
+    last_ping: Option<Instant>,
+    last_key_request: Option<Instant>,
+    /// The decoder failed: a key frame is needed.
+    broken: bool,
+    /// How late pictures arrive (see [`Delays`]).
+    delays: Delays,
+    sound: Gaps,
+    last_report: Instant,
+    reported: Counts,
+    figures: Figures,
+}
+
+/// What the viewer logs every [`stats::EVERY`].
+#[derive(Debug)]
+struct Figures {
+    since: Instant,
+    shown: u32,
+    key_requests: u32,
+    nacks: u32,
+    bytes: u64,
+    decode: Timing,
+    /// Time between two pictures decoded, in milliseconds.
+    gaps: Spread,
+    last_shown: Option<Instant>,
+    counts: Counts,
+}
+
+impl Figures {
+    fn new(now: Instant, counts: Counts, last_shown: Option<Instant>) -> Self {
+        Self {
+            since: now,
+            shown: 0,
+            key_requests: 0,
+            nacks: 0,
+            bytes: 0,
+            decode: Timing::default(),
+            gaps: Spread::default(),
+            last_shown,
+            counts,
+        }
+    }
+}
+
+/// How late pictures arrive compared with the quickest lately: a growing
+/// difference is a queue filling up somewhere on the way.
+#[derive(Debug, Default)]
+struct Delays {
+    /// The quickest delay in each of the last few windows.
+    windows: [Option<i32>; 5],
+    window_started: Option<Instant>,
+    /// Delays since the last report.
+    recent: Vec<i32>,
+}
+
+impl Delays {
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    /// A picture made at host time `stamp` arrived now.
+    fn add(&mut self, stamp: u32, now: Instant) {
+        #[allow(clippy::cast_possible_wrap)] // a small difference, either sign
+        let delay = wire::wall_ms().wrapping_sub(stamp) as i32;
+        if self
+            .window_started
+            .is_none_or(|t| now.duration_since(t) >= Self::WINDOW)
+        {
+            self.windows.rotate_right(1);
+            self.windows[0] = None;
+            self.window_started = Some(now);
+        }
+        self.windows[0] = Some(self.windows[0].map_or(delay, |d| d.min(delay)));
+        self.recent.push(delay);
+    }
+
+    /// How much later than the quickest the pictures arrived since the
+    /// last call, in milliseconds.
+    fn queued(&mut self) -> u16 {
+        let quickest = self.windows.iter().flatten().min().copied();
+        let recent = std::mem::take(&mut self.recent);
+        let (Some(quickest), false) = (quickest, recent.is_empty()) else {
+            return 0;
+        };
+        let count = i64::try_from(recent.len()).unwrap_or(i64::MAX);
+        let average = recent.iter().map(|&d| i64::from(d)).sum::<i64>() / count;
+        u16::try_from((average - i64::from(quickest)).max(0)).unwrap_or(u16::MAX)
+    }
+}
+
+/// Fills the gaps lost sound packets leave, so the sound keeps its timing
+/// (a lost packet would otherwise drain the sound buffer until it runs dry).
+#[derive(Debug, Default)]
+struct Gaps {
+    last: Option<u32>,
+    /// The last block, to stand in for one lost right after it.
+    previous: Vec<i16>,
+}
+
+impl Gaps {
+    /// Most packets in a row made up for (a longer gap is a stall: silence
+    /// would only add delay).
+    const MAX_FILL: u32 = 4;
+
+    /// Sound packet `seq` brought `block`: appends it to `out`, after
+    /// standing in for any packets missing before it.
+    fn receive(&mut self, seq: u32, block: &[i16], out: &mut Vec<i16>) {
+        if let Some(last) = self.last {
+            let ahead = seq.wrapping_sub(last);
+            if ahead == 0 || ahead > u32::MAX / 2 {
+                return; // a copy, or too late: its place was filled
+            }
+            let missing = ahead - 1;
+            if (1..=Self::MAX_FILL).contains(&missing) {
+                for gap in 0..missing {
+                    // The block before, softer, then silence.
+                    let gain = if gap == 0 { 0.5 } else { 0.0 };
+                    #[allow(clippy::cast_possible_truncation)] // scaled down
+                    out.extend(self.previous.iter().map(|&s| (f32::from(s) * gain) as i16));
+                }
+            }
+        }
+        self.last = Some(seq);
+        out.extend_from_slice(block);
+        self.previous.clear();
+        self.previous.extend_from_slice(block);
+    }
+}
+
+impl Receiver {
+    fn new(socket: UdpSocket, host: SocketAddr, decoder: VideoDecoder, inbox: Arc<Mutex<Inbox>>) -> Self {
+        let now = Instant::now();
+        Self {
+            socket,
+            host,
+            decoder,
+            repair: Repair::default(),
+            inbox,
+            epoch: now,
+            ping_ms: None,
+            last_ping: None,
+            last_key_request: None,
+            broken: false,
+            delays: Delays::default(),
+            sound: Gaps::default(),
+            last_report: now,
+            reported: Counts::default(),
+            figures: Figures::new(now, Counts::default(), None),
+        }
+    }
+
+    fn run(mut self, stop: &AtomicBool) {
+        let mut buffer = [0u8; 2048];
+        while !stop.load(Ordering::Relaxed) {
+            match self.socket.recv_from(&mut buffer) {
+                Ok((len, from)) if from.ip() == self.host.ip() => self.handle(&buffer[..len]),
+                // Timeouts, strangers, and ports reported closed (Windows
+                // reports them here): keep going.
+                Ok(_) | Err(_) => {}
+            }
+            self.housekeeping(Instant::now());
+        }
+    }
+
+    fn handle(&mut self, datagram: &[u8]) {
+        let now = Instant::now();
+        self.figures.bytes += datagram.len() as u64;
+        lock(&self.inbox).last_packet = Some(now);
+        match Packet::decode(datagram) {
+            Some(Packet::Video { fragment, data }) => {
+                if fragment.index == 0 && !fragment.resent {
+                    // A frame's first piece: how long the way takes now.
+                    self.delays.add(fragment.stamp, now);
+                }
+                self.repair.push(&fragment, data, now);
+                self.decode_ready(now);
+            }
+            Some(Packet::Audio { seq, rate, data }) => {
+                let mut block = Vec::new();
+                if !adpcm::decode(data, &mut block) {
+                    tracing::debug!("sound block lost");
+                    return;
+                }
+                let mut inbox = lock(&self.inbox);
+                inbox.rate = rate;
+                self.sound.receive(seq, &block, &mut inbox.sound);
+                // Never let sound pile up while the window is not reading.
+                let excess = inbox.sound.len().saturating_sub(48_000);
+                inbox.sound.drain(..excess - excess % 2);
+            }
+            Some(Packet::Ping { stamp }) => self.send(&Packet::Pong { stamp }),
+            Some(Packet::Pong { stamp }) => {
+                let ping = self.stamp(now).wrapping_sub(stamp);
+                self.ping_ms = Some(ping);
+                lock(&self.inbox).ping_ms = Some(ping);
+            }
+            _ => {}
+        }
+    }
+
+    /// Decodes every frame that is complete and next in line; the newest
+    /// picture goes to the window.
+    fn decode_ready(&mut self, now: Instant) {
+        let mut shown = None;
+        while let Some(frame) = self.repair.pop(now) {
+            let mut target = Frame {
+                pixels: std::mem::take(&mut lock(&self.inbox).spare),
+                ..Frame::default()
+            };
+            let begun = Instant::now();
+            let decoded = self.decoder.decode(&frame.bitstream, &mut target);
+            self.figures.decode.add(begun.elapsed());
+            match decoded {
+                Ok(true) => {
+                    self.broken = false;
+                    shown = Some(Picture {
+                        frame: target,
+                        aspect_milli: frame.picture.aspect_milli,
+                        stamp: frame.stamp,
+                    });
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, frame = frame.frame, "picture lost");
+                    // Everything after it would be wrong too.
+                    self.broken = true;
+                    self.request_key(now);
+                }
+            }
+        }
+        let Some(picture) = shown else { return };
+        self.figures.shown += 1;
+        if let Some(last) = self.figures.last_shown {
+            self.figures
+                .gaps
+                .add(now.duration_since(last).as_secs_f64() * 1000.0);
+        }
+        self.figures.last_shown = Some(now);
+        let mut inbox = lock(&self.inbox);
+        if inbox.picture.replace(picture).is_some() {
+            inbox.skipped += 1;
+        }
+        inbox.last_picture = Some(now);
+        if let Some(wake) = &inbox.waker {
+            wake();
+        }
+    }
+
+    fn housekeeping(&mut self, now: Instant) {
+        let ping = Duration::from_millis(u64::from(self.ping_ms.unwrap_or(DEFAULT_PING_MS)));
+        // Ask again after about a round trip; give up on a frame after a
+        // few round trips (a key frame then costs about one more).
+        let retry = (ping.mul_f64(1.2) + Duration::from_millis(5)).max(Duration::from_millis(15));
+        let patience = (ping.mul_f64(2.5) + Duration::from_millis(30))
+            .clamp(Duration::from_millis(100), Duration::from_millis(350));
+        let requests = self.repair.requests(now, retry, patience);
+        for (frame, missing) in requests.nacks {
+            self.figures.nacks += 1;
+            self.send(&Packet::Nack { frame, missing });
+        }
+        if requests.key || ((self.repair.needs_key() || self.broken) && self.key_request_due(now)) {
+            self.request_key(now);
+        }
+        if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
+            self.last_ping = Some(now);
+            let stamp = self.stamp(now);
+            self.send(&Packet::Ping { stamp });
+        }
+        if now.duration_since(self.last_report) >= REPORT_EVERY {
+            self.last_report = now;
+            self.report();
+        }
+        self.log_figures(now);
+    }
+
+    fn key_request_due(&self, now: Instant) -> bool {
+        self.last_key_request
+            .is_none_or(|t| now.duration_since(t) >= KEY_REQUEST_EVERY)
+    }
+
+    fn request_key(&mut self, now: Instant) {
+        if !self.key_request_due(now) {
+            return;
+        }
+        self.last_key_request = Some(now);
+        self.figures.key_requests += 1;
+        self.send(&Packet::KeyRequest);
+    }
+
+    /// Tells the host how the pictures arrived since the last report.
+    fn report(&mut self) {
+        let counts = self.repair.counts;
+        let received = counts.received.wrapping_sub(self.reported.received);
+        let missed = counts.missed.wrapping_sub(self.reported.missed);
+        self.reported = counts;
+        let total = received + missed;
+        let loss_permille = if total == 0 {
+            0
+        } else {
+            u16::try_from(u64::from(missed) * 1000 / u64::from(total)).unwrap_or(1000)
+        };
+        let queued_ms = self.delays.queued();
+        self.send(&Packet::Report {
+            loss_permille,
+            queued_ms,
+        });
+    }
+
+    fn log_figures(&mut self, now: Instant) {
+        let figures = &self.figures;
+        if !stats::due(figures.since, now) {
+            return;
+        }
+        let counts = self.repair.counts;
+        let before = figures.counts;
+        tracing::info!(
+            shown = figures.shown,
+            missed = counts.missed - before.missed,
+            rebuilt = counts.rebuilt - before.rebuilt,
+            repaired = counts.resent - before.resent,
+            lost = counts.given_up - before.given_up,
+            nacks = figures.nacks,
+            key_requests = figures.key_requests,
+            kbps = stats::kbps(figures.bytes, figures.since, now),
+            decode_ms = figures.decode.show(),
+            gap_ms = figures.gaps.show(),
+            ping_ms = ?self.ping_ms,
+            "share viewer figures"
+        );
+        self.figures = Figures::new(now, counts, figures.last_shown);
+    }
+
+    /// Milliseconds since watching started (ping stamps).
+    fn stamp(&self, now: Instant) -> u32 {
+        u32::try_from(now.duration_since(self.epoch).as_millis()).unwrap_or(u32::MAX)
+    }
+
+    fn send(&self, packet: &Packet<'_>) {
+        let _ = self.socket.send_to(&packet.encode(), self.host);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_sound_is_made_up_for_and_late_sound_dropped() {
+        let mut gaps = Gaps::default();
+        let mut out = Vec::new();
+        gaps.receive(1, &[100, 100], &mut out);
+        gaps.receive(3, &[7, 7], &mut out);
+        assert_eq!(out, vec![100, 100, 50, 50, 7, 7]);
+        gaps.receive(2, &[9, 9], &mut out);
+        assert_eq!(out.len(), 6, "late: dropped");
+        // A long gap is not filled.
+        gaps.receive(30, &[1, 1], &mut out);
+        assert_eq!(out.len(), 8);
+    }
+
+    #[test]
+    fn a_growing_queue_shows_in_the_delays() {
+        let now = Instant::now();
+        let mut delays = Delays::default();
+        let wall = wire::wall_ms();
+        // Pictures made 10 ms ago, then 60 ms ago: 50 ms more on the way.
+        delays.add(wall.wrapping_sub(10), now);
+        assert!(delays.queued() < 5);
+        delays.add(wall.wrapping_sub(60), now);
+        delays.add(wall.wrapping_sub(60), now);
+        let queued = delays.queued();
+        assert!((45..=60).contains(&queued), "{queued}");
     }
 }
