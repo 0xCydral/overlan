@@ -87,6 +87,8 @@ pub(crate) struct Rollback {
     /// paid by running slower.
     debt: Debt,
     stats: Stats,
+    /// The last step replayed old frames (a guess about another player was wrong).
+    rewound: bool,
     news: Vec<News>,
     /// The host keeps its room open so others see the game is on.
     room: Option<Room>,
@@ -268,6 +270,7 @@ impl Rollback {
             started: Instant::now(),
             debt: Debt::default(),
             stats: Stats::default(),
+            rewound: false,
             news: Vec::new(),
             room: None,
             ahead: vec![Ahead::default(); count],
@@ -303,7 +306,14 @@ impl Rollback {
 
     /// Runs this tick's frame (or two, catching up in lockstep); returns
     /// how many ran.
+    /// Whether the last step replayed old frames: the game went back and
+    /// forward, so a picture predicted before it cannot be trusted.
+    pub(crate) fn rewound(&self) -> bool {
+        self.rewound
+    }
+
     pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<u32> {
+        self.rewound = false;
         self.watch_seats();
         self.session.poll_remote_clients();
         self.handle_events();
@@ -677,6 +687,7 @@ impl Rollback {
     }
 
     fn record(&mut self, replayed: u32, took: Duration) {
+        self.rewound |= replayed > 0;
         let stats = &mut self.stats;
         stats.frames += 1;
         stats.busy += took;
@@ -963,7 +974,7 @@ fn run(core: &mut Core, request: GgrsRequest<Netplay>, check_every: i32) {
 }
 
 /// A fast 128-bit fingerprint of a save state, to notice desyncs.
-fn checksum(state: &[u8]) -> u128 {
+pub(crate) fn checksum(state: &[u8]) -> u128 {
     const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
     let (mut a, mut b) = (0u64, 0x9E37_79B9_7F4A_7C15u64);
     let (words, rest) = state.as_chunks::<8>();

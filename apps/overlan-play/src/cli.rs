@@ -109,6 +109,11 @@ pub(crate) struct Args {
     /// (a test of the DS link; see `pairtest.rs`).
     #[arg(long, hide = true)]
     pub(crate) pair_test: Option<PathBuf>,
+
+    /// Measures input lag in frames without a window, with and without
+    /// run-ahead, driven by this script (see `lagtest.rs`).
+    #[arg(long, hide = true)]
+    pub(crate) lag_test: Option<PathBuf>,
 }
 
 /// `--mode` values.
@@ -154,6 +159,7 @@ impl Args {
             external: None,
             external_arguments: Vec::new(),
             pair_test: None,
+            lag_test: None,
         }
     }
 

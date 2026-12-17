@@ -70,6 +70,7 @@ pub(crate) enum Item {
     Quality,
     ShowPlayers,
     ShowFps,
+    RunAhead,
     Fullscreen,
     Controls,
     Quit,
@@ -269,6 +270,15 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
         Item::ShowFps => (
             "Mostrar FPS de cada jugador",
             if settings.show_fps { "Sí" } else { "No" }.to_owned(),
+        ),
+        Item::RunAhead => (
+            "Respuesta r\u{e1}pida (run-ahead)",
+            if settings.run_ahead {
+                "Autom\u{e1}tica"
+            } else {
+                "No"
+            }
+            .to_owned(),
         ),
         Item::Fullscreen => (
             "Pantalla completa",
@@ -919,6 +929,7 @@ pub(crate) fn items(sharing: bool) -> Vec<Item> {
     items.extend([
         Item::ShowPlayers,
         Item::ShowFps,
+        Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
         Item::Quit,

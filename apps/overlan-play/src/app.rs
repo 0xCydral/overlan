@@ -19,6 +19,7 @@ use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 
 use crate::audio::Audio;
 use crate::bot::Bot;
+use crate::clock::{self, Percentiles, Spread, Waiter};
 use crate::gamepad::Controller;
 use crate::gl::GlPresenter;
 use crate::input::Input;
@@ -27,6 +28,7 @@ use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::overlay::{self, Facts, Item, Menu, Overlay};
 use crate::pad::Pad;
 use crate::pointer::{Mouse, Touch};
+use crate::runahead::{Ran, RunAhead};
 use crate::save;
 use crate::session::speed::Meter;
 use crate::session::{News, Session, Status};
@@ -120,6 +122,10 @@ pub(crate) struct App {
     slow_warned: Option<Instant>,
     /// The test player (see [`Bot`]).
     bot: Option<Bot>,
+    /// Run-ahead (see `runahead.rs`).
+    ahead: RunAhead,
+    /// Precise waits for the next frame.
+    waiter: Waiter,
     error: Option<anyhow::Error>,
 }
 
@@ -133,6 +139,12 @@ struct Speed {
     /// The slowest frame.
     worst: Duration,
     meter: Meter,
+    /// How late frames started (after the time they were due) and how old
+    /// the buttons were when the frame began, this window.
+    late: Spread,
+    age: Spread,
+    /// Frames that showed a picture from ahead.
+    ahead: u32,
 }
 
 impl Speed {
@@ -145,6 +157,9 @@ impl Speed {
             busy: Duration::ZERO,
             worst: Duration::ZERO,
             meter: Meter::new(Instant::now()),
+            late: Spread::default(),
+            age: Spread::default(),
+            ahead: 0,
         }
     }
 
@@ -156,8 +171,9 @@ impl Speed {
 
     /// Counts a frame; every few seconds, returns how many frames a second
     /// really ran.
-    fn frame(&mut self, took: Duration, audio: &Audio) -> Option<f64> {
+    fn frame(&mut self, took: Duration, audio: &Audio, ahead: bool) -> Option<f64> {
         self.frames += 1;
+        self.ahead += u32::from(ahead);
         self.busy += took;
         self.worst = self.worst.max(took);
         let elapsed = self.since.elapsed();
@@ -166,7 +182,13 @@ impl Speed {
             let per_frame = self.busy.as_secs_f64() * 1000.0 / f64::from(self.frames.max(1));
             let (new, same) = host::with(|h| std::mem::take(&mut h.pictures));
             let (underruns, breaks, queued_ms) = audio.take_stats();
+            let late = self.late.take().unwrap_or(Percentiles::ZERO);
+            let age = self.age.take().unwrap_or(Percentiles::ZERO);
             tracing::info!(
+                late_us = format!("{}/{}/{}", late.p50, late.p95, late.p99),
+                late_max_us = late.max,
+                input_age_us = format!("{}/{}/{}", age.p50, age.p95, age.p99),
+                ahead = self.ahead,
                 fps = format!("{fps:.1}"),
                 ms_per_frame = format!("{per_frame:.1}"),
                 worst_ms = format!("{:.1}", self.worst.as_secs_f64() * 1000.0),
@@ -211,6 +233,11 @@ impl App {
         let mut audio = Audio::new(av.timing.sample_rate, fps);
         audio.set_gain(window.settings.gain());
         let mut session = session;
+        let ahead = RunAhead::new(
+            window.console.as_deref(),
+            core.as_ref().is_some_and(Core::can_run_ahead),
+            window.settings.run_ahead,
+        );
         if let Some(share) = session.share_host() {
             share.set_quality(window.settings.quality);
         }
@@ -241,6 +268,8 @@ impl App {
             presented: 0,
             slow_warned: None,
             bot: Bot::from_env(),
+            ahead,
+            waiter: Waiter::new(),
             error: None,
         }
     }
@@ -323,11 +352,22 @@ impl App {
 
     /// Runs every frame that is due.
     fn tick(&mut self, event_loop: &ActiveEventLoop) {
-        let now = Instant::now();
+        let precise = clock::enabled();
+        let mut now = Instant::now();
+        if precise && now < self.next_frame && self.next_frame - now <= clock::WAKE_EARLY {
+            // Woken a little early (see `clock`): the last stretch is
+            // waited for exactly, so the frame starts on time.
+            self.waiter.wait_until(self.next_frame);
+            now = Instant::now();
+        }
         let mut ran = false;
         let mut frames = 0;
         while now >= self.next_frame && frames < MAX_BEHIND {
+            if frames == 0 {
+                self.speed.late.add(now - self.next_frame);
+            }
             let pad = self.input.poll();
+            let mut polled = Instant::now();
             for nav in self.pad_navigation(pad) {
                 self.navigate(nav, event_loop);
             }
@@ -335,6 +375,16 @@ impl App {
             let paused = self.menu.is_some() && self.session.can_pause();
             let mut counted = None;
             if !paused {
+                self.update_touch();
+                // The buttons are read as late as possible: right before
+                // the frame, not at the start of the tick.
+                let pad = if precise {
+                    let fresh = self.input.poll();
+                    polled = Instant::now();
+                    fresh
+                } else {
+                    pad
+                };
                 let pad = match &mut self.bot {
                     Some(bot) => {
                         let auto = bot.next();
@@ -346,8 +396,8 @@ impl App {
                     None => pad,
                 };
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
-                self.update_touch();
                 let started = Instant::now();
+                self.speed.age.add(started - polled);
                 let frames_run = match self.session.step(self.core.as_mut(), local) {
                     Ok(count) => count,
                     Err(error) => {
@@ -357,10 +407,16 @@ impl App {
                         return;
                     }
                 };
-                if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio) {
+                let real = started.elapsed();
+                let ahead = frames_run > 0 && self.run_ahead(real, frames_run);
+                if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio, ahead) {
                     self.warn_if_slow(fps, now);
                 }
                 let sound = self.after_frame();
+                // Show the picture before the work of sharing it.
+                if precise && !(self.session.shares() && matches!(self.screen, Some(Screen::Gl(_)))) {
+                    self.present_now();
+                }
                 if let Err(error) = self.share_frame(&sound) {
                     tracing::warn!(%error, "sharing the picture failed");
                 }
@@ -406,7 +462,40 @@ impl App {
                 self.title = title;
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        let wake = if precise {
+            self.next_frame
+                .checked_sub(clock::WAKE_EARLY)
+                .unwrap_or(self.next_frame)
+        } else {
+            self.next_frame
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+
+    /// Runs the extra frames of run-ahead after a real frame; true when the
+    /// picture now comes from ahead.
+    fn run_ahead(&mut self, took: Duration, frames: u32) -> bool {
+        let Some(core) = &mut self.core else {
+            return false;
+        };
+        if !self.session.allows_run_ahead() || !core.can_run_ahead() {
+            return false;
+        }
+        let ran = Ran {
+            took,
+            slot: self.frame_time,
+            frames,
+            rewound: self.session.rewound(),
+        };
+        self.ahead.after_frame(core, ran)
+    }
+
+    /// Draws the newest picture at once, instead of when the window asks
+    /// for it.
+    fn present_now(&mut self) {
+        if host::with(|h| h.frame_ready) {
+            self.redraw();
+        }
     }
 
     /// Tells the player, at most once a minute, when the game runs well below
@@ -577,6 +666,10 @@ impl App {
                 self.settings.show_fps = !self.settings.show_fps;
                 self.settings_changed();
             }
+            Item::RunAhead => {
+                self.settings.run_ahead = !self.settings.run_ahead;
+                self.settings_changed();
+            }
             Item::Fullscreen => self.toggle_fullscreen(),
             Item::Controls if nav == Nav::Accept => {
                 if let Some(menu) = &mut self.menu {
@@ -590,6 +683,7 @@ impl App {
 
     /// Applies and keeps the settings.
     fn settings_changed(&mut self) {
+        self.ahead.set_enabled(self.settings.run_ahead);
         self.audio.set_gain(self.settings.gain());
         let quality = self.settings.quality;
         if let Some(share) = self.session.share_host() {
