@@ -47,6 +47,10 @@ glow = "0.16"
 raw-window-handle = "0.6"
 fontdue = "0.9"
 
+# Only the joystick is built, so SDL must not insist on X11 or Wayland headers.
+[target.'cfg(target_os = "linux")'.dependencies]
+sdl3-sys = { version = "0.7", default-features = false, features = ["sdl-unix-console-build"] }
+
 [build-dependencies]
 # Build mGBA and the GBA link cable (see build.rs).
 cc = "1"

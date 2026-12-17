@@ -19,7 +19,7 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - name: Dependencies
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev libx11-dev libxext-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p overlan-server -p overlan-service -p overlan -p overlan-play
       - name: Package
