@@ -53,6 +53,7 @@ windows-sys = "0.61"
 windows-service = "0.8"
 windows-registry = "0.6"
 if-addrs = "0.15"
+socket2 = "0.6"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # errors and diagnostics

@@ -74,19 +74,47 @@ const SERVER_KEEPALIVE: Duration = Duration::from_secs(15);
 /// session is gone (for example the server restarted) and it is time to
 /// handshake again. Direct peer sessions are unaffected.
 const SERVER_DEAD_AFTER: Duration = Duration::from_secs(10);
+/// Silence from the server this long (two pings unanswered) starts a new
+/// handshake while the session is kept: a restarted server answers it and
+/// takes the device back within a round trip, long before the session is
+/// declared lost. Nothing is torn down meanwhile.
+const SERVER_QUIET_AFTER: Duration = Duration::from_millis(4500);
+/// The welcome (peer list and the rest) must follow a fresh session within
+/// this long; when it was lost, a fresh handshake asks for it again.
+const WELCOME_WAIT: Duration = Duration::from_secs(3);
 const SERVER_PING_EVERY: Duration = Duration::from_secs(2);
 const STATS_REPORT_EVERY: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const SESSION_GRACE: Duration = Duration::from_secs(10);
 
 // Peer timing.
-const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A peer handshake unanswered this long is tried again.
+const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The side that did not set up a session rekeys it itself at this age, in
+/// case the other side does not (versions up to 0.13 never rekeyed a
+/// session the higher node id had set up, so it expired mid-game).
+const REKEY_FALLBACK: Duration = Duration::from_secs(150);
 // Frequent tiny probes on every path keep NAT mappings open, measure each
 // path and detect a dead direct path within a few seconds (a few dozen
 // bytes per second per peer and path).
 const PEER_PING_EVERY: Duration = Duration::from_secs(2);
 const PEER_KEEPALIVE: Duration = Duration::from_secs(20);
 const DIRECT_DEAD_AFTER: Duration = Duration::from_secs(7);
+/// While game traffic flows, the path it takes is probed this often, so a
+/// path that stops working is noticed within a few hundred milliseconds.
+const WATCH_EVERY: Duration = Duration::from_millis(300);
+/// ...and this often once a probe on it went unanswered.
+const WATCH_SUSPECT_EVERY: Duration = Duration::from_millis(150);
+/// Traffic to a peer counts as active this long after its last packet.
+const ACTIVE_FOR: Duration = Duration::from_secs(3);
+/// A peer the server reports offline keeps its session while packets from
+/// it still arrive (a direct path does not need the server), and loses it
+/// after this much silence.
+const OFFLINE_KEEP: Duration = Duration::from_secs(20);
+/// A session nothing arrived on for this long (pings flow every 2 s) is
+/// stale: the peer most likely restarted, and its new session replaces it
+/// at once instead of waiting for the peer to use it.
+const STALE_AFTER: Duration = Duration::from_secs(3);
 const PROBE_WINDOW: Duration = Duration::from_secs(10);
 const PROBE_EVERY: Duration = Duration::from_millis(250);
 const CONNECT_RETRY: Duration = Duration::from_secs(30);
@@ -108,10 +136,11 @@ const SHORTCUT_GAIN_MS: u32 = 15;
 const SHORTCUT_TRIAL: Duration = Duration::from_secs(10);
 /// A shortcut that did not pay off is not tried again for this long.
 const SHORTCUT_BACKOFF: Duration = Duration::from_secs(120);
-/// Copies on the second path, per peer: game traffic fits easily, bulk
-/// transfers are not doubled.
-const RACE_RATE: f64 = 256.0 * 1024.0;
-const RACE_BURST: f64 = 512.0 * 1024.0;
+/// Copies on the second path, per peer: game traffic fits easily (60
+/// packets of 1 KB a second), while bulk transfers and screen streams are
+/// not doubled, which would only crowd a weak uplink.
+const RACE_RATE: f64 = 64.0 * 1024.0;
+const RACE_BURST: f64 = 64.0 * 1024.0;
 /// Traffic this device forwards for one member as a shortcut.
 const FORWARD_RATE: f64 = 2.0 * 1024.0 * 1024.0;
 const FORWARD_BURST: f64 = 4.0 * 1024.0 * 1024.0;
@@ -241,6 +270,10 @@ struct Link {
     /// TCP connection fails, the link simply stays on UDP.
     tcp_trial: bool,
     next_tcp_retry: Instant,
+    /// A fresh session waits for the server's welcome until then.
+    welcome_due: Option<Instant>,
+    /// The handshake in progress asked for the welcome.
+    handshake_fresh: bool,
 }
 
 struct UdpProbe {
@@ -256,6 +289,15 @@ struct Peer {
     handshake: Option<(Initiator, SessionIndex, Instant)>,
     session: Option<Session>,
     previous: Option<(Session, Instant)>,
+    /// A session the peer set up to replace the current one: packets on it
+    /// are accepted, but this side keeps sending on the current one until
+    /// the peer uses the new one (so a lost handshake answer loses nothing).
+    next: Option<Session>,
+    /// The latest authenticated packet from the peer, on any path.
+    last_rx: Instant,
+    /// Game traffic flows until then: its path is watched closely.
+    active_until: Instant,
+    next_watch: Instant,
     /// The verified direct path: the peer's address and our socket.
     direct: Option<(SocketAddr, SocketId)>,
     direct_rx: Instant,
@@ -290,9 +332,15 @@ struct Peer {
     next_ping: Instant,
     last_tx: Instant,
     next_connect: Instant,
+    /// A direct path worked with this peer: when it fails, hole punching
+    /// goes on without pause while a game runs, so it returns at once.
+    had_direct: bool,
     next_handshake: Instant,
     /// When the current session was installed.
     session_since: Instant,
+    /// Renew the session now: this side slept and the peer may have
+    /// dropped it.
+    renew: bool,
     /// Since when this peer has been online without a session.
     waiting_since: Option<Instant>,
     queue: VecDeque<Vec<u8>>,
@@ -305,6 +353,10 @@ impl Peer {
             handshake: None,
             session: None,
             previous: None,
+            next: None,
+            last_rx: now,
+            active_until: now,
+            next_watch: now,
             direct: None,
             direct_rx: now,
             candidates: Vec::new(),
@@ -331,8 +383,10 @@ impl Peer {
             next_ping: now,
             last_tx: now,
             next_connect: now,
+            had_direct: false,
             next_handshake: now,
             session_since: now,
+            renew: false,
             waiting_since: None,
             queue: VecDeque::new(),
         }
@@ -341,6 +395,7 @@ impl Peer {
     fn drop_sessions(&mut self) {
         self.session = None;
         self.previous = None;
+        self.next = None;
         self.handshake = None;
         self.direct = None;
         self.queue.clear();
@@ -475,6 +530,8 @@ impl Engine {
                 udp_probes: 0,
                 tcp_trial: false,
                 next_tcp_retry: now,
+                welcome_due: None,
+                handshake_fresh: false,
             },
             prefs: Preferences::default(),
             me: None,
@@ -591,8 +648,13 @@ impl Engine {
                     Via::Relay => Path::Relay,
                     Via::Through(node) => Path::Shortcut(node),
                 });
+                let mut info = p.info.clone();
+                // Reachable directly while the server lost it: still online
+                // for everyone playing with it.
+                info.online |=
+                    p.session.is_some() && self.clock.saturating_duration_since(p.last_rx) < OFFLINE_KEEP;
                 PeerView {
-                    info: p.info.clone(),
+                    info,
                     path,
                     note: self.path_note(p, path),
                     quality: via
@@ -1006,7 +1068,7 @@ impl Engine {
         }
         if gap >= RESUME_GAP {
             info!(paused_secs = gap.as_secs(), "resumed after a pause");
-            self.network_changed(now);
+            self.wake(gap, now);
         }
         self.tick_server(now);
         self.tick_peers(now);
@@ -1052,8 +1114,18 @@ impl Engine {
                 .session
                 .as_ref()
                 .is_some_and(|s| s.timers(now).needs_rekey);
-            if rekey && self.link.handshake.is_none() {
-                self.start_server_handshake(now);
+            // Quiet server: maybe it restarted and lost the session. A new
+            // handshake recovers in one round trip while the session stays.
+            let quiet = now.saturating_duration_since(self.link.last_rx) >= SERVER_QUIET_AFTER;
+            let welcome_lost = self.link.welcome_due.is_some_and(|due| now >= due);
+            if (rekey || quiet || welcome_lost) && self.link.handshake.is_none() {
+                if quiet {
+                    debug!("no answer from the server, handshaking again");
+                }
+                if welcome_lost {
+                    info!("the server's welcome was lost, asking again");
+                }
+                self.start_server_handshake(welcome_lost, now);
             }
             self.link.stats.expire(now);
             if now >= self.link.next_ping {
@@ -1081,7 +1153,7 @@ impl Engine {
             }
             self.tick_transport_choice(now);
         } else if self.link.handshake.is_none() && now >= self.link.next_attempt {
-            self.start_server_handshake(now);
+            self.start_server_handshake(true, now);
         }
     }
 
@@ -1105,7 +1177,7 @@ impl Engine {
             // UDP while its answers cannot get through: a new handshake over
             // TCP moves it back.
             if self.link.handshake.is_none() {
-                self.start_server_handshake(now);
+                self.start_server_handshake(false, now);
             }
         }
         if self.udp_probe_allowed()
@@ -1196,6 +1268,7 @@ impl Engine {
         self.link.udp_probe_every = UDP_PROBE_MIN;
         self.link.last_rx = now;
         self.link.stats.reset();
+        self.link.welcome_due = Some(now + WELCOME_WAIT);
         // The welcome brings both again for the UDP path.
         self.link.reflexive = None;
         self.nat = NatCheck::new(now);
@@ -1209,6 +1282,53 @@ impl Engine {
             }
         }
         self.out.push_back(Output::Event(Event::PeersChanged));
+    }
+
+    /// The device woke from sleep. Call it when the host notices a jump of
+    /// the wall clock: on some systems the monotonic clock stops during
+    /// sleep, so [`Engine::tick`] cannot see the pause by itself.
+    pub fn resumed(&mut self, slept: Duration, now: Instant) {
+        self.clock = self.clock.max(now);
+        if self.removed {
+            return;
+        }
+        info!(slept_secs = slept.as_secs(), "resumed from sleep");
+        self.wake(slept, now);
+    }
+
+    /// After a pause NAT mappings and the server's session may be gone:
+    /// check the server link and every path at once instead of waiting for
+    /// the timers.
+    fn wake(&mut self, paused: Duration, now: Instant) {
+        self.network_changed(now);
+        // A link quiet for long is declared lost by the next tick instead.
+        if self.link.confirmed
+            && self.link.handshake.is_none()
+            && now.saturating_duration_since(self.link.last_rx) < SERVER_DEAD_AFTER
+        {
+            self.start_server_handshake(false, now);
+        }
+        if paused >= OFFLINE_KEEP {
+            // Members dropped the sessions with this silent device by now
+            // (and NAT mappings are gone): start over at once instead of
+            // sending into sessions only this side still has.
+            let nodes: Vec<NodeId> = self.peers.keys().copied().collect();
+            for node in nodes {
+                if let Some(peer) = self.peers.get_mut(&node)
+                    && (peer.session.is_some() || peer.handshake.is_some())
+                {
+                    let mut old = std::mem::replace(peer, Peer::new(peer.info.clone(), now));
+                    self.forget_peer_indices(&mut old);
+                }
+            }
+            self.out.push_back(Output::Event(Event::PeersChanged));
+        } else {
+            for peer in self.peers.values_mut() {
+                peer.next_ping = now;
+                peer.renew = peer.session.is_some();
+                peer.next_handshake = now;
+            }
+        }
     }
 
     /// The device woke up or its network changed: try everything that waits
@@ -1319,13 +1439,13 @@ impl Engine {
         self.link.attempts = 0;
         self.link.stats.reset();
         self.link.next_attempt = now;
+        self.link.welcome_due = None;
         // Checked again on the next connection (the network may change).
         self.nat = NatCheck::new(now);
-        // Relayed peer sessions cannot work without the server.
+        // Peer sessions are end to end and stay: direct paths keep working,
+        // and relayed ones resume as soon as the server is back (a peer that
+        // restarted meanwhile sets up a new session anyway).
         for peer in self.peers.values_mut() {
-            if peer.direct.is_none() {
-                peer.drop_sessions();
-            }
             peer.relay_stats.reset();
         }
         if was_connected {
@@ -1336,14 +1456,18 @@ impl Engine {
 
     // ------------------------------------------------------------------ server
 
-    fn start_server_handshake(&mut self, now: Instant) {
+    /// Starts a handshake with the server; `fresh` asks for the full welcome
+    /// (always when not connected).
+    fn start_server_handshake(&mut self, fresh: bool, now: Instant) {
         if matches!(self.link.transport, ServerTransport::Tcp(_)) && !self.link.tcp_ready {
             return;
         }
-        let Some((initiator, index, datagram)) = self.server_init(!self.link.confirmed) else {
+        let fresh = fresh || !self.link.confirmed;
+        let Some((initiator, index, datagram)) = self.server_init(fresh) else {
             return;
         };
         self.link.handshake = Some((initiator, index, now));
+        self.link.handshake_fresh = fresh;
         self.transmit_server(datagram, now);
     }
 
@@ -1395,6 +1519,9 @@ impl Engine {
         self.link.last_rx = now;
         self.link.attempts = 0;
         self.link.backoff = Duration::from_secs(1);
+        if self.link.handshake_fresh {
+            self.link.welcome_due = Some(now + WELCOME_WAIT);
+        }
         // Confirm the session so the server sends its initial state.
         self.send_server_plain(&[], now);
 
@@ -1418,12 +1545,18 @@ impl Engine {
         if first {
             info!(node = %hello.node_id, address = %hello.address, "connected to server");
             self.out.push_back(Output::Event(Event::Connected(hello)));
-            if !self.locals.is_empty() {
-                self.send_server(&ClientMessage::Endpoints(self.locals.clone()), now);
-            }
-            if self.hosting.is_some() {
-                self.send_server(&ClientMessage::Presence(self.hosting.clone()), now);
-            }
+        }
+    }
+
+    /// The server sent its welcome: it holds no state about this device
+    /// yet (a new connection, or the server restarted), so tell it.
+    fn on_welcome(&mut self, now: Instant) {
+        self.link.welcome_due = None;
+        if !self.locals.is_empty() {
+            self.send_server(&ClientMessage::Endpoints(self.locals.clone()), now);
+        }
+        if self.hosting.is_some() {
+            self.send_server(&ClientMessage::Presence(self.hosting.clone()), now);
         }
     }
 
@@ -1447,6 +1580,7 @@ impl Engine {
     fn on_server_message(&mut self, message: ServerMessage, now: Instant) {
         match message {
             ServerMessage::Peers(list) => {
+                self.on_welcome(now);
                 let me = self.me.as_ref().map(|m| m.node_id);
                 let ids: Vec<NodeId> = list.iter().map(|p| p.node_id).collect();
                 self.peers.retain(|id, _| ids.contains(id));
@@ -1483,6 +1617,9 @@ impl Engine {
             ServerMessage::Reflexive(addr) => self.link.reflexive = Some(addr),
             ServerMessage::ProbePort { port, token } => {
                 if let ServerTransport::Udp(server) = self.link.transport {
+                    // Sent with every welcome: the server (maybe restarted)
+                    // needs this device's NAT check again.
+                    self.nat = NatCheck::new(now);
                     self.nat.token = token;
                     self.nat.target = Some(SocketAddr::new(server.ip(), port));
                     self.nat.tries = 0;
@@ -1542,14 +1679,11 @@ impl Engine {
         self.use_udp(0, now);
     }
 
+    /// Records what the server says about a member. "Offline" only means the
+    /// member's link to the server is down (or the server just restarted
+    /// and has not heard from it yet): a session that still carries traffic
+    /// directly is kept, so a server problem never interrupts a game.
     fn upsert_peer(&mut self, info: PeerInfo, now: Instant) {
-        if !info.online {
-            if let Some(mut peer) = self.peers.remove(&info.node_id) {
-                self.forget_peer_indices(&mut peer);
-            }
-            self.peers.insert(info.node_id, Peer::new(info, now));
-            return;
-        }
         match self.peers.get_mut(&info.node_id) {
             Some(peer) => {
                 if peer.info.public_key == info.public_key {
@@ -1570,6 +1704,9 @@ impl Engine {
             self.indices.remove(&s.local_index());
         }
         if let Some((s, _)) = &peer.previous {
+            self.indices.remove(&s.local_index());
+        }
+        if let Some(s) = &peer.next {
             self.indices.remove(&s.local_index());
         }
         if let Some((_, index, _)) = &peer.handshake {
@@ -1823,8 +1960,19 @@ impl Engine {
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
-        if !peer.info.online {
-            return;
+        let online = peer.info.online;
+        if !online {
+            // Offline for the server: kept only while it still answers.
+            let silent = now.saturating_duration_since(peer.last_rx) >= OFFLINE_KEEP;
+            if peer.session.is_none() || silent {
+                if peer.session.is_some() {
+                    debug!(%node, "offline member went silent, dropping its session");
+                    let mut old = std::mem::replace(peer, Peer::new(peer.info.clone(), now));
+                    self.forget_peer_indices(&mut old);
+                    self.out.push_back(Output::Event(Event::PeersChanged));
+                }
+                return;
+            }
         }
         // Grace period of a replaced session.
         if peer.previous.as_ref().is_some_and(|(_, until)| now >= *until)
@@ -1841,12 +1989,16 @@ impl Engine {
         {
             self.indices.remove(&index);
         }
-        // Expired session.
+        // Expired session. The direct address stays: a new handshake goes
+        // there, and the path is dropped below if it went silent.
         if peer.session.as_ref().is_some_and(|s| s.timers(now).expired) {
             if let Some(s) = peer.session.take() {
                 self.indices.remove(&s.local_index());
             }
-            peer.direct = None;
+            if let Some(s) = peer.next.take() {
+                // Never confirmed: the peer did not use it either.
+                self.indices.remove(&s.local_index());
+            }
         }
         // Direct path went silent: fall back to another path.
         if peer.direct.is_some() && now.saturating_duration_since(peer.direct_rx) >= DIRECT_DEAD_AFTER {
@@ -1870,31 +2022,41 @@ impl Engine {
             && peer
                 .waiting_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= FALLBACK_INITIATE_AFTER);
-        let needs_rekey = preferred
-            && peer.handshake.is_none()
-            && peer.session.as_ref().is_some_and(|s| s.timers(now).needs_rekey);
+        // Whoever set the session up renews it; the other side steps in a
+        // little later if that did not happen.
+        let needs_rekey = peer.handshake.is_none()
+            && peer
+                .session
+                .as_ref()
+                .is_some_and(|s| peer.renew || s.timers(now).needs_rekey || s.age(now) >= REKEY_FALLBACK);
         let can_reach = link_up || peer.direct.is_some();
-        if (needs_rekey || (needs_session && (preferred || fallback)))
+        if (needs_rekey || (online && needs_session && (preferred || fallback)))
             && can_reach
             && now >= peer.next_handshake
         {
             peer.next_handshake = now + PEER_HANDSHAKE_TIMEOUT;
+            peer.renew = false;
             self.start_peer_handshake(node, now);
         }
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
         // Ask the server for hole-punching candidates while there is no
-        // direct path.
-        if link_up && peer.direct.is_none() && now >= peer.next_connect {
-            peer.next_connect = now + CONNECT_RETRY;
+        // working direct path (the server cannot introduce an offline
+        // member).
+        let direct_alive =
+            peer.direct.is_some() && routing::score(&peer.direct_stats) != Some(routing::UNREACHABLE);
+        peer.had_direct |= direct_alive;
+        if online && link_up && !direct_alive && now >= peer.next_connect {
+            let busy = peer.had_direct && now < peer.active_until;
+            peer.next_connect = now + if busy { PROBE_WINDOW } else { CONNECT_RETRY };
             self.send_server(&ClientMessage::Connect(node), now);
         }
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
         // Hole punching: authenticated probes (plus raw punches) to candidates.
-        if now < peer.probe_until && now >= peer.next_probe && peer.direct.is_none() {
+        if now < peer.probe_until && now >= peer.next_probe && !direct_alive {
             peer.next_probe = now + PROBE_EVERY;
             let candidates = peer.candidates.clone();
             let has_session = peer.session.is_some();
@@ -1939,6 +2101,59 @@ impl Engine {
             self.evaluate_paths(node, now);
         } else if peer.direct.is_some() && now.saturating_duration_since(peer.last_tx) >= PEER_KEEPALIVE {
             self.send_peer_plain(node, &[], now);
+        }
+        self.watch_main_path(node, now);
+    }
+
+    /// While game traffic flows, probes the path it takes every few hundred
+    /// milliseconds. A probe that goes unanswered makes the path suspect:
+    /// every packet then also travels another path (see
+    /// [`Engine::send_ip`]) and the probes come faster, so a path that
+    /// stopped working is left after about a second instead of the several
+    /// seconds the regular probes would take, and the game barely notices.
+    fn watch_main_path(&mut self, node: NodeId, now: Instant) {
+        let Some(peer) = self.peers.get(&node) else {
+            return;
+        };
+        let main = self.via_for(peer);
+        let Some(stats) = peer.stats_for(main) else {
+            return;
+        };
+        let suspect = stats.lost_in_a_row() > 0;
+        if routing::score(stats) == Some(routing::UNREACHABLE) {
+            // Leave it now rather than at the next regular evaluation.
+            self.evaluate_paths(node, now);
+            return;
+        }
+        if !(suspect || now < peer.active_until) || now < peer.next_watch {
+            return;
+        }
+        let id = self.next_probe_id();
+        let Some(peer) = self.peers.get_mut(&node) else {
+            return;
+        };
+        peer.next_watch = now + if suspect { WATCH_SUSPECT_EVERY } else { WATCH_EVERY };
+        let direct = peer.direct;
+        match main {
+            Via::Direct(..) => peer.direct_stats.sent(id, now),
+            Via::Relay => peer.relay_stats.sent(id, now),
+            Via::Through(_) => {
+                if let Some(shortcut) = &mut peer.shortcut {
+                    shortcut.stats.sent(id, now);
+                }
+            }
+        }
+        self.send_peer_to(node, &PeerMessage::Ping(id), main, now);
+        // Off the direct path, keep it measured as closely: traffic returns
+        // to it as soon as it works again.
+        if let Some(direct) = direct
+            && !matches!(main, Via::Direct(..))
+        {
+            let id = self.next_probe_id();
+            if let Some(peer) = self.peers.get_mut(&node) {
+                peer.direct_stats.sent(id, now);
+            }
+            self.send_peer_to(node, &PeerMessage::Ping(id), Via::direct(direct), now);
         }
     }
 
@@ -2221,7 +2436,11 @@ impl Engine {
             return;
         };
         let remote = PublicKey(peer.info.public_key);
-        let via = peer.direct.map_or(Via::Relay, Via::direct);
+        // The path traffic takes (it avoids a dead direct path), and another
+        // working one too: a lost initiation would cost a retry. The second
+        // copy is ignored by the peer as a replay.
+        let via = self.via_for(peer);
+        let backup = self.backup_via(peer, via);
         self.init_stamp = self.init_stamp.max(wall_clock_ms()) + 1;
         let hello = PeerHello {
             node_id: my_node,
@@ -2241,6 +2460,9 @@ impl Engine {
         }
         let mut datagram = Vec::with_capacity(noise.len() + 5);
         write_handshake_init(&mut datagram, index, &noise);
+        if let Some(backup) = backup {
+            self.route_peer_datagram(node, datagram.clone(), backup, now);
+        }
         self.route_peer_datagram(node, datagram, via, now);
     }
 
@@ -2304,7 +2526,10 @@ impl Engine {
         let Some(peer) = self.peers.get(&node) else {
             return;
         };
-        if !peer.info.online || peer.info.public_key != pending.remote().0 {
+        // The key the server published for this member, even while the
+        // server reports it offline: its link to the server may be down while
+        // the direct path works.
+        if peer.info.public_key != pending.remote().0 {
             return;
         }
         // Replays of a captured handshake carry an old stamp.
@@ -2343,8 +2568,44 @@ impl Engine {
         let local = self.fresh_index();
         let mut datagram = Vec::with_capacity(noise_out.len() + 9);
         write_handshake_response(&mut datagram, local, sender, &noise_out);
-        self.install_peer_session(node, Session::new(keys, local, sender, now), via, now);
+        let session = Session::new(keys, local, sender, now);
+        if let Some(peer) = self.peers.get_mut(&node)
+            && peer.session.is_some()
+            && now.saturating_duration_since(peer.last_rx) < STALE_AFTER
+        {
+            // A rekey (or the peer starting over): keep sending on the
+            // current session until the peer uses the new one, which it does
+            // right after reading this answer. If the answer is lost, the
+            // current session keeps working and the peer simply retries.
+            self.indices.insert(local, IndexOwner::Peer(node));
+            if let Some(old) = peer.next.replace(session) {
+                self.indices.remove(&old.local_index());
+            }
+            peer.waiting_since = None;
+            self.route_peer_datagram(node, datagram, via, now);
+            return;
+        }
+        self.install_peer_session(node, session, via, now);
         self.route_peer_datagram(node, datagram, via, now);
+        self.after_peer_session(node, now);
+    }
+
+    /// The peer used the session it set up last: it replaces the current
+    /// one, which stays valid a little longer for packets in flight.
+    fn confirm_next_session(&mut self, node: NodeId, now: Instant) {
+        let Some(peer) = self.peers.get_mut(&node) else {
+            return;
+        };
+        let Some(next) = peer.next.take() else {
+            return;
+        };
+        if let Some(old) = peer.session.replace(next)
+            && let Some((older, _)) = peer.previous.replace((old, now + SESSION_GRACE))
+        {
+            self.indices.remove(&older.local_index());
+        }
+        peer.session_since = now;
+        debug!(%node, "peer session renewed");
         self.after_peer_session(node, now);
     }
 
@@ -2381,6 +2642,8 @@ impl Engine {
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
+        // Renewing a live session (not replacing a stale one).
+        let renewing = peer.session.is_some() && now.saturating_duration_since(peer.last_rx) < STALE_AFTER;
         if let Some(old) = peer.session.replace(session)
             && let Some((older, _)) = peer.previous.replace((old, now + SESSION_GRACE))
         {
@@ -2397,17 +2660,23 @@ impl Engine {
                 peer.direct = Some((addr, socket));
                 peer.direct_rx = now;
             }
-            // A session set up through the relay says nothing about the old
-            // direct address (the peer may have restarted on another port):
-            // go back to the relay and let hole punching find the path again.
+            // A new session set up through the relay says nothing about the
+            // old direct address (the peer may have restarted on another
+            // port): go back to the relay and let hole punching find the path
+            // again. A renewed session keeps its paths (a dead one is noticed
+            // by its probes).
             Via::Relay | Via::Through(_) => {
-                peer.direct = None;
-                peer.next_connect = now;
+                if !renewing {
+                    peer.direct = None;
+                    peer.next_connect = now;
+                }
             }
         }
         peer.session_since = now;
         peer.waiting_since = None;
-        peer.next_ping = now;
+        if !renewing {
+            peer.next_ping = now;
+        }
         debug!(%node, direct = ?peer.direct, "peer session established");
         self.out.push_back(Output::Event(Event::PeersChanged));
     }
@@ -2441,11 +2710,24 @@ impl Engine {
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
-        let Some(session) = select_session(peer.session.as_ref(), peer.previous.as_ref(), receiver) else {
+        let on_next = peer.next.as_ref().is_some_and(|s| s.local_index() == receiver);
+        let session = if on_next {
+            peer.next.as_ref()
+        } else {
+            select_session(peer.session.as_ref(), peer.previous.as_ref(), receiver)
+        };
+        let Some(session) = session else {
             return;
         };
         // A copy that lost the race arrives as a replay and stops here.
         let Ok(len) = session.decrypt(counter, ciphertext, now, &mut self.scratch) else {
+            return;
+        };
+        peer.last_rx = now;
+        if on_next {
+            self.confirm_next_session(node, now);
+        }
+        let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
         // Roaming / path upgrade: any authenticated direct packet proves the path.
@@ -2631,14 +2913,56 @@ impl Engine {
             return;
         };
         let main = self.via_for(peer);
-        let race = self.race_via(peer);
-        if let Some(race) = race
-            && let Some(peer) = self.peers.get_mut(&node)
-            && peer.race_budget.take(datagram.len(), now)
-        {
-            self.route_peer_datagram(node, datagram.clone(), race, now);
+        // A main path that just missed a probe may have stopped working:
+        // packets also take another path until it answers again or is left
+        // (within about a second, see `watch_main_path`). Copies stay within
+        // the race budget: a probe also goes unanswered on a congested
+        // uplink, where doubling a stream would only make things worse.
+        let suspect = peer.stats_for(main).is_some_and(|s| s.lost_in_a_row() > 0);
+        let copy = if suspect {
+            self.backup_via(peer, main)
+        } else {
+            self.race_via(peer)
+        };
+        let mut copy_allowed = false;
+        if let Some(peer) = self.peers.get_mut(&node) {
+            copy_allowed = copy.is_some() && peer.race_budget.take(datagram.len(), now);
+            if now >= peer.active_until {
+                // Traffic starts: watch its path from now on.
+                peer.next_watch = now;
+            }
+            peer.active_until = now + ACTIVE_FOR;
+        }
+        if let Some(copy) = copy.filter(|_| copy_allowed) {
+            self.route_peer_datagram(node, datagram.clone(), copy, now);
         }
         self.route_peer_datagram(node, datagram, main, now);
+    }
+
+    /// The best working path other than `main`, if any: direct, relay or
+    /// the shortcut, by score (an unmeasured path counts as working).
+    fn backup_via(&self, peer: &Peer, main: Via) -> Option<Via> {
+        let mut options: Vec<(Via, &LinkStats)> = Vec::with_capacity(3);
+        if let Some(direct) = peer.direct {
+            options.push((Via::direct(direct), &peer.direct_stats));
+        }
+        if self.link.confirmed {
+            options.push((Via::Relay, &peer.relay_stats));
+        }
+        if let Some(shortcut) = &peer.shortcut
+            && self.shortcut_usable(peer, shortcut.via)
+        {
+            options.push((Via::Through(shortcut.via), &shortcut.stats));
+        }
+        options
+            .into_iter()
+            .filter(|(via, _)| *via != main)
+            .filter_map(|(via, stats)| match routing::score(stats) {
+                Some(routing::UNREACHABLE) => None,
+                score => Some((via, score.unwrap_or(routing::UNREACHABLE - 1))),
+            })
+            .min_by_key(|(_, score)| *score)
+            .map(|(via, _)| via)
     }
 
     fn send_peer(&mut self, node: NodeId, message: &PeerMessage, now: Instant) {

@@ -82,6 +82,9 @@ struct Client {
     endpoint: Endpoint,
     current: SessionIndex,
     previous: Option<(SessionIndex, Instant)>,
+    /// The client used `current`: until then answers go out on `previous`
+    /// (when there is one), so a lost handshake answer loses nothing.
+    confirmed: bool,
     last_seen: Instant,
     welcomed: bool,
     locals: Vec<SocketAddr>,
@@ -243,8 +246,14 @@ impl ServerCore {
 
     /// A TCP fallback connection closed.
     pub fn disconnected(&mut self, endpoint: Endpoint, now: Instant, out: &mut Vec<Outgoing>) {
+        // A client that just set up a session elsewhere (moving from TCP to
+        // UDP closes the TCP connection) is not gone: it moves there with
+        // its next packet.
         if let Some(node) = self.by_endpoint.get(&endpoint).copied()
-            && self.clients.get(&node).is_some_and(|c| c.endpoint == endpoint)
+            && self
+                .clients
+                .get(&node)
+                .is_some_and(|c| c.endpoint == endpoint && c.confirmed)
         {
             self.go_offline(node, now, out);
         }
@@ -366,37 +375,44 @@ impl ServerCore {
                 client.probe_seen = None;
                 client.last_probe = None;
             }
-            if let Some((old, _)) = client.previous.take() {
-                self.sessions.remove(&old);
+            if client.confirmed {
+                if let Some((old, _)) = client.previous.take() {
+                    self.sessions.remove(&old);
+                }
+                client.previous = Some((client.current, now + SESSION_GRACE));
+            } else {
+                // Never used: the session before it stays the fallback.
+                self.sessions.remove(&client.current);
             }
-            client.previous = Some((client.current, now + SESSION_GRACE));
             client.current = index;
+            client.confirmed = false;
             client.last_seen = now;
-            if client.endpoint != endpoint {
-                self.by_endpoint.remove(&client.endpoint);
-                client.endpoint = endpoint;
-            }
-        } else {
-            self.clients.insert(
-                node,
-                Client {
-                    endpoint,
-                    current: index,
-                    previous: None,
-                    last_seen: now,
-                    welcomed: false,
-                    locals: Vec::new(),
-                    hosting: None,
-                    server_rtt_ms: None,
-                    chat: TokenBucket::new(0.5, 5.0, now),
-                    relay: TokenBucket::new(4_000_000.0, 8_000_000.0, now),
-                    nat_hard: None,
-                    probe_token: random_probe_token(),
-                    last_probe: None,
-                    probe_seen: None,
-                },
-            );
+            // The client keeps its endpoint until it uses the new session
+            // from the new one (see `on_transport`): an answer that never
+            // reaches it (UDP tried while it is on TCP, say) must not move
+            // its traffic to where it cannot hear.
+            return;
         }
+        self.clients.insert(
+            node,
+            Client {
+                endpoint,
+                current: index,
+                previous: None,
+                confirmed: true,
+                last_seen: now,
+                welcomed: false,
+                locals: Vec::new(),
+                hosting: None,
+                server_rtt_ms: None,
+                chat: TokenBucket::new(0.5, 5.0, now),
+                relay: TokenBucket::new(4_000_000.0, 8_000_000.0, now),
+                nat_hard: None,
+                probe_token: random_probe_token(),
+                last_probe: None,
+                probe_seen: None,
+            },
+        );
         self.by_endpoint.insert(endpoint, node);
     }
 
@@ -421,6 +437,9 @@ impl ServerCore {
             return;
         };
         client.last_seen = now;
+        if receiver == client.current {
+            client.confirmed = true;
+        }
         // Roaming: follow the client to its new address on its live session.
         if receiver == client.current && client.endpoint != from {
             self.by_endpoint.remove(&client.endpoint);
@@ -877,7 +896,11 @@ impl ServerCore {
         let Some(client) = self.clients.get(&node) else {
             return;
         };
-        let Some((_, session)) = self.sessions.get(&client.current) else {
+        let index = match client.previous {
+            Some((previous, _)) if !client.confirmed && self.sessions.contains_key(&previous) => previous,
+            _ => client.current,
+        };
+        let Some((_, session)) = self.sessions.get(&index) else {
             return;
         };
         let mut plaintext = Vec::with_capacity(256);

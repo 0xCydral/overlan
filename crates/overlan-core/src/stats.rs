@@ -3,9 +3,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// A probe unanswered after this long counts as lost.
+/// A probe unanswered after this long counts as lost, at most.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Once a path is measured, its probes time out sooner: after its round
+/// trip, plus its round trip or four times its jitter (whichever is more),
+/// plus this margin, but never sooner than [`PROBE_TIMEOUT_MIN`]. An answer
+/// that late is useless to a game anyway, and a path that stopped working
+/// is noticed in a few hundred milliseconds.
+const PROBE_TIMEOUT_MARGIN: Duration = Duration::from_millis(100);
+/// Lower bound of the adaptive probe timeout.
+pub const PROBE_TIMEOUT_MIN: Duration = Duration::from_millis(300);
 const HISTORY: usize = 30;
+/// This many probes lost in a row make an outage: traffic left the path
+/// already, so once it answers again the outage no longer counts against
+/// it (its loss would otherwise keep it unused for a minute).
+const OUTAGE_RUN: usize = 3;
 const MEDIAN_OF: usize = 5;
 
 /// Summary of a link's quality.
@@ -20,10 +32,21 @@ pub struct LinkQuality {
 }
 
 /// Tracks outstanding probes and their results.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LinkStats {
     pending: HashMap<u32, Instant>,
     history: VecDeque<Option<u32>>,
+    timeout: Duration,
+}
+
+impl Default for LinkStats {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            history: VecDeque::new(),
+            timeout: PROBE_TIMEOUT,
+        }
+    }
 }
 
 impl LinkStats {
@@ -39,15 +62,21 @@ impl LinkStats {
     pub fn answered(&mut self, id: u32, now: Instant) {
         if let Some(sent) = self.pending.remove(&id) {
             let ms = u32::try_from(now.saturating_duration_since(sent).as_millis()).unwrap_or(u32::MAX);
+            let run = self.lost_in_a_row();
+            if run >= OUTAGE_RUN {
+                self.history.truncate(self.history.len() - run);
+            }
             self.push(Some(ms));
+            self.timeout = self.adaptive_timeout();
         }
     }
 
     /// Expires unanswered probes as losses.
     pub fn expire(&mut self, now: Instant) {
+        let timeout = self.timeout;
         let mut lost = 0;
         self.pending.retain(|_, sent| {
-            let alive = now.saturating_duration_since(*sent) < PROBE_TIMEOUT;
+            let alive = now.saturating_duration_since(*sent) < timeout;
             if !alive {
                 lost += 1;
             }
@@ -62,6 +91,22 @@ impl LinkStats {
     pub fn reset(&mut self) {
         self.pending.clear();
         self.history.clear();
+        self.timeout = PROBE_TIMEOUT;
+    }
+
+    /// How long a probe may go unanswered before it counts as lost.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    fn adaptive_timeout(&self) -> Duration {
+        let q = self.quality();
+        let (Some(rtt), Some(jitter)) = (q.rtt_ms, q.jitter_ms) else {
+            return PROBE_TIMEOUT;
+        };
+        let spread = rtt.max(jitter.saturating_mul(4));
+        let ms = u64::from(rtt.saturating_add(spread));
+        (Duration::from_millis(ms) + PROBE_TIMEOUT_MARGIN).clamp(PROBE_TIMEOUT_MIN, PROBE_TIMEOUT)
     }
 
     fn push(&mut self, sample: Option<u32>) {
@@ -123,6 +168,32 @@ mod tests {
         assert_eq!(q.rtt_ms, Some(20));
         assert_eq!(q.loss_pct, Some(16));
         assert_eq!(q.jitter_ms, Some(17)); // (20+10+20+20)/4 = 17
+    }
+
+    #[test]
+    fn an_outage_is_forgotten_once_the_path_answers_again() {
+        let t0 = Instant::now();
+        let mut s = LinkStats::default();
+        for id in 1..=5 {
+            s.sent(id, t0);
+            s.answered(id, t0 + Duration::from_millis(20));
+        }
+        // A single loss counts...
+        s.sent(6, t0);
+        s.expire(t0 + PROBE_TIMEOUT);
+        s.sent(7, t0);
+        s.answered(7, t0 + Duration::from_millis(20));
+        for id in 8..=11 {
+            s.sent(id, t0);
+        }
+        s.expire(t0 + PROBE_TIMEOUT);
+        assert_eq!(s.lost_in_a_row(), 4);
+        s.sent(12, t0);
+        s.answered(12, t0 + Duration::from_millis(20));
+        // ...but an outage does not once the path is back.
+        assert_eq!(s.lost_in_a_row(), 0);
+        assert_eq!(s.samples(), 7);
+        assert_eq!(s.quality().loss_pct, Some(12)); // 1 of 8
     }
 
     #[test]
