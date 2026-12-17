@@ -1,11 +1,14 @@
 //! Application state, update loop and view dispatch.
 
+mod importing;
 mod menus;
 mod playing;
 mod switching;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, key::Named};
@@ -35,6 +38,7 @@ use crate::play::switch::{self as switch, Setup, SetupError};
 use crate::prefs::{self, Prefs};
 use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, settings};
 
+use self::importing::ImportUpdate;
 use self::playing::{JoinError, Joinable, Running};
 use self::switching::{SwitchFile, SwitchStartError};
 
@@ -107,6 +111,18 @@ pub(crate) enum Message {
     LibraryScanned(Vec<Game>),
     /// A game's cover was fetched (or it has none).
     CoverFetched(PathBuf, Option<Cover>),
+    /// Files are dragged over the window (`true`) or left it.
+    FilesHovered(bool),
+    /// A file was dropped on the window.
+    FileDropped(PathBuf),
+    /// The files dropped together have all arrived.
+    DropSettled,
+    /// The dialog to add games closed.
+    GamesPicked(Option<Vec<PathBuf>>),
+    /// News from copying games into the library.
+    Import(ImportUpdate),
+    /// A button of the problem box.
+    Problem(play::problem::Msg),
     /// Checks whether the running game has closed.
     PlayTick,
     Navigate(Tab),
@@ -205,8 +221,22 @@ pub(crate) struct App {
     /// Overlan Play's own settings (sound, shared picture).
     play_settings: PlaySettings,
     running: Option<Running>,
-    /// A friend's game to join once its console is installed.
-    pending_join: Option<(Game, IpAddr)>,
+    /// A game to start once its console is installed.
+    pending_start: Option<(Game, Way)>,
+    /// How the last game was started (to start it again after a failure).
+    last_start: Option<(Game, Way)>,
+    /// A problem shown with the button that fixes it.
+    problem: Option<play::problem::Problem>,
+    /// Files are being dragged over the window.
+    hovering: bool,
+    /// Files of a drop still arriving.
+    dropped: Vec<PathBuf>,
+    /// Set to stop the copy of games in progress.
+    import_cancel: Option<Arc<AtomicBool>>,
+    /// Files dropped while a copy was in progress.
+    import_queue: Vec<PathBuf>,
+    /// The games folder made for the copy in progress.
+    created_folder: Option<PathBuf>,
     /// A game is being unpacked from its archive.
     unpacking: bool,
     /// A Switch game is being made ready to start.
@@ -249,7 +279,14 @@ impl App {
             play_data,
             play_settings,
             running: None,
-            pending_join: None,
+            pending_start: None,
+            last_start: None,
+            problem: None,
+            hovering: false,
+            dropped: Vec::new(),
+            import_cancel: None,
+            import_queue: Vec::new(),
+            created_folder: None,
             unpacking: false,
             preparing: false,
             dialog: None,
@@ -279,6 +316,7 @@ impl App {
         let mut subscriptions = vec![
             service,
             event::listen_with(key_event),
+            event::listen_with(file_event),
             window::resize_events().map(|(_id, size)| Message::Resized(size)),
         ];
         if self.animating() {
@@ -357,6 +395,8 @@ impl App {
                 | Message::ToastExpired(_)
                 | Message::CoverFetched(..)
                 | Message::LibraryScanned(_)
+                | Message::FilesHovered(_)
+                | Message::Import(ImportUpdate::Progress(_))
                 | Message::OpenMenu(..)
         ) {
             self.menu = None;
@@ -408,6 +448,18 @@ impl App {
                 Task::none()
             }
             Message::PlayTick => self.play_tick(),
+            Message::FilesHovered(on) => self.files_hovered(on),
+            Message::FileDropped(path) => {
+                if self.route() == Route::Main {
+                    self.file_dropped(path)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::DropSettled => self.drop_settled(),
+            Message::GamesPicked(files) => self.import(files.unwrap_or_default()),
+            Message::Import(update) => self.import_update(update),
+            Message::Problem(msg) => self.problem_message(msg),
             // Pressing the current tab again goes back to its list.
             Message::Navigate(tab) if tab == self.current_tab() => self.go_back(),
             Message::Navigate(tab) => self.navigate(tab),
@@ -470,6 +522,25 @@ impl App {
         }
     }
 
+    fn problem_message(&mut self, msg: play::problem::Msg) -> Task<Message> {
+        match msg {
+            play::problem::Msg::Close => {
+                self.problem = None;
+                Task::none()
+            }
+            play::problem::Msg::Details => {
+                if let Some(problem) = &mut self.problem {
+                    problem.open = !problem.open;
+                }
+                Task::none()
+            }
+            play::problem::Msg::Fix => match self.problem.take().and_then(|p| p.fix) {
+                Some(fix) => self.fix_problem(fix),
+                None => Task::none(),
+            },
+        }
+    }
+
     /// Keyboard shortcuts: Ctrl+K opens the command menu, Escape closes
     /// whatever is on top, the arrows move in the command menu.
     fn on_key(&mut self, key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Task<Message> {
@@ -486,7 +557,10 @@ impl App {
                 }
             }
             keyboard::Key::Named(Named::Escape) => {
-                if self.palette.take().is_some() || self.dialog.take().is_some() {
+                if self.palette.take().is_some()
+                    || self.dialog.take().is_some()
+                    || self.problem.take().is_some()
+                {
                     return Task::none();
                 }
                 self.go_back()
@@ -927,7 +1001,19 @@ impl App {
             }
             None => base,
         };
-        modal(base, self.dialog_view(), Some(Message::CloseDialog))
+        let base = match (self.hovering, self.route()) {
+            (true, Route::Main) => iced::widget::stack![base, drop_overlay(self.lang)].into(),
+            _ => base,
+        };
+        if let Some(dialog) = self.dialog_view() {
+            modal(base, Some(dialog), Some(Message::CloseDialog))
+        } else {
+            let problem = self
+                .problem
+                .as_ref()
+                .map(|p| play::problem::view(p, self.lang).map(Message::Problem));
+            modal(base, problem, Some(Message::Problem(play::problem::Msg::Close)))
+        }
     }
 
     /// The screens that fill the whole window.
@@ -1073,6 +1159,54 @@ fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option
     // the command menu, whose field takes no arrows of its own.
     let _ = status;
     wanted.then_some(Message::Key(key, modifiers))
+}
+
+/// Files dragged onto the window.
+fn file_event(event: Event, _status: event::Status, _window: window::Id) -> Option<Message> {
+    match event {
+        Event::Window(window::Event::FileHovered(_)) => Some(Message::FilesHovered(true)),
+        Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHovered(false)),
+        Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+        _ => None,
+    }
+}
+
+/// What the window shows while files are dragged over it.
+fn drop_overlay<'a>(lang: Lang) -> Element<'a, Message> {
+    use overlan_ui::theme::color;
+    use overlan_ui::theme::metrics::TEXT_BASE;
+    let card = container(
+        column![
+            overlan_ui::icon::Icon::Download.view(32.0, color::ACCENT),
+            iced::widget::text(lang.t(Key::DropTitle))
+                .size(22)
+                .font(theme::font::SEMIBOLD)
+                .color(color::TEXT),
+            iced::widget::text(lang.t(Key::DropText))
+                .size(TEXT_BASE)
+                .color(color::TEXT_2)
+                .align_x(iced::Alignment::Center)
+                .width(Length::Fill),
+        ]
+        .spacing(12)
+        .max_width(420)
+        .align_x(iced::Alignment::Center),
+    )
+    .center(Length::Fill)
+    .style(|_theme| container::Style {
+        background: Some(color::with_alpha(color::BG, 0.94).into()),
+        border: iced::Border {
+            color: color::ACCENT,
+            width: 2.0,
+            radius: 14.0.into(),
+        },
+        ..container::Style::default()
+    });
+    container(card)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn admin_command(request: AdminCommand) -> RequestKind {

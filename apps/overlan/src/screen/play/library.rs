@@ -25,7 +25,9 @@ use overlan_ui::widget::menu::right_click;
 use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::tooltip::{Position, tip};
 
-use super::{Msg, Setup, Sort, State, View, badge, has_room, megabytes, mode_mark, readiness};
+use super::{
+    Msg, Setup, Sort, State, View, badge, drop_zone, has_room, import_card, megabytes, mode_mark, readiness,
+};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::library::Game;
@@ -106,6 +108,14 @@ pub(super) fn view<'a>(
         setup.folder.map_or_else(String::new, |f| f.display().to_string()),
         Position::Bottom,
     );
+    let add = tip(
+        ui_button(lang.t(Key::AddGames))
+            .variant(Variant::Primary)
+            .icon(Icon::Plus)
+            .on_press(Msg::PickGames),
+        lang.t(Key::AddGamesTip),
+        Position::Bottom,
+    );
     let header = page_header(
         lang.t(Key::NavLibrary),
         lang.tf(
@@ -115,7 +125,7 @@ pub(super) fn view<'a>(
                 ("ready", &ready.to_string()),
             ],
         ),
-        vec![refresh, folder],
+        vec![refresh, folder, add],
     );
 
     let consoles = console_choices(state, lang);
@@ -164,6 +174,7 @@ pub(super) fn view<'a>(
     .align_y(Alignment::Center);
 
     let mut blocks = vec![header];
+    blocks.extend(import_card(state, ctx));
     if let Some(rooms) = rooms(state, ctx, snapshot, setup) {
         blocks.push(rooms);
     }
@@ -171,18 +182,10 @@ pub(super) fn view<'a>(
     let body: Element<'a, Msg> = if state.scanning && state.games.is_empty() {
         rows_skeleton(ctx)
     } else if state.games.is_empty() {
-        bordered(empty_state(
-            Icon::Folder,
-            lang.t(Key::PlayNoGamesTitle),
-            lang.t(Key::PlayNoGamesText),
-            Some(
-                ui_button(lang.t(Key::PlayChangeFolder))
-                    .icon(Icon::Folder)
-                    .on_press(Msg::PickFolder)
-                    .into(),
-            ),
-        ))
-        .into()
+        return centered_page({
+            blocks.push(drop_zone(lang, setup));
+            blocks
+        });
     } else if shown.is_empty() {
         bordered(empty_state(
             Icon::Search,

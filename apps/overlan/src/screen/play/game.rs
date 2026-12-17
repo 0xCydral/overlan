@@ -118,13 +118,21 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
     list
 }
 
-/// The main action of the page: the recommended way to play.
-fn main_way(console: Console) -> (Way, Key) {
+/// How "Play" starts a game: alone, except on the Switch, where the game
+/// itself finds friends (and starting is the same either way).
+const fn play_way(console: Console) -> Way {
     match console.together() {
-        Together::Rollback => (Way::Host, Key::PlayCreate),
-        Together::Share => (Way::Share, Key::PlayCreate),
-        Together::Lan => (Way::Host, Key::WaySoloButton),
-        Together::Alone => (Way::Alone, Key::WaySoloButton),
+        Together::Lan => Way::Host,
+        _ => Way::Alone,
+    }
+}
+
+/// The room "Create a game" opens, for consoles that have one.
+const fn together_way(console: Console) -> Option<Way> {
+    match console.together() {
+        Together::Rollback => Some(Way::Host),
+        Together::Share => Some(Way::Share),
+        Together::Lan | Together::Alone => None,
     }
 }
 
@@ -140,31 +148,26 @@ pub(super) fn view<'a>(
     let lang = ctx.lang;
     let console = game.console;
     let installed = state.installed.contains(&console);
-    let ready = installed && !state.needs_files(console);
     let free = setup.running.is_none() && !setup.unpacking;
     let wide = ctx.window.width >= 1000.0;
 
-    let (main, main_key) = main_way(console);
+    // One main button, "Play": it also installs what is missing first (or
+    // says what is). Opening a room for friends is the second one.
     let mut actions = row![].spacing(8).align_y(Alignment::Center);
-    // A second button only when playing alone differs from the main way.
-    if main_key != Key::WaySoloButton {
+    if let Some(together) = together_way(console) {
         actions = actions.push(
-            button(lang.t(Key::WaySoloButton))
+            button(lang.t(Key::PlayCreate))
                 .size(Size::Large)
-                .icon(Icon::Play)
-                .on_press_maybe((ready && free).then_some(Msg::Start(index, Way::Alone))),
+                .icon(Icon::Users)
+                .on_press_maybe(free.then_some(Msg::Start(index, together))),
         );
     }
     actions = actions.push(
-        button(lang.t(main_key))
+        button(lang.t(Key::WaySoloButton))
             .size(Size::Large)
             .variant(Variant::Primary)
-            .icon(if main_key == Key::WaySoloButton {
-                Icon::Play
-            } else {
-                Icon::Users
-            })
-            .on_press_maybe((ready && free).then_some(Msg::Start(index, main))),
+            .icon(Icon::Play)
+            .on_press_maybe(free.then_some(Msg::Start(index, play_way(console)))),
     );
     actions = actions.push(more_button(move |at| Msg::Menu(at, index)));
 
@@ -292,10 +295,15 @@ pub(super) fn view<'a>(
     let all = options(lang, console);
     let count = all.len();
     for (position, option) in all.into_iter().enumerate() {
-        ways = ways.push(way_row(lang, &option, index, ready && free));
+        ways = ways.push(way_row(lang, &option, index, free));
         if position + 1 < count {
             ways = ways.push(divider());
         }
+    }
+    // Consoles without a way to play together say why, instead of hiding it.
+    if console.together() == Together::Alone {
+        ways = ways.push(divider());
+        ways = ways.push(unavailable_row(lang, console));
     }
     let mut how = column![section_title(lang.t(Key::GameHowToPlay)), bordered(ways)].spacing(12);
     if let Some(note) = busy_note(lang, setup) {
@@ -431,6 +439,32 @@ fn way_row<'a>(lang: Lang, option: &Option_, index: usize, enabled: bool) -> Ele
             .width(Length::Fill),
             flow_view(option.flow),
             container(action).width(140).align_x(Alignment::End),
+        ]
+        .spacing(SPACE_LG)
+        .align_y(Alignment::Center),
+    )
+    .padding([16.0, 18.0])
+    .width(Length::Fill)
+    .into()
+}
+
+/// Playing together, not offered for this console, and why.
+fn unavailable_row<'a>(lang: Lang, console: Console) -> Element<'a, Msg> {
+    container(
+        row![
+            icon_box(Icon::Users, 44.0),
+            column![
+                text(lang.t(Key::PlayWithFriends))
+                    .size(TEXT_BASE)
+                    .font(font::SEMIBOLD)
+                    .color(color::MUTED),
+                text(lang.tf(Key::PlayTogetherNone, &[("console", console.name())]))
+                    .size(TEXT_SMALL)
+                    .color(color::MUTED)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
         ]
         .spacing(SPACE_LG)
         .align_y(Alignment::Center),

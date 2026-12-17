@@ -15,13 +15,14 @@ use overlan_ui::widget::toast;
 
 use super::{App, Message};
 use crate::action::Purpose;
-use crate::i18n::Key;
+use crate::i18n::{Key, Lang};
 use crate::play::bios::{self, BiosError};
 use crate::play::catalog::Console;
 use crate::play::components::{self, InstallError};
 use crate::play::covers;
 use crate::play::launch::{self, Stopped, Way};
 use crate::play::library::{self, Game};
+use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event, Request};
 use crate::validate::MAX_GAME_CHARS;
 
@@ -100,6 +101,8 @@ impl App {
                 },
                 Message::FolderPicked,
             ),
+            Request::PickGames => self.pick_games(),
+            Request::CancelImport => self.cancel_import(),
             Request::Rescan => self.scan_games(),
             Request::Install(console) => self.install(console),
             Request::PickBios(console) => self.pick_bios(console),
@@ -143,7 +146,7 @@ impl App {
         self.scan_games()
     }
 
-    fn scan_games(&mut self) -> Task<Message> {
+    pub(super) fn scan_games(&mut self) -> Task<Message> {
         let Some(folder) = self.prefs.games_dir.clone() else {
             return Task::none();
         };
@@ -218,23 +221,74 @@ impl App {
             .update(screen::Msg::Event(Event::Installed(console, result)));
         match result {
             Ok(()) => {
-                if let Some((game, address)) = self.pending_join.take_if(|(game, _)| game.console == console)
-                {
-                    return self.start_game(&game, Way::Join(address));
+                if let Some((game, way)) = self.pending_start.take_if(|(game, _)| game.console == console) {
+                    return self.start_game(&game, way);
                 }
                 let text = self.lang.tf(Key::PlayInstalled, &[("console", console.name())]);
                 self.show_text_toast(toast::Kind::Ok, text)
             }
             Err(error) => {
-                self.pending_join = None;
+                self.pending_start = None;
                 let key = match error {
                     InstallError::Network => Key::PlayInstallFailedNetwork,
                     InstallError::Damaged => Key::PlayInstallFailedDamaged,
                     InstallError::Disk => Key::PlayInstallFailedDisk,
                 };
-                self.show_toast(toast::Kind::Err, key)
+                let title = self
+                    .lang
+                    .tf(Key::ProblemInstallTitle, &[("console", console.name())]);
+                self.show_problem(Problem::new(title, self.lang.t(key)).fix(Fix::Install(console)))
             }
         }
+    }
+
+    /// Shows a problem with its fix (in place of any other).
+    pub(super) fn show_problem(&mut self, problem: Problem) -> Task<Message> {
+        self.problem = Some(problem);
+        Task::none()
+    }
+
+    /// Does what a problem's button offers.
+    pub(super) fn fix_problem(&mut self, fix: Fix) -> Task<Message> {
+        match fix {
+            Fix::Install(console) => self.install(console),
+            Fix::PickBios(console) => self.pick_bios(console),
+            Fix::SetUpSwitch => self.set_up_switch(None, None),
+            Fix::AddGames => self.pick_games(),
+            Fix::Retry(game, way) => self.start_game(&game, way),
+            Fix::CheckUpdates => self.send(RequestKind::CheckForUpdates, Purpose::CheckUpdate),
+        }
+    }
+
+    /// The BIOS is missing: say so, with the button that adds it.
+    fn bios_problem(&mut self, console: Console) -> Task<Message> {
+        let lang = self.lang;
+        self.show_problem(
+            Problem::new(
+                lang.tf(Key::ProblemBiosTitle, &[("console", console.name())]),
+                lang.tf(Key::BiosNeededText, &[("console", console.name())]),
+            )
+            .fix(Fix::PickBios(console)),
+        )
+    }
+
+    /// The game could not start: why, the technical text and a retry.
+    pub(super) fn start_problem(
+        &mut self,
+        game: Option<(&Game, Way)>,
+        title: &str,
+        error: &str,
+    ) -> Task<Message> {
+        let lang = self.lang;
+        let mut problem = Problem::new(
+            lang.tf(Key::ProblemStartTitle, &[("game", title)]),
+            lang.t(Key::ProblemStartText),
+        )
+        .details(error);
+        if let Some((game, way)) = game {
+            problem = problem.fix(Fix::Retry(Box::new(game.clone()), way));
+        }
+        self.show_problem(problem)
     }
 
     /// Asks for the console's BIOS file and adds it.
@@ -314,45 +368,50 @@ impl App {
         let game = match result {
             Ok(Joinable::Play(game)) => game,
             Ok(Joinable::Watch(title)) => return self.start_watching(address, title),
-            Err(JoinError::NoCopy(title)) => {
-                let text = self.lang.tf(Key::PlayJoinNoCopy, &[("game", &title)]);
-                return self.show_text_toast(toast::Kind::Err, text);
-            }
             Err(error) => {
+                if let Some(problem) = join_problem(self.lang, &error) {
+                    return self.show_problem(problem);
+                }
                 let key = match error {
                     JoinError::Full => Key::PlayJoinFull,
                     JoinError::Started => Key::PlayJoinStarted,
-                    JoinError::Version => Key::PlayJoinVersion,
-                    JoinError::Gone | JoinError::NoCopy(_) => Key::PlayJoinGone,
+                    JoinError::Version | JoinError::Gone | JoinError::NoCopy(_) => Key::PlayJoinGone,
                 };
                 return self.show_toast(toast::Kind::Err, key);
             }
         };
-        let way = Way::Join(address);
-        if self.play.installed.contains(&game.console) || launch::uses_builtin(&game, way) {
-            return self.start_game(&game, way);
-        }
-        // Install the console first, then join (one press for the user).
-        let console = game.console;
-        self.pending_join = Some((game, address));
-        self.install(console)
+        self.start_game(&game, Way::Join(address))
     }
 
-    fn start_game(&mut self, game: &Game, way: Way) -> Task<Message> {
+    pub(super) fn start_game(&mut self, game: &Game, way: Way) -> Task<Message> {
         if self.running.is_some() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
+        // A console not installed yet is installed first, then the game
+        // opens (one press for the user).
+        if !self.play.installed.contains(&game.console) && !launch::uses_builtin(game, way) {
+            let console = game.console;
+            self.pending_start = Some((game.clone(), way));
+            let text = self
+                .lang
+                .tf(Key::InstallingThenPlay, &[("console", console.name())]);
+            let note = self.show_text_toast(toast::Kind::Info, text);
+            return Task::batch([note, self.install(console)]);
+        }
+        if let Some(data) = &self.play_data
+            && !bios::is_ready(data, game.console)
+        {
+            return self.bios_problem(game.console);
+        }
+        self.last_start = Some((game.clone(), way));
         // Switch games open in Ryubing, which finds the other players
         // itself: every way to start is the same.
         if game.console == Console::Switch && game.archive.is_none() {
             return self.start_switch(game);
         }
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
-            return self.show_toast(toast::Kind::Err, Key::PlayMissingPlayer);
+            return self.player_problem();
         };
-        if !bios::is_ready(&data, game.console) {
-            return self.show_toast(toast::Kind::Err, Key::BiosMissing);
-        }
         // A game in an archive starts from its unpacked copy.
         let unpacked;
         let game = match game.playable(&data) {
@@ -375,7 +434,12 @@ impl App {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "cannot start Overlan Play");
-                return self.show_toast(toast::Kind::Err, Key::PlayStartFailed);
+                let retry = self.last_start.clone();
+                return self.start_problem(
+                    retry.as_ref().map(|(g, w)| (g, *w)),
+                    &game.title,
+                    &error.to_string(),
+                );
             }
         };
         let hosting = matches!(way, Way::Host | Way::Share);
@@ -409,9 +473,10 @@ impl App {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
-            return self.show_toast(toast::Kind::Err, Key::PlayMissingPlayer);
+            return self.player_problem();
         };
         let me = self.player_name();
+        self.last_start = None;
         match launch::watch(&player, &data, address, &title, launch::Player { name: &me }) {
             Ok(child) => {
                 self.running = Some(Running::new(child, title));
@@ -419,9 +484,18 @@ impl App {
             }
             Err(error) => {
                 tracing::warn!(%error, "cannot start Overlan Play");
-                self.show_toast(toast::Kind::Err, Key::PlayStartFailed)
+                self.start_problem(None, &title, &error.to_string())
             }
         }
+    }
+
+    /// Overlan Play is not next to the app.
+    fn player_problem(&mut self) -> Task<Message> {
+        let lang = self.lang;
+        self.show_problem(Problem::new(
+            lang.t(Key::ProblemPlayerTitle),
+            lang.t(Key::PlayMissingPlayer),
+        ))
     }
 
     /// Notices when the game has closed.
@@ -448,17 +522,12 @@ impl App {
                 Purpose::SetHosting,
             ));
         }
-        let problem = match stopped {
-            Stopped::Done => None,
-            Stopped::Full => Some(Key::PlayJoinFull),
-            Stopped::Started => Some(Key::PlayJoinStarted),
-            Stopped::Version | Stopped::DifferentCore => Some(Key::PlayJoinVersion),
-            Stopped::DifferentGame => Some(Key::PlayJoinDifferent),
-            Stopped::Unreachable => Some(Key::PlayJoinGone),
-            Stopped::Failed => Some(Key::PlayCrashed),
-        };
-        if let Some(key) = problem {
-            tasks.push(self.show_toast(toast::Kind::Err, key));
+        let log = self.play_data.as_deref().and_then(log_tail);
+        let retry = self.last_start.take();
+        match stopped_problem(self.lang, stopped, &running.title, retry, log) {
+            Told::Nothing => {}
+            Told::Toast(key) => tasks.push(self.show_toast(toast::Kind::Err, key)),
+            Told::Problem(problem) => tasks.push(self.show_problem(*problem)),
         }
         Task::batch(tasks)
     }
@@ -524,7 +593,14 @@ impl App {
             }
             Err(error) => {
                 tracing::warn!(%error, "cannot unpack the game");
-                self.show_toast(toast::Kind::Err, Key::PlayUnpackFailed)
+                let lang = self.lang;
+                let problem = Problem::new(
+                    lang.tf(Key::ProblemUnpackTitle, &[("game", &game.title)]),
+                    lang.t(Key::PlayUnpackFailed),
+                )
+                .details(error)
+                .fix(Fix::Retry(Box::new(game), way));
+                self.show_problem(problem)
             }
         }
     }
@@ -545,6 +621,7 @@ impl App {
             running: self.running.as_ref().map(|r| (r.title.as_str(), r.hosting)),
             unpacking: self.unpacking,
             preparing: self.preparing,
+            hovering: self.hovering,
         }
     }
 }
@@ -593,6 +670,72 @@ fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Joinable, J
         .ok_or(JoinError::NoCopy(offer.title))
 }
 
+/// A friend's room that refuses, when there is something to do about it.
+pub(crate) fn join_problem(lang: Lang, error: &JoinError) -> Option<Problem> {
+    let title = lang.t(Key::ProblemJoinTitle);
+    match error {
+        JoinError::NoCopy(game) => {
+            Some(Problem::new(title, lang.tf(Key::ProblemNoCopyText, &[("game", game)])).fix(Fix::AddGames))
+        }
+        JoinError::Version => Some(Problem::new(title, lang.t(Key::PlayJoinVersion)).fix(Fix::CheckUpdates)),
+        JoinError::Full | JoinError::Started | JoinError::Gone => None,
+    }
+}
+
+/// How the end of a game is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Told {
+    Nothing,
+    /// Nothing to fix: a note.
+    Toast(Key),
+    Problem(Box<Problem>),
+}
+
+/// What to tell when Overlan Play stopped (its exit code, see
+/// [`Stopped`]): `retry` is how the game was started, `log` the end of its
+/// log.
+pub(crate) fn stopped_problem(
+    lang: Lang,
+    stopped: Stopped,
+    title: &str,
+    retry: Option<(Game, Way)>,
+    log: Option<String>,
+) -> Told {
+    let join = lang.t(Key::ProblemJoinTitle);
+    match stopped {
+        Stopped::Done => Told::Nothing,
+        Stopped::Full => Told::Toast(Key::PlayJoinFull),
+        Stopped::Started => Told::Toast(Key::PlayJoinStarted),
+        Stopped::Unreachable => Told::Toast(Key::PlayJoinGone),
+        Stopped::Version | Stopped::DifferentCore => Told::Problem(Box::new(
+            Problem::new(join, lang.t(Key::PlayJoinVersion)).fix(Fix::CheckUpdates),
+        )),
+        Stopped::DifferentGame => Told::Problem(Box::new(
+            Problem::new(join, lang.t(Key::ProblemDifferentText)).fix(Fix::AddGames),
+        )),
+        Stopped::Failed => {
+            let mut problem = Problem::new(
+                lang.tf(Key::ProblemCrashTitle, &[("game", title)]),
+                lang.t(Key::ProblemCrashText),
+            )
+            .details(log.unwrap_or_default());
+            if let Some((game, way)) = retry {
+                problem = problem.fix(Fix::Retry(Box::new(game), way));
+            }
+            Told::Problem(Box::new(problem))
+        }
+    }
+}
+
+/// The last lines of Overlan Play's log, for the details of a crash.
+fn log_tail(data: &Path) -> Option<String> {
+    const LINES: usize = 25;
+    let text = std::fs::read_to_string(data.join("logs").join("overlan-play.log")).ok()?;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(LINES);
+    Some(lines[start..].join("\n"))
+}
+
 /// Runs `work` on the blocking thread pool.
 pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(work).await.ok()
@@ -606,6 +749,53 @@ mod tests {
     use overlan_lobby::{Mode, Room, Table};
 
     use super::*;
+
+    fn game() -> Game {
+        Game {
+            path: PathBuf::from("Kart.sfc"),
+            title: "Kart".into(),
+            console: Console::Snes,
+            size: 4,
+            together: Console::Snes.together(),
+            archive: None,
+        }
+    }
+
+    #[test]
+    fn a_crash_offers_to_start_the_game_again_with_its_log() {
+        let told = stopped_problem(
+            Lang::Es,
+            Stopped::Failed,
+            "Kart",
+            Some((game(), Way::Host)),
+            Some("boom".into()),
+        );
+        let Told::Problem(problem) = told else {
+            panic!("a problem");
+        };
+        assert_eq!(problem.title, "Kart se cerr\u{f3} por un error");
+        assert_eq!(problem.details.as_deref(), Some("boom"));
+        assert_eq!(problem.fix, Some(Fix::Retry(Box::new(game()), Way::Host)));
+        assert_eq!(
+            stopped_problem(Lang::Es, Stopped::Done, "Kart", None, None),
+            Told::Nothing
+        );
+        assert_eq!(
+            stopped_problem(Lang::Es, Stopped::Full, "Kart", None, None),
+            Told::Toast(Key::PlayJoinFull)
+        );
+    }
+
+    #[test]
+    fn refusals_offer_what_fixes_them() {
+        let version = stopped_problem(Lang::En, Stopped::Version, "Kart", None, None);
+        assert!(matches!(version, Told::Problem(p) if p.fix == Some(Fix::CheckUpdates)));
+        let different = stopped_problem(Lang::En, Stopped::DifferentGame, "Kart", None, None);
+        assert!(matches!(different, Told::Problem(p) if p.fix == Some(Fix::AddGames)));
+        let no_copy = join_problem(Lang::Es, &JoinError::NoCopy("Kart".into()));
+        assert!(no_copy.is_some_and(|p| p.fix == Some(Fix::AddGames) && p.body.contains("Kart")));
+        assert_eq!(join_problem(Lang::Es, &JoinError::Full), None);
+    }
 
     #[test]
     fn joining_finds_the_local_copy_of_the_offered_game() -> std::io::Result<()> {
