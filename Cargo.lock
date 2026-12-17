@@ -3685,6 +3685,8 @@ dependencies = [
  "overlan-core-v013",
  "overlan-crypto",
  "overlan-crypto-v013",
+ "overlan-lobby",
+ "overlan-lobby-v014",
  "overlan-proto",
  "overlan-proto-v013",
  "overlan-server",
@@ -3772,6 +3774,17 @@ dependencies = [
 
 [[package]]
 name = "overlan-lobby"
+version = "0.14.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "overlan-lobby-v014"
 version = "0.14.0"
 dependencies = [
  "serde",

@@ -220,7 +220,8 @@ impl Lobby {
                     Heard::Notice(Notice::Save { data }) => {
                         guest.save = Some(overlan_lobby::from_hex(&data).unwrap_or_default());
                     }
-                    Heard::Notice(_) => {}
+                    // Nobody plays yet: no speeds to show.
+                    Heard::Notice(_) | Heard::Rates(_) => {}
                 }
             }
         }
@@ -350,7 +351,8 @@ impl Lobby {
                     let data: StartData = serde_json::from_str(&extra).unwrap_or_default();
                     return self.guest_start(players, &peers, &data, fps).map(Some);
                 }
-                Heard::Notice(_) => {}
+                // Nobody plays yet: no speeds to show.
+                Heard::Notice(_) | Heard::Rates(_) => {}
             }
         }
         Ok(None)

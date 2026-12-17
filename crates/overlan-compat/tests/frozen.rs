@@ -1,5 +1,5 @@
 //! The frozen releases are exactly what was released: every source file
-//! matches the hash taken from the release tag (see v0.13.0/README.md).
+//! matches the hash taken from the release tag (see v0.13.0/README.md, v0.14.0/README.md).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -28,7 +28,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[test]
 fn the_frozen_v0_13_0_sources_are_the_released_ones() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("v0.13.0");
+    check_frozen("v0.13.0", 31);
+}
+
+#[test]
+fn the_frozen_v0_14_0_sources_are_the_released_ones() {
+    check_frozen("v0.14.0", 1);
+}
+
+fn check_frozen(version: &str, files: usize) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(version);
     let sums = fs::read_to_string(root.join("SHA256SUMS")).unwrap_or_else(|e| panic!("{e}"));
     let mut listed = Vec::new();
     for line in sums.lines().filter(|l| !l.trim().is_empty()) {
@@ -42,7 +51,7 @@ fn the_frozen_v0_13_0_sources_are_the_released_ones() {
         assert_eq!(
             sha256_hex(text.as_bytes()),
             hash,
-            "{file} differs from the v0.13.0 release"
+            "{file} differs from the {version} release"
         );
         listed.push(root.join(file));
     }
@@ -54,5 +63,5 @@ fn the_frozen_v0_13_0_sources_are_the_released_ones() {
         found, listed,
         "source files not listed in SHA256SUMS (or missing)"
     );
-    assert_eq!(listed.len(), 31);
+    assert_eq!(listed.len(), files);
 }

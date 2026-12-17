@@ -332,7 +332,7 @@ fn guest_session(
         Mode::Link if args.core.as_deref().is_some_and(gba::is_builtin) => {
             bail!(overlan_lobby::Error::Refused(Refusal::Version))
         }
-        Mode::Link => Session::Link(Link::join(stream)?),
+        Mode::Link => Session::Link(Link::join(stream, &player_name(args), &seat.host_name)?),
         Mode::Share => bail!("a shared screen is watched without a core"),
     })
 }
@@ -405,7 +405,7 @@ fn host_session(
                 Lobby::host(open(table)?, socket, args.delay, &name, own_save).with_lockstep(paired),
             ))
         }
-        Mode::Link => Session::Link(Link::host(open(table)?)?),
+        Mode::Link => Session::Link(Link::host(open(table)?, &name)?),
         Mode::Share => Session::Share(Box::new(ShareHost::start(
             open(table)?,
             args.udp_port,

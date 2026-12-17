@@ -18,8 +18,9 @@ use ggrs::{
     SessionBuilder, SessionState, SyncTestSession, UdpNonBlockingSocket,
 };
 
-use overlan_lobby::{Heard, Listener, Notice, Room};
+use overlan_lobby::{FrameRate, Heard, Listener, Notice, Room};
 
+use super::speed::{self, Rates, SpeedView};
 use super::timing::{self, Ahead, Debt, DelayControl};
 use super::{News, PlayerView, Signal, Status, netsim};
 use crate::libretro::{Core, host};
@@ -100,6 +101,10 @@ pub(crate) struct Rollback {
     lockstep: Option<Lockstep>,
     /// The game's frames per second.
     frame_rate: f64,
+    /// How fast the other players' games run (see [`speed`]).
+    rates: Rates,
+    /// How fast this PC's game runs.
+    own_rate: Option<FrameRate>,
 }
 
 /// A game that cannot rewind (every player's DS runs on every PC, see
@@ -277,6 +282,8 @@ impl Rollback {
                 owed: 0,
             }),
             frame_rate,
+            rates: Rates::default(),
+            own_rate: None,
         })
     }
 
@@ -294,36 +301,41 @@ impl Rollback {
         self
     }
 
-    pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<()> {
+    /// Runs this tick's frame (or two, catching up in lockstep); returns
+    /// how many ran.
+    pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<u32> {
         self.watch_seats();
         self.session.poll_remote_clients();
         self.handle_events();
         self.check_patience();
         self.measure();
         if self.session.current_state() != SessionState::Running || self.desynced {
-            return Ok(());
+            return Ok(0);
         }
         let pace = self.pace();
         self.debt.pay(pace);
         let advanced = self.advance(core, local)?;
         let Some(lockstep) = &mut self.lockstep else {
-            return Ok(());
+            return Ok(u32::from(advanced));
         };
         if !advanced {
             lockstep.stalls += 1;
             lockstep.owed = (lockstep.owed + 1).min(LOCKSTEP_MAX_OWED);
-        } else if lockstep.owed > 0 {
+            return Ok(0);
+        }
+        if lockstep.owed > 0 {
             // Late buttons cost a tick; make it up while they flow, or the
             // wait echoes back and forth between the PCs and halves the
             // frame rate.
             lockstep.owed -= 1;
-            if !self.advance(core, local)?
-                && let Some(lockstep) = &mut self.lockstep
-            {
+            if self.advance(core, local)? {
+                return Ok(2);
+            }
+            if let Some(lockstep) = &mut self.lockstep {
                 lockstep.owed += 1;
             }
         }
-        Ok(())
+        Ok(1)
     }
 
     /// Runs the next frame if it can; false when it has to wait.
@@ -457,6 +469,8 @@ impl Rollback {
     /// Players whose seat closed (or whom the host says left) are dropped.
     fn watch_seats(&mut self) {
         let mut gone = Vec::new();
+        let me = speed::wire_number(self.local + 1);
+        let now = Instant::now();
         for (handle, seat) in &self.seats {
             while let Some(heard) = seat.next() {
                 match heard {
@@ -467,6 +481,8 @@ impl Rollback {
                     Heard::Notice(Notice::Left { player }) => {
                         gone.push(usize::from(player).saturating_sub(1));
                     }
+                    // A guest tells its own; the host everyone's.
+                    Heard::Rates(rates) => self.rates.hear(&rates, me, now),
                     Heard::Notice(_) => {}
                 }
             }
@@ -486,6 +502,7 @@ impl Rollback {
         // Already dropped by GGRS itself when it timed out: nothing to do.
         let _ = self.session.disconnect_player(handle);
         self.reach[handle] = Reach::Left;
+        self.rates.forget(speed::wire_number(handle + 1));
         tracing::info!(player = handle + 1, "a player left");
         self.news.push(News::Left(self.players[handle].name.clone()));
         if self.hosting {
@@ -609,6 +626,43 @@ impl Rollback {
                     Reach::Unstable => Signal::Unstable,
                     Reach::Left => Signal::Left,
                 },
+            })
+            .collect()
+    }
+
+    /// Tells the others how fast this game runs: a guest its own speed, the
+    /// host everyone's (guests only hear each other through the host).
+    pub(crate) fn report_speed(&mut self, fps: Option<f64>, nominal: f64) {
+        let me = speed::wire_number(self.local + 1);
+        self.own_rate = fps.map(|fps| FrameRate::new(me, fps, nominal));
+        let mut rates: Vec<FrameRate> = self.own_rate.into_iter().collect();
+        if self.hosting {
+            let now = Instant::now();
+            rates.extend(
+                (0..self.players.len())
+                    .filter(|&h| h != self.local && self.reach[h] != Reach::Left)
+                    .filter_map(|h| self.rates.get(speed::wire_number(h + 1), now)),
+            );
+        }
+        for (_, seat) in &self.seats {
+            seat.report(rates.clone());
+        }
+    }
+
+    /// How fast every player still in the game runs.
+    pub(crate) fn speeds(&self) -> Vec<SpeedView> {
+        let now = Instant::now();
+        self.players
+            .iter()
+            .enumerate()
+            .filter(|&(handle, _)| self.reach[handle] != Reach::Left)
+            .map(|(handle, player)| {
+                if handle == self.local {
+                    SpeedView::own(handle + 1, &player.name, self.own_rate)
+                } else {
+                    let rate = self.rates.get(speed::wire_number(handle + 1), now);
+                    SpeedView::heard(handle + 1, &player.name, rate, self.own_rate)
+                }
             })
             .collect()
     }

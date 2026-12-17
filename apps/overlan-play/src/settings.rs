@@ -1,5 +1,6 @@
 //! The player's own settings, kept between games: sound volume, the shared
-//! picture's quality and whether the ping is always shown.
+//! picture's quality and whether the ping and every player's frames per
+//! second are shown.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,9 @@ pub(crate) struct Settings {
     pub(crate) quality: Quality,
     /// Players and their ping stay on screen while playing together.
     pub(crate) show_players: bool,
+    /// Every player's frames per second stay on screen while playing
+    /// together.
+    pub(crate) show_fps: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +32,7 @@ impl Default for Settings {
             muted: false,
             quality: Quality::Auto,
             show_players: true,
+            show_fps: true,
         }
     }
 }
@@ -98,6 +103,7 @@ mod tests {
             muted: true,
             quality: Quality::Low,
             show_players: false,
+            show_fps: false,
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);
@@ -105,6 +111,10 @@ mod tests {
         assert_eq!(Settings::load(Some(&path)), Settings::default());
         std::fs::write(&path, br#"{"volume": 250}"#).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(Settings::load(Some(&path)).volume, 100);
+        assert!(
+            Settings::load(Some(&path)).show_fps,
+            "older settings show the speeds"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert!((Settings::default().gain() - 1.0).abs() < f32::EPSILON);
     }

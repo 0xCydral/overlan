@@ -26,3 +26,6 @@ overlan-core-v013 = { path = "v0.13.0/overlan-core" }
 overlan-crypto-v013 = { path = "v0.13.0/overlan-crypto" }
 overlan-proto-v013 = { path = "v0.13.0/overlan-proto" }
 overlan-server-v013 = { path = "v0.13.0/overlan-server" }
+overlan-lobby.workspace = true
+# v0.14.0's game rooms, frozen (see v0.14.0/README.md).
+overlan-lobby-v014 = { path = "v0.14.0/overlan-lobby" }

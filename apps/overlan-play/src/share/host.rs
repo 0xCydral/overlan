@@ -11,7 +11,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{Heard, Listener, Room};
+use overlan_lobby::{FrameRate, Heard, Listener, Room};
 
 use super::adpcm;
 use super::quality::{self, Quality, Rate};
@@ -21,6 +21,7 @@ use super::wire::{self, Packet, Picture};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
+use crate::session::speed::{self, Rates, SpeedView};
 use crate::session::{News, PlayerView, Signal, Status};
 
 /// A viewer silent for this long has left (their seat in the room usually
@@ -90,6 +91,14 @@ pub(crate) struct ShareHost {
     name: String,
     news: Vec<News>,
     figures: Figures,
+    /// How fast the host's game runs.
+    own_rate: Option<FrameRate>,
+    /// How many pictures a second each viewer shows (by player number).
+    rates: Rates,
+    /// Pictures sent since `stream_since`, and the pictures a second the
+    /// stream had over the last [`speed::REPORT_EVERY`]: what a viewer can
+    /// show at most.
+    stream: (u32, Instant, Option<f64>),
 }
 
 /// What the host logs every [`stats::EVERY`].
@@ -156,6 +165,9 @@ impl ShareHost {
             name: name.to_owned(),
             news: Vec::new(),
             figures: Figures::new(Instant::now()),
+            own_rate: None,
+            rates: Rates::default(),
+            stream: (0, Instant::now(), None),
         })
     }
 
@@ -195,6 +207,7 @@ impl ShareHost {
         self.seat_newcomers(now);
         self.receive(now);
         self.drop_leavers(now);
+        self.relay_speeds(now);
         self.viewers
             .iter()
             .map(|v| usize::from(v.player))
@@ -252,11 +265,26 @@ impl ShareHost {
 
     fn drop_leavers(&mut self, now: Instant) {
         let mut left = Vec::new();
+        let rates = &mut self.rates;
         self.viewers.retain_mut(|v| {
-            let quit = v
-                .seat
-                .as_ref()
-                .is_some_and(|seat| std::iter::from_fn(|| seat.next()).any(|h| h == Heard::Gone));
+            let mut quit = false;
+            if let Some(seat) = &v.seat {
+                while let Some(heard) = seat.next() {
+                    match heard {
+                        Heard::Gone => {
+                            quit = true;
+                            break;
+                        }
+                        // Only the viewer's own counts: it speaks for nobody else.
+                        Heard::Rates(heard) => {
+                            let own: Vec<FrameRate> =
+                                heard.into_iter().filter(|r| r.player == v.player).collect();
+                            rates.hear(&own, 1, now);
+                        }
+                        Heard::Notice(_) => {}
+                    }
+                }
+            }
             let silent = now.duration_since(v.seen) >= VIEWER_TIMEOUT;
             if quit || silent {
                 tracing::info!(viewer = %v.addr, quit, "a viewer left");
@@ -267,8 +295,64 @@ impl ShareHost {
         });
         for (player, name) in left {
             self.room.release(player);
+            self.rates.forget(player);
             self.news.push(News::Left(name));
         }
+    }
+
+    /// Once a second, tells every viewer how fast everyone goes: the host's
+    /// game, and the pictures a second each viewer shows next to what the
+    /// stream sends (their normal rate).
+    fn relay_speeds(&mut self, now: Instant) {
+        let (sent, since, _) = self.stream;
+        let elapsed = now.duration_since(since);
+        if elapsed < speed::REPORT_EVERY {
+            return;
+        }
+        let stream = f64::from(sent) / elapsed.as_secs_f64();
+        self.stream = (0, now, Some(stream));
+        let mut rates: Vec<FrameRate> = self.own_rate.into_iter().collect();
+        rates.extend(self.viewers.iter().filter_map(|v| {
+            let rate = self.rates.get(v.player, now)?;
+            Some(FrameRate::new(v.player, rate.fps(), stream))
+        }));
+        for viewer in &self.viewers {
+            if let Some(seat) = &viewer.seat {
+                // Each viewer also learns what the stream sends, for its own
+                // line, before it has told its own speed.
+                let mut theirs = rates.clone();
+                if !theirs.iter().any(|r| r.player == viewer.player) {
+                    theirs.push(FrameRate::new(viewer.player, 0.0, stream));
+                }
+                seat.report(theirs);
+            }
+        }
+    }
+
+    /// How fast the host's game runs, told to the viewers with the next
+    /// [`ShareHost::poll`].
+    pub(crate) fn report_speed(&mut self, fps: Option<f64>, nominal: f64) {
+        self.own_rate = fps.map(|fps| FrameRate::new(1, fps, nominal));
+    }
+
+    /// The host's speed and each viewer's.
+    pub(crate) fn speeds(&self) -> Vec<SpeedView> {
+        let now = Instant::now();
+        let stream = self.stream.2;
+        let mut viewers: Vec<&Viewer> = self.viewers.iter().collect();
+        viewers.sort_by_key(|v| v.player);
+        let mut speeds = vec![SpeedView::own(1, &self.name, self.own_rate)];
+        speeds.extend(viewers.into_iter().map(|v| {
+            let rate = self.rates.get(v.player, now);
+            SpeedView::new(
+                usize::from(v.player),
+                &v.name,
+                false,
+                rate.map(|r| r.fps()),
+                stream,
+            )
+        }));
+        speeds
     }
 
     /// Streams the frame that just ran, and its `sound`, to every viewer.
@@ -486,6 +570,7 @@ impl ShareHost {
             self.figures.keys += 1;
         }
         self.figures.pictures += 1;
+        self.stream.0 += 1;
         self.frame = self.frame.wrapping_add(1);
         // Key frames are big and everything after them needs them: more
         // parity for them.
