@@ -7,9 +7,13 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, c_void};
+#[cfg(all(windows, target_pointer_width = "64"))]
+use std::ffi::CStr;
+use std::ffi::c_void;
 
-use anyhow::{Result, bail, ensure};
+#[cfg(all(windows, target_pointer_width = "64"))]
+use anyhow::ensure;
+use anyhow::{Result, bail};
 
 /// Points every import named `name` of the library that contains the code
 /// at `inside` at `with`; returns how many table entries were changed.

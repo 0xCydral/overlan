@@ -1,8 +1,7 @@
 //! The viewer's side of the picture stream: puts frames back together,
 //! repairs lost fragments from parity, asks the host again for what parity
-//! cannot repair, and hands frames to the decoder strictly in order (each
-//! picture builds on the one before). Only a frame that stays missing past
-//! a deadline costs a key frame.
+//! cannot repair, and keeps deltas in order. Independent frames can
+//! immediately replace a missing reference.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -26,6 +25,7 @@ const MAX_REPAIR_SPAN: u32 = 30;
 pub(crate) struct Assembled {
     pub(crate) frame: u32,
     pub(crate) key: bool,
+    pub(crate) exact: bool,
     pub(crate) picture: Picture,
     pub(crate) stamp: u32,
     pub(crate) bitstream: Vec<u8>,
@@ -36,6 +36,7 @@ struct Partial {
     count: usize,
     parity: usize,
     key: bool,
+    exact: bool,
     picture: Picture,
     stamp: u32,
     size: usize,
@@ -56,6 +57,7 @@ impl Partial {
             count,
             parity,
             key: fragment.key,
+            exact: fragment.exact,
             picture: fragment.picture,
             stamp: fragment.stamp,
             size: fragment.size as usize,
@@ -149,7 +151,14 @@ impl Repair {
             partial.nacked = nacked;
             partial.nacks = nacks;
         }
-        if partial.count != usize::from(fragment.count) || partial.parity != usize::from(fragment.parity) {
+        if partial.count != usize::from(fragment.count)
+            || partial.parity != usize::from(fragment.parity)
+            || partial.key != fragment.key
+            || partial.exact != fragment.exact
+            || partial.picture != fragment.picture
+            || partial.stamp != fragment.stamp
+            || partial.size != fragment.size as usize
+        {
             return; // inconsistent: ignore
         }
         let index = usize::from(fragment.index);
@@ -190,13 +199,23 @@ impl Repair {
     /// The next frame for the decoder, if it is complete. After a give-up
     /// (or at the start) frames are skipped until a complete key frame.
     pub(crate) fn pop(&mut self, now: Instant) -> Option<Assembled> {
-        if self.next.is_none() {
-            let key = self
+        if self
+            .next
+            .is_none_or(|n| !self.frames.get(&n).is_some_and(Partial::complete))
+            && let Some(key) = self
                 .frames
                 .iter()
+                .rev()
                 .find(|(_, p)| p.key && p.complete())
-                .map(|(&f, _)| f)?;
-            self.frames.retain(|&f, _| f >= key);
+                .map(|(&f, _)| f)
+        {
+            self.frames.retain(|&f, p| {
+                if f < key {
+                    self.counts.missed += u32::try_from(p.count.saturating_sub(p.arrived)).unwrap_or(0);
+                }
+                f >= key
+            });
+            self.overdue = None;
             self.next = Some(key);
         }
         let next = self.next?;
@@ -235,6 +254,7 @@ impl Repair {
         Some(Assembled {
             frame: next,
             key: partial.key,
+            exact: partial.exact,
             picture: partial.picture,
             stamp: partial.stamp,
             bitstream,
@@ -297,6 +317,7 @@ impl Repair {
                             count: 0,
                             parity: 0,
                             key: false,
+                            exact: false,
                             picture: Picture {
                                 width: 0,
                                 height: 0,
@@ -369,8 +390,35 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)] // any bytes will do
     fn frame(number: u32, key: bool, size: usize, parity: u8) -> (Vec<u8>, Vec<(Fragment, Vec<u8>)>) {
         let bitstream: Vec<u8> = (0..size).map(|i| (i * 31 + number as usize) as u8).collect();
-        let datagrams = fragments(number, key, PICTURE, number * 16, &bitstream, parity);
+        let datagrams = fragments(
+            number,
+            wire::Coding::H264 { key },
+            PICTURE,
+            number * 16,
+            &bitstream,
+            parity,
+        );
         (bitstream, split(&datagrams))
+    }
+
+    #[test]
+    fn an_independent_picture_bypasses_a_hole_in_either_direction() {
+        let now = Instant::now();
+        let mut repair = Repair::default();
+        let mut deliver = |frame, coding| {
+            let packets = fragments(frame, coding, PICTURE, 1, &vec![1; 1200], 1);
+            // Parity alone with the second piece can recover the first.
+            for (f, d) in split(&packets).iter().skip(1) {
+                repair.push(f, d, now);
+            }
+            repair.pop(now).map(|a| a.frame)
+        };
+        let key = wire::Coding::H264 { key: true };
+        assert_eq!(deliver(1, key), Some(1));
+        assert_eq!(deliver(3, wire::Coding::Exact), Some(3));
+        assert_eq!(deliver(5, wire::Coding::Exact), Some(5));
+        assert_eq!(deliver(7, key), Some(7));
+        assert_eq!(deliver(8, wire::Coding::H264 { key: false }), Some(8));
     }
 
     #[test]

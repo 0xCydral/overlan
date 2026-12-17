@@ -717,26 +717,39 @@ mod tests {
         Ok(())
     }
 
-    /// Encoding speed on a busy 720p picture that changes every frame:
+    /// Codec time and RGB fidelity on synthetic motion. Payload rate assumes
+    /// 60 pictures/s and excludes packet headers, parity and retransmission.
     /// `cargo test --release -p overlan-play encode_speed -- --ignored --nocapture`.
     #[test]
-    #[ignore = "a measurement, not a check"]
+    #[ignore = "run the codec measurement in release mode"]
     #[allow(clippy::print_stdout)] // the measurement is the output
     fn encode_speed() -> Result<()> {
-        for (width, height) in [(256u32, 224u32), (1280, 720)] {
+        use std::time::{Duration, Instant};
+
+        const FRAMES: usize = 240;
+        fn percentiles(times: &mut [Duration]) -> String {
+            assert_eq!(times.len(), FRAMES);
+            times.sort_unstable();
+            let [p50, p95, p99] = [50, 95, 99].map(|p| {
+                let rank = (times.len() * p).div_ceil(100);
+                times[rank - 1].as_secs_f64() * 1000.0
+            });
+            format!("{p50:.2}/{p95:.2}/{p99:.2}")
+        }
+
+        for (width, height, scale) in [(256, 224, 1.0), (1280, 720, 1.0), (1280, 720, MAX_SCALE)] {
             let first = picture(width, height, 0);
-            let mut all = vec![cpu_encoder(&first, 1.0)?];
-            all.extend(hardware_encoder(&first, 1.0));
-            for mut encoder in all {
+            for mut encoder in encoders(&first, scale)? {
+                let label = encoder.label().to_owned();
                 // The same pictures for each encoder.
                 let mut seed = 0x2545_f491_u32;
                 let mut frame = first.clone();
                 let mut decoder = VideoDecoder::new()?;
                 let mut shown = Frame::default();
-                let frames = 240;
-                let mut times = Vec::new();
-                let (mut bytes, mut error, mut samples) = (0, 0.0, 0.0);
-                for n in 0..frames {
+                let mut encode = Vec::with_capacity(FRAMES);
+                let mut decode = Vec::with_capacity(FRAMES);
+                let (mut bytes, mut error, mut samples) = (0u64, 0.0, 0u32);
+                for n in 0..FRAMES {
                     // Scroll the picture and scatter fresh 16x16 blocks, like a race.
                     frame.pixels.rotate_left(width as usize * 4 + 3);
                     for _ in 0..(width * height / 2300) {
@@ -749,30 +762,38 @@ mod tests {
                             frame.pixels[row..row + 16].fill(seed & 0x00ff_ffff);
                         }
                     }
-                    let begun = std::time::Instant::now();
+                    let begun = Instant::now();
                     let (stream, _) = encoder.encode(&frame, n == 0)?;
-                    times.push(begun.elapsed().as_secs_f64() * 1000.0);
-                    bytes += stream.len();
+                    encode.push(begun.elapsed());
+                    assert_eq!(encoder.label(), label, "encoder changed on picture {n}");
+                    assert!(!stream.is_empty(), "{label}: no bitstream for picture {n}");
+                    bytes += stream.len() as u64;
+                    let begun = Instant::now();
+                    let ready = decoder.decode(&stream, &mut shown)?;
+                    decode.push(begun.elapsed());
+                    assert!(ready, "{label}: no decoded picture {n}");
+                    assert_eq!(
+                        (shown.width, shown.height),
+                        (width, height),
+                        "{label}: picture {n}"
+                    );
+                    assert_eq!(shown.pixels.len(), frame.pixels.len(), "{label}: picture {n}");
                     // Quality: squared error of every colour channel.
-                    if decoder.decode(&stream, &mut shown)? {
-                        for (&a, &b) in frame.pixels.iter().zip(&shown.pixels) {
-                            for shift in [0, 8, 16] {
-                                let d = f64::from((a >> shift) & 255) - f64::from((b >> shift) & 255);
-                                error += d * d;
-                                samples += 1.0;
-                            }
+                    for (&a, &b) in frame.pixels.iter().zip(&shown.pixels) {
+                        for shift in [0, 8, 16] {
+                            let d = f64::from((a >> shift) & 255) - f64::from((b >> shift) & 255);
+                            error += d * d;
+                            samples += 1;
                         }
                     }
                 }
-                times.sort_by(f64::total_cmp);
-                let psnr = 10.0 * (255.0 * 255.0 / (error / samples)).log10();
+                assert_eq!(samples, width * height * 3 * u32::try_from(FRAMES)?);
+                let psnr = 10.0 * (255.0 * 255.0 / (error / f64::from(samples))).log10();
+                let kbps = bytes * 8 * 60 / FRAMES as u64 / 1000;
                 println!(
-                    "{width}x{height} {}: median {:.2} ms, p95 {:.2} ms, max {:.2} ms, {} kbit/s, PSNR {psnr:.1} dB",
-                    encoder.label(),
-                    times[times.len() / 2],
-                    times[times.len() * 95 / 100],
-                    times[times.len() - 1],
-                    bytes * 8 * 60 / frames / 1000,
+                    "{width}x{height} {label} {scale:.1}x: {FRAMES} frames, p50/95/99 ms encode {}, decode {}, {kbps} kbit/s @60 fps, RGB PSNR {psnr:.2} dB",
+                    percentiles(&mut encode),
+                    percentiles(&mut decode),
                 );
             }
         }

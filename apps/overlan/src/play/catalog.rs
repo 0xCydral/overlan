@@ -261,11 +261,13 @@ impl Console {
     /// controllers on one screen (a handheld is one player's screen). The
     /// Switch's screen is Ryubing's window, which only Windows can capture.
     pub(crate) const fn can_share(self) -> bool {
-        match self {
-            Self::GameBoy | Self::Gba | Self::Ds => false,
-            Self::Switch => cfg!(windows),
-            _ => true,
+        if matches!(self, Self::GameBoy | Self::Gba | Self::Ds) {
+            return false;
         }
+        if matches!(self, Self::Switch) {
+            return cfg!(windows);
+        }
+        true
     }
 
     /// The most players on one shared screen, the host included (Switch

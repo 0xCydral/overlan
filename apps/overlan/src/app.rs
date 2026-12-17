@@ -506,7 +506,9 @@ impl App {
                 self.menu = Some(OpenMenu { at, target });
                 Task::none()
             }
-            Message::CloseMenu => Task::none(),
+            // The banner binds InstallUpdate to the rendered offer before
+            // dispatch. An unbound event must never authorize a new offer.
+            Message::CloseMenu | Message::InstallUpdate => Task::none(),
             Message::OpenPalette => self.open_palette(),
             Message::TogglePower => match self.status() {
                 Some(Status::Connected | Status::Connecting) => {
@@ -538,9 +540,6 @@ impl App {
                 self.dismissed_problem = self.snapshot.as_ref().and_then(|snapshot| snapshot.problem);
                 Task::none()
             }
-            // The banner binds this event to the rendered offer before
-            // dispatch. An unbound event must never authorize a new offer.
-            Message::InstallUpdate => Task::none(),
             Message::DismissUpdate => {
                 self.dismissed_update = self
                     .snapshot

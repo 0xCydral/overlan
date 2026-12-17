@@ -1,23 +1,25 @@
 //! The sharing side: runs the game, streams it to every viewer and plays
 //! their buttons as players 2, 3, 4…
 //!
-//! The stream itself ([`ShareHost::send_frame`]) only needs a picture and
+//! The stream itself ([`ShareHost::send_media`]) only needs a picture and
 //! its sound, so any source of pictures can use it; [`ShareHost::step`] and
 //! [`ShareHost::send`] connect it to the emulator.
 
-use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use overlan_lobby::{FrameRate, Heard, Listener, Room};
 
 use super::adpcm;
-use super::encoder::VideoEncoder;
+use super::exact;
+use super::input::SeatInput;
 use super::quality::{self, Quality, REPORT_FRESH, Rate};
-use super::stats::{self, Spread, Timing};
-use super::wire::{self, Packet, Picture};
+use super::sender::{MediaReport, Raw, VideoSender};
+use super::stats::{self, Spread};
+use super::wire::{self, Binding, Packet};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
@@ -36,8 +38,6 @@ const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// How often the host measures each viewer's ping.
 const PING_EVERY: Duration = Duration::from_secs(1);
-/// Frames kept to send again when a viewer asks (about two seconds).
-const KEEP_FRAMES: usize = 120;
 /// Key requests this soon after a viewer's first key frame went out may
 /// have crossed it on the way: not counted as loss.
 const KEY_SETTLE: Duration = Duration::from_secs(1);
@@ -46,13 +46,14 @@ const KEY_SETTLE: Duration = Duration::from_secs(1);
 struct Viewer {
     /// Where their UDP packets come from (the room tells; they may first
     /// show up from elsewhere, see [`ShareHost::receive`]).
-    addr: SocketAddr,
+    addr: Arc<SocketAddr>,
+    joined: Instant,
     player: u8,
     name: String,
-    pad: Pad,
-    seq: Option<u32>,
-    /// When the newest controls were read on the viewer (not yet played).
-    pad_stamp: Option<u32>,
+    input: SeatInput,
+    challenge: u64,
+    binding: Option<Binding>,
+    left: bool,
     seen: Instant,
     ping_ms: Option<u32>,
     /// Their last report: fragments lost per thousand, and when.
@@ -72,15 +73,12 @@ pub(crate) struct ShareHost {
     room: Room,
     socket: UdpSocket,
     viewers: Vec<Viewer>,
-    encoder: Option<VideoEncoder>,
+    video: VideoSender,
     rate: Rate,
-    frame: u32,
     /// Frames run, to send every other one at low quality.
     shown: u32,
     key: bool,
     last_key: Option<Instant>,
-    /// The datagrams of the last frames sent, to send again on request.
-    sent: VecDeque<(u32, Vec<Vec<u8>>)>,
     audio: adpcm::Encoder,
     audio_seq: u32,
     last_alive: Option<Instant>,
@@ -93,6 +91,8 @@ pub(crate) struct ShareHost {
     figures: Figures,
     /// How fast the host's game runs.
     own_rate: Option<FrameRate>,
+    /// Wall-time budget an exact RGB probe may spend before H.264 takes over.
+    probe_limit: Duration,
     /// How many pictures a second each viewer shows (by player number).
     rates: Rates,
     /// Pictures sent since `stream_since`, and the pictures a second the
@@ -105,34 +105,26 @@ pub(crate) struct ShareHost {
 #[derive(Debug)]
 struct Figures {
     since: Instant,
-    pictures: u32,
-    keys: u32,
     key_requests: u32,
     nacks: u32,
     /// Fragments sent again.
     resent: u32,
-    /// Bytes sent to all viewers (pictures, sound and the rest).
+    /// Bytes sent on the host thread (audio, retransmits and control).
     bytes: u64,
-    encode: Timing,
     /// Viewer controls: from being read there to being played here (only
     /// meaningful when both clocks agree, as in tests on one PC).
     input: Spread,
-    parity_group: usize,
 }
 
 impl Figures {
     fn new(now: Instant) -> Self {
         Self {
             since: now,
-            pictures: 0,
-            keys: 0,
             key_requests: 0,
             nacks: 0,
             resent: 0,
             bytes: 0,
-            encode: Timing::default(),
             input: Spread::default(),
-            parity_group: 0,
         }
     }
 }
@@ -149,13 +141,11 @@ impl ShareHost {
             room,
             socket,
             viewers: Vec::new(),
-            encoder: None,
+            video: VideoSender::default(),
             rate: Rate::new(quality),
-            frame: 0,
             shown: 0,
             key: true,
             last_key: None,
-            sent: VecDeque::new(),
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
             last_alive: None,
@@ -166,6 +156,7 @@ impl ShareHost {
             news: Vec::new(),
             figures: Figures::new(Instant::now()),
             own_rate: None,
+            probe_limit: exact::PROBE_LIMIT,
             rates: Rates::default(),
             stream: (0, Instant::now(), None),
         })
@@ -182,6 +173,21 @@ impl ShareHost {
                 viewer.loss = None;
             }
         }
+    }
+
+    /// Bounds the exact RGB probe (tests replace the wall-clock deadline
+    /// with a deterministic budget).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_probe_limit(&mut self, limit: Duration) {
+        self.probe_limit = limit;
+    }
+
+    /// Worker encoding and completion totals since the last read, for the
+    /// external sharing status line.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn take_media_report(&mut self) -> MediaReport {
+        self.video.take_report()
     }
 
     /// Runs one frame of the game with the host's and every viewer's
@@ -208,6 +214,16 @@ impl ShareHost {
     /// Follows the room and the viewers' packets; returns the controller
     /// ports needed (enough for the highest seat taken).
     pub(crate) fn poll(&mut self) -> usize {
+        let (pictures, last_key) = self.video.progress();
+        self.stream.0 += pictures;
+        if let Some((submitted, sent)) = last_key {
+            self.last_key = Some(sent);
+            for viewer in &mut self.viewers {
+                if viewer.joined <= submitted {
+                    viewer.keyed.get_or_insert(sent);
+                }
+            }
+        }
         let now = Instant::now();
         self.seat_newcomers(now);
         self.receive(now);
@@ -224,18 +240,30 @@ impl ShareHost {
     /// Whether a viewer waits for a key frame (a picture source that only
     /// sends changes should then send its last picture again).
     pub(crate) fn wants_key(&self) -> bool {
-        self.key && !self.viewers.is_empty()
+        !self.viewers.is_empty() && (self.key || self.video.retry_key())
     }
 
     /// Every viewer's controls by player number, about to be played.
     pub(crate) fn pads(&mut self) -> Vec<(u8, Pad)> {
+        self.sample_pads(None)
+    }
+
+    /// An external bridge can overwrite controls between emulator reads.
+    /// Supply the publication instant there to hold brief digital pulses.
+    pub(crate) fn sample_pads(&mut self, external: Option<Instant>) -> Vec<(u8, Pad)> {
         let played = wire::wall_ms();
+        let mut pads = Vec::with_capacity(self.viewers.len());
         for viewer in &mut self.viewers {
-            if let Some(stamp) = viewer.pad_stamp.take() {
+            let (pad, stamp) = match external {
+                Some(now) => viewer.input.external(now),
+                None => viewer.input.sample(),
+            };
+            if let Some(stamp) = stamp {
                 self.figures.input.add(f64::from(played.wrapping_sub(stamp)));
             }
+            pads.push((viewer.player, pad));
         }
-        self.viewers.iter().map(|v| (v.player, v.pad)).collect()
+        pads
     }
 
     fn seat_newcomers(&mut self, now: Instant) {
@@ -252,12 +280,14 @@ impl ShareHost {
             self.viewers.retain(|v| v.player != guest.player);
             self.news.push(News::Joined(name.clone()));
             self.viewers.push(Viewer {
-                addr: guest.udp,
+                addr: Arc::new(guest.udp),
+                joined: now,
                 player: guest.player,
                 name,
-                pad: Pad::default(),
-                seq: None,
-                pad_stamp: None,
+                input: SeatInput::default(),
+                challenge: rand::random(),
+                binding: None,
+                left: false,
                 seen: now,
                 ping_ms: None,
                 loss: None,
@@ -274,7 +304,7 @@ impl ShareHost {
         let mut left = Vec::new();
         let rates = &mut self.rates;
         self.viewers.retain_mut(|v| {
-            let mut quit = false;
+            let mut quit = v.left;
             if let Some(seat) = &v.seat {
                 while let Some(heard) = seat.next() {
                     match heard {
@@ -366,27 +396,48 @@ impl ShareHost {
     pub(crate) fn send(&mut self, core: &Core, sound: &[i16]) -> Result<()> {
         let aspect = core.av.geometry.aspect_ratio;
         let sample_rate = core.av.timing.sample_rate;
-        host::with(|h| self.send_media(Some((&h.frame, aspect)), sample_rate, sound))
+        // The core retains its display buffer. Borrow it only for the
+        // snapshot, and only on ticks that actually submit video.
+        let snapshot = || host::with(|h| Arc::new(h.frame.clone()));
+        self.send_media(Some((snapshot, aspect)), sample_rate, sound)
     }
 
     /// Streams a new `picture` (with its display aspect ratio, 0 when its
     /// pixels are square), if there is one, and `sound` to every viewer.
     pub(crate) fn send_media(
         &mut self,
-        picture: Option<(&Frame, f32)>,
+        picture: Option<(impl FnOnce() -> Arc<Frame>, f32)>,
         sample_rate: f64,
         sound: &[i16],
     ) -> Result<()> {
-        if self.viewers.is_empty() {
-            return Ok(());
+        self.send_media_from(None, picture, sample_rate, sound)
+    }
+
+    /// Like [`ShareHost::send_media`], with the capture instant the worker
+    /// correlates with its completion time.
+    pub(crate) fn send_media_from(
+        &mut self,
+        captured: Option<Instant>,
+        picture: Option<(impl FnOnce() -> Arc<Frame>, f32)>,
+        sample_rate: f64,
+        sound: &[i16],
+    ) -> Result<()> {
+        let mut video = self.video.check();
+        if video.is_err() {
+            self.key = true;
         }
-        if let Some((frame, aspect)) = picture {
-            self.shown = self.shown.wrapping_add(1);
-            if self.shown.is_multiple_of(self.rate.send_every()) || self.key {
-                self.send_picture(frame, aspect)?;
-            }
+        if self.viewers.is_empty() {
+            return video;
         }
         self.send_sound(sample_rate, sound);
+        if video.is_ok()
+            && let Some((snapshot, aspect)) = picture
+        {
+            self.shown = self.shown.wrapping_add(1);
+            if self.shown.is_multiple_of(self.rate.send_every()) || self.wants_key() {
+                video = self.send_picture(snapshot(), aspect, captured);
+            }
+        }
         let now = Instant::now();
         if self
             .last_alive
@@ -401,7 +452,7 @@ impl ShareHost {
             self.broadcast(&Packet::Ping { stamp }.encode());
         }
         self.log_figures(now);
-        Ok(())
+        video
     }
 
     fn log_figures(&mut self, now: Instant) {
@@ -411,17 +462,22 @@ impl ShareHost {
         }
         let pings: Vec<Option<u32>> = self.viewers.iter().map(|v| v.ping_ms).collect();
         let losses: Vec<Option<u16>> = self.viewers.iter().map(|v| v.loss.map(|l| l.0)).collect();
+        let video = self.video.figures();
         tracing::info!(
-            pictures = figures.pictures,
-            keys = figures.keys,
+            pictures = video.pictures,
+            replaced = video.replaced,
+            keys = video.keys,
+            exact_rgb = video.exact,
+            rgb_fallbacks = video.fallbacks,
             key_requests = figures.key_requests,
             nacks = figures.nacks,
             resent = figures.resent,
-            kbps = stats::kbps(figures.bytes, figures.since, now),
-            encode_ms = figures.encode.show(),
-            encoder = self.encoder.as_ref().map_or("-", VideoEncoder::label),
+            kbps = stats::kbps(figures.bytes + video.bytes, figures.since, now),
+            encode_ms = video.encode.show(),
+            submit_to_sent_ms = video.submit_to_sent.show(),
+            encoder = video.encoder.as_str(),
             input_ms = figures.input.show(),
-            parity_group = figures.parity_group,
+            parity_group = video.parity_group,
             scale = format!("{:.2}", self.rate.current()),
             ?pings,
             ?losses,
@@ -435,6 +491,7 @@ impl ShareHost {
         u32::try_from(now.duration_since(self.epoch).as_millis()).unwrap_or(u32::MAX)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn receive(&mut self, now: Instant) {
         let mut buffer = [0u8; 2048];
         loop {
@@ -445,24 +502,50 @@ impl ShareHost {
                 Err(_) => continue,
             };
             let stamp_now = self.stamp(now);
-            let Some(viewer) = self.viewers.iter_mut().find(|v| v.addr == from) else {
+            let Some(packet) = Packet::decode(&buffer[..len]) else {
+                continue;
+            };
+            let Some(index) = self.viewers.iter().position(|v| *v.addr == from && !v.left) else {
                 continue; // only seated players are heard
             };
-            viewer.seen = now;
-            match Packet::decode(&buffer[..len]) {
-                Some(Packet::Input { seq, pad, stamp }) => {
-                    if viewer
-                        .seq
-                        .is_none_or(|last| seq.wrapping_sub(last) < u32::MAX / 2 && seq != last)
-                    {
-                        viewer.seq = Some(seq);
-                        if viewer.pad != pad {
-                            viewer.pad_stamp = Some(stamp);
-                        }
-                        viewer.pad = pad;
+            match packet {
+                Packet::Input {
+                    binding: Binding::Offer(client),
+                    ..
+                } => self.receive_offer(index, from, client, now),
+                Packet::Input {
+                    binding: Binding::Bound { client, seat },
+                    seq,
+                    pad,
+                    stamp,
+                } => self.receive_bound(index, from, client, seat, seq, pad, stamp, now),
+                Packet::Input {
+                    binding: Binding::Legacy,
+                    seq,
+                    pad,
+                    stamp,
+                } => self.receive_legacy(index, seq, pad, stamp, now),
+                Packet::Leave { seat } => {
+                    let viewer = &mut self.viewers[index];
+                    if seat != viewer.challenge {
+                        continue;
                     }
+                    viewer.seen = now;
+                    viewer.left = true;
                 }
-                Some(Packet::KeyRequest) => {
+                // A previous occupant's untagged goodbye may still be in
+                // flight. Until we see legacy input, rely on the room seat.
+                Packet::Bye => {
+                    let viewer = &mut self.viewers[index];
+                    if viewer.binding != Some(Binding::Legacy) {
+                        continue;
+                    }
+                    viewer.seen = now;
+                    viewer.left = true;
+                }
+                Packet::KeyRequest => {
+                    let viewer = &mut self.viewers[index];
+                    viewer.seen = now;
                     self.figures.key_requests += 1;
                     if self
                         .last_key
@@ -482,7 +565,9 @@ impl ShareHost {
                         }
                     }
                 }
-                Some(Packet::Nack { frame, missing }) => {
+                Packet::Nack { frame, missing } => {
+                    let viewer = &mut self.viewers[index];
+                    viewer.seen = now;
                     self.figures.nacks += 1;
                     // On a full connection copies only add to the queue;
                     // the viewer skips to a key frame instead.
@@ -491,35 +576,170 @@ impl ShareHost {
                     #[cfg(not(feature = "nightly-streaming"))]
                     let congested = self.rate.congested(now);
                     if !congested {
-                        self.resend(frame, &missing, from);
+                        let bound = matches!(viewer.binding, Some(Binding::Bound { .. }));
+                        let seat = viewer.challenge;
+                        self.resend(frame, &missing, from, bound, seat);
                     }
                 }
-                Some(Packet::Report {
+                Packet::Report {
                     loss_permille,
                     queued_ms,
-                }) => {
+                } => {
+                    let viewer = &mut self.viewers[index];
+                    viewer.seen = now;
                     viewer.loss = Some((loss_permille, now));
                     #[cfg(feature = "nightly-streaming")]
                     viewer.feedback.report(loss_permille, queued_ms, now);
                     #[cfg(not(feature = "nightly-streaming"))]
                     self.rate.report(loss_permille, queued_ms, now);
                 }
-                Some(Packet::Ping { stamp }) => {
+                Packet::Ping { stamp } => {
+                    self.viewers[index].seen = now;
                     let _ = self.socket.send_to(&Packet::Pong { stamp }.encode(), from);
                 }
-                Some(Packet::Pong { stamp }) => {
+                Packet::Pong { stamp } => {
+                    let viewer = &mut self.viewers[index];
+                    viewer.seen = now;
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
                 }
-                Some(Packet::Bye) => viewer.seen = now.checked_sub(VIEWER_TIMEOUT).unwrap_or(viewer.seen),
                 _ => {}
             }
         }
     }
 
+    /// A viewer asks for a seat challenge.
+    fn receive_offer(&mut self, index: usize, from: SocketAddr, client: u64, now: Instant) {
+        let viewer = &mut self.viewers[index];
+        viewer.seen = now;
+        let reply = match viewer.binding {
+            Some(Binding::Bound {
+                client: bound_client,
+                seat,
+            }) if bound_client == client && seat == viewer.challenge => {
+                // The confirmation may have been lost: repeat it.
+                Packet::Confirmed { client, seat }
+            }
+            Some(Binding::Bound { .. }) => return, // a previous occupant's offer
+            Some(Binding::Offer(existing)) => {
+                if existing != client {
+                    // A new client's offer replaces a stale one still in
+                    // flight from the previous seat.
+                    viewer.input = SeatInput::default();
+                    viewer.binding = Some(Binding::Offer(client));
+                }
+                Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                }
+            }
+            Some(Binding::Legacy) | None => {
+                // Upgraded negotiation starts: discard any legacy snapshot
+                // still pending for this seat.
+                viewer.input = SeatInput::default();
+                viewer.binding = Some(Binding::Offer(client));
+                Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                }
+            }
+        };
+        let _ = self.socket.send_to(&reply.encode(), from);
+    }
+
+    /// A viewer echoes its seat challenge with its bound controls.
+    #[allow(clippy::too_many_arguments)]
+    fn receive_bound(
+        &mut self,
+        index: usize,
+        from: SocketAddr,
+        client: u64,
+        seat: u64,
+        seq: u32,
+        pad: Pad,
+        stamp: u32,
+        now: Instant,
+    ) {
+        let viewer = &mut self.viewers[index];
+        viewer.seen = now;
+        let mut reply = None;
+        let mut accept = false;
+        match viewer.binding {
+            Some(Binding::Bound {
+                client: bound_client,
+                seat: bound_seat,
+            }) if bound_client == client && bound_seat == seat && seat == viewer.challenge => {
+                accept = true;
+            }
+            Some(Binding::Bound { .. }) => {
+                // A stale or replaced seat still holds an old challenge.
+                // Redirect its owner without touching the confirmed seat.
+                reply = Some(Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                });
+            }
+            Some(Binding::Offer(offered)) if offered == client => {
+                if seat == viewer.challenge {
+                    viewer.input = SeatInput::default();
+                    viewer.binding = Some(Binding::Bound { client, seat });
+                    reply = Some(Packet::Confirmed { client, seat });
+                    accept = true;
+                } else {
+                    // The viewer answered a challenge from the previous
+                    // seat: hand out the current one.
+                    reply = Some(Packet::Challenge {
+                        client,
+                        seat: viewer.challenge,
+                    });
+                }
+            }
+            Some(Binding::Offer(_)) => {
+                // The bound packet names the live client even if a stale
+                // offer was the last one heard.
+                viewer.input = SeatInput::default();
+                viewer.binding = Some(Binding::Offer(client));
+                reply = Some(Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                });
+            }
+            Some(Binding::Legacy) | None => {
+                // First bound packet after a seat replacement: establish
+                // this client's negotiation and make it echo the new
+                // challenge before controls count.
+                viewer.input = SeatInput::default();
+                viewer.binding = Some(Binding::Offer(client));
+                reply = Some(Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                });
+            }
+        }
+        if accept {
+            viewer.input.receive(seq, pad, stamp);
+        }
+        if let Some(reply) = reply {
+            let _ = self.socket.send_to(&reply.encode(), from);
+        }
+    }
+
+    /// Untagged controls from a legacy viewer.
+    fn receive_legacy(&mut self, index: usize, seq: u32, pad: Pad, stamp: u32, now: Instant) {
+        let viewer = &mut self.viewers[index];
+        // Once an upgraded guest has offered, a delayed legacy press from
+        // the previous occupant must not be played.
+        if matches!(viewer.binding, Some(Binding::Offer(_) | Binding::Bound { .. })) {
+            return;
+        }
+        viewer.seen = now;
+        viewer.binding = Some(Binding::Legacy);
+        viewer.input.receive(seq, pad, stamp);
+    }
+
     /// Sends fragments of a recent frame again to one viewer (`missing`
     /// empty: all of it).
-    fn resend(&mut self, frame: u32, missing: &[u16], to: SocketAddr) {
-        let Some((_, datagrams)) = self.sent.iter().find(|(f, _)| *f == frame) else {
+    fn resend(&mut self, frame: u32, missing: &[u16], to: SocketAddr, bound: bool, seat: u64) {
+        let Some(datagrams) = self.video.cached(frame, bound, seat) else {
             return; // too old: the viewer will ask for a key frame
         };
         let indices: Vec<usize> = if missing.is_empty() {
@@ -553,7 +773,7 @@ impl ShareHost {
             .unwrap_or(0)
     }
 
-    fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
+    fn send_picture(&mut self, frame: Arc<Frame>, aspect: f32, captured: Option<Instant>) -> Result<()> {
         let now = Instant::now();
         #[cfg(feature = "nightly-streaming")]
         let scale = self
@@ -561,60 +781,34 @@ impl ShareHost {
             .shared_scale(self.viewers.iter_mut().map(|v| &mut v.feedback), now);
         #[cfg(not(feature = "nightly-streaming"))]
         let scale = self.rate.scale(now);
-        self.encoder = VideoEncoder::for_frame(self.encoder.take(), frame, scale)?;
-        let Some(encoder) = &mut self.encoder else {
-            return Ok(());
-        };
-        let begun = Instant::now();
-        let (bitstream, key) = encoder.encode(frame, self.key)?;
-        self.figures.encode.add(begun.elapsed());
-        if bitstream.is_empty() {
-            return Ok(());
-        }
-        let aspect = if aspect > 0.0 {
-            aspect
-        } else {
-            #[allow(clippy::cast_precision_loss)] // picture sizes are small
-            let ratio = frame.width as f32 / frame.height.max(1) as f32;
-            ratio
-        };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
-        let picture = Picture {
-            width: u16::try_from(frame.width & !1).unwrap_or(u16::MAX),
-            height: u16::try_from(frame.height & !1).unwrap_or(u16::MAX),
-            aspect_milli: (aspect * 1000.0).round() as u16,
-        };
-        if key {
-            self.key = false;
-            self.last_key = Some(now);
-            for viewer in &mut self.viewers {
-                viewer.keyed.get_or_insert(now);
-            }
-            self.figures.keys += 1;
-        }
-        self.figures.pictures += 1;
-        self.stream.0 += 1;
-        self.frame = self.frame.wrapping_add(1);
-        // Key frames are big and everything after them needs them: more
-        // parity for them.
-        // On a full connection more parity only adds to what is dropped.
         #[cfg(feature = "nightly-streaming")]
         let congested = self.viewers.iter().any(|v| v.feedback.congested(now));
         #[cfg(not(feature = "nightly-streaming"))]
         let congested = self.rate.congested(now);
         let loss = if congested { 0 } else { self.worst_loss(now) };
-        let group = quality::parity_group(loss);
-        let group = if key { group.div_ceil(2) } else { group };
-        self.figures.parity_group = group;
-        let parity = wire::parity_for(bitstream.len().div_ceil(wire::CHUNK).max(1), group);
-        let datagrams = wire::fragments(self.frame, key, picture, wire::wall_ms(), &bitstream, parity);
-        for datagram in &datagrams {
-            self.broadcast(datagram);
-        }
-        self.sent.push_back((self.frame, datagrams));
-        while self.sent.len() > KEEP_FRAMES {
-            self.sent.pop_front();
-        }
+        let raw = Raw {
+            frame,
+            exact: self
+                .viewers
+                .iter()
+                .all(|viewer| matches!(viewer.binding, Some(Binding::Bound { .. }))),
+            aspect,
+            scale,
+            group: quality::parity_group(loss),
+            submitted: now,
+            captured,
+            probe_limit: self.probe_limit,
+            viewers: self
+                .viewers
+                .iter()
+                .map(|v| super::sender::ViewerRef {
+                    addr: Arc::downgrade(&v.addr),
+                    seat: v.challenge,
+                })
+                .collect(),
+        };
+        self.video.submit(&self.socket, raw, self.key)?;
+        self.key = false;
         Ok(())
     }
 
@@ -644,7 +838,7 @@ impl ShareHost {
     fn broadcast(&mut self, datagram: &[u8]) {
         self.figures.bytes += (datagram.len() * self.viewers.len()) as u64;
         for viewer in &self.viewers {
-            let _ = self.socket.send_to(datagram, viewer.addr);
+            let _ = self.socket.send_to(datagram, *viewer.addr);
         }
     }
 

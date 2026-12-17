@@ -4,11 +4,17 @@
 //! driver.
 
 pub(crate) mod adpcm;
+// VideoSender always uses OpenH264 here; Windows may select hardware.
+#[cfg(all(test, not(windows)))]
+mod codec_tests;
 pub(crate) mod encoder;
+mod exact;
 pub(crate) mod external;
 mod host;
+mod input;
 pub(crate) mod quality;
 mod repair;
+mod sender;
 mod stats;
 pub(crate) mod video;
 mod viewer;

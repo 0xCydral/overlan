@@ -60,6 +60,7 @@ pub(crate) fn run(_shared: &Shared<'_>, _settings: &Settings) -> Result<()> {
 #[cfg(windows)]
 mod host {
     use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
@@ -76,10 +77,10 @@ mod host {
     use crate::libretro::host::Frame;
     use crate::settings::Settings;
     use crate::share::ShareHost;
+    use crate::share::sender::MediaReport;
 
     /// How long the loop waits for a picture before it looks at the
-    /// network again: friends' controls reach the program at most this late
-    /// (plus the time a picture takes to encode).
+    /// network again. The video worker never holds up this wait.
     const WAIT: Duration = Duration::from_millis(2);
     /// How often the program's window is looked for while it has none.
     const LOOK_EVERY: Duration = Duration::from_millis(250);
@@ -106,7 +107,7 @@ mod host {
             .ok();
         let mut capture: Option<Capture> = None;
         let mut last_look: Option<Instant> = None;
-        let mut last: Option<(Frame, Instant)> = None;
+        let mut last: Option<(Arc<Frame>, Instant)> = None;
         let mut samples = Vec::new();
         let mut speed = Speed::new(&child);
         loop {
@@ -141,22 +142,23 @@ mod host {
             };
 
             share.poll();
-            pads.update(players, &share.pads());
+            pads.update(players, &share.sample_pads(Some(Instant::now())));
 
             // A new picture goes out; so does the last one again when a
             // viewer waits for a key frame and the screen stands still.
-            let mut new = None;
-            if let Some(Captured { frame, arrived, copy }) = captured {
-                speed.captured(copy);
-                new = Some(arrived);
-                last = Some((frame, Instant::now()));
+            let (new, origin) = if let Some(Captured { frame, arrived, copy }) = captured {
+                speed.captured(copy, arrived.elapsed());
+                last = Some((Arc::new(frame), Instant::now()));
+                (true, Some(arrived))
             } else if share.wants_key()
                 && let Some((_, shown)) = &mut last
                 && shown.elapsed() >= RESEND_AFTER
             {
                 *shown = Instant::now();
-                new = Some(*shown);
-            }
+                (true, Some(*shown))
+            } else {
+                (false, None)
+            };
             if let Some(sound) = &sound {
                 sound.take(&mut samples);
             }
@@ -165,17 +167,19 @@ mod host {
             } else {
                 &[]
             };
-            let start = Instant::now();
-            let picture = new.and(last.as_ref()).map(|(frame, _)| (frame, 0.0));
-            share.send_media(picture, f64::from(SAMPLE_RATE), block)?;
-            if let Some(arrived) = new {
-                speed.sent(arrived, start.elapsed());
-            }
+            let picture = last
+                .as_ref()
+                .filter(|_| new)
+                .map(|(frame, _)| (move || Arc::clone(frame), 0.0));
+            share.send_media_from(origin, picture, f64::from(SAMPLE_RATE), block)?;
             if !block.is_empty() {
                 samples.clear();
             }
-            if let Some(report) = speed.report(&child, capture.as_ref(), pads.connected()) {
-                tracing::info!("{report}");
+            if speed.due() {
+                let media = share.take_media_report();
+                if let Some(report) = speed.report(&child, capture.as_ref(), pads.connected(), media) {
+                    tracing::info!("{report}");
+                }
             }
         }
     }
@@ -238,10 +242,8 @@ mod host {
         since: Instant,
         captured: u32,
         copy: Duration,
-        sent: u32,
-        encode: Duration,
-        /// From the picture's arrival to its last packet sent.
-        latency: Duration,
+        /// From compositor arrival to host pickup.
+        pickup: Duration,
         own_cpu: Duration,
         program_cpu: Duration,
     }
@@ -252,26 +254,29 @@ mod host {
                 since: Instant::now(),
                 captured: 0,
                 copy: Duration::ZERO,
-                sent: 0,
-                encode: Duration::ZERO,
-                latency: Duration::ZERO,
+                pickup: Duration::ZERO,
                 own_cpu: usage::own(),
                 program_cpu: usage::of(child),
             }
         }
 
-        fn captured(&mut self, copy: Duration) {
+        fn captured(&mut self, copy: Duration, pickup: Duration) {
             self.captured += 1;
             self.copy += copy;
+            self.pickup += pickup;
         }
 
-        fn sent(&mut self, arrived: Instant, encode: Duration) {
-            self.sent += 1;
-            self.encode += encode;
-            self.latency += arrived.elapsed();
+        fn due(&self) -> bool {
+            self.since.elapsed() >= LOG_EVERY
         }
 
-        fn report(&mut self, child: &Child, capture: Option<&Capture>, controls: bool) -> Option<String> {
+        fn report(
+            &mut self,
+            child: &Child,
+            capture: Option<&Capture>,
+            controls: bool,
+            media: MediaReport,
+        ) -> Option<String> {
             let elapsed = self.since.elapsed();
             if elapsed < LOG_EVERY {
                 return None;
@@ -282,15 +287,17 @@ mod host {
             let cpu = |used: Duration| used.as_secs_f64() * 100.0 / seconds;
             let (own, program) = (usage::own(), usage::of(child));
             let report = format!(
-                "sharing: captured {:.1}/s (copy {:.2} ms, {} replaced), sent {:.1}/s \
-                 (encode+send {:.2} ms, capture to sent {:.2} ms), cpu: overlan-play {:.0}%, program {:.0}%, \
+                "sharing: captured {:.1}/s (copy {:.2} ms, {} replaced, pickup {:.2} ms), \
+                 sent {:.1}/s (encode+send {:.2} ms, capture to sent {:.2} ms), \
+                 cpu: overlan-play {:.0}%, program {:.0}%, \
                  friends' controls {}",
                 f64::from(self.captured) / seconds,
                 ms(self.copy, self.captured),
                 capture.map_or(0, Capture::take_dropped),
-                f64::from(self.sent) / seconds,
-                ms(self.encode, self.sent),
-                ms(self.latency, self.sent),
+                ms(self.pickup, self.captured),
+                f64::from(media.sent) / seconds,
+                ms(media.encode_and_send, media.sent),
+                ms(media.capture_to_sent, media.sent),
                 cpu(own.saturating_sub(self.own_cpu)),
                 cpu(program.saturating_sub(self.program_cpu)),
                 if controls { "connected" } else { "waiting" },
