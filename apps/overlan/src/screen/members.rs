@@ -1228,11 +1228,11 @@ mod tests {
         akira.path = Some(PathKind::Relay);
         assert_eq!(
             note_text(Lang::Es, &akira, PathNote::DirectBothStrict),
-            "No se puede conectar directo con Akira: las dos redes son estrictas. Usando el servidor."
+            "No se puede conectar directo con Akira: ambos routers son estrictos. Usando el servidor."
         );
         assert_eq!(
             note_text(Lang::En, &akira, PathNote::DirectBothStrict),
-            "Can't connect directly with Akira: both networks are strict. Using the server."
+            "Can't connect directly with Akira: both routers are strict. Using the server."
         );
         akira.path = None;
         assert!(note_text(Lang::En, &akira, PathNote::ShortcutNoMember).ends_with("directly."));
