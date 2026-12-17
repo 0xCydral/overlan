@@ -61,6 +61,13 @@ rm publish/libarmeilleure-jitsupport.dylib   # macOS only
 tar -czf ryujinx-1.4.0-overlan1-linux_x64.tar.gz publish # Linux
 ```
 
+The Windows archive holds 12 files (about 100 MB unpacked, 37 MB zipped).
+Make sure no `Logs` folder from a test run ends up in it.
+
+Overlan Play puts the options before Ryubing's own arguments, so an older
+Ryubing, which takes any argument it does not know as the game path, still
+opens the game given last (without remote controllers).
+
 Finally pin the archives' sizes and SHA-256 in `catalog.rs` (the Switch's
 `Core`), publish them with the other components and release the app.
 
