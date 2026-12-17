@@ -114,9 +114,11 @@ impl App {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         let spawned = std::thread::Builder::new().name("import".into()).spawn(move || {
             let mut last: Option<Instant> = None;
+            let mut added = 0;
             let report = import::run(&files, &root, data.as_deref(), &cancel, &mut |progress| {
                 let due = last.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY);
-                if due || progress.copied == progress.total {
+                if due || progress.copied == progress.total || progress.added != added {
+                    added = progress.added;
                     last = Some(Instant::now());
                     let _ = sender.unbounded_send(ImportUpdate::Progress(progress.clone()));
                 }
@@ -143,11 +145,15 @@ impl App {
     pub(super) fn import_update(&mut self, update: ImportUpdate) -> Task<Message> {
         match update {
             ImportUpdate::Progress(progress) => {
-                if self.import_cancel.is_some() {
-                    self.play
-                        .update(screen::Msg::Event(Event::Importing(Some(progress))));
+                if self.import_cancel.is_none() {
+                    return Task::none();
                 }
-                Task::none()
+                // A game copied completely shows up in the library at once.
+                let before = self.play.importing.as_ref().map_or(0, |p| p.added);
+                let added = progress.added > before;
+                self.play
+                    .update(screen::Msg::Event(Event::Importing(Some(progress))));
+                if added { self.scan_games() } else { Task::none() }
             }
             ImportUpdate::Done(report) => self.imported(&report),
         }
@@ -332,6 +338,10 @@ pub(crate) fn summary(lang: Lang, report: &Report, created: Option<&PathBuf>) ->
         .iter()
         .map(|(title, error)| format!("{title}: {error}"))
         .collect();
+    // The title gives the count: the text only names the games.
+    if !added.is_empty() {
+        sentences[0] = format!("{}.", names(lang, &added));
+    }
     let mut problem = Problem::new(title, sentences.join(" "))
         .look(look)
         .list(lang.t(Key::ImportLeftOut), list)

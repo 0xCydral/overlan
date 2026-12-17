@@ -397,7 +397,7 @@ catalog! {
     ImportDuplicates => ("Already in your library: {games}.", "Ya est\u{e1} en tu biblioteca: {games}."),
     ImportNothing => ("There were no games among those files.", "No hab\u{ed}a juegos entre esos archivos."),
     ImportFolderCreated => ("Your games are kept in {folder}.", "Tus juegos se guardan en {folder}."),
-    ImportTitleAdded => ("{n} added to your library", "{n} agregados a tu biblioteca"),
+    ImportTitleAdded => ("{n} games added to your library", "{n} juegos agregados a tu biblioteca"),
     ImportTitleOne => ("1 game added to your library", "1 juego agregado a tu biblioteca"),
     ImportTitleNone => ("No games were added", "No se agreg\u{f3} ning\u{fa}n juego"),
     ImportCancelled => ("Copy cancelled. What finished copying stays in your library.", "Copia cancelada. Lo que termin\u{f3} de copiarse sigue en tu biblioteca."),

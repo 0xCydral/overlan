@@ -102,6 +102,8 @@ pub(crate) struct Progress {
     /// The game being copied (from 1) and how many there are.
     pub(crate) game: usize,
     pub(crate) games: usize,
+    /// Games copied completely so far.
+    pub(crate) added: usize,
     /// Its title (or what is being done when nothing is copied yet).
     pub(crate) current: String,
 }
@@ -487,6 +489,7 @@ pub(crate) fn copy_games(
         total: copies.iter().map(|c| c.bytes).sum(),
         game: 0,
         games: copies.len(),
+        added: 0,
         current: String::new(),
     };
     for copy in copies {
@@ -509,6 +512,8 @@ pub(crate) fn copy_games(
             Ok(true) => {
                 tracing::info!(game = %copy.title, "game added to the library");
                 report.added.push((copy.title.clone(), copy.console));
+                now.added += 1;
+                progress(&now);
             }
             other => {
                 // A game without all its files is no game: take back its

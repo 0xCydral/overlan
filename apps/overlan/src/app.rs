@@ -1194,7 +1194,7 @@ fn drop_overlay<'a>(lang: Lang) -> Element<'a, Message> {
     )
     .center(Length::Fill)
     .style(|_theme| container::Style {
-        background: Some(color::with_alpha(color::BG, 0.94).into()),
+        background: Some(color::with_alpha(color::BG, 0.97).into()),
         border: iced::Border {
             color: color::ACCENT,
             width: 2.0,
