@@ -84,15 +84,8 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             }
             continue;
         }
-        let console = match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(Console::for_extension)
-        {
-            Some(Console::Ps1) if disc::is_gamecube(&path) => Console::GameCube,
-            Some(Console::Ps1) if disc::is_ps2(&path) => Console::Ps2,
-            Some(console) => console,
-            None => continue,
+        let Some(console) = console_of(&path) else {
+            continue;
         };
         let size = std::fs::metadata(overlan_lobby::content_file(&path))
             .map(|m| m.len())
@@ -105,6 +98,21 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             together: console.together(),
             archive: None,
         });
+    }
+}
+
+/// The console of a game file (not an archive) from its extension, looking
+/// inside the disc images several consoles share (blocking: it may read
+/// the disc's header).
+pub(crate) fn console_of(path: &Path) -> Option<Console> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(Console::for_extension)?
+    {
+        Console::Ps1 if disc::is_gamecube(path) => Some(Console::GameCube),
+        Console::Ps1 if disc::is_ps2(path) => Some(Console::Ps2),
+        console => Some(console),
     }
 }
 

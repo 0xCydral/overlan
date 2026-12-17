@@ -11,6 +11,7 @@ pub(crate) mod catalog;
 pub(crate) mod components;
 pub(crate) mod covers;
 pub(crate) mod disc;
+pub(crate) mod import;
 pub(crate) mod launch;
 pub(crate) mod library;
 pub(crate) mod settings;

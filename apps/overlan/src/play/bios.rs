@@ -61,6 +61,25 @@ fn installed(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The console whose BIOS `path` is (a BIOS file, or a zip holding one),
+/// if it is one (blocking: reads at most a few BIOS-sized files).
+pub(crate) fn detect(path: &Path) -> Option<Console> {
+    let is_zip = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let found = if is_zip {
+        from_zip(path).ok()?.iter().any(|(_, bytes)| is_ps2_bios(bytes))
+    } else {
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == PS2_SIZE)
+            && File::open(path)
+                .ok()
+                .and_then(|file| read_limited(file).ok())
+                .is_some_and(|bytes| is_ps2_bios(&bytes))
+    };
+    found.then_some(Console::Ps2)
+}
+
 /// Copies the BIOS in `source` (a BIOS file, or a zip holding some) for
 /// `console`. Returns how many were added.
 pub(crate) fn import(data: &Path, console: Console, source: &Path) -> Result<usize, BiosError> {
@@ -256,6 +275,8 @@ mod tests {
         writer.start_file("folder/scph39001.bin", options)?;
         writer.write_all(&fake_bios())?;
         writer.finish()?;
+        assert_eq!(detect(&junk), None);
+        assert_eq!(detect(&zip_path), Some(Console::Ps2));
         assert_eq!(import(&data, Console::Ps2, &zip_path), Ok(1));
         assert!(is_ready(&data, Console::Ps2));
         assert_eq!(describe(&data, Console::Ps2).as_deref(), Some("PAL v2.00"));

@@ -1,0 +1,826 @@
+//! Adding games to the library from files the user drops on the window (or
+//! picks): finding out what each file is, copying the games into the games
+//! folder and handing the console files (Switch keys and firmware, a BIOS)
+//! to their own set-up.
+//!
+//! - Folders are looked through; `.zip` and `.7z` archives are looked into.
+//! - A game is copied (never moved) to `<games>/<console folder>/`; a disc
+//!   kept as a `.cue` with its tracks gets a folder of its own, so the
+//!   tracks stay next to their sheet.
+//! - A game already in the library (same file name and size) is skipped.
+//! - Every file is written under a temporary name and renamed when
+//!   complete, so a half-copied game never shows up in the library; a
+//!   cue sheet is written after its tracks.
+//! - Copying can be cancelled between two blocks of a file; what was not
+//!   finished is removed.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::archive;
+use super::bios::{self, BiosError};
+use super::catalog::Console;
+use super::library::{clean_title, console_of};
+use super::switch::firmware;
+use super::switch::keys::{self, KeysError};
+use super::switch::{self, Setup, SetupError};
+
+/// How deep dropped folders are looked through.
+const MAX_DEPTH: usize = 8;
+/// The most files one drop looks at.
+const MAX_FILES: usize = 10_000;
+/// The longest cue sheet read.
+const MAX_CUE: u64 = 64 * 1024;
+/// The block copied between two looks at the cancel flag.
+const BLOCK: usize = 1024 * 1024;
+/// Added to a file's name while it is being copied.
+const PARTIAL: &str = ".overlan-part";
+
+/// Why a dropped file was not added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reason {
+    /// Not a game of a console Overlan plays.
+    NotAGame,
+    /// A disc track (`.bin`) without the `.cue` sheet that lists it.
+    LooseTrack,
+    /// An archive with no game Overlan knows inside.
+    ArchiveNoGame,
+    /// A `title.keys` without the `prod.keys` it goes with.
+    TitleKeysAlone,
+    /// The file could not be read.
+    Unreadable,
+}
+
+/// What a dropped file turned out to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// A game: its files, the one to start last (a cue sheet's tracks
+    /// first).
+    Game {
+        console: Console,
+        files: Vec<PathBuf>,
+    },
+    SwitchKeys(PathBuf),
+    TitleKeys(PathBuf),
+    Firmware(PathBuf),
+    Bios(Console, PathBuf),
+    Skipped(PathBuf, Reason),
+}
+
+/// One game to copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Copy {
+    pub(crate) title: String,
+    pub(crate) console: Console,
+    /// Source and destination of each file, the one to start last.
+    pub(crate) files: Vec<(PathBuf, PathBuf)>,
+    pub(crate) bytes: u64,
+}
+
+/// What a drop will do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub(crate) copies: Vec<Copy>,
+    /// Games already in the library, by title.
+    pub(crate) duplicates: Vec<String>,
+    /// Files not added, by name, and why.
+    pub(crate) skipped: Vec<(String, Reason)>,
+    pub(crate) keys: Option<PathBuf>,
+    pub(crate) titles: Option<PathBuf>,
+    pub(crate) firmware: Option<PathBuf>,
+    pub(crate) bios: Vec<(Console, PathBuf)>,
+}
+
+/// How far copying is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
+    pub(crate) copied: u64,
+    pub(crate) total: u64,
+    /// The game being copied (from 1) and how many there are.
+    pub(crate) game: usize,
+    pub(crate) games: usize,
+    /// Its title (or what is being done when nothing is copied yet).
+    pub(crate) current: String,
+}
+
+impl Progress {
+    /// Done so far, from 0 to 1.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub(crate) fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.copied as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// What a drop came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Report {
+    /// Games copied: title and console.
+    pub(crate) added: Vec<(String, Console)>,
+    pub(crate) duplicates: Vec<String>,
+    pub(crate) skipped: Vec<(String, Reason)>,
+    /// Games that could not be copied: title and the error.
+    pub(crate) failed: Vec<(String, String)>,
+    /// The user stopped the copy.
+    pub(crate) cancelled: bool,
+    /// BIOS files added (console and how it went).
+    pub(crate) bios: Vec<(Console, Result<usize, BiosError>)>,
+    /// The Switch keys and firmware, when some were dropped.
+    pub(crate) switch: Option<Result<Setup, SetupError>>,
+    /// A `title.keys` was added.
+    pub(crate) titles: bool,
+}
+
+impl Report {
+    /// Nothing went wrong or was left out: a short note is enough.
+    pub(crate) fn clean(&self) -> bool {
+        self.skipped.is_empty()
+            && self.failed.is_empty()
+            && !self.cancelled
+            && self.bios.iter().all(|(_, r)| r.is_ok())
+            && !matches!(
+                &self.switch,
+                Some(Err(_) | Ok(Setup::NeedKeys | Setup::NeedFirmware))
+            )
+    }
+}
+
+/// The default games folder: `Documents/Overlan/<name>`.
+pub(crate) fn default_root(name: &str) -> Option<PathBuf> {
+    let documents = directories::UserDirs::new()?.document_dir()?.to_path_buf();
+    Some(documents.join("Overlan").join(name))
+}
+
+/// The files of a drop: the files given and those in the folders given
+/// (hidden ones left out).
+pub(crate) fn gather(dropped: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for path in dropped {
+        if path.is_dir() {
+            walk(path, 0, &mut files);
+        } else {
+            files.push(path.clone());
+        }
+        if files.len() >= MAX_FILES {
+            files.truncate(MAX_FILES);
+            break;
+        }
+    }
+    files
+}
+
+fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        if files.len() >= MAX_FILES {
+            return;
+        }
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                if depth < MAX_DEPTH {
+                    walk(&path, depth + 1, files);
+                }
+            }
+            Ok(_) => files.push(path),
+            Err(_) => {}
+        }
+    }
+}
+
+/// The track files a cue sheet lists.
+pub(crate) fn cue_tracks(cue: &Path) -> Vec<PathBuf> {
+    let mut text = String::new();
+    if File::open(cue)
+        .and_then(|file| file.take(MAX_CUE).read_to_string(&mut text))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let mut tracks: Vec<PathBuf> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("FILE") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let name = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => rest.split_whitespace().next(),
+        };
+        // Only files next to the sheet: a name never leaves its folder.
+        let Some(name) = name.filter(|n| !n.is_empty() && !n.contains(['/', '\\']) && *n != "..") else {
+            continue;
+        };
+        let track = cue.with_file_name(name);
+        if !tracks.contains(&track) {
+            tracks.push(track);
+        }
+    }
+    tracks
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// What each file is (blocking: it looks into archives and disc images).
+pub(crate) fn classify(files: &[PathBuf]) -> Vec<Found> {
+    // Tracks listed by a dropped cue sheet travel with it.
+    let mut sheets: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut listed: HashSet<PathBuf> = HashSet::new();
+    for file in files.iter().filter(|f| extension(f) == "cue") {
+        let tracks: Vec<PathBuf> = cue_tracks(file).into_iter().filter(|t| t.is_file()).collect();
+        listed.extend(tracks.iter().cloned());
+        sheets.push((file.clone(), tracks));
+    }
+    let mut found = Vec::new();
+    for file in files {
+        if listed.contains(file) {
+            continue;
+        }
+        found.push(classify_one(file, &sheets));
+    }
+    found
+}
+
+fn classify_one(file: &Path, sheets: &[(PathBuf, Vec<PathBuf>)]) -> Found {
+    let name = file_name(file).to_lowercase();
+    if name == "prod.keys" {
+        return Found::SwitchKeys(file.to_path_buf());
+    }
+    if name == "title.keys" {
+        return Found::TitleKeys(file.to_path_buf());
+    }
+    if !file.is_file() {
+        return Found::Skipped(file.to_path_buf(), Reason::Unreadable);
+    }
+    let ext = extension(file);
+    if archive::is_archive(file) {
+        if ext == "zip" && firmware::is_firmware(file) {
+            return Found::Firmware(file.to_path_buf());
+        }
+        if let Some(inside) = archive::inspect(file) {
+            return Found::Game {
+                console: inside.console,
+                files: vec![file.to_path_buf()],
+            };
+        }
+        if ext == "zip"
+            && let Some(console) = bios::detect(file)
+        {
+            return Found::Bios(console, file.to_path_buf());
+        }
+        return Found::Skipped(file.to_path_buf(), Reason::ArchiveNoGame);
+    }
+    if let Some(console) = console_of(file) {
+        let mut files = sheets
+            .iter()
+            .find(|(sheet, _)| sheet == file)
+            .map(|(_, tracks)| tracks.clone())
+            .unwrap_or_default();
+        files.push(file.to_path_buf());
+        return Found::Game { console, files };
+    }
+    if let Some(console) = bios::detect(file) {
+        return Found::Bios(console, file.to_path_buf());
+    }
+    let reason = if ext == "bin" {
+        Reason::LooseTrack
+    } else {
+        Reason::NotAGame
+    };
+    Found::Skipped(file.to_path_buf(), reason)
+}
+
+/// The games already in the folder: file name (lowercase) and size.
+pub(crate) fn existing(root: &Path) -> HashSet<(String, u64)> {
+    let mut files = Vec::new();
+    walk(root, 0, &mut files);
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let size = fs::metadata(&path).ok()?.len();
+            Some((file_name(&path).to_lowercase(), size))
+        })
+        .collect()
+}
+
+/// Where a game goes and whether it is already there (pure: decides from
+/// `known`, the files already in the games folder by name and size, and
+/// `taken`, a test for names already in use).
+pub(crate) fn plan(
+    found: Vec<Found>,
+    root: &Path,
+    known: &HashSet<(String, u64)>,
+    taken: &dyn Fn(&Path) -> bool,
+) -> Plan {
+    let mut plan = Plan::default();
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    let mut claimed: HashSet<PathBuf> = HashSet::new();
+    for item in found {
+        match item {
+            Found::SwitchKeys(path) => {
+                plan.keys.get_or_insert(path);
+            }
+            Found::TitleKeys(path) => {
+                plan.titles.get_or_insert(path);
+            }
+            Found::Firmware(path) => {
+                plan.firmware.get_or_insert(path);
+            }
+            Found::Bios(console, path) => plan.bios.push((console, path)),
+            Found::Skipped(path, reason) => plan.skipped.push((file_name(&path), reason)),
+            Found::Game { console, files } => {
+                let Some(main) = files.last().cloned() else {
+                    continue;
+                };
+                let title = clean_title(&main.file_stem().unwrap_or_default().to_string_lossy());
+                let sizes: Vec<u64> = files
+                    .iter()
+                    .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or_default())
+                    .collect();
+                let key = (
+                    file_name(&main).to_lowercase(),
+                    sizes.last().copied().unwrap_or_default(),
+                );
+                let inside_root = main.starts_with(root);
+                if inside_root || known.contains(&key) || !seen.insert(key) {
+                    plan.duplicates.push(title);
+                    continue;
+                }
+                let base = root.join(console.folder());
+                let dests = destinations(&base, &files, &|p| taken(p) || claimed.contains(p));
+                claimed.extend(dests.iter().cloned());
+                plan.copies.push(Copy {
+                    title,
+                    console,
+                    files: files.into_iter().zip(dests).collect(),
+                    bytes: sizes.iter().sum(),
+                });
+            }
+        }
+    }
+    plan
+}
+
+/// Where the files of one game go inside `base`: next to each other, under
+/// a free name (" (2)" and on). A game of several files (a cue sheet and its
+/// tracks) gets a folder of its own named after the sheet.
+fn destinations(base: &Path, files: &[PathBuf], taken: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let Some(main) = files.last() else {
+        return Vec::new();
+    };
+    let stem = main
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if files.len() > 1 {
+        let folder = (1..=999)
+            .map(|n| base.join(numbered(&stem, n)))
+            .find(|dir| !taken(dir))
+            .unwrap_or_else(|| base.join(&stem));
+        return files.iter().map(|f| folder.join(file_name(f))).collect();
+    }
+    let ext = main.extension().map(|e| e.to_string_lossy().into_owned());
+    let name = |n: usize| match &ext {
+        Some(ext) => format!("{}.{ext}", numbered(&stem, n)),
+        None => numbered(&stem, n),
+    };
+    let dest = (1..=999)
+        .map(|n| base.join(name(n)))
+        .find(|p| !taken(p))
+        .unwrap_or_else(|| base.join(name(1)));
+    vec![dest]
+}
+
+fn numbered(stem: &str, n: usize) -> String {
+    if n <= 1 {
+        stem.to_owned()
+    } else {
+        format!("{stem} ({n})")
+    }
+}
+
+/// The temporary name a file is copied under.
+pub(crate) fn partial(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(PARTIAL);
+    dest.with_file_name(name)
+}
+
+/// Copies `source` to `dest` under a temporary name, then renames it.
+/// Returns `Ok(false)` when cancelled (nothing is left behind).
+pub(crate) fn copy_file(
+    source: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> io::Result<bool> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let part = partial(dest);
+    let result = (|| {
+        let mut input = File::open(source)?;
+        let mut output = File::create(&part)?;
+        let mut buffer = vec![0u8; BLOCK];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            output.write_all(&buffer[..read])?;
+            on_bytes(read as u64);
+        }
+        output.flush()?;
+        drop(output);
+        if dest.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the destination exists",
+            ));
+        }
+        fs::rename(&part, dest)?;
+        Ok(true)
+    })();
+    if !matches!(result, Ok(true)) {
+        let _ = fs::remove_file(&part);
+    }
+    result
+}
+
+/// Copies the planned games (blocking), reporting progress.
+pub(crate) fn copy_games(
+    copies: &[Copy],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+) {
+    let mut now = Progress {
+        copied: 0,
+        total: copies.iter().map(|c| c.bytes).sum(),
+        game: 0,
+        games: copies.len(),
+        current: String::new(),
+    };
+    for copy in copies {
+        now.game += 1;
+        now.current.clone_from(&copy.title);
+        progress(&now);
+        let mut done: Vec<&Path> = Vec::new();
+        let mut outcome = Ok(true);
+        for (source, dest) in &copy.files {
+            outcome = copy_file(source, dest, cancel, &mut |bytes| {
+                now.copied += bytes;
+                progress(&now);
+            });
+            match outcome {
+                Ok(true) => done.push(dest),
+                _ => break,
+            }
+        }
+        match outcome {
+            Ok(true) => {
+                tracing::info!(game = %copy.title, "game added to the library");
+                report.added.push((copy.title.clone(), copy.console));
+            }
+            other => {
+                // A game without all its files is no game: take back its
+                // tracks (and its folder, when it was made for it).
+                for dest in done {
+                    let _ = fs::remove_file(dest);
+                }
+                if copy.files.len() > 1
+                    && let Some(folder) = copy.files.last().and_then(|(_, d)| d.parent())
+                {
+                    let _ = fs::remove_dir(folder);
+                }
+                match other {
+                    Ok(_) => {
+                        report.cancelled = true;
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, game = %copy.title, "cannot copy the game");
+                        report.failed.push((copy.title.clone(), error.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hands the console files of a drop to their set-up (blocking).
+pub(crate) fn set_up_files(data: &Path, plan: &Plan, report: &mut Report) {
+    for (console, path) in &plan.bios {
+        report.bios.push((*console, bios::import(data, *console, path)));
+    }
+    if plan.keys.is_some() || plan.firmware.is_some() {
+        report.switch = Some(switch::set_up(
+            data,
+            None,
+            plan.keys.clone(),
+            plan.firmware.clone(),
+        ));
+    }
+    if let Some(titles) = &plan.titles {
+        let root = switch::root(data);
+        if keys::load(&root).is_some() {
+            match keys::import_titles(&root, titles) {
+                Ok(()) => report.titles = true,
+                Err(KeysError::NotKeys | KeysError::Disk) => {
+                    report.skipped.push((file_name(titles), Reason::Unreadable));
+                }
+            }
+        } else {
+            report.skipped.push((file_name(titles), Reason::TitleKeysAlone));
+        }
+    }
+}
+
+/// Everything a drop does (blocking): looks at the files, sets up the
+/// console files and copies the games into `root`.
+pub(crate) fn run(
+    dropped: &[PathBuf],
+    root: &Path,
+    data: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Progress),
+) -> Report {
+    let found = classify(&gather(dropped));
+    let known = existing(root);
+    let plan = plan(found, root, &known, &|p: &Path| p.exists() || partial(p).exists());
+    let mut report = Report {
+        duplicates: plan.duplicates.clone(),
+        skipped: plan.skipped.clone(),
+        ..Report::default()
+    };
+    if let Some(data) = data {
+        set_up_files(data, &plan, &mut report);
+    }
+    copy_games(&plan.copies, cancel, progress, &mut report);
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("overlan-import-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).ok();
+        dir
+    }
+
+    #[test]
+    fn dropped_files_are_told_apart() -> io::Result<()> {
+        let dir = temp("classify");
+        let drop = dir.join("drop");
+        fs::create_dir_all(drop.join("sub"))?;
+        fs::write(drop.join("Zelda (USA).sfc"), b"zelda")?;
+        fs::write(drop.join("sub").join("Emerald.gba"), b"emerald")?;
+        fs::write(drop.join("notes.txt"), b"x")?;
+        fs::write(drop.join("track.bin"), b"x")?;
+        fs::write(drop.join("prod.keys"), b"header_key = 00")?;
+        fs::write(drop.join("Crash.cue"), "FILE \"Crash (Track 1).bin\" BINARY\n")?;
+        fs::write(drop.join("Crash (Track 1).bin"), b"crash")?;
+        let mut zip = zip::ZipWriter::new(File::create(drop.join("Mario.zip"))?);
+        zip.start_file("Mario.nes", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(b"mario")?;
+        zip.finish()?;
+        let mut empty = zip::ZipWriter::new(File::create(drop.join("Photos.zip"))?);
+        empty.start_file("me.jpg", zip::write::SimpleFileOptions::default())?;
+        empty.write_all(b"jpg")?;
+        empty.finish()?;
+
+        let files = gather(std::slice::from_ref(&drop));
+        let found = classify(&files);
+        let has = |want: &Found| found.contains(want);
+        assert!(has(&Found::Game {
+            console: Console::Snes,
+            files: vec![drop.join("Zelda (USA).sfc")]
+        }));
+        assert!(has(&Found::Game {
+            console: Console::Gba,
+            files: vec![drop.join("sub").join("Emerald.gba")]
+        }));
+        assert!(has(&Found::Game {
+            console: Console::Nes,
+            files: vec![drop.join("Mario.zip")]
+        }));
+        assert!(has(&Found::Game {
+            console: Console::Ps1,
+            files: vec![drop.join("Crash (Track 1).bin"), drop.join("Crash.cue")]
+        }));
+        assert!(has(&Found::SwitchKeys(drop.join("prod.keys"))));
+        assert!(has(&Found::Skipped(drop.join("notes.txt"), Reason::NotAGame)));
+        assert!(has(&Found::Skipped(drop.join("track.bin"), Reason::LooseTrack)));
+        assert!(has(&Found::Skipped(
+            drop.join("Photos.zip"),
+            Reason::ArchiveNoGame
+        )));
+        // The cue's track is not listed on its own.
+        assert_eq!(found.len(), 8);
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn games_go_to_their_console_folder_once() {
+        let root = PathBuf::from("games");
+        let found = vec![
+            Found::Game {
+                console: Console::Snes,
+                files: vec![PathBuf::from("drop/Zelda (USA).sfc")],
+            },
+            Found::Game {
+                console: Console::Gba,
+                files: vec![PathBuf::from("drop/Emerald.gba")],
+            },
+            Found::Game {
+                console: Console::Ps1,
+                files: vec![PathBuf::from("drop/Crash 1.bin"), PathBuf::from("drop/Crash.cue")],
+            },
+            Found::Game {
+                console: Console::Nes,
+                files: vec![root.join("NES").join("Mario.nes")],
+            },
+            Found::Skipped(PathBuf::from("drop/notes.txt"), Reason::NotAGame),
+            Found::Bios(Console::Ps2, PathBuf::from("drop/scph.bin")),
+            Found::Firmware(PathBuf::from("drop/fw.zip")),
+        ];
+        // A missing file has size 0: the library has a 0-byte Emerald.
+        let known = HashSet::from([("emerald.gba".to_owned(), 0)]);
+        let taken = |p: &Path| p == root.join("SNES").join("Zelda (USA).sfc");
+        let plan = plan(found, &root, &known, &taken);
+        assert_eq!(plan.copies.len(), 2);
+        assert_eq!(plan.copies[0].title, "Zelda");
+        assert_eq!(
+            plan.copies[0].files[0].1,
+            root.join("SNES").join("Zelda (USA) (2).sfc")
+        );
+        let crash = root.join("PlayStation").join("Crash");
+        assert_eq!(
+            plan.copies[1].files,
+            vec![
+                (PathBuf::from("drop/Crash 1.bin"), crash.join("Crash 1.bin")),
+                (PathBuf::from("drop/Crash.cue"), crash.join("Crash.cue")),
+            ]
+        );
+        assert_eq!(plan.duplicates, vec!["Emerald".to_owned(), "Mario".to_owned()]);
+        assert_eq!(plan.skipped, vec![("notes.txt".to_owned(), Reason::NotAGame)]);
+        assert_eq!(plan.bios, vec![(Console::Ps2, PathBuf::from("drop/scph.bin"))]);
+        assert_eq!(plan.firmware, Some(PathBuf::from("drop/fw.zip")));
+    }
+
+    #[test]
+    fn the_same_game_dropped_twice_is_copied_once() {
+        let game = Found::Game {
+            console: Console::Snes,
+            files: vec![PathBuf::from("a/Zelda.sfc")],
+        };
+        let again = Found::Game {
+            console: Console::Snes,
+            files: vec![PathBuf::from("b/Zelda.sfc")],
+        };
+        let plan = plan(vec![game, again], Path::new("games"), &HashSet::new(), &|_| false);
+        assert_eq!(plan.copies.len(), 1);
+        assert_eq!(plan.duplicates, vec!["Zelda".to_owned()]);
+    }
+
+    #[test]
+    fn a_copy_appears_only_when_complete() -> io::Result<()> {
+        let dir = temp("copy");
+        let source = dir.join("big.nsp");
+        fs::write(&source, vec![7u8; BLOCK * 2 + 10])?;
+        let dest = dir.join("games").join("Switch").join("big.nsp");
+
+        let cancel = AtomicBool::new(true);
+        assert!(!copy_file(&source, &dest, &cancel, &mut |_| {})?);
+        assert!(!dest.exists() && !partial(&dest).exists());
+
+        cancel.store(false, Ordering::Relaxed);
+        let mut seen = Vec::new();
+        assert!(copy_file(&source, &dest, &cancel, &mut |n| {
+            // While copying, only the temporary file exists.
+            assert!(!dest.exists());
+            seen.push(n);
+        })?);
+        assert_eq!(seen.iter().sum::<u64>(), fs::metadata(&source)?.len());
+        assert_eq!(fs::read(&dest)?, fs::read(&source)?);
+        assert!(!partial(&dest).exists());
+        // Never over an existing file.
+        assert!(copy_file(&source, &dest, &cancel, &mut |_| {}).is_err());
+        assert!(source.exists());
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn a_drop_copies_reports_and_skips() -> io::Result<()> {
+        let dir = temp("run");
+        let drop = dir.join("drop");
+        let root = dir.join("games");
+        fs::create_dir_all(&drop)?;
+        fs::create_dir_all(root.join("SNES"))?;
+        fs::write(drop.join("Zelda.sfc"), b"zelda")?;
+        fs::write(drop.join("Contra.nes"), b"contra")?;
+        fs::write(drop.join("readme.txt"), b"x")?;
+        fs::write(root.join("SNES").join("Zelda.sfc"), b"zelda")?;
+        let cancel = AtomicBool::new(false);
+        let mut last = Progress::default();
+        let report = run(
+            &[
+                drop.join("Zelda.sfc"),
+                drop.join("Contra.nes"),
+                drop.join("readme.txt"),
+            ],
+            &root,
+            None,
+            &cancel,
+            &mut |p| last = p.clone(),
+        );
+        assert_eq!(report.added, vec![("Contra".to_owned(), Console::Nes)]);
+        assert_eq!(report.duplicates, vec!["Zelda".to_owned()]);
+        assert_eq!(report.skipped, vec![("readme.txt".to_owned(), Reason::NotAGame)]);
+        assert!(!report.clean());
+        assert_eq!(last.copied, 6);
+        assert!((last.fraction() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(fs::read(root.join("NES").join("Contra.nes"))?, b"contra");
+        assert!(drop.join("Contra.nes").exists(), "copied, never moved");
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn a_cancelled_disc_leaves_nothing_behind() -> io::Result<()> {
+        let dir = temp("cancel");
+        fs::write(dir.join("t1.bin"), b"one")?;
+        fs::write(dir.join("Disc.cue"), b"FILE \"t1.bin\" BINARY")?;
+        let folder = dir.join("games").join("PlayStation").join("Disc");
+        let copies = vec![Copy {
+            title: "Disc".into(),
+            console: Console::Ps1,
+            files: vec![
+                (dir.join("t1.bin"), folder.join("t1.bin")),
+                (dir.join("Disc.cue"), folder.join("Disc.cue")),
+            ],
+            bytes: 23,
+        }];
+        let cancel = AtomicBool::new(false);
+        let mut report = Report::default();
+        // Cancel as soon as the first track is complete.
+        copy_games(
+            &copies,
+            &cancel,
+            &mut |p| {
+                if p.copied >= 3 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &mut report,
+        );
+        assert!(report.cancelled && report.added.is_empty());
+        assert!(!folder.exists());
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn cue_sheets_list_only_files_beside_them() -> io::Result<()> {
+        let dir = temp("cue");
+        let cue = dir.join("Game.cue");
+        fs::write(
+            &cue,
+            "FILE \"Game (Track 1).bin\" BINARY\n  TRACK 01 MODE2/2352\nFILE Track2.bin BINARY\nFILE \"../evil.bin\" BINARY\n",
+        )?;
+        assert_eq!(
+            cue_tracks(&cue),
+            vec![dir.join("Game (Track 1).bin"), dir.join("Track2.bin")]
+        );
+        fs::remove_dir_all(&dir)
+    }
+}
