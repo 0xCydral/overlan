@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{FrameRate, Heard, Listener};
+use overlan_lobby::{FrameRate, Heard, Listener, Member, Notice};
 
 use super::repair::{Counts, Repair};
 use super::stats::{self, Spread, Timing};
@@ -98,6 +98,8 @@ pub(crate) struct ShareViewer {
     host_gone: bool,
     /// The host's name, this player's and their number.
     names: (String, String, u8),
+    /// Everyone in the room, as the host tells upgraded viewers.
+    roster: Vec<Member>,
     /// From the host making a picture to it being handed to the window
     /// (only meaningful when both clocks agree, as in tests on one PC).
     latency: Spread,
@@ -163,6 +165,7 @@ impl ShareViewer {
                 .ok(),
             host_gone: false,
             names: (String::new(), String::new(), 2),
+            roster: Vec::new(),
             latency: Spread::default(),
             latency_since: Instant::now(),
             own_rate: None,
@@ -188,22 +191,52 @@ impl ShareViewer {
         lock(&self.inbox).waker = Some(waker);
     }
 
-    /// The host and this player.
+    /// Everyone in the room: the host, this player and every other friend.
     pub(crate) fn players(&self) -> Vec<PlayerView> {
         let (host, me, number) = &self.names;
         let ping_ms = lock(&self.inbox).ping_ms;
+        let host_signal = if self.host_gone {
+            Signal::Left
+        } else if self.status == Status::Unstable {
+            Signal::Unstable
+        } else {
+            Signal::Good { ping_ms }
+        };
+        if !self.roster.is_empty() {
+            let mut roster = self.roster.clone();
+            roster.sort_by_key(|member| member.player);
+            return roster
+                .into_iter()
+                .map(|member| {
+                    let mine = member.player == *number;
+                    let is_host = member.player == 1;
+                    PlayerView {
+                        number: usize::from(member.player),
+                        name: if is_host {
+                            host.clone()
+                        } else if mine {
+                            me.clone()
+                        } else {
+                            member.name
+                        },
+                        me: mine,
+                        signal: if mine {
+                            Signal::Me
+                        } else if is_host {
+                            host_signal
+                        } else {
+                            Signal::Good { ping_ms: None }
+                        },
+                    }
+                })
+                .collect();
+        }
         vec![
             PlayerView {
                 number: 1,
                 name: host.clone(),
                 me: false,
-                signal: if self.host_gone {
-                    Signal::Left
-                } else if self.status == Status::Unstable {
-                    Signal::Unstable
-                } else {
-                    Signal::Good { ping_ms }
-                },
+                signal: host_signal,
             },
             PlayerView {
                 number: usize::from(*number),
@@ -373,6 +406,9 @@ impl ShareViewer {
                     }
                     self.rates.hear(&rates, me, now);
                 }
+                Heard::Notice(Notice::Roster { players, .. }) => {
+                    self.roster = players;
+                }
                 Heard::Notice(_) => {}
             }
         }
@@ -386,11 +422,45 @@ impl ShareViewer {
         }
     }
 
-    /// The host's speed and this viewer's: the pictures a second it shows
-    /// next to what the stream sends.
+    /// Everyone's speed: the host's, other viewers' and this viewer's
+    /// pictures a second next to what the stream sends.
     pub(crate) fn speeds(&self) -> Vec<SpeedView> {
         let (host, me, number) = &self.names;
-        let host_rate = self.rates.get(1, Instant::now());
+        let now = Instant::now();
+        if !self.roster.is_empty() {
+            let mut roster = self.roster.clone();
+            roster.sort_by_key(|member| member.player);
+            return roster
+                .into_iter()
+                .map(|member| {
+                    let mine = member.player == *number;
+                    let is_host = member.player == 1;
+                    let name = if is_host {
+                        host.clone()
+                    } else if mine {
+                        me.clone()
+                    } else {
+                        member.name
+                    };
+                    if mine {
+                        return SpeedView::new(
+                            usize::from(*number),
+                            &name,
+                            true,
+                            self.own_rate.map(|r| r.fps()),
+                            self.stream.and_then(|r| r.nominal()),
+                        );
+                    }
+                    SpeedView::heard(
+                        usize::from(member.player),
+                        &name,
+                        self.rates.get(member.player, now),
+                        None,
+                    )
+                })
+                .collect();
+        }
+        let host_rate = self.rates.get(1, now);
         vec![
             SpeedView::heard(1, host, host_rate, None),
             SpeedView::new(

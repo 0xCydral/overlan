@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{FrameRate, Heard, Listener, Room};
+use overlan_lobby::{FrameRate, Heard, Listener, Member, Notice, Room};
 
 use super::adpcm;
 use super::exact;
@@ -95,6 +95,8 @@ pub(crate) struct ShareHost {
     probe_limit: Duration,
     /// How many pictures a second each viewer shows (by player number).
     rates: Rates,
+    /// Whether viewers need to hear who is in the room again.
+    roster_dirty: bool,
     /// Pictures sent since `stream_since`, and the pictures a second the
     /// stream had over the last [`speed::REPORT_EVERY`]: what a viewer can
     /// show at most.
@@ -158,6 +160,7 @@ impl ShareHost {
             own_rate: None,
             probe_limit: exact::PROBE_LIMIT,
             rates: Rates::default(),
+            roster_dirty: false,
             stream: (0, Instant::now(), None),
         })
     }
@@ -228,6 +231,10 @@ impl ShareHost {
         self.seat_newcomers(now);
         self.receive(now);
         self.drop_leavers(now);
+        if self.roster_dirty {
+            self.send_roster();
+            self.roster_dirty = false;
+        }
         self.relay_speeds(now);
         self.viewers
             .iter()
@@ -296,6 +303,7 @@ impl ShareHost {
                 keyed: None,
                 seat,
             });
+            self.roster_dirty = true;
             self.key = true;
         }
     }
@@ -334,6 +342,41 @@ impl ShareHost {
             self.room.release(player);
             self.rates.forget(player);
             self.news.push(News::Left(name));
+            self.roster_dirty = true;
+        }
+    }
+
+    /// Tells upgraded viewers who is playing, so their player list shows
+    /// every friend and not just the host and themselves.
+    fn send_roster(&mut self) {
+        let mut players = vec![Member {
+            player: 1,
+            name: self.name.clone(),
+        }];
+        let mut members: Vec<Member> = self
+            .viewers
+            .iter()
+            .map(|v| Member {
+                player: v.player,
+                name: v.name.clone(),
+            })
+            .collect();
+        members.sort_by_key(|member| member.player);
+        players.extend(members);
+        let notice = Notice::Roster {
+            players,
+            max_players: 0,
+        };
+        for viewer in &mut self.viewers {
+            if !matches!(viewer.binding, Some(Binding::Bound { .. })) {
+                continue;
+            }
+            let Some(seat) = &mut viewer.seat else {
+                continue;
+            };
+            if let Err(error) = seat.send(&notice) {
+                tracing::debug!(%error, player = viewer.player, "cannot tell a viewer who is in the room");
+            }
         }
     }
 
@@ -663,6 +706,7 @@ impl ShareHost {
         viewer.seen = now;
         let mut reply = None;
         let mut accept = false;
+        let mut newly_bound = false;
         match viewer.binding {
             Some(Binding::Bound {
                 client: bound_client,
@@ -684,6 +728,7 @@ impl ShareHost {
                     viewer.binding = Some(Binding::Bound { client, seat });
                     reply = Some(Packet::Confirmed { client, seat });
                     accept = true;
+                    newly_bound = true;
                 } else {
                     // The viewer answered a challenge from the previous
                     // seat: hand out the current one.
@@ -717,6 +762,9 @@ impl ShareHost {
         }
         if accept {
             viewer.input.receive(seq, pad, stamp);
+        }
+        if newly_bound {
+            self.roster_dirty = true;
         }
         if let Some(reply) = reply {
             let _ = self.socket.send_to(&reply.encode(), from);

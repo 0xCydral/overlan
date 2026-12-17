@@ -387,7 +387,10 @@ fn bye_discards_pending_input_even_with_a_late_datagram() -> Result<()> {
     d.host.report_speed(Some(60.0), 60.0);
     assert_eq!(d.host.speeds().len(), 3);
     d.events[1]
-        .send(Heard::Notice(Notice))
+        .send(Heard::Notice(Notice::Roster {
+            players: Vec::new(),
+            max_players: 0,
+        }))
         .map_err(io::Error::other)?;
     d.events[1].send(Heard::Rates(vec![])).map_err(io::Error::other)?;
     d.events[1].send(Heard::Gone).map_err(io::Error::other)?;
@@ -989,9 +992,22 @@ impl Listener {
     fn report(&self, rates: Vec<FrameRate>) {
         self.1.replace(rates);
     }
+    fn send(&mut self, _notice: &Notice) -> Result<()> {
+        Ok(())
+    }
 }
 #[derive(Debug)]
-struct Notice;
+enum Notice {
+    Roster {
+        players: Vec<Member>,
+        max_players: u8,
+    },
+}
+#[derive(Debug, Clone)]
+struct Member {
+    player: u8,
+    name: String,
+}
 #[derive(Debug)]
 enum Heard {
     Gone,
@@ -1031,6 +1047,7 @@ mod session {
         Joined(String),
         Left(String),
     }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Signal {
         Left,
         Me,
