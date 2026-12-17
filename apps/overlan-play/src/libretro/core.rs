@@ -478,7 +478,7 @@ impl Libretro {
     /// Runs one video frame.
     pub(super) fn run(&mut self) {
         // SAFETY: the game is loaded; callbacks are installed.
-        unsafe { (self.api.run)() }
+        unsafe { call_guarded(self.api.run) }
     }
 
     pub(super) fn plug(&self, port: usize, device: c_uint) {
@@ -564,5 +564,96 @@ impl Api {
             get_memory_data: symbol!("retro_get_memory_data"),
             get_memory_size: symbol!("retro_get_memory_size"),
         })
+    }
+}
+
+/// Calls a core function that runs emulated code, keeping this program's
+/// vector registers safe from it.
+///
+/// On 64-bit Windows `xmm6` to `xmm15` belong to the caller: a function must
+/// give them back as it found them. Some cores' recompilers break that rule
+/// (PCSX `ReARMed`'s `lightrec` emits code that overwrites them), and a value
+/// the compiler kept there across the call (such as the frame time) comes
+/// back as garbage. Declaring them overwritten makes the compiler save what
+/// it needs around the call: a few stores a frame.
+///
+/// # Safety
+///
+/// `f` must be safe to call now.
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn call_guarded(f: unsafe extern "C" fn()) {
+    // SAFETY: a plain call of a C function with no arguments. The stack is
+    // aligned to 16 bytes with the 32-byte home area the Windows calling
+    // convention requires, through `r12`, which the call keeps (the core
+    // breaks only the vector registers; the others it would break are all
+    // the program's, and it would not run at all then). Every register the
+    // convention lets the callee change, and the vector registers it should
+    // not, are declared changed.
+    unsafe {
+        std::arch::asm!(
+            "mov r12, rsp",
+            "and rsp, -16",
+            "sub rsp, 32",
+            "call {f}",
+            "mov rsp, r12",
+            f = in(reg) f,
+            out("r12") _,
+            out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _,
+            out("xmm11") _, out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// See the Windows version: elsewhere the vector registers all belong to the
+/// callee, so nothing can be kept in them across a call.
+///
+/// # Safety
+///
+/// `f` must be safe to call now.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+unsafe fn call_guarded(f: unsafe extern "C" fn()) {
+    // SAFETY: as the caller promises.
+    unsafe { f() }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod tests {
+    use std::hint::black_box;
+
+    use super::call_guarded;
+
+    /// Behaves like PCSX `ReARMed`'s recompiled code: overwrites the vector
+    /// registers the caller owns.
+    #[unsafe(naked)]
+    unsafe extern "C" fn rude() {
+        std::arch::naked_asm!(
+            "pcmpeqd xmm6, xmm6",
+            "pcmpeqd xmm7, xmm7",
+            "pcmpeqd xmm8, xmm8",
+            "pcmpeqd xmm9, xmm9",
+            "pcmpeqd xmm10, xmm10",
+            "pcmpeqd xmm11, xmm11",
+            "pcmpeqd xmm12, xmm12",
+            "pcmpeqd xmm13, xmm13",
+            "pcmpeqd xmm14, xmm14",
+            "pcmpeqd xmm15, xmm15",
+            "ret",
+        );
+    }
+
+    #[test]
+    fn values_kept_across_a_rude_core_survive() {
+        // Many values live across the calls, so the compiler would keep
+        // some in the caller's vector registers.
+        let v: [f64; 12] = std::array::from_fn(|i| black_box(f64::from(u8::try_from(i).unwrap_or(0)) + 0.5));
+        let mut total = 0.0;
+        for _ in 0..100 {
+            // SAFETY: `rude` takes nothing and only changes registers.
+            unsafe { call_guarded(rude) };
+            total += v.iter().sum::<f64>();
+        }
+        let expected = 100.0 * (0..12).map(|i| f64::from(i) + 0.5).sum::<f64>();
+        assert!((total - expected).abs() < 1e-6, "{total} != {expected}");
     }
 }
