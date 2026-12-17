@@ -59,18 +59,23 @@ const PROBE_SLOW: u64 = 900;
 const PROBES_LEARNING: usize = 8;
 /// Probe answers kept to judge the game's lag by.
 const LAG_SAMPLES: usize = 9;
+/// Answers needed before they decide.
+const MIN_SAMPLES: usize = 5;
 /// Buttons the probes press (libretro ids): right, A, B, down, left, up, X, Y.
 const PROBE_BUTTONS: [u16; 8] = [7, 8, 0, 5, 6, 4, 9, 1];
 
-/// How many frames to run ahead given what the probes measured: the middle
-/// answer once there are a few, the console's usual lag before that.
+/// How many frames to run ahead given what the probes measured: a low
+/// quartile of the answers once there are enough (running ahead too far
+/// shows frames the game has not got to, which jump back when the buttons
+/// change; too little only leaves a bit of lag), the console's usual lag
+/// before that.
 pub(crate) fn choose_frames(lags: &[u32], usual: u32) -> u32 {
-    if lags.len() < 3 {
+    if lags.len() < MIN_SAMPLES {
         return usual;
     }
     let mut sorted = lags.to_vec();
     sorted.sort_unstable();
-    sorted[sorted.len() / 2].min(MAX_AHEAD)
+    sorted[sorted.len() / 4].min(MAX_AHEAD)
 }
 
 type Inputs = [Pad; MAX_PORTS];
@@ -562,14 +567,15 @@ mod tests {
     fn the_games_own_lag_decides_the_frames_ahead() {
         // Too few answers: the console's usual.
         assert_eq!(choose_frames(&[], 1), 1);
-        assert_eq!(choose_frames(&[2, 2], 1), 1);
-        // The middle answer wins over a stray one.
-        assert_eq!(choose_frames(&[1, 1, 0], 2), 1);
-        assert_eq!(choose_frames(&[2, 1, 2, 2, 0], 1), 2);
+        assert_eq!(choose_frames(&[2, 2, 2, 2], 1), 1);
+        // Steady answers decide; one stray high answer does not push it up.
+        assert_eq!(choose_frames(&[2, 2, 2, 2, 2], 1), 2);
+        assert_eq!(choose_frames(&[1, 2, 2, 2, 2], 1), 1);
+        assert_eq!(choose_frames(&[1, 1, 2, 2, 2, 2], 2), 1);
         // A game that shows buttons at once needs none.
-        assert_eq!(choose_frames(&[0, 0, 0, 1], 1), 0);
+        assert_eq!(choose_frames(&[0, 0, 0, 1, 1], 1), 0);
         // Never beyond the limit.
-        assert_eq!(choose_frames(&[7, 7, 7], 1), MAX_AHEAD);
+        assert_eq!(choose_frames(&[7, 7, 7, 7, 7], 1), MAX_AHEAD);
     }
 
     #[test]

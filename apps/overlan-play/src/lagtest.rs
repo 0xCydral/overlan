@@ -129,7 +129,10 @@ fn frame(core: &mut Core, pad: Pad, ahead: u32, look: &mut Look, audio: &mut Vec
     core.run();
     let heard = host::with(|h| std::mem::take(&mut h.audio));
     audio.extend_from_slice(&heard);
-    if ahead > 0 {
+    if ahead == 9 {
+        // Only the save the player does each frame, nothing looks ahead.
+        core.save_state_into(&mut look.state);
+    } else if ahead > 0 {
         let (serial, real) = host::with(|h| (h.serial, runahead::picture_hash(&h.frame)));
         let fresh = serial != look.serial;
         look.serial = serial;
@@ -207,7 +210,7 @@ pub(crate) fn run(core: &mut Core, script: &Path, label: &str) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     look.shadow = Some(shadow);
-    for ahead in 0..=2u32 {
+    for (round, ahead) in [0u32, 0, 9, 1, 2].into_iter().enumerate() {
         let mut run_window = |pressed: u16| -> Result<Vec<Shot>> {
             if !core.load_state(&start) {
                 bail!("cannot go back to the probe frame");
@@ -259,11 +262,29 @@ pub(crate) fn run(core: &mut Core, script: &Path, label: &str) -> Result<()> {
                 .max()
                 .unwrap_or(0);
             let _ = n;
+            let (mut signal, mut noise) = (0f64, 0f64);
+            for (a, b) in r.iter().zip(&heard) {
+                signal += f64::from(*a) * f64::from(*a);
+                noise += (f64::from(*a) - f64::from(*b)).powi(2);
+            }
+            writeln!(
+                out,
+                "audio_snr_db={:.1}",
+                10.0 * (signal / noise.max(1.0)).log10()
+            )
+            .ok();
             (differing, worst)
         });
         writeln!(
             out,
-            "RESULT {label} ahead={ahead} picture_latency={} ram_latency={} soak_ms_per_frame={ms:.3} soak_ram={:032x} audio_samples={} audio_differs={differing} audio_worst_delta={worst} prediction_right={}/{}",
+            "RESULT {label} ahead={ahead}{} picture_latency={} ram_latency={} soak_ms_per_frame={ms:.3} soak_ram={:032x} audio_samples={} audio_differs={differing} audio_worst_delta={worst} prediction_right={}/{}",
+            if round == 0 {
+                " (warm-up, ignore)"
+            } else if ahead == 9 {
+                " (save only)"
+            } else {
+                ""
+            },
             picture.map_or_else(|| "none".to_owned(), |n| n.to_string()),
             ram.map_or_else(|| "none".to_owned(), |n| n.to_string()),
             last.ram,
@@ -271,7 +292,9 @@ pub(crate) fn run(core: &mut Core, script: &Path, label: &str) -> Result<()> {
             look.right,
             look.total,
         )?;
-        if reference.is_none() {
+        // The first run only warms the game up (some cores differ the first
+        // time a state is loaded): the second one is the reference.
+        if reference.is_none() && round == 1 {
             reference = Some(heard);
         }
     }
