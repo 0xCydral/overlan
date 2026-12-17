@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use overlan_lobby::{FrameRate, Heard, Listener};
 
-use super::adpcm;
 use super::repair::{Counts, Repair};
 use super::stats::{self, Spread, Timing};
 use super::video::VideoDecoder;
-use super::wire::{self, Packet};
+use super::wire::{self, Binding, Packet};
+use super::{adpcm, exact};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
 use crate::pad::Pad;
@@ -59,6 +59,8 @@ struct Picture {
 /// What the receiving thread hands to the frame loop.
 #[derive(Default)]
 struct Inbox {
+    client: u64,
+    challenge: Option<u64>,
     picture: Option<Picture>,
     /// A picture's pixels given back, to decode the next one into.
     spare: Vec<u32>,
@@ -83,6 +85,7 @@ pub(crate) struct ShareViewer {
     started: Instant,
     last_hello: Option<Instant>,
     seq: u32,
+    joining_buttons: u16,
     rate: u32,
     status: Status,
     /// The seat in the host's room: closes when the host stops sharing.
@@ -125,7 +128,10 @@ impl ShareViewer {
         let receiving = socket.try_clone()?;
         receiving.set_read_timeout(Some(RECEIVE_WAIT))?;
         tracing::info!(%host, port, "watching a shared game");
-        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let inbox = Arc::new(Mutex::new(Inbox {
+            client: rand::random(),
+            ..Inbox::default()
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
             let (inbox, stop) = (inbox.clone(), stop.clone());
@@ -143,6 +149,7 @@ impl ShareViewer {
             started: Instant::now(),
             last_hello: None,
             seq: 0,
+            joining_buttons: 0,
             rate: 0,
             status: Status::Connecting,
             seat: Listener::new(seat)
@@ -220,10 +227,27 @@ impl ShareViewer {
     }
 
     /// Sends this player's buttons and picks up what arrived.
-    pub(crate) fn step(&mut self, local: Pad) {
+    pub(crate) fn step(&mut self, mut local: Pad) {
         let now = Instant::now();
         self.seq = self.seq.wrapping_add(1);
+        let binding = {
+            let inbox = lock(&self.inbox);
+            inbox
+                .challenge
+                .map_or(Binding::Offer(inbox.client), Binding::Bound)
+        };
+        // An upgraded host ignores offers until the seat is verified.
+        // Carry a tap across the initial round trip without replaying old
+        // input after a long outage or stretching input to legacy hosts.
+        if now.duration_since(self.started) < HELLO_EVERY {
+            if matches!(binding, Binding::Offer(_)) {
+                self.joining_buttons |= local.buttons;
+            } else {
+                local.buttons |= std::mem::take(&mut self.joining_buttons);
+            }
+        }
         self.send(&Packet::Input {
+            binding,
             seq: self.seq,
             pad: local,
             stamp: wire::wall_ms(),
@@ -363,7 +387,10 @@ impl Drop for ShareViewer {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        self.send(&Packet::Bye);
+        match lock(&self.inbox).challenge {
+            Some(seat) => self.send(&Packet::Leave { seat }),
+            None => self.send(&Packet::Bye),
+        }
     }
 }
 
@@ -380,6 +407,8 @@ struct Receiver {
     last_key_request: Option<Instant>,
     /// The decoder failed: a key frame is needed.
     broken: bool,
+    /// Exact pictures are independent, never references for an H.264 delta.
+    need_h264_key: bool,
     /// How late pictures arrive (see [`Delays`]).
     delays: Delays,
     sound: Gaps,
@@ -516,6 +545,7 @@ impl Receiver {
             last_ping: None,
             last_key_request: None,
             broken: false,
+            need_h264_key: true,
             delays: Delays::default(),
             sound: Gaps::default(),
             last_report: now,
@@ -542,7 +572,16 @@ impl Receiver {
         self.figures.bytes += datagram.len() as u64;
         lock(&self.inbox).last_packet = Some(now);
         match Packet::decode(datagram) {
+            Some(Packet::Challenge { client, seat }) => {
+                let mut inbox = lock(&self.inbox);
+                if client == inbox.client {
+                    inbox.challenge.get_or_insert(seat);
+                }
+            }
             Some(Packet::Video { fragment, data }) => {
+                if fragment.exact && lock(&self.inbox).challenge.is_none() {
+                    return;
+                }
                 if fragment.index == 0 && !fragment.resent {
                     // A frame's first piece: how long the way takes now.
                     self.delays.add(fragment.stamp, now);
@@ -578,16 +617,32 @@ impl Receiver {
     fn decode_ready(&mut self, now: Instant) {
         let mut shown = None;
         while let Some(frame) = self.repair.pop(now) {
+            if !frame.key && (self.need_h264_key || self.broken) {
+                self.request_key(now);
+                continue;
+            }
             let mut target = Frame {
                 pixels: std::mem::take(&mut lock(&self.inbox).spare),
                 ..Frame::default()
             };
             let begun = Instant::now();
-            let decoded = self.decoder.decode(&frame.bitstream, &mut target);
+            let decoded = if frame.exact {
+                self.need_h264_key = true;
+                let picture = frame.picture;
+                if !exact::decode(&frame.bitstream, picture.width, picture.height, &mut target) {
+                    self.broken = true;
+                    self.request_key(now);
+                    continue;
+                }
+                Ok(true)
+            } else {
+                self.decoder.decode(&frame.bitstream, &mut target)
+            };
             self.figures.decode.add(begun.elapsed());
             match decoded {
                 Ok(true) => {
                     self.broken = false;
+                    self.need_h264_key = frame.exact;
                     shown = Some(Picture {
                         frame: target,
                         aspect_milli: frame.picture.aspect_milli,

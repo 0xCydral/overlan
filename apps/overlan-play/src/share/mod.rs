@@ -5,10 +5,13 @@
 
 pub(crate) mod adpcm;
 pub(crate) mod encoder;
+mod exact;
 pub(crate) mod external;
 mod host;
+mod input;
 pub(crate) mod quality;
 mod repair;
+mod sender;
 mod stats;
 pub(crate) mod video;
 mod viewer;

@@ -11,7 +11,7 @@ use crate::libretro::host::Frame;
 /// Bits per second for a picture size: enough for sharp pixel art while
 /// staying light on the network (and on the relay, if it is used).
 pub(crate) fn bitrate(width: u32, height: u32) -> u32 {
-    match width * height {
+    match width.saturating_mul(height) {
         0..=70_000 => 1_200_000,
         70_001..=330_000 => 2_500_000,
         _ => 4_500_000,
