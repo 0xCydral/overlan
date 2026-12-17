@@ -310,7 +310,7 @@ mod tests {
     use openh264::formats::{ArgbSliceU32, YUVBuffer};
 
     use crate::libretro::host::Frame;
-    use crate::share::video::VideoEncoder;
+    use crate::share::encoder::VideoEncoder;
 
     fn busy(width: u32, height: u32, i: u32) -> Frame {
         let pixels = (0..width * height)
