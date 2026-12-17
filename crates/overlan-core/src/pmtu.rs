@@ -31,6 +31,9 @@ const TRIES: u8 = 3;
 const RECHECK_FULL: Duration = Duration::from_secs(60);
 /// A restricted path tries the larger sizes again this often.
 const RECHECK_LIMITED: Duration = Duration::from_secs(30);
+/// A path where no size answered (down, not narrow) is searched again this
+/// soon, keeping the limit it had.
+const RECHECK_SILENT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy)]
 struct Probe {
@@ -96,10 +99,11 @@ impl PathMtu {
                     probe.tries = 1;
                 } else {
                     // Not even the floor answered: the path is down or the
-                    // peer is gone. Keep the floor and look again later.
-                    self.limit = FLOOR;
+                    // peer is gone, which says nothing about its size. Keep
+                    // the limit (lowering it would split or shrink every
+                    // packet once the path is back) and look again soon.
                     self.probe = None;
-                    self.next = Some(now + RECHECK_LIMITED);
+                    self.next = Some(now + RECHECK_SILENT);
                     return None;
                 }
                 probe.id = fresh_id();
@@ -167,8 +171,10 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_path_falls_to_the_floor_without_flapping() {
-        assert_eq!(settle(0).0, FLOOR);
+    fn a_silent_path_keeps_its_limit() {
+        // A path that is down for a while (Wi-Fi drop, relay restart) must
+        // not come back with tiny packets.
+        assert_eq!(settle(0).0, MTU);
     }
 
     #[test]
