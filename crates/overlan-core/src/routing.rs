@@ -555,7 +555,13 @@ mod tests {
         assert_eq!(st.reason(), Some(Reason::Replaced));
         assert_eq!(st.hold_left(t), Duration::ZERO);
         // The faster path is back: it only has to prove itself.
-        run(&mut route, &direct_back, &mut st, &mut t, usize::from(SWITCH_CONFIRM));
+        run(
+            &mut route,
+            &direct_back,
+            &mut st,
+            &mut t,
+            usize::from(SWITCH_CONFIRM),
+        );
         assert_eq!(route, Route::Direct);
         assert_eq!(st.reason(), Some(Reason::Switched));
     }

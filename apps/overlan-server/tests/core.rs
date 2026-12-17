@@ -552,3 +552,42 @@ fn handshake_floods_are_rate_limited() {
     h2.advance(Duration::from_secs(30));
     assert!(owner.connect(&mut h2, "Jean", Some(&bootstrap), Some(&OwnerKey::generate())));
 }
+
+#[test]
+fn a_lost_rekey_answer_loses_no_server_message() {
+    let (mut h, mut owner, _) = setup_owner();
+    // The client renews its session but never hears the answer: it keeps
+    // using the current one, and so must the server.
+    let current = owner.session.take();
+    assert!(owner.connect(&mut h, "Jean", None, None));
+    let renewed = std::mem::replace(&mut owner.session, current);
+    let out = owner.send(&mut h, &ClientMessage::Ping(9));
+    assert!(owner.inbox(&h, &out).contains(&ServerMessage::Pong(9)));
+    // Once the client uses the new session, the server follows.
+    owner.session = renewed;
+    let out = owner.send(&mut h, &ClientMessage::Ping(10));
+    assert!(owner.inbox(&h, &out).contains(&ServerMessage::Pong(10)));
+}
+
+#[test]
+fn moving_from_tcp_to_udp_keeps_the_member_online() {
+    let (mut h, mut owner, _) = setup_owner();
+    let udp = owner.endpoint;
+    let tcp = Endpoint::Tcp {
+        id: 1,
+        peer: "203.0.113.9:50000".parse().unwrap_or_else(|_| unreachable!()),
+    };
+    // On TCP first.
+    owner.endpoint = tcp;
+    assert!(owner.connect(&mut h, "Jean", None, None));
+    owner.keepalive(&mut h);
+    // A UDP handshake answers; the client closes TCP before its first UDP
+    // packet arrives.
+    owner.endpoint = udp;
+    assert!(owner.connect(&mut h, "Jean", None, None));
+    let mut out = Vec::new();
+    h.core.disconnected(tcp, h.now, &mut out);
+    assert_eq!(h.core.online(), 1);
+    let out = owner.send(&mut h, &ClientMessage::Ping(3));
+    assert!(owner.inbox(&h, &out).contains(&ServerMessage::Pong(3)));
+}
