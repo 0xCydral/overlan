@@ -166,11 +166,12 @@ fn random_pad(seed: &mut u64) -> Pad {
         & !(1 << button::R3);
     // Hold each combination a few frames, like a person does.
     Pad {
-        buttons: if bytes[0] & 3 == 0 { mask } else { 0 },
+        buttons: if bytes[0].trailing_zeros() >= 2 { mask } else { 0 },
         sticks: [0; 4],
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run(core: &mut Core, script: &Path, label: &str) -> Result<()> {
     let script = parse(&std::fs::read_to_string(script).context("cannot read the script")?)?;
     let mut out = std::io::stdout().lock();
@@ -245,6 +246,7 @@ pub(crate) fn run(core: &mut Core, script: &Path, label: &str) -> Result<()> {
             }
             last = frame(core, held, ahead, &mut look, &mut heard);
         }
+        #[allow(clippy::cast_precision_loss)] // a few hundred frames
         let ms = began.elapsed().as_secs_f64() * 1000.0 / SOAK as f64;
         let (differing, worst) = reference.as_ref().map_or((0, 0), |r| {
             let n = r.len().min(heard.len());

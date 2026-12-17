@@ -4,7 +4,7 @@
 //! Windows wakes a sleeping thread on its timer tick (up to 15.6 ms apart
 //! unless asked otherwise), which makes frames start up to a whole frame
 //! late and then bunch up. This module asks for 1 ms ticks, keeps Windows
-//! 11 from throttling the player ("EcoQoS"), registers the game thread with
+//! 11 from throttling the player ("`EcoQoS`"), registers the game thread with
 //! the multimedia scheduler (MMCSS) and waits for the next frame with a
 //! high-resolution timer plus a short spin for the last bit.
 //!
@@ -110,7 +110,7 @@ mod sys {
     use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows::Win32::System::Threading::{
         AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess, INFINITE,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation, SetWaitableTimer, WaitForSingleObject,
@@ -145,7 +145,7 @@ mod sys {
                 tracing::debug!(%error, "power throttling could not be turned off");
             }
             let mut task = 0u32;
-            match AvSetMmThreadCharacteristicsW(w!("Games"), &mut task) {
+            match AvSetMmThreadCharacteristicsW(w!("Games"), &raw mut task) {
                 Ok(handle) => guard.mmcss = Some(handle.0 as isize),
                 Err(error) => tracing::debug!(%error, "MMCSS is unavailable"),
             }
@@ -197,7 +197,7 @@ mod sys {
             // SAFETY: the handle is a live timer.
             unsafe {
                 SetWaitableTimer(self.0, &raw const due, 0, None, None, false).is_ok()
-                    && WaitForSingleObject(self.0, INFINITE.min(1_000)).0 == 0
+                    && WaitForSingleObject(self.0, 1_000).0 == 0
             }
         }
     }
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn a_past_target_returns_at_once() {
         let started = Instant::now();
-        Waiter::new().wait_until(started - Duration::from_millis(5));
+        Waiter::new().wait_until(started.checked_sub(Duration::from_millis(5)).unwrap_or(started));
         assert!(started.elapsed() < Duration::from_millis(2));
     }
 }

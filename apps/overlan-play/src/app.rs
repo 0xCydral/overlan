@@ -351,6 +351,7 @@ impl App {
     }
 
     /// Runs every frame that is due.
+    #[allow(clippy::too_many_lines)]
     fn tick(&mut self, event_loop: &ActiveEventLoop) {
         let precise = clock::enabled();
         let mut now = Instant::now();

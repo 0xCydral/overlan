@@ -398,9 +398,39 @@ alone. It shows:
 - the waiting room, connection messages (for a few seconds when everyone
   left) and short notices (who joined or left);
 - the menu: resume, volume, sound on or off, shared picture quality (when
-  sharing), show players, full screen, the keyboard controls and quit.
+  sharing), show players, run-ahead, full screen, the keyboard controls and quit.
   Playing alone the menu pauses the game; playing together it cannot (the
   others go on), so it only takes this player's controls while open.
+
+### Frame timing and run-ahead
+
+`clock.rs` keeps frames on time: the process asks Windows for 1 ms timer
+ticks, turns off power throttling (EcoQoS) and registers the game thread
+with MMCSS ("Games"); the loop wakes 2.5 ms before a frame and waits the
+rest on a high-resolution waitable timer plus a spin of under a millisecond.
+The buttons are read right before the frame, and the picture is presented
+before the work of sharing it. `OVERLAN_PLAY_LEGACY_TIMING=1` turns all of
+it (and run-ahead) off to compare. The log's `speed` line shows how late
+frames started (`late_us` p50/p95/p99) and how old the buttons were
+(`input_age_us`).
+
+Run-ahead (`runahead.rs`, `libretro/shadow.rs`) hides the lag frames of the
+game itself on NES, SNES, Genesis, Game Boy and GBA: after each real frame a
+second copy of the core (a private copy of the core library on its own
+thread) is loaded with the game's state and runs one or two frames with the
+same buttons; its picture is shown. The real core is never touched, so
+sound, saves, rollback and the shared screen are exactly as without it, and
+it cannot desync. How many frames to run ahead is measured live (the second
+core presses a button from the current state and counts the frames until
+the picture changes) and falls back to one. While it runs it compares each
+real frame with the second core's prediction when the buttons did not
+change; a core that cannot be copied exactly turns it off. It also stands
+aside when the real frame plus the extra work take more than 80% of a
+frame (back after 5 s, then 10, 20…). Never for N64, PlayStation,
+GameCube, PS2, DS, Switch, OpenGL cores or the link cable. The menu entry
+turns it off (`run_ahead` in the settings); `OVERLAN_PLAY_RUNAHEAD=<0-2>`
+forces the frames. `--lag-test <script>` (hidden) measures the input lag in
+frames of a game with and without it, headless.
 
 Settings are kept in the `--settings` file (written through a temporary
 file; a damaged one falls back to the defaults).

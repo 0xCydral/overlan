@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::share::quality::Quality;
 
 /// Settings the player changes from the in-game menu.
+#[allow(clippy::struct_excessive_bools)] // one switch per menu entry
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Settings {

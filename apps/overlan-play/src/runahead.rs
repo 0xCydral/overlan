@@ -53,8 +53,10 @@ const MAX_AHEAD: u32 = 2;
 /// A probe runs this many frames of each of its two runs.
 const PROBE_FRAMES: u32 = 3;
 /// Frames between probes while learning, and afterwards.
-const PROBE_FAST: u64 = 90;
+const PROBE_FAST: u64 = 120;
 const PROBE_SLOW: u64 = 900;
+/// Probes sent while learning before settling for the slow pace.
+const PROBES_LEARNING: usize = 8;
 /// Probe answers kept to judge the game's lag by.
 const LAG_SAMPLES: usize = 9;
 /// Buttons the probes press (libretro ids): right, A, B, down, left, up, X, Y.
@@ -466,11 +468,8 @@ impl RunAhead {
 
     /// Whether it is time to measure the game's lag again.
     fn probe_due(&self) -> bool {
-        let every = if self.lags.len() < LAG_SAMPLES {
-            PROBE_FAST
-        } else {
-            PROBE_SLOW
-        };
+        let learning = self.lags.len() < LAG_SAMPLES && self.probes_sent < PROBES_LEARNING;
+        let every = if learning { PROBE_FAST } else { PROBE_SLOW };
         self.step >= self.last_probe + every
     }
 
