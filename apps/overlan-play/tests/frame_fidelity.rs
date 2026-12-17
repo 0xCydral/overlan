@@ -14,7 +14,7 @@ mod libretro {
     }
 }
 use libretro::host::Frame;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[test]
 fn odd_rgb_and_repeated_rows_survive_but_malformed_runs_do_not() {
@@ -23,7 +23,7 @@ fn odd_rgb_and_repeated_rows_survive_but_malformed_runs_do_not() {
         height: 3,
         pixels: [vec![0x00fe_dcba; 12], vec![0x0012_3456]].concat().repeat(3),
     };
-    let encoded = exact::encode(&frame, 100).unwrap_or_default();
+    let encoded = exact::encode_within(&frame, 100, Duration::MAX).unwrap_or_default();
     let mut target = Frame::default();
     assert!(exact::decode(&encoded, 13, 3, &mut target));
     assert_eq!(frame.pixels, target.pixels);
@@ -36,7 +36,19 @@ fn odd_rgb_and_repeated_rows_survive_but_malformed_runs_do_not() {
     let mut extra = encoded.clone();
     extra.push(0);
     assert!(!exact::decode(&extra, 13, 3, &mut target));
-    assert!(exact::encode(&frame, encoded.len() - 1).is_none());
+    assert!(exact::encode_within(&frame, encoded.len() - 1, Duration::MAX).is_none());
+}
+
+#[test]
+fn probe_budget_is_injectable_without_a_wall_clock_race() {
+    let frame = Frame {
+        width: 13,
+        height: 3,
+        pixels: [vec![0x00fe_dcba; 12], vec![0x0012_3456]].concat().repeat(3),
+    };
+    assert!(exact::PROBE_LIMIT > Duration::ZERO);
+    assert!(exact::encode_within(&frame, 100, Duration::ZERO).is_none());
+    assert!(exact::encode_within(&frame, 100, Duration::MAX).is_some());
 }
 
 #[test]
@@ -135,7 +147,7 @@ fn characterize_rgb_probes() {
         for tick in 0..120 {
             let frame = scene(kind, tick);
             let start = Instant::now();
-            let result = exact::encode(&frame, limit);
+            let result = exact::encode_within(&frame, limit, Duration::MAX);
             encode.push(start.elapsed().as_nanos());
             if let Some(stream) = result {
                 bytes.push(stream.len());

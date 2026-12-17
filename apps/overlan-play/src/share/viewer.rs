@@ -31,6 +31,8 @@ use crate::session::{PlayerView, Signal, Status};
 const HELLO_EVERY: Duration = Duration::from_secs(1);
 /// Ask for a key frame at most this often.
 const KEY_REQUEST_EVERY: Duration = Duration::from_millis(300);
+/// Repeat an offer this often while the host has not confirmed the seat.
+const OFFER_RETRY: Duration = Duration::from_millis(100);
 /// No picture for this long: the connection is shaky.
 const QUIET_UNSTABLE: Duration = Duration::from_secs(2);
 /// No packet at all for this long: the host is gone.
@@ -61,6 +63,8 @@ struct Picture {
 struct Inbox {
     client: u64,
     challenge: Option<u64>,
+    /// The host accepted this seat and its bound controls.
+    confirmed: bool,
     picture: Option<Picture>,
     /// A picture's pixels given back, to decode the next one into.
     spare: Vec<u32>,
@@ -84,6 +88,7 @@ pub(crate) struct ShareViewer {
     worker: Option<JoinHandle<()>>,
     started: Instant,
     last_hello: Option<Instant>,
+    last_offer_retry: Option<Instant>,
     seq: u32,
     joining_buttons: u16,
     rate: u32,
@@ -148,6 +153,7 @@ impl ShareViewer {
             worker: Some(worker),
             started: Instant::now(),
             last_hello: None,
+            last_offer_retry: None,
             seq: 0,
             joining_buttons: 0,
             rate: 0,
@@ -230,11 +236,19 @@ impl ShareViewer {
     pub(crate) fn step(&mut self, mut local: Pad) {
         let now = Instant::now();
         self.seq = self.seq.wrapping_add(1);
-        let binding = {
+        let (client, binding, unconfirmed) = {
             let inbox = lock(&self.inbox);
-            inbox
+            let binding = inbox
                 .challenge
-                .map_or(Binding::Offer(inbox.client), Binding::Bound)
+                .map_or(Binding::Offer(inbox.client), |seat| Binding::Bound {
+                    client: inbox.client,
+                    seat,
+                });
+            (
+                inbox.client,
+                binding,
+                inbox.challenge.is_some() && !inbox.confirmed,
+            )
         };
         // An upgraded host ignores offers until the seat is verified.
         // Carry a tap across the initial round trip without replaying old
@@ -252,6 +266,23 @@ impl ShareViewer {
             pad: local,
             stamp: wire::wall_ms(),
         });
+        // A lost confirmation or a reordered challenge recovers within a
+        // bounded retry interval; bound controls stay usable meanwhile.
+        if unconfirmed
+            && self
+                .last_offer_retry
+                .is_none_or(|t| now.duration_since(t) >= OFFER_RETRY)
+        {
+            self.last_offer_retry = Some(now);
+            self.send(&Packet::Input {
+                binding: Binding::Offer(client),
+                seq: self.seq,
+                pad: local,
+                stamp: wire::wall_ms(),
+            });
+        } else if !unconfirmed {
+            self.last_offer_retry = None;
+        }
         if self
             .last_hello
             .is_none_or(|t| now.duration_since(t) >= HELLO_EVERY)
@@ -574,8 +605,15 @@ impl Receiver {
         match Packet::decode(datagram) {
             Some(Packet::Challenge { client, seat }) => {
                 let mut inbox = lock(&self.inbox);
-                if client == inbox.client {
-                    inbox.challenge.get_or_insert(seat);
+                if client == inbox.client && inbox.challenge != Some(seat) {
+                    inbox.challenge = Some(seat);
+                    inbox.confirmed = false;
+                }
+            }
+            Some(Packet::Confirmed { client, seat }) => {
+                let mut inbox = lock(&self.inbox);
+                if client == inbox.client && inbox.challenge == Some(seat) {
+                    inbox.confirmed = true;
                 }
             }
             Some(Packet::Video { fragment, data }) => {

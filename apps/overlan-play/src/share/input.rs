@@ -12,6 +12,11 @@ pub(super) struct SeatInput {
     pressed: u16,
     first_press: Option<u32>,
     pulse_until: [Option<Instant>; 16],
+    /// When each held release was received, kept until the published
+    /// button actually clears.
+    release_stamps: [Option<u32>; 16],
+    /// Buttons last handed to the emulator by [`SeatInput::external`].
+    published_buttons: u16,
 }
 
 impl SeatInput {
@@ -24,9 +29,20 @@ impl SeatInput {
         }
         self.seq = Some(seq);
         let rising = pad.buttons & !self.latest.buttons;
+        let falling = self.latest.buttons & !pad.buttons;
         if rising != 0 {
             self.pressed |= rising;
             self.first_press.get_or_insert(stamp);
+            for bit in 0..16 {
+                if rising & (1 << bit) != 0 {
+                    self.release_stamps[bit] = None;
+                }
+            }
+        }
+        for bit in 0..16 {
+            if falling & (1 << bit) != 0 {
+                self.release_stamps[bit] = Some(stamp);
+            }
         }
         if pad != self.latest {
             self.changed = Some(stamp);
@@ -43,14 +59,17 @@ impl SeatInput {
         if pad == self.latest {
             self.changed = None;
         }
+        self.published_buttons = pad.buttons;
         (pad, stamp)
     }
 
     /// The external bridge samples faster than the emulator. Keep each
     /// rising edge visible for one 60 Hz tick, starting at publication.
     pub(super) fn external(&mut self, now: Instant) -> (Pad, Option<u32>) {
-        let pressed = self.pressed;
-        let (mut pad, stamp) = self.sample();
+        let pressed = std::mem::take(&mut self.pressed);
+        let first_press = self.first_press.take();
+        let mut pad = self.latest;
+        pad.buttons |= pressed;
         for (bit, until) in self.pulse_until.iter_mut().enumerate() {
             let mask = 1 << bit;
             if pressed & mask != 0 {
@@ -60,6 +79,26 @@ impl SeatInput {
                 pad.buttons |= mask;
             }
         }
+        let cleared = self.published_buttons & !pad.buttons;
+        let mut release_stamp = None;
+        for (bit, slot) in self.release_stamps.iter_mut().enumerate() {
+            if cleared & (1 << bit) != 0 {
+                release_stamp = release_stamp.or(slot.take());
+            }
+        }
+        let stamp = if first_press.is_some() {
+            first_press
+        } else if release_stamp.is_some() {
+            release_stamp
+        } else if pad == self.latest {
+            self.changed.take()
+        } else {
+            None
+        };
+        if pad == self.latest {
+            self.changed = None;
+        }
+        self.published_buttons = pad.buttons;
         (pad, stamp)
     }
 }

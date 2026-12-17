@@ -43,3 +43,12 @@ M1 and M2: local work unit 86f9b49, 2,479 authored changes including this tracke
     - 1280x720 1x: encode 5.81/10.19/11.91, decode 2.13/4.89/5.83, 7998 kbit/s, RGB PSNR 21.15 dB.
     - 1280x720 High: encode 5.50/9.87/10.78, decode 2.08/4.97/6.56, 9137 kbit/s, RGB PSNR 21.43 dB.
 Next: measure high-motion gameplay on real devices. These synthetic results do not prove near-native motion quality or input-to-display timing.
+
+- [x] M4. Correct the review findings on the multiplayer candidate before further optimization.
+  - Recoverable seat handshake: the viewer keeps a provisional challenge distinct from the host's `Confirmed` seat; `Bound` carries the client nonce and the seat; the host redirects stale bound controls with its current challenge and confirms only its own seat; a bounded 100 ms offer retry runs while unconfirmed. Regressions cover stale-challenge recovery through the host and a real viewer after same-address reseating.
+  - Legacy controls are rejected and latched input cleared once an upgraded offer starts negotiation; the regression samples between the delayed legacy press and the bound response.
+  - External sharing status restores sent frames per second, encode-and-send and capture-to-sent from worker completion statistics correlated with the capture instant, while retaining pickup. External release stamps wait until the published button actually clears.
+  - The exact RGB probe budget is injectable; deterministic codec, transition and host tests pass an unlimited budget, while deadline behavior is checked with an explicit zero budget.
+  - Retransmission cache entries are keyed by the original seat generation as well as codec capability, so a replacement viewer cannot request pictures captured before its seat.
+  - Video worker shutdown waits at most 500 ms; an in-flight encode that exceeds it is detached, checked before publishing and exits when the codec returns.
+  - Local verification: `cargo test -p overlan-play` passed 111 unit, 4 fidelity and 41 loopback tests; `cargo clippy -p overlan-play --all-targets -- -D warnings` and formatting are clean. Windows cross-checking was unavailable here because the build script needs `lib.exe`; the Windows-only external status path was not compiled locally.

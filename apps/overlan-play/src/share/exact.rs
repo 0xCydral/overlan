@@ -10,7 +10,7 @@ const COLORS: usize = 31;
 const COPY_ROW: u8 = 31;
 const EARLIER_ROW: u8 = 63;
 pub(super) const MAX_BYTES: usize = 8192;
-const PROBE_LIMIT: Duration = Duration::from_micros(1250);
+pub(super) const PROBE_LIMIT: Duration = Duration::from_micros(1250);
 
 fn dimensions(width: u32, height: u32) -> Option<usize> {
     if !(1..=1920).contains(&width) || !(1..=1080).contains(&height) || width * height > 1280 * 720 {
@@ -27,7 +27,12 @@ pub(super) fn budget(bits_per_second: u32) -> usize {
 
 /// A failed probe never produces a partial picture. Bound both the work
 /// (pixels, palette, runs) and time spent before falling back to H.264.
-pub(super) fn encode(frame: &Frame, limit: usize) -> Option<Vec<u8>> {
+/// The wall-clock probe budget is supplied by the caller: production passes
+/// [`PROBE_LIMIT`], deterministic tests pass `Duration::MAX` or zero.
+pub(super) fn encode_within(frame: &Frame, limit: usize, probe: Duration) -> Option<Vec<u8>> {
+    if probe.is_zero() {
+        return None;
+    }
     let start = Instant::now();
     let limit = limit.min(MAX_BYTES);
     if frame.pixels.len() != dimensions(frame.width, frame.height)? {
@@ -43,7 +48,7 @@ pub(super) fn encode(frame: &Frame, limit: usize) -> Option<Vec<u8>> {
     let mut next = 0;
     let mut copies = 0u8;
     for (y, row) in rows.enumerate() {
-        if 1 + palette.len() * 3 + runs.len() > limit || (y % 16 == 0 && start.elapsed() > PROBE_LIMIT) {
+        if 1 + palette.len() * 3 + runs.len() > limit || (y % 16 == 0 && start.elapsed() > probe) {
             return None;
         }
         if row == previous {
@@ -93,7 +98,7 @@ pub(super) fn encode(frame: &Frame, limit: usize) -> Option<Vec<u8>> {
         }
     }
     let size = 1 + palette.len() * 3 + runs.len();
-    if size > limit || start.elapsed() > PROBE_LIMIT {
+    if size > limit || start.elapsed() > probe {
         return None;
     }
     let mut out = Vec::with_capacity(size);

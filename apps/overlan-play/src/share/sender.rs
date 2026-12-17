@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -17,7 +17,16 @@ use crate::libretro::host::Frame;
 
 /// About two seconds of video for NACKs.
 const KEEP_FRAMES: usize = 120;
+/// How long shutdown waits for an in-flight encode before detaching it.
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
 type Datagrams = Arc<Vec<Vec<u8>>>;
+
+#[derive(Debug)]
+pub(super) struct ViewerRef {
+    pub addr: Weak<SocketAddr>,
+    /// The seat generation this picture was published to.
+    pub seat: u64,
+}
 
 #[derive(Debug)]
 pub(super) struct Raw {
@@ -27,9 +36,30 @@ pub(super) struct Raw {
     pub scale: f64,
     pub group: usize,
     pub submitted: Instant,
+    /// When the picture was captured, for end-to-end completion timing.
+    pub captured: Option<Instant>,
+    /// Wall-time budget the exact RGB probe may spend.
+    pub probe_limit: Duration,
     /// Only the seated viewer holds a strong reference. Even a replacement
     /// at the same address must wait for its own first key picture.
-    pub viewers: Vec<Weak<SocketAddr>>,
+    pub viewers: Vec<ViewerRef>,
+}
+
+/// Encoding and send completion totals since the last read.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MediaReport {
+    pub(crate) sent: u32,
+    pub(crate) encode_and_send: Duration,
+    pub(crate) capture_to_sent: Duration,
+}
+
+#[derive(Debug)]
+struct Cached {
+    id: u32,
+    exact: bool,
+    /// Seat generations the picture went out to.
+    seats: Vec<u64>,
+    packets: Datagrams,
 }
 
 #[derive(Debug, Default)]
@@ -51,16 +81,19 @@ struct State {
     pending: Option<Raw>,
     request: bool,
     stopped: bool,
-    sent: VecDeque<(u32, bool, Datagrams)>,
+    finished: bool,
+    sent: VecDeque<Cached>,
     pictures: u32,
     last_key: Option<(Instant, Instant)>,
     figures: VideoFigures,
+    report: MediaReport,
 }
 
 #[derive(Debug, Default)]
 struct Shared {
     state: Mutex<State>,
     ready: Condvar,
+    settled: Condvar,
 }
 
 impl Shared {
@@ -91,11 +124,11 @@ impl VideoSender {
         if self.worker.is_none() {
             let socket = socket.try_clone()?;
             let shared = Arc::clone(&self.shared);
-            self.worker = Some(
-                thread::Builder::new()
-                    .name("share-video".into())
-                    .spawn(move || run(&shared, &socket))?,
-            );
+            self.shared.lock().finished = false;
+            self.worker = Some(thread::Builder::new().name("share-video".into()).spawn(move || {
+                let _settle = Settle(Arc::clone(&shared));
+                run(&shared, &socket)
+            })?);
         }
         let mut state = self.shared.lock();
         state.request |= key;
@@ -138,13 +171,28 @@ impl VideoSender {
         std::mem::take(&mut self.shared.lock().figures)
     }
 
-    pub(super) fn cached(&self, frame: u32, bound: bool) -> Option<Datagrams> {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn take_report(&self) -> MediaReport {
+        std::mem::take(&mut self.shared.lock().report)
+    }
+
+    pub(super) fn cached(&self, frame: u32, bound: bool, seat: u64) -> Option<Datagrams> {
         self.shared
             .lock()
             .sent
             .iter()
-            .find(|(id, exact, _)| *id == frame && (!exact || bound))
-            .map(|(_, _, packets)| Arc::clone(packets))
+            .find(|cached| cached.id == frame && (!cached.exact || bound) && cached.seats.contains(&seat))
+            .map(|cached| Arc::clone(&cached.packets))
+    }
+}
+
+/// Marks the worker finished even if it returns early or panics.
+struct Settle(Arc<Shared>);
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        self.0.lock().finished = true;
+        self.0.settled.notify_all();
     }
 }
 
@@ -152,12 +200,29 @@ impl Drop for VideoSender {
     fn drop(&mut self) {
         self.shared.lock().stopped = true;
         self.shared.ready.notify_one();
-        if let Some(worker) = self.worker.take() {
-            match worker.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "video worker stopped"),
-                Err(_) => tracing::warn!("video worker panicked"),
-            }
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let finished = {
+            let state = self.shared.lock();
+            let (state, _) = self
+                .shared
+                .settled
+                .wait_timeout_while(state, SHUTDOWN_WAIT, |state| !state.finished)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.finished
+        };
+        if !finished {
+            // A platform codec call cannot be interrupted safely. The
+            // worker checks `stopped` before publishing and exits as soon
+            // as the call returns; shutdown stays bounded meanwhile.
+            tracing::warn!("video worker still encoding at shutdown");
+            return;
+        }
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "video worker stopped"),
+            Err(_) => tracing::warn!("video worker panicked"),
         }
     }
 }
@@ -166,11 +231,11 @@ fn run(shared: &Shared, socket: &UdpSocket) -> Result<()> {
     // Media Foundation initializes COM on this thread. Neither encoder
     // creation, fallback nor destruction crosses a thread boundary.
     let mut encoder = None;
-    let mut id = shared.lock().sent.back().map_or(0, |(id, _, _)| *id);
+    let mut id = shared.lock().sent.back().map_or(0, |cached| cached.id);
     let mut need_idr = false;
     let mut cooldown = 0;
     while let Some((raw, request)) = shared.next() {
-        if raw.viewers.iter().all(|addr| addr.strong_count() == 0) {
+        if raw.viewers.iter().all(|viewer| viewer.addr.strong_count() == 0) {
             continue;
         }
         let frame = &raw.frame;
@@ -179,7 +244,7 @@ fn run(shared: &Shared, socket: &UdpSocket) -> Result<()> {
         let rgb = if probe {
             let size = (frame.width, frame.height);
             let bps = video::bits_per_second(size, raw.scale);
-            exact::encode(frame, exact::budget(bps))
+            exact::encode_within(frame, exact::budget(bps), raw.probe_limit)
         } else {
             None
         };
@@ -223,18 +288,29 @@ fn run(shared: &Shared, socket: &UdpSocket) -> Result<()> {
         if stream.is_empty() {
             continue;
         }
+        if shared.lock().stopped {
+            break;
+        }
         id = id.wrapping_add(1);
         let coding = if exact {
             wire::Coding::Exact
         } else {
             wire::Coding::H264 { key }
         };
-        publish(shared, socket, &raw, id, coding, &stream);
+        publish(shared, socket, &raw, id, coding, &stream, begun);
     }
     Ok(())
 }
 
-fn publish(shared: &Shared, socket: &UdpSocket, raw: &Raw, id: u32, coding: wire::Coding, stream: &[u8]) {
+fn publish(
+    shared: &Shared,
+    socket: &UdpSocket,
+    raw: &Raw,
+    id: u32,
+    coding: wire::Coding,
+    stream: &[u8],
+    begun: Instant,
+) {
     let exact = matches!(coding, wire::Coding::Exact);
     let key = !matches!(coding, wire::Coding::H264 { key: false });
     let group = if key { raw.group.div_ceil(2) } else { raw.group };
@@ -248,10 +324,21 @@ fn publish(shared: &Shared, socket: &UdpSocket, raw: &Raw, id: u32, coding: wire
         stream,
         parity,
     ));
+    let targets: Vec<(SocketAddr, u64)> = raw
+        .viewers
+        .iter()
+        .filter_map(|viewer| viewer.addr.upgrade().map(|addr| (*addr, viewer.seat)))
+        .collect();
+    let seats: Vec<u64> = targets.iter().map(|&(_, seat)| seat).collect();
     // A NACK can arrive before the last datagram goes out.
     let evicted = {
         let mut state = shared.lock();
-        state.sent.push_back((id, exact, Arc::clone(&packets)));
+        state.sent.push_back(Cached {
+            id,
+            exact,
+            seats,
+            packets: Arc::clone(&packets),
+        });
         if state.sent.len() > KEEP_FRAMES {
             state.sent.pop_front()
         } else {
@@ -261,10 +348,8 @@ fn publish(shared: &Shared, socket: &UdpSocket, raw: &Raw, id: u32, coding: wire
     drop(evicted);
     let mut bytes = 0;
     for packet in packets.iter() {
-        for viewer in &raw.viewers {
-            if let Some(addr) = viewer.upgrade()
-                && let Ok(n) = socket.send_to(packet, *addr)
-            {
+        for &(addr, _) in &targets {
+            if let Ok(n) = socket.send_to(packet, addr) {
                 bytes += n as u64;
             }
         }
@@ -280,7 +365,12 @@ fn publish(shared: &Shared, socket: &UdpSocket, raw: &Raw, id: u32, coding: wire
     state
         .figures
         .submit_to_sent
-        .add(sent.duration_since(raw.submitted));
+        .add(sent.saturating_duration_since(raw.submitted));
+    state.report.sent += 1;
+    state.report.encode_and_send += sent.saturating_duration_since(begun);
+    if let Some(captured) = raw.captured {
+        state.report.capture_to_sent += sent.saturating_duration_since(captured);
+    }
     if key {
         state.last_key = Some((raw.submitted, sent));
         state.figures.keys += 1;

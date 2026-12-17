@@ -32,6 +32,9 @@ const KIND_BOUND: u8 = 12;
 const KIND_LEAVE: u8 = 13;
 // Old readers ignore unknown kinds instead of feeding RGB data to H.264.
 const KIND_EXACT: u8 = 14;
+// Old readers ignore unknown kinds too: the host only confirms a seat the
+// viewer already echoes.
+const KIND_CONFIRMED: u8 = 15;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Coding {
@@ -45,7 +48,11 @@ pub(crate) enum Coding {
 pub(crate) enum Binding {
     Legacy,
     Offer(u64),
-    Bound(u64),
+    /// The client nonce and the seat challenge it was offered.
+    Bound {
+        client: u64,
+        seat: u64,
+    },
 }
 
 /// Size of the video fragment header after the common header.
@@ -110,6 +117,11 @@ pub(crate) enum Packet<'a> {
         stamp: u32,
     },
     Challenge {
+        client: u64,
+        seat: u64,
+    },
+    /// The host accepted this client's bound controls for this seat.
+    Confirmed {
         client: u64,
         seat: u64,
     },
@@ -178,7 +190,7 @@ impl Packet<'_> {
                 pad,
                 stamp,
             } => {
-                out.push(if matches!(binding, Binding::Bound(_)) {
+                out.push(if matches!(binding, Binding::Bound { .. }) {
                     KIND_BOUND
                 } else {
                     KIND_INPUT
@@ -187,12 +199,22 @@ impl Packet<'_> {
                 out.extend_from_slice(&pad.buttons.to_le_bytes());
                 out.extend(pad.sticks.map(|v| v.to_le_bytes()[0]));
                 out.extend_from_slice(&stamp.to_le_bytes());
-                if let Binding::Offer(id) | Binding::Bound(id) = binding {
-                    out.extend_from_slice(&id.to_le_bytes());
+                match binding {
+                    Binding::Offer(id) => out.extend_from_slice(&id.to_le_bytes()),
+                    Binding::Bound { client, seat } => {
+                        out.extend_from_slice(&client.to_le_bytes());
+                        out.extend_from_slice(&seat.to_le_bytes());
+                    }
+                    Binding::Legacy => {}
                 }
             }
             Self::Challenge { client, seat } => {
                 out.push(KIND_CHALLENGE);
+                out.extend_from_slice(&client.to_le_bytes());
+                out.extend_from_slice(&seat.to_le_bytes());
+            }
+            Self::Confirmed { client, seat } => {
+                out.push(KIND_CONFIRMED);
                 out.extend_from_slice(&client.to_le_bytes());
                 out.extend_from_slice(&seat.to_le_bytes());
             }
@@ -253,12 +275,19 @@ impl Packet<'_> {
                 client: u64_at(0)?,
                 seat: u64_at(8)?,
             },
+            KIND_CONFIRMED if body.len() == 16 => Packet::Confirmed {
+                client: u64_at(0)?,
+                seat: u64_at(8)?,
+            },
             KIND_LEAVE if body.len() == 8 => Packet::Leave { seat: u64_at(0)? },
             KIND_INPUT | KIND_BOUND => Packet::Input {
                 binding: match (header[3], body.len()) {
                     (KIND_INPUT, 14) => Binding::Legacy,
                     (KIND_INPUT, 22) => Binding::Offer(u64_at(14)?),
-                    (KIND_BOUND, 22) => Binding::Bound(u64_at(14)?),
+                    (KIND_BOUND, 30) => Binding::Bound {
+                        client: u64_at(14)?,
+                        seat: u64_at(22)?,
+                    },
                     _ => return None,
                 },
                 seq: u32_at(0)?,
@@ -555,6 +584,9 @@ mod tests {
                 loss_permille: 30,
                 queued_ms: 12,
             },
+            Packet::Challenge { client: 11, seat: 22 },
+            Packet::Confirmed { client: 33, seat: 44 },
+            Packet::Leave { seat: 55 },
         ];
         for packet in packets {
             assert_eq!(Packet::decode(&packet.encode()), Some(packet.clone()));
@@ -574,10 +606,15 @@ mod tests {
         assert_eq!(old.len(), 18);
         assert_eq!(&offer[..18], &old);
         assert_eq!(&old[..4], b"OS\x03\x03");
-        let bound = packet(Binding::Bound(2)).encode();
+        let bound = packet(Binding::Bound { client: 1, seat: 2 }).encode();
         assert_eq!(Packet::decode(&bound[..18]), None);
-        assert_eq!(Packet::decode(&bound), Some(packet(Binding::Bound(2))));
+        assert_eq!(
+            Packet::decode(&bound),
+            Some(packet(Binding::Bound { client: 1, seat: 2 }))
+        );
         assert_eq!(Packet::decode(&offer), Some(packet(Binding::Offer(1))));
+        let confirmed = Packet::Confirmed { client: 1, seat: 2 };
+        assert_eq!(Packet::decode(&confirmed.encode()), Some(confirmed));
     }
 
     #[test]

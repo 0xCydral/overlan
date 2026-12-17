@@ -103,8 +103,9 @@ impl Desk {
         let mut buf = [0; 1500];
         loop {
             let n = self.guests[index].recv(&mut buf)?;
-            if let Some(Packet::Challenge { client, seat }) = Packet::decode(&buf[..n]) {
-                assert_eq!(client, nonce);
+            if let Some(Packet::Challenge { client, seat }) = Packet::decode(&buf[..n])
+                && client == nonce
+            {
                 return Ok(seat);
             }
         }
@@ -120,7 +121,7 @@ fn late_bye_cannot_remove_a_new_seat_before_binding() -> Result<()> {
     assert_eq!(d.host.pads(), [(3, Pad::default()), (2, Pad::default())]);
     let seat = d.offer(0, 456)?;
     d.guests[0].send(&Packet::Bye.encode())?;
-    d.send_input(0, 2, pad(1, 0), Binding::Bound(seat))?;
+    d.send_input(0, 2, pad(1, 0), Binding::Bound { client: 456, seat })?;
     d.host.poll();
     assert_eq!(d.host.pads(), [(3, Pad::default()), (2, pad(1, 0))]);
     Ok(())
@@ -130,19 +131,51 @@ fn late_bye_cannot_remove_a_new_seat_before_binding() -> Result<()> {
 fn reused_port_rejects_delayed_controls_and_departures() -> Result<()> {
     let mut d = Desk::new()?;
     let old = d.offer(0, 123)?;
-    d.send_input(0, 2, pad(1, 1), Binding::Bound(old))?;
+    d.send_input(
+        0,
+        2,
+        pad(1, 1),
+        Binding::Bound {
+            client: 123,
+            seat: old,
+        },
+    )?;
     d.host.poll();
     assert_eq!(d.host.pads()[0].1, pad(1, 1));
     d.join(0, 2)?;
-    d.send_input(0, 30, pad(2, 2), Binding::Bound(old))?;
+    d.send_input(
+        0,
+        30,
+        pad(2, 2),
+        Binding::Bound {
+            client: 123,
+            seat: old,
+        },
+    )?;
     d.host.poll();
     assert_eq!(d.host.pads()[1].1, Pad::default());
     let new = d.offer(0, 456)?;
     assert_ne!(old, new);
     d.input(0, 200, pad(8, 8))?;
-    d.send_input(0, 2, pad(4, 4), Binding::Bound(new))?;
+    d.send_input(
+        0,
+        2,
+        pad(4, 4),
+        Binding::Bound {
+            client: 456,
+            seat: new,
+        },
+    )?;
     d.input(0, 201, pad(8, 8))?;
-    d.send_input(0, 30, pad(2, 2), Binding::Bound(old))?;
+    d.send_input(
+        0,
+        30,
+        pad(2, 2),
+        Binding::Bound {
+            client: 456,
+            seat: old,
+        },
+    )?;
     d.guests[0].send(&Packet::Leave { seat: old }.encode())?;
     d.guests[0].send(&Packet::Bye.encode())?;
     d.host.poll();
@@ -196,6 +229,123 @@ fn external_pulse_is_per_button_without_delaying_analog_or_disconnect() -> Resul
     d.join(0, 2)?;
     d.host.poll();
     assert_eq!(d.host.sample_pads(Some(at(20)))[1].1, Pad::default());
+    Ok(())
+}
+
+#[test]
+fn external_release_stamp_waits_until_the_published_button_clears() {
+    let mut seat = input::SeatInput::default();
+    let now = Instant::now();
+    seat.receive(0, pad(1, 0), 8);
+    seat.receive(1, pad(0, 0), 11);
+    assert_eq!(seat.external(now), (pad(1, 0), Some(8)));
+    assert_eq!(seat.external(now + Duration::from_millis(8)), (pad(1, 0), None));
+    assert_eq!(
+        seat.external(now + Duration::from_millis(18)),
+        (pad(0, 0), Some(11))
+    );
+    assert_eq!(seat.external(now + Duration::from_millis(19)), (pad(0, 0), None));
+}
+
+#[test]
+fn legacy_press_between_offer_and_bound_is_never_played() -> Result<()> {
+    let mut d = Desk::new()?;
+    d.join(0, 2)?;
+    d.host.poll();
+    let seat = d.offer(0, 77)?;
+    // A delayed legacy press from the previous occupant arrives while the
+    // upgraded viewer is negotiating.
+    d.input(0, 5, pad(1, 3))?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[1], (2, Pad::default()));
+    d.send_input(0, 6, pad(2, 4), Binding::Bound { client: 77, seat })?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[1], (2, pad(2, 4)));
+    Ok(())
+}
+
+#[test]
+fn offer_discards_an_already_latched_legacy_press() -> Result<()> {
+    let mut d = Desk::new()?;
+    d.join(0, 2)?;
+    d.host.poll();
+    d.input(0, 1, pad(8, 0))?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[1], (2, pad(8, 0)));
+    let seat = d.offer(0, 88)?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[1], (2, Pad::default()));
+    d.send_input(0, 2, Pad::default(), Binding::Bound { client: 88, seat })?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[1], (2, Pad::default()));
+    Ok(())
+}
+
+#[test]
+fn stale_bound_gets_current_challenge_and_confirmation() -> Result<()> {
+    let mut d = Desk::new()?;
+    let old = d.offer(0, 10)?;
+    d.join(0, 2)?;
+    d.host.poll();
+    // The viewer still echoes the previous seat's challenge.
+    d.send_input(
+        0,
+        2,
+        pad(1, 1),
+        Binding::Bound {
+            client: 10,
+            seat: old,
+        },
+    )?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[1], (2, Pad::default()));
+    let new = {
+        let mut buf = [0; 1500];
+        loop {
+            let n = d.guests[0].recv(&mut buf)?;
+            if let Some(Packet::Challenge { client, seat }) = Packet::decode(&buf[..n])
+                && client == 10
+            {
+                break seat;
+            }
+        }
+    };
+    assert_ne!(old, new);
+    d.send_input(
+        0,
+        3,
+        pad(2, 2),
+        Binding::Bound {
+            client: 10,
+            seat: new,
+        },
+    )?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[1], (2, pad(2, 2)));
+    {
+        let mut buf = [0; 1500];
+        loop {
+            let n = d.guests[0].recv(&mut buf)?;
+            if let Some(Packet::Confirmed { client, seat }) = Packet::decode(&buf[..n])
+                && client == 10
+            {
+                assert_eq!(seat, new);
+                break;
+            }
+        }
+    }
+    // A delayed packet from the old seat cannot disturb the confirmed one.
+    d.send_input(
+        0,
+        4,
+        pad(4, 4),
+        Binding::Bound {
+            client: 10,
+            seat: old,
+        },
+    )?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[1], (2, pad(2, 2)));
     Ok(())
 }
 
@@ -277,6 +427,7 @@ fn real_viewer_negotiates_then_displays_native_rgb_over_udp() -> Result<()> {
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     let (joins, rx) = mpsc::channel();
     let mut host = ShareHost::start(Room(rx, Cell::new(None)), 0, quality::Quality, "P1")?;
+    host.set_probe_limit(Duration::MAX);
     let addr = || SocketAddr::from((Ipv4Addr::LOCALHOST, PORT.get()));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let seat = TcpStream::connect(listener.local_addr()?)?;
@@ -342,10 +493,66 @@ fn real_viewer_negotiates_then_displays_native_rgb_over_udp() -> Result<()> {
 }
 
 #[test]
+fn real_viewer_recovers_controls_after_same_address_reseat() -> Result<()> {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    let (joins, rx) = mpsc::channel();
+    let mut host = ShareHost::start(Room(rx, Cell::new(None)), 0, quality::Quality, "P1")?;
+    host.set_probe_limit(Duration::MAX);
+    let addr = || SocketAddr::from((Ipv4Addr::LOCALHOST, PORT.get()));
+    let host_addr = addr();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let seat = TcpStream::connect(listener.local_addr()?)?;
+    let mut guest = viewer::ShareViewer::start(host_addr, 0, seat)?.with_players("P1", "P2", 2);
+    let viewer_addr = addr();
+    let join = |joins: &mpsc::Sender<Guest>| -> Result<()> {
+        let (_tx, stream) = mpsc::channel();
+        joins
+            .send(Guest {
+                udp: viewer_addr,
+                player: 2,
+                name: "P2".into(),
+                stream: Ok(stream),
+            })
+            .map_err(|_| io::Error::other("test lobby closed"))
+    };
+    join(&joins)?;
+    host.poll();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        guest.step(pad(1, 22));
+        host.poll();
+        if host.pads() == [(2, pad(1, 22))] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial seat never bound");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The same UDP address rejoins after the viewer accepted the previous
+    // challenge; host replacement invalidates it.
+    join(&joins)?;
+    host.poll();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        guest.step(pad(2, 33));
+        host.poll();
+        if host.pads() == [(2, pad(2, 33))] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "controls did not recover after reseat");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(guest);
+    host.poll();
+    assert_eq!(host.pads(), []);
+    Ok(())
+}
+
+#[test]
 fn all_guests_must_confirm_exact_and_fallback_requires_a_key() -> Result<()> {
     let mut d = Desk::new()?;
+    d.host.set_probe_limit(Duration::MAX);
     let a = d.offer(0, 111)?;
-    d.send_input(0, 2, Pad::default(), Binding::Bound(a))?;
+    d.send_input(0, 2, Pad::default(), Binding::Bound { client: 111, seat: a })?;
     d.host.poll();
     send(&mut d.host, picture(1))?;
     for guest in &d.guests {
@@ -353,7 +560,7 @@ fn all_guests_must_confirm_exact_and_fallback_requires_a_key() -> Result<()> {
         assert!(!first.exact && first.key && id == 1);
     }
     let b = d.offer(1, 222)?;
-    d.send_input(1, 2, Pad::default(), Binding::Bound(b))?;
+    d.send_input(1, 2, Pad::default(), Binding::Bound { client: 222, seat: b })?;
     d.host.poll();
     let odd = Frame {
         width: 7,
@@ -399,9 +606,10 @@ fn all_guests_must_confirm_exact_and_fallback_requires_a_key() -> Result<()> {
 #[test]
 fn replacing_an_upgraded_viewer_disables_exact_including_cached_resends() -> Result<()> {
     let mut d = Desk::new()?;
+    d.host.set_probe_limit(Duration::MAX);
     for i in 0..2 {
         let seat = d.offer(i, 555)?;
-        d.send_input(i, 2, Pad::default(), Binding::Bound(seat))?;
+        d.send_input(i, 2, Pad::default(), Binding::Bound { client: 555, seat })?;
     }
     d.host.poll();
     send(&mut d.host, picture(1))?;
@@ -425,6 +633,67 @@ fn replacing_an_upgraded_viewer_disables_exact_including_cached_resends() -> Res
         let (first, id) = video(guest)?;
         assert!(!first.exact && first.key && id == 5);
     }
+    Ok(())
+}
+
+#[test]
+fn cached_resends_never_cross_a_seat_generation() -> Result<()> {
+    let mut d = Desk::new()?;
+    send(&mut d.host, picture(1))?;
+    let (first, data) = video(&d.guests[0])?;
+    assert_eq!((first.frame, data), (1, 1));
+    let frame_id = first.frame;
+    let nack = Packet::Nack {
+        frame: frame_id,
+        missing: vec![0],
+    }
+    .encode();
+    d.guests[0].send(&nack)?;
+    d.host.poll();
+    let (copy, resent_data) = video(&d.guests[0])?;
+    assert!(copy.resent);
+    assert_eq!((copy.frame, resent_data), (frame_id, data));
+    d.join(0, 2)?;
+    d.host.poll();
+    d.guests[0].send(&nack)?;
+    d.host.poll();
+    d.guests[0].set_read_timeout(Some(Duration::from_millis(150)))?;
+    let mut buf = [0; 1500];
+    assert!(d.guests[0].recv(&mut buf).is_err());
+    send(&mut d.host, picture(2))?;
+    d.guests[0].set_read_timeout(Some(Duration::from_secs(3)))?;
+    let (next, next_data) = video(&d.guests[0])?;
+    assert!(next.key);
+    assert_eq!((next.frame, next_data), (2, 2));
+    assert_ne!(next.frame, frame_id);
+    Ok(())
+}
+
+#[test]
+fn media_report_tracks_sent_encode_and_capture_times() -> Result<()> {
+    let mut d = Desk::new()?;
+    d.host.set_probe_limit(Duration::MAX);
+    let origin = Instant::now()
+        .checked_sub(Duration::from_millis(5))
+        .ok_or_else(|| io::Error::other("clock cannot represent the past"))?;
+    let frame = picture(1);
+    d.host
+        .send_media_from(Some(origin), Some((|| Arc::new(frame), 0.0)), 48000.0, &[])?;
+    let (fragment, id) = video(&d.guests[0])?;
+    assert_eq!((fragment.frame, id), (1, 1));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let report = loop {
+        let report = d.host.take_media_report();
+        if report.sent == 1 {
+            break report;
+        }
+        assert!(Instant::now() < deadline, "worker report missing");
+        std::thread::yield_now();
+    };
+    assert_eq!(report.sent, 1);
+    assert!(report.capture_to_sent >= Duration::from_millis(5));
+    assert!(report.capture_to_sent >= report.encode_and_send);
+    assert_eq!(d.host.take_media_report(), sender::MediaReport::default());
     Ok(())
 }
 
@@ -475,6 +744,30 @@ fn blocked_encoder_allows_audio_and_controls_and_keeps_only_latest_raw_frame() -
     d.host.poll();
     let (copy, id) = video(&d.guests[0])?;
     assert_eq!((copy.frame, copy.resent, id), (3, true, 4));
+    Ok(())
+}
+
+#[test]
+fn shutdown_is_bounded_while_an_encode_is_in_flight() -> Result<()> {
+    let mut d = Desk::new()?;
+    let (started, wait) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (destroyed, dropped) = mpsc::channel();
+    let mut first = picture(1);
+    first.gate = Some(Arc::new((started, Mutex::new(blocked))));
+    first.destroyed = Some(destroyed);
+    send(&mut d.host, first)?;
+    wait.recv_timeout(Duration::from_secs(3))
+        .map_err(io::Error::other)?;
+    let begin = Instant::now();
+    drop(d);
+    let elapsed = begin.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "shutdown hung for {elapsed:?}");
+    release.send(()).map_err(io::Error::other)?;
+    let thread = dropped
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(io::Error::other)?;
+    assert_ne!(thread, std::thread::current().id());
     Ok(())
 }
 

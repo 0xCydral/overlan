@@ -14,9 +14,10 @@ use anyhow::{Context, Result};
 use overlan_lobby::{FrameRate, Heard, Listener, Room};
 
 use super::adpcm;
+use super::exact;
 use super::input::SeatInput;
 use super::quality::{self, Quality, Rate};
-use super::sender::{Raw, VideoSender};
+use super::sender::{MediaReport, Raw, VideoSender};
 use super::stats::{self, Spread};
 use super::wire::{self, Binding, Packet};
 use crate::libretro::host::Frame;
@@ -90,6 +91,8 @@ pub(crate) struct ShareHost {
     figures: Figures,
     /// How fast the host's game runs.
     own_rate: Option<FrameRate>,
+    /// Wall-time budget an exact RGB probe may spend before H.264 takes over.
+    probe_limit: Duration,
     /// How many pictures a second each viewer shows (by player number).
     rates: Rates,
     /// Pictures sent since `stream_since`, and the pictures a second the
@@ -153,6 +156,7 @@ impl ShareHost {
             news: Vec::new(),
             figures: Figures::new(Instant::now()),
             own_rate: None,
+            probe_limit: exact::PROBE_LIMIT,
             rates: Rates::default(),
             stream: (0, Instant::now(), None),
         })
@@ -164,6 +168,21 @@ impl ShareHost {
             tracing::info!(?quality, "shared picture quality changed");
             self.rate = Rate::new(quality);
         }
+    }
+
+    /// Bounds the exact RGB probe (tests replace the wall-clock deadline
+    /// with a deterministic budget).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_probe_limit(&mut self, limit: Duration) {
+        self.probe_limit = limit;
+    }
+
+    /// Worker encoding and completion totals since the last read, for the
+    /// external sharing status line.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn take_media_report(&mut self) -> MediaReport {
+        self.video.take_report()
     }
 
     /// Runs one frame of the game with the host's and every viewer's
@@ -384,6 +403,18 @@ impl ShareHost {
         sample_rate: f64,
         sound: &[i16],
     ) -> Result<()> {
+        self.send_media_from(None, picture, sample_rate, sound)
+    }
+
+    /// Like [`ShareHost::send_media`], with the capture instant the worker
+    /// correlates with its completion time.
+    pub(crate) fn send_media_from(
+        &mut self,
+        captured: Option<Instant>,
+        picture: Option<(impl FnOnce() -> Arc<Frame>, f32)>,
+        sample_rate: f64,
+        sound: &[i16],
+    ) -> Result<()> {
         let mut video = self.video.check();
         if video.is_err() {
             self.key = true;
@@ -397,7 +428,7 @@ impl ShareHost {
         {
             self.shown = self.shown.wrapping_add(1);
             if self.shown.is_multiple_of(self.rate.send_every()) || self.wants_key() {
-                video = self.send_picture(snapshot(), aspect);
+                video = self.send_picture(snapshot(), aspect, captured);
             }
         }
         let now = Instant::now();
@@ -463,56 +494,50 @@ impl ShareHost {
                 Err(_) => continue,
             };
             let stamp_now = self.stamp(now);
-            let Some(viewer) = self.viewers.iter_mut().find(|v| *v.addr == from && !v.left) else {
+            let Some(packet) = Packet::decode(&buffer[..len]) else {
+                continue;
+            };
+            let Some(index) = self.viewers.iter().position(|v| *v.addr == from && !v.left) else {
                 continue; // only seated players are heard
             };
-            let packet = Packet::decode(&buffer[..len]);
             match packet {
-                Some(
-                    Packet::Input {
-                        binding: Binding::Bound(seat),
-                        ..
-                    }
-                    | Packet::Leave { seat },
-                ) if seat != viewer.challenge => continue,
-                // A previous occupant's untagged goodbye may still be in
-                // flight. Until we see legacy input, rely on the room seat.
-                Some(Packet::Bye) if viewer.binding != Some(Binding::Legacy) => continue,
-                Some(Packet::Input {
-                    binding: Binding::Legacy | Binding::Offer(_),
-                    ..
-                }) if matches!(viewer.binding, Some(Binding::Bound(_))) => continue,
-                None => continue,
-                _ => {}
-            }
-            viewer.seen = now;
-            match packet {
-                Some(Packet::Input {
+                Packet::Input {
                     binding: Binding::Offer(client),
                     ..
-                }) => {
-                    viewer.binding = Some(Binding::Offer(client));
-                    let reply = Packet::Challenge {
-                        client,
-                        seat: viewer.challenge,
-                    };
-                    let _ = self.socket.send_to(&reply.encode(), from);
-                }
-                Some(Packet::Input {
-                    binding,
+                } => self.receive_offer(index, from, client, now),
+                Packet::Input {
+                    binding: Binding::Bound { client, seat },
                     seq,
                     pad,
                     stamp,
-                }) => {
-                    if viewer.binding != Some(binding) && matches!(binding, Binding::Bound(_)) {
-                        // Untagged input before binding may be from a previous occupant.
-                        viewer.input = SeatInput::default();
-                        viewer.binding = Some(binding);
+                } => self.receive_bound(index, from, client, seat, seq, pad, stamp, now),
+                Packet::Input {
+                    binding: Binding::Legacy,
+                    seq,
+                    pad,
+                    stamp,
+                } => self.receive_legacy(index, seq, pad, stamp, now),
+                Packet::Leave { seat } => {
+                    let viewer = &mut self.viewers[index];
+                    if seat != viewer.challenge {
+                        continue;
                     }
-                    viewer.binding.get_or_insert(binding);
-                    viewer.input.receive(seq, pad, stamp);
+                    viewer.seen = now;
+                    viewer.left = true;
                 }
-                Some(Packet::KeyRequest) => {
+                // A previous occupant's untagged goodbye may still be in
+                // flight. Until we see legacy input, rely on the room seat.
+                Packet::Bye => {
+                    let viewer = &mut self.viewers[index];
+                    if viewer.binding != Some(Binding::Legacy) {
+                        continue;
+                    }
+                    viewer.seen = now;
+                    viewer.left = true;
+                }
+                Packet::KeyRequest => {
+                    let viewer = &mut self.viewers[index];
+                    viewer.seen = now;
                     self.figures.key_requests += 1;
                     if self
                         .last_key
@@ -529,38 +554,174 @@ impl ShareHost {
                         }
                     }
                 }
-                Some(Packet::Nack { frame, missing }) => {
+                Packet::Nack { frame, missing } => {
+                    let viewer = &mut self.viewers[index];
+                    viewer.seen = now;
                     self.figures.nacks += 1;
                     // On a full connection copies only add to the queue;
                     // the viewer skips to a key frame instead.
                     if !self.rate.congested(now) {
-                        let bound = matches!(viewer.binding, Some(Binding::Bound(_)));
-                        self.resend(frame, &missing, from, bound);
+                        let bound = matches!(viewer.binding, Some(Binding::Bound { .. }));
+                        let seat = viewer.challenge;
+                        self.resend(frame, &missing, from, bound, seat);
                     }
                 }
-                Some(Packet::Report {
+                Packet::Report {
                     loss_permille,
                     queued_ms,
-                }) => {
+                } => {
+                    let viewer = &mut self.viewers[index];
+                    viewer.seen = now;
                     viewer.loss = Some((loss_permille, now));
                     self.rate.report(loss_permille, queued_ms, now);
                 }
-                Some(Packet::Ping { stamp }) => {
+                Packet::Ping { stamp } => {
+                    self.viewers[index].seen = now;
                     let _ = self.socket.send_to(&Packet::Pong { stamp }.encode(), from);
                 }
-                Some(Packet::Pong { stamp }) => {
+                Packet::Pong { stamp } => {
+                    let viewer = &mut self.viewers[index];
+                    viewer.seen = now;
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
                 }
-                Some(Packet::Bye | Packet::Leave { .. }) => viewer.left = true,
                 _ => {}
             }
         }
     }
 
+    /// A viewer asks for a seat challenge.
+    fn receive_offer(&mut self, index: usize, from: SocketAddr, client: u64, now: Instant) {
+        let viewer = &mut self.viewers[index];
+        viewer.seen = now;
+        let reply = match viewer.binding {
+            Some(Binding::Bound {
+                client: bound_client,
+                seat,
+            }) if bound_client == client && seat == viewer.challenge => {
+                // The confirmation may have been lost: repeat it.
+                Packet::Confirmed { client, seat }
+            }
+            Some(Binding::Bound { .. }) => return, // a previous occupant's offer
+            Some(Binding::Offer(existing)) => {
+                if existing != client {
+                    // A new client's offer replaces a stale one still in
+                    // flight from the previous seat.
+                    viewer.input = SeatInput::default();
+                    viewer.binding = Some(Binding::Offer(client));
+                }
+                Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                }
+            }
+            Some(Binding::Legacy) | None => {
+                // Upgraded negotiation starts: discard any legacy snapshot
+                // still pending for this seat.
+                viewer.input = SeatInput::default();
+                viewer.binding = Some(Binding::Offer(client));
+                Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                }
+            }
+        };
+        let _ = self.socket.send_to(&reply.encode(), from);
+    }
+
+    /// A viewer echoes its seat challenge with its bound controls.
+    #[allow(clippy::too_many_arguments)]
+    fn receive_bound(
+        &mut self,
+        index: usize,
+        from: SocketAddr,
+        client: u64,
+        seat: u64,
+        seq: u32,
+        pad: Pad,
+        stamp: u32,
+        now: Instant,
+    ) {
+        let viewer = &mut self.viewers[index];
+        viewer.seen = now;
+        let mut reply = None;
+        let mut accept = false;
+        match viewer.binding {
+            Some(Binding::Bound {
+                client: bound_client,
+                seat: bound_seat,
+            }) if bound_client == client && bound_seat == seat && seat == viewer.challenge => {
+                accept = true;
+            }
+            Some(Binding::Bound { .. }) => {
+                // A stale or replaced seat still holds an old challenge.
+                // Redirect its owner without touching the confirmed seat.
+                reply = Some(Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                });
+            }
+            Some(Binding::Offer(offered)) if offered == client => {
+                if seat == viewer.challenge {
+                    viewer.input = SeatInput::default();
+                    viewer.binding = Some(Binding::Bound { client, seat });
+                    reply = Some(Packet::Confirmed { client, seat });
+                    accept = true;
+                } else {
+                    // The viewer answered a challenge from the previous
+                    // seat: hand out the current one.
+                    reply = Some(Packet::Challenge {
+                        client,
+                        seat: viewer.challenge,
+                    });
+                }
+            }
+            Some(Binding::Offer(_)) => {
+                // The bound packet names the live client even if a stale
+                // offer was the last one heard.
+                viewer.input = SeatInput::default();
+                viewer.binding = Some(Binding::Offer(client));
+                reply = Some(Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                });
+            }
+            Some(Binding::Legacy) | None => {
+                // First bound packet after a seat replacement: establish
+                // this client's negotiation and make it echo the new
+                // challenge before controls count.
+                viewer.input = SeatInput::default();
+                viewer.binding = Some(Binding::Offer(client));
+                reply = Some(Packet::Challenge {
+                    client,
+                    seat: viewer.challenge,
+                });
+            }
+        }
+        if accept {
+            viewer.input.receive(seq, pad, stamp);
+        }
+        if let Some(reply) = reply {
+            let _ = self.socket.send_to(&reply.encode(), from);
+        }
+    }
+
+    /// Untagged controls from a legacy viewer.
+    fn receive_legacy(&mut self, index: usize, seq: u32, pad: Pad, stamp: u32, now: Instant) {
+        let viewer = &mut self.viewers[index];
+        // Once an upgraded guest has offered, a delayed legacy press from
+        // the previous occupant must not be played.
+        if matches!(viewer.binding, Some(Binding::Offer(_) | Binding::Bound { .. })) {
+            return;
+        }
+        viewer.seen = now;
+        viewer.binding = Some(Binding::Legacy);
+        viewer.input.receive(seq, pad, stamp);
+    }
+
     /// Sends fragments of a recent frame again to one viewer (`missing`
     /// empty: all of it).
-    fn resend(&mut self, frame: u32, missing: &[u16], to: SocketAddr, bound: bool) {
-        let Some(datagrams) = self.video.cached(frame, bound) else {
+    fn resend(&mut self, frame: u32, missing: &[u16], to: SocketAddr, bound: bool, seat: u64) {
+        let Some(datagrams) = self.video.cached(frame, bound, seat) else {
             return; // too old: the viewer will ask for a key frame
         };
         let indices: Vec<usize> = if missing.is_empty() {
@@ -594,7 +755,7 @@ impl ShareHost {
             .unwrap_or(0)
     }
 
-    fn send_picture(&mut self, frame: Arc<Frame>, aspect: f32) -> Result<()> {
+    fn send_picture(&mut self, frame: Arc<Frame>, aspect: f32, captured: Option<Instant>) -> Result<()> {
         let now = Instant::now();
         let scale = self.rate.scale(now);
         let loss = if self.rate.congested(now) {
@@ -607,12 +768,21 @@ impl ShareHost {
             exact: self
                 .viewers
                 .iter()
-                .all(|viewer| matches!(viewer.binding, Some(Binding::Bound(_)))),
+                .all(|viewer| matches!(viewer.binding, Some(Binding::Bound { .. }))),
             aspect,
             scale,
             group: quality::parity_group(loss),
             submitted: now,
-            viewers: self.viewers.iter().map(|v| Arc::downgrade(&v.addr)).collect(),
+            captured,
+            probe_limit: self.probe_limit,
+            viewers: self
+                .viewers
+                .iter()
+                .map(|v| super::sender::ViewerRef {
+                    addr: Arc::downgrade(&v.addr),
+                    seat: v.challenge,
+                })
+                .collect(),
         };
         self.video.submit(&self.socket, raw, self.key)?;
         self.key = false;

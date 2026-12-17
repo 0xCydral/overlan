@@ -77,6 +77,7 @@ mod host {
     use crate::libretro::host::Frame;
     use crate::settings::Settings;
     use crate::share::ShareHost;
+    use crate::share::sender::MediaReport;
 
     /// How long the loop waits for a picture before it looks at the
     /// network again. The video worker never holds up this wait.
@@ -145,18 +146,18 @@ mod host {
 
             // A new picture goes out; so does the last one again when a
             // viewer waits for a key frame and the screen stands still.
-            let new = if let Some(Captured { frame, arrived, copy }) = captured {
+            let (new, origin) = if let Some(Captured { frame, arrived, copy }) = captured {
                 speed.captured(copy, arrived.elapsed());
                 last = Some((Arc::new(frame), Instant::now()));
-                true
+                (true, Some(arrived))
             } else if share.wants_key()
                 && let Some((_, shown)) = &mut last
                 && shown.elapsed() >= RESEND_AFTER
             {
                 *shown = Instant::now();
-                true
+                (true, Some(*shown))
             } else {
-                false
+                (false, None)
             };
             if let Some(sound) = &sound {
                 sound.take(&mut samples);
@@ -170,12 +171,15 @@ mod host {
                 .as_ref()
                 .filter(|_| new)
                 .map(|(frame, _)| (move || Arc::clone(frame), 0.0));
-            share.send_media(picture, f64::from(SAMPLE_RATE), block)?;
+            share.send_media_from(origin, picture, f64::from(SAMPLE_RATE), block)?;
             if !block.is_empty() {
                 samples.clear();
             }
-            if let Some(report) = speed.report(&child, capture.as_ref(), pads.connected()) {
-                tracing::info!("{report}");
+            if speed.due() {
+                let media = share.take_media_report();
+                if let Some(report) = speed.report(&child, capture.as_ref(), pads.connected(), media) {
+                    tracing::info!("{report}");
+                }
             }
         }
     }
@@ -238,8 +242,7 @@ mod host {
         since: Instant,
         captured: u32,
         copy: Duration,
-        /// From compositor arrival to host pickup. The worker measures
-        /// encoding and transmission separately in the share host log.
+        /// From compositor arrival to host pickup.
         pickup: Duration,
         own_cpu: Duration,
         program_cpu: Duration,
@@ -263,7 +266,17 @@ mod host {
             self.pickup += pickup;
         }
 
-        fn report(&mut self, child: &Child, capture: Option<&Capture>, controls: bool) -> Option<String> {
+        fn due(&self) -> bool {
+            self.since.elapsed() >= LOG_EVERY
+        }
+
+        fn report(
+            &mut self,
+            child: &Child,
+            capture: Option<&Capture>,
+            controls: bool,
+            media: MediaReport,
+        ) -> Option<String> {
             let elapsed = self.since.elapsed();
             if elapsed < LOG_EVERY {
                 return None;
@@ -275,12 +288,16 @@ mod host {
             let (own, program) = (usage::own(), usage::of(child));
             let report = format!(
                 "sharing: captured {:.1}/s (copy {:.2} ms, {} replaced, pickup {:.2} ms), \
+                 sent {:.1}/s (encode+send {:.2} ms, capture to sent {:.2} ms), \
                  cpu: overlan-play {:.0}%, program {:.0}%, \
                  friends' controls {}",
                 f64::from(self.captured) / seconds,
                 ms(self.copy, self.captured),
                 capture.map_or(0, Capture::take_dropped),
                 ms(self.pickup, self.captured),
+                f64::from(media.sent) / seconds,
+                ms(media.encode_and_send, media.sent),
+                ms(media.capture_to_sent, media.sent),
                 cpu(own.saturating_sub(self.own_cpu)),
                 cpu(program.saturating_sub(self.program_cpu)),
                 if controls { "connected" } else { "waiting" },

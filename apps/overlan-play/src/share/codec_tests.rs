@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use super::repair::{Assembled, Repair};
-use super::sender::{Raw, VideoSender};
+use super::sender::{Raw, VideoSender, ViewerRef};
 use super::video::VideoDecoder;
 use super::wire::Packet;
 use super::{exact, roomy};
@@ -133,7 +133,15 @@ fn both_guests_decode_exact_rgb_then_h264_motion_and_key_recovery() -> Result<()
             scale: 1.0,
             group: 8,
             submitted: Instant::now(),
-            viewers: viewers.iter().map(Arc::downgrade).collect(),
+            captured: None,
+            probe_limit: Duration::MAX,
+            viewers: viewers
+                .iter()
+                .map(|addr| ViewerRef {
+                    addr: Arc::downgrade(addr),
+                    seat: 1,
+                })
+                .collect(),
         };
         sender.submit(&host, raw, id == 6)?;
         let left = guests[0].receive(id)?;
