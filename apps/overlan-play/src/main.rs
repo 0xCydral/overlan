@@ -34,6 +34,7 @@ mod overlay;
 mod pad;
 mod pairtest;
 mod pointer;
+mod route;
 mod runahead;
 mod save;
 mod session;

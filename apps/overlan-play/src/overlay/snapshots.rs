@@ -11,11 +11,13 @@
 // Panicking is how tests fail.
 #![allow(clippy::expect_used)]
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{Facts, Item, Layer, Menu, Overlay, items};
 use crate::nerd::{AudioStats, Cable, Hosting, Insight, Kind, Nerd, Peer, Rewinds, Sources, Watching};
+use crate::route::{Route, Routes, Way};
 use crate::session::speed::SpeedView;
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
@@ -312,6 +314,10 @@ fn every_menu_item_has_a_label() {
 /// A panel of the advanced statistics for a way of playing, from frames
 /// that mostly ran on time with a few hitches.
 fn nerd_facts(base: Facts, insight: Insight, compact: bool) -> Facts {
+    nerd_facts_routed(base, insight, compact, None)
+}
+
+fn nerd_facts_routed(base: Facts, insight: Insight, compact: bool, routes: Option<&Routes>) -> Facts {
     let mut nerd = Nerd::new();
     let start = Instant::now();
     let slot = Duration::from_micros(16_639);
@@ -379,6 +385,7 @@ fn nerd_facts(base: Facts, insight: Insight, compact: bool) -> Facts {
         audio,
         run_ahead: Some(crate::runahead::State::On(1)),
         insight,
+        routes,
         speeds: &speeds,
     };
     nerd.refresh(start, &sources(earlier), compact);
@@ -429,6 +436,50 @@ fn nerd_scenes() -> Vec<Scene> {
         rewinds: Some(rewinds),
         ..Insight::default()
     };
+    // Three other players, each reached another way.
+    let ip = |last| IpAddr::V4(Ipv4Addr::new(10, 77, 0, last));
+    let mixed = Insight {
+        kind: Kind::Rollback,
+        peers: vec![
+            Peer {
+                addr: Some(ip(1)),
+                ..peer(1, "Jean", 38)
+            },
+            Peer {
+                addr: Some(ip(3)),
+                ..peer(3, "Bruno", 62)
+            },
+            Peer {
+                addr: Some(ip(4)),
+                ..peer(4, "Marta", 131)
+            },
+        ],
+        rewinds: rollback.rewinds.clone(),
+        ..Insight::default()
+    };
+    let routes = Routes::of([
+        (
+            Ipv4Addr::new(10, 77, 0, 1),
+            Route {
+                way: Way::Direct,
+                rtt_ms: Some(23),
+            },
+        ),
+        (
+            Ipv4Addr::new(10, 77, 0, 3),
+            Route {
+                way: Way::Via(Some("Luis".into())),
+                rtt_ms: Some(48),
+            },
+        ),
+        (
+            Ipv4Addr::new(10, 77, 0, 4),
+            Route {
+                way: Way::Server { tcp: true },
+                rtt_ms: Some(112),
+            },
+        ),
+    ]);
     let mut guest = facts(Status::Playing { ping_ms: Some(38) });
     guest.players = vec![
         PlayerView {
@@ -540,6 +591,11 @@ fn nerd_scenes() -> Vec<Scene> {
         (
             "nerd-rollback",
             nerd_facts(guest.clone(), rollback.clone(), false),
+            vec![],
+        ),
+        (
+            "nerd-rollback-routes",
+            nerd_facts_routed(guest.clone(), mixed, false, Some(&routes)),
             vec![],
         ),
         ("nerd-rollback-compact", nerd_facts(guest, rollback, true), vec![]),

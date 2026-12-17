@@ -29,6 +29,7 @@ use crate::nerd::{self, Nerd};
 use crate::overlay::{self, Facts, Item, Menu, Overlay};
 use crate::pad::Pad;
 use crate::pointer::{Mouse, Touch};
+use crate::route::Watcher;
 use crate::runahead::{Ran, RunAhead};
 use crate::save;
 use crate::session::speed::Meter;
@@ -129,6 +130,9 @@ pub(crate) struct App {
     waiter: Waiter,
     /// The advanced "stats for nerds" panel (see `nerd.rs`); idle unless on.
     nerd: Nerd,
+    /// How Overlan carries the traffic to each player (see `route.rs`); it
+    /// only runs while the advanced panel is shown.
+    routes: Watcher,
     /// The console's short id.
     console: Option<String>,
     /// Control is held (Ctrl+F3 is the advanced panel, F3 alone the speeds).
@@ -287,6 +291,7 @@ impl App {
             ahead,
             waiter: Waiter::new(),
             nerd: Nerd::new(),
+            routes: Watcher::new(),
             console: window.console,
             ctrl: false,
             error: None,
@@ -587,6 +592,15 @@ impl App {
             if self.nerd.due(now) {
                 let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
                 let speeds = self.session.speeds();
+                let insight = self.session.insight();
+                // Ask the service for routes only while the panel shows
+                // them and there is somebody to ask about.
+                let ask_routes =
+                    !self.settings.nerd_compact && insight.peers.iter().any(|p| p.addr.is_some());
+                if ask_routes {
+                    self.routes.want();
+                }
+                let routes = ask_routes.then(|| self.routes.current()).flatten();
                 let sources = nerd::Sources {
                     console: self.console.as_deref(),
                     core: self
@@ -598,7 +612,8 @@ impl App {
                     target_fps: 1.0 / self.frame_time.as_secs_f64(),
                     audio: self.audio.stats(),
                     run_ahead: self.core.is_some().then(|| self.ahead.state()),
-                    insight: self.session.insight(),
+                    insight,
+                    routes: routes.as_deref(),
                     speeds: &speeds,
                 };
                 self.nerd.refresh(now, &sources, self.settings.nerd_compact);

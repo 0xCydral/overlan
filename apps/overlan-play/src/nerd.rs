@@ -20,10 +20,12 @@
     clippy::struct_field_names
 )]
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::overlay::nerd::{Graph, Row, Section, Tone, View};
+use crate::route::Routes;
 use crate::runahead;
 use crate::session::speed::SpeedView;
 
@@ -72,6 +74,8 @@ pub(crate) enum Kind {
 pub(crate) struct Peer {
     pub(crate) number: usize,
     pub(crate) name: String,
+    /// Their overlay address (to look up how Overlan carries the traffic).
+    pub(crate) addr: Option<IpAddr>,
     pub(crate) ping_ms: Option<u32>,
     /// Pictures lost on the way to them, per thousand (shared screen).
     pub(crate) loss_permille: Option<u16>,
@@ -168,6 +172,9 @@ pub(crate) struct Sources<'a> {
     pub(crate) audio: AudioStats,
     pub(crate) run_ahead: Option<runahead::State>,
     pub(crate) insight: Insight,
+    /// How Overlan carries the traffic to each player, when the service
+    /// said (`None`: no service or no answer yet).
+    pub(crate) routes: Option<&'a Routes>,
     pub(crate) speeds: &'a [SpeedView],
 }
 
@@ -416,16 +423,7 @@ impl Builder<'_> {
             sections.push(self.sound());
         }
         if !self.compact {
-            sections.push(Section::new(
-                "Overlan",
-                // TODO: show whether each peer is reached direct, through a
-                // relay or through another member. Overlan Play has no
-                // channel to the Overlan service (and must not grow a
-                // dependency on it just for this): the app would have to
-                // pass the routes in (an argument or the service's IPC,
-                // see crates/overlan-ipc) before this row can be real.
-                vec![Row::new("Ruta", NONE, Tone::Dim)],
-            ));
+            sections.push(self.overlan());
         }
         View {
             title: match self.sources.insight.kind {
@@ -599,6 +597,36 @@ impl Builder<'_> {
                 ),
             ],
         )
+    }
+
+    /// How Overlan carries the traffic to each player: direct, through the
+    /// server or through another member, with the engine's own round trip.
+    fn overlan(&self) -> Section {
+        let insight = &self.sources.insight;
+        let peers: Vec<&Peer> = insight.peers.iter().filter(|p| p.addr.is_some()).collect();
+        // Without the service's answer (not installed, older, not asked
+        // yet) there is one quiet row, not one per player.
+        let (Some(routes), false) = (self.sources.routes, peers.is_empty()) else {
+            return Section::new("Overlan", vec![Row::new("Ruta", NONE, Tone::Dim)]);
+        };
+        let rows = peers
+            .into_iter()
+            .map(|peer| {
+                let name = format!("{} {}", peer.number, elide(&peer.name, 14));
+                match peer.addr.and_then(|addr| routes.find(addr)) {
+                    Some(route) => {
+                        let tone = match route.rtt_ms {
+                            Some(p) if p > 150 => Tone::Bad,
+                            Some(p) if p > 80 => Tone::Warn,
+                            _ => Tone::Normal,
+                        };
+                        Row::new(name, route.label(), tone)
+                    }
+                    None => Row::new(name, NONE, Tone::Dim),
+                }
+            })
+            .collect();
+        Section::new("Overlan", rows)
     }
 
     fn network(&self) -> Option<Section> {
@@ -982,6 +1010,7 @@ mod tests {
             },
             run_ahead: Some(runahead::State::On(1)),
             insight,
+            routes: None,
             speeds,
         }
     }

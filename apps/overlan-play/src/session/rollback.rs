@@ -330,6 +330,7 @@ impl Rollback {
             peers.push(Peer {
                 number: handle + 1,
                 name: player.name.clone(),
+                addr: player.address.map(|a| a.ip()),
                 ping_ms: stats.and_then(|s| u32::try_from(s.ping).ok()),
                 loss_permille: None,
                 send_queue: stats.map(|s| s.send_queue_len),
