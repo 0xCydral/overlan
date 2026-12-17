@@ -16,7 +16,7 @@ use crate::share::{ShareHost, ShareViewer};
 
 pub(crate) use self::link::Link;
 pub(crate) use self::lobby::Lobby;
-pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest};
+pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest, checksum};
 
 /// How the session is going, in a word.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +145,20 @@ impl Session {
                 Ok(1)
             }
         }
+    }
+
+    /// Whether run-ahead may follow the frames of this session: alone, as
+    /// the host of a shared screen (every viewer benefits) and in rollback
+    /// (the extra frame starts after the session's own step and goes back
+    /// before the next one, so the session never sees it). Not on a link
+    /// cable, whose packets must not be sent twice.
+    pub(crate) fn allows_run_ahead(&self) -> bool {
+        matches!(self, Self::Solo | Self::Share(_) | Self::Rollback(_))
+    }
+
+    /// Whether the last step replayed old frames (rollback only).
+    pub(crate) fn rewound(&self) -> bool {
+        matches!(self, Self::Rollback(rollback) if rollback.rewound())
     }
 
     /// Whether this game waits for the other players' (rollback): their

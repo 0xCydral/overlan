@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::share::quality::Quality;
 
 /// Settings the player changes from the in-game menu.
+#[allow(clippy::struct_excessive_bools)] // one switch per menu entry
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Settings {
@@ -23,6 +24,9 @@ pub(crate) struct Settings {
     /// Every player's frames per second stay on screen while playing
     /// together.
     pub(crate) show_fps: bool,
+    /// Run-ahead (see `runahead.rs`): consoles that allow it show the
+    /// picture a frame ahead, so the game answers the buttons sooner.
+    pub(crate) run_ahead: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +37,7 @@ impl Default for Settings {
             quality: Quality::Auto,
             show_players: true,
             show_fps: true,
+            run_ahead: true,
         }
     }
 }
@@ -104,6 +109,7 @@ mod tests {
             quality: Quality::Low,
             show_players: false,
             show_fps: false,
+            run_ahead: false,
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);
@@ -114,6 +120,10 @@ mod tests {
         assert!(
             Settings::load(Some(&path)).show_fps,
             "older settings show the speeds"
+        );
+        assert!(
+            Settings::load(Some(&path)).run_ahead,
+            "older settings keep run-ahead on"
         );
         let _ = std::fs::remove_dir_all(&dir);
         assert!((Settings::default().gain() - 1.0).abs() < f32::EPSILON);

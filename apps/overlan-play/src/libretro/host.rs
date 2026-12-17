@@ -49,6 +49,9 @@ pub(crate) struct Host {
     pub(crate) frame: Frame,
     /// A new picture arrived since the flag was last cleared.
     pub(crate) frame_ready: bool,
+    /// Pictures the core has handed over so far (a counter: tells whether a
+    /// frame drew anything new).
+    pub(crate) serial: u64,
     /// Pictures handed over, and "same as last time" calls (debug log).
     pub(crate) pictures: (u32, u32),
     /// Interleaved stereo samples produced since the buffer was last drained.
@@ -91,6 +94,7 @@ impl Default for Host {
             pixel_format: pixel::RGB1555,
             frame: Frame::default(),
             frame_ready: false,
+            serial: 0,
             pictures: (0, 0),
             audio: Vec::new(),
             inputs: [Pad::default(); MAX_PORTS],
@@ -436,7 +440,10 @@ pub(crate) unsafe extern "C" fn video_refresh(
         try_with((), |host| host.pictures.1 += 1);
         return;
     }
-    try_with((), |host| host.pictures.0 += 1);
+    try_with((), |host| {
+        host.pictures.0 += 1;
+        host.serial += 1;
+    });
     // -1: the picture is in the OpenGL framebuffer.
     if data as usize == usize::MAX {
         try_with((), |host| {

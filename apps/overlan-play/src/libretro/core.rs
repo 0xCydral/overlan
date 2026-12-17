@@ -63,6 +63,8 @@ pub(crate) struct Core {
     game: std::path::PathBuf,
     /// The core library (the DS pair loads its own copies of it).
     library: std::path::PathBuf,
+    /// The device on each port that is not a plain joypad.
+    plugs: Vec<(usize, c_uint)>,
 }
 
 enum Engine {
@@ -119,6 +121,7 @@ impl Core {
                 console: None,
                 game: game.to_path_buf(),
                 library: std::path::PathBuf::new(),
+                plugs: Vec::new(),
             });
         }
         if LOADED.swap(true, Ordering::SeqCst) {
@@ -134,6 +137,7 @@ impl Core {
                     console: None,
                     game: game.to_path_buf(),
                     library: std::path::PathBuf::new(),
+                    plugs: Vec::new(),
                 })
             }
             Err(error) => {
@@ -281,6 +285,8 @@ impl Core {
             return;
         };
         core.plug(port, device);
+        self.plugs.retain(|(p, _)| *p != port);
+        self.plugs.push((port, device));
         tracing::debug!(port, device, name, "controller plugged");
     }
 
@@ -292,6 +298,33 @@ impl Core {
             Engine::DsPair(pair) => pair.set_view(player),
             Engine::Libretro(_) => {}
         }
+    }
+
+    /// What a second copy of this core needs to start (see [`super::shadow`]):
+    /// only an ordinary libretro core has one.
+    pub(crate) fn shadow_config(&self) -> Option<super::shadow::Config> {
+        if !self.can_run_ahead() || self.library.as_os_str().is_empty() {
+            return None;
+        }
+        Some(super::shadow::Config {
+            core: self.library.clone(),
+            game: self.game.clone(),
+            system_dir: host::with(|h| h.system_dir()),
+            options: host::with(|h| h.option_overrides()),
+            plugs: self.plugs.clone(),
+        })
+    }
+
+    /// The devices plugged into the ports (see [`shadow_config`](Self::shadow_config)).
+    pub(crate) fn plugs(&self) -> &[(usize, c_uint)] {
+        &self.plugs
+    }
+
+    /// Whether run-ahead may use this core: an ordinary libretro core that
+    /// draws in software (an OpenGL core keeps its picture on the graphics
+    /// card, and the linked consoles run several emulators).
+    pub(crate) fn can_run_ahead(&self) -> bool {
+        matches!(self.engine, Engine::Libretro(_)) && host::with(|h| h.hw.is_none())
     }
 
     /// Runs one video frame.
@@ -448,7 +481,7 @@ impl Libretro {
         unsafe { (self.api.run)() }
     }
 
-    fn plug(&self, port: usize, device: c_uint) {
+    pub(super) fn plug(&self, port: usize, device: c_uint) {
         #[allow(clippy::cast_possible_truncation)] // a port number
         // SAFETY: the game is loaded; the device id comes from the core.
         unsafe {

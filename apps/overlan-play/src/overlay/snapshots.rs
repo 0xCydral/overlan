@@ -295,6 +295,7 @@ fn every_menu_item_has_a_label() {
         Item::Quality,
         Item::ShowPlayers,
         Item::ShowFps,
+        Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
         Item::Quit,

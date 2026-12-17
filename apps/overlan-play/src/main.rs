@@ -20,17 +20,20 @@ mod app;
 mod audio;
 mod bot;
 mod cli;
+mod clock;
 mod gamepad;
 mod gba;
 mod gl;
 mod guide;
 mod input;
+mod lagtest;
 mod libretro;
 mod net_priority;
 mod overlay;
 mod pad;
 mod pairtest;
 mod pointer;
+mod runahead;
 mod save;
 mod session;
 mod settings;
@@ -233,6 +236,12 @@ fn run(args: &Args) -> Result<()> {
     }
     host::reset(&system_dir, &save_dir, &player_name(args), options);
     let mut core = Core::load(core_path, game, args.console.as_deref())?;
+    if let Some(script) = &args.lag_test {
+        let label = game
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        return lagtest::run(&mut core, script, &label);
+    }
     let save_path = args
         .save
         .clone()
@@ -269,6 +278,8 @@ fn play(
     window: app::Window,
     save: Option<PathBuf>,
 ) -> Result<()> {
+    // Steady frames: 1 ms timer ticks, no power throttling, MMCSS (see `clock`).
+    let _timing = clock::init();
     let event_loop = EventLoop::new().context("cannot open a window")?;
     if let Session::View(viewer) = &session {
         // Pictures are shown as soon as they are decoded.
