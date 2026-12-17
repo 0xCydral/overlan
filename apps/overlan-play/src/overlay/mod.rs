@@ -94,6 +94,9 @@ pub(crate) struct Facts {
     /// The status changed only a moment ago (passing messages show only
     /// then).
     pub(crate) fresh: bool,
+    /// What to call each connected controller, or `None` when gamepads
+    /// are unavailable (the controls page lists them).
+    pub(crate) controllers: Option<Vec<String>>,
 }
 
 /// What was drawn last, to redraw only on change.
@@ -274,6 +277,26 @@ const CONTROLS: [(&str, &str); 9] = [
     ("F11", "Pantalla completa"),
     ("Esc", "Menú (en el mando: Guide o Select + Start)"),
 ];
+
+/// The controllers lines of the controls page (at most four pads).
+fn controller_lines(controllers: Option<&[String]>) -> Vec<String> {
+    const MAX: usize = 4;
+    match controllers {
+        None => vec!["Mandos no disponibles: solo teclado".to_owned()],
+        Some([]) => vec!["Ningún mando conectado".to_owned()],
+        Some(names) => {
+            let mut lines: Vec<String> = names
+                .iter()
+                .take(MAX)
+                .map(|name| format!("Mando conectado: {}", elide(name, 32)))
+                .collect();
+            if names.len() > MAX {
+                lines.push(format!("y {} más", names.len() - MAX));
+            }
+            lines
+        }
+    }
+}
 
 /// Draws panels and text onto the layer.
 struct Painter<'a> {
@@ -626,8 +649,10 @@ impl Painter<'_> {
         let row = self.px(40.0);
         let width = self.px(420.0).min(w - self.px(24.0));
         if menu.controls {
+            let pads = controller_lines(facts.controllers.as_deref());
             let lines = i32::try_from(CONTROLS.len()).unwrap_or(0);
-            let height = self.px(96.0) + self.px(28.0) * lines;
+            let pad_lines = i32::try_from(pads.len()).unwrap_or(0);
+            let height = self.px(104.0) + self.px(28.0) * lines + self.px(22.0) * pad_lines;
             let rect = Rect {
                 x: (w - width) / 2,
                 y: (h - height) / 2,
@@ -656,6 +681,11 @@ impl Painter<'_> {
                     color::TEXT_2,
                 );
                 baseline += self.px(28.0);
+            }
+            baseline += self.px(8.0);
+            for line in &pads {
+                self.text(left, baseline, line, 13.0, Weight::Regular, color::TEXT_2);
+                baseline += self.px(22.0);
             }
             self.text(
                 left,
@@ -844,6 +874,7 @@ mod tests {
             fullscreen: false,
             paused: false,
             fresh: true,
+            controllers: Some(vec!["DualSense".into()]),
         }
     }
 
@@ -898,5 +929,26 @@ mod tests {
         assert_eq!(elide("Mario Kart Super Circuit", 10), "Mario Kar…");
         assert_eq!(next_quality(Quality::Auto, false), Quality::Low);
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
+    }
+
+    #[test]
+    fn the_controls_page_lists_the_connected_pads() {
+        assert_eq!(controller_lines(None), ["Mandos no disponibles: solo teclado"]);
+        assert_eq!(controller_lines(Some(&[])), ["Ningún mando conectado"]);
+        let pads: Vec<String> = ["DualSense", "Xbox", "Switch Pro", "GameCube", "Steam Controller"]
+            .map(String::from)
+            .to_vec();
+        let lines = controller_lines(Some(&pads));
+        assert_eq!(lines[0], "Mando conectado: DualSense");
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[4], "y 1 más");
+
+        let mut overlay = Overlay::new();
+        let mut page = facts(Status::Solo);
+        page.menu = Some(Menu {
+            selected: 0,
+            controls: true,
+        });
+        assert!(overlay.update(&page, (800, 600), 1.0, Instant::now()));
     }
 }

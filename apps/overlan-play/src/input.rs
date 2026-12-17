@@ -4,14 +4,17 @@
 //! is libretro button id `n`. Every gamepad drives the local player; the
 //! keyboard works at the same time.
 
-use gilrs::{Axis, Button, Gilrs};
 use winit::keyboard::KeyCode;
 
+use crate::gamepad::{Button, Controller, Gamepads, Reading};
 use crate::libretro::button;
 use crate::pad::{Pad, quantize};
 
 /// Stick deflection that counts as a direction press.
 const STICK_THRESHOLD: f32 = 0.5;
+
+/// Analog trigger travel that counts as an L2 or R2 press.
+const TRIGGER_THRESHOLD: f32 = 0.5;
 
 /// Keyboard layout: arrows, Z/X/A/S for the face buttons, Q/W shoulders,
 /// Enter = Start, Backspace or right Shift = Select.
@@ -34,28 +37,33 @@ const KEYS: [(KeyCode, u16); 15] = [
 ];
 
 /// Gamepad layout by position (south = bottom face button = libretro B).
-const PAD: [(Button, u16); 16] = [
+/// The analog triggers are L2 and R2 (see [`TRIGGER_THRESHOLD`]).
+const PAD: [(Button, u16); 14] = [
     (Button::South, button::B),
     (Button::East, button::A),
     (Button::West, button::Y),
     (Button::North, button::X),
-    (Button::LeftTrigger, button::L),
-    (Button::RightTrigger, button::R),
-    (Button::LeftTrigger2, button::L2),
-    (Button::RightTrigger2, button::R2),
-    (Button::LeftThumb, button::L3),
-    (Button::RightThumb, button::R3),
-    (Button::Select, button::SELECT),
+    (Button::LeftShoulder, button::L),
+    (Button::RightShoulder, button::R),
+    (Button::LeftStick, button::L3),
+    (Button::RightStick, button::R3),
+    (Button::Back, button::SELECT),
     (Button::Start, button::START),
-    (Button::DPadUp, button::UP),
-    (Button::DPadDown, button::DOWN),
-    (Button::DPadLeft, button::LEFT),
-    (Button::DPadRight, button::RIGHT),
+    (Button::DpadUp, button::UP),
+    (Button::DpadDown, button::DOWN),
+    (Button::DpadLeft, button::LEFT),
+    (Button::DpadRight, button::RIGHT),
 ];
 
 /// Reads the local controls.
+#[derive(Debug)]
 pub(crate) struct Input {
-    gilrs: Option<Gilrs>,
+    /// `None` when SDL could not start: only the keyboard works then.
+    gamepads: Option<Gamepads>,
+    /// The latest reading of every pad (kept to reuse its memory).
+    readings: Vec<Reading>,
+    /// The controllers connected, kept in step with `gamepads`.
+    controllers: Vec<Controller>,
     keys: u16,
     /// Right-stick keys held (bits: left, right, up, down).
     right_keys: u8,
@@ -66,29 +74,30 @@ pub(crate) struct Input {
 /// Keys that move the right stick: left, right, up, down.
 const RIGHT_STICK_KEYS: [KeyCode; 4] = [KeyCode::KeyJ, KeyCode::KeyL, KeyCode::KeyI, KeyCode::KeyK];
 
-impl std::fmt::Debug for Input {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Input")
-            .field("keys", &self.keys)
-            .finish_non_exhaustive()
-    }
-}
-
 impl Input {
     pub(crate) fn new() -> Self {
-        let gilrs = match Gilrs::new() {
-            Ok(gilrs) => Some(gilrs),
+        let gamepads = match Gamepads::new() {
+            Ok(gamepads) => Some(gamepads),
             Err(error) => {
                 tracing::warn!(%error, "gamepads are unavailable; the keyboard still works");
                 None
             }
         };
+        let controllers = gamepads.iter().flat_map(Gamepads::controllers).cloned().collect();
         Self {
-            gilrs,
+            gamepads,
+            readings: Vec::new(),
+            controllers,
             keys: 0,
             right_keys: 0,
             guide: false,
         }
+    }
+
+    /// The controllers connected now, or `None` when gamepads are
+    /// unavailable.
+    pub(crate) fn controllers(&self) -> Option<&[Controller]> {
+        self.gamepads.as_ref().map(|_| self.controllers.as_slice())
     }
 
     /// A key changed state.
@@ -120,34 +129,21 @@ impl Input {
 
     /// The buttons held right now.
     pub(crate) fn poll(&mut self) -> Pad {
-        let mut mask = self.keys;
-        let mut sticks = self.key_sticks();
+        if let Some(gamepads) = &mut self.gamepads
+            && gamepads.update(&mut self.readings)
+        {
+            self.controllers.clear();
+            self.controllers.extend(gamepads.controllers().cloned());
+        }
+        let mut pad = Pad {
+            buttons: self.keys,
+            sticks: self.key_sticks(),
+        };
         self.guide = false;
-        if let Some(gilrs) = &mut self.gilrs {
-            while gilrs.next_event().is_some() {}
-            for (_, pad) in gilrs.gamepads() {
-                self.guide |= pad.is_pressed(Button::Mode);
-                for &(pad_button, id) in &PAD {
-                    if pad.is_pressed(pad_button) {
-                        mask |= 1 << id;
-                    }
-                }
-                let (lx, ly) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
-                let (rx, ry) = (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY));
-                mask |= stick(lx, ly);
-                // gilrs' Y grows upwards, libretro's downwards.
-                for (slot, value) in [lx, -ly, rx, -ry].into_iter().enumerate() {
-                    let value = quantize(value);
-                    if value != 0 {
-                        sticks[slot] = value;
-                    }
-                }
-            }
+        for reading in &self.readings {
+            self.guide |= apply(reading, &mut pad);
         }
-        Pad {
-            buttons: mask,
-            sticks,
-        }
+        pad
     }
 
     /// Arrow keys move the left stick fully; I, J, K, L the right one.
@@ -166,6 +162,32 @@ impl Input {
             axis(right(2), right(3)),
         ]
     }
+}
+
+/// Adds one pad's reading to `pad`; returns whether its Guide is held.
+fn apply(reading: &Reading, pad: &mut Pad) -> bool {
+    for &(pad_button, id) in &PAD {
+        if reading.pressed(pad_button) {
+            pad.buttons |= 1 << id;
+        }
+    }
+    let (left_trigger, right_trigger) = reading.triggers;
+    if left_trigger >= TRIGGER_THRESHOLD {
+        pad.buttons |= 1 << button::L2;
+    }
+    if right_trigger >= TRIGGER_THRESHOLD {
+        pad.buttons |= 1 << button::R2;
+    }
+    let ((lx, ly), (rx, ry)) = (reading.left, reading.right);
+    // SDL's Y grows downwards, like libretro's; `stick` wants it upwards.
+    pad.buttons |= stick(lx, -ly);
+    for (slot, value) in [lx, ly, rx, ry].into_iter().enumerate() {
+        let value = quantize(value);
+        if value != 0 {
+            pad.sticks[slot] = value;
+        }
+    }
+    reading.pressed(Button::Guide)
 }
 
 /// The left stick as d-pad directions (positive Y is up).
@@ -193,7 +215,9 @@ mod tests {
     #[test]
     fn keys_set_and_clear_their_button() {
         let mut input = Input {
-            gilrs: None,
+            gamepads: None,
+            readings: Vec::new(),
+            controllers: Vec::new(),
             keys: 0,
             right_keys: 0,
             guide: false,
@@ -212,5 +236,21 @@ mod tests {
         assert_eq!(stick(0.2, -0.3), 0);
         assert_eq!(stick(-0.9, 0.8), (1 << button::LEFT) | (1 << button::UP));
         assert_eq!(stick(0.6, -0.6), (1 << button::RIGHT) | (1 << button::DOWN));
+    }
+
+    #[test]
+    fn a_pad_reading_maps_to_libretro() {
+        let mut reading = Reading::default().with(Button::South).with(Button::Back);
+        reading.left = (0.0, 0.9);
+        reading.right = (-1.0, 0.0);
+        reading.triggers = (0.2, 0.8);
+        let mut pad = Pad::default();
+        assert!(!apply(&reading, &mut pad));
+        assert_eq!(
+            pad.buttons,
+            (1 << button::B) | (1 << button::SELECT) | (1 << button::R2) | (1 << button::DOWN)
+        );
+        assert_eq!(pad.sticks, [0, 114, -127, 0]);
+        assert!(apply(&Reading::default().with(Button::Guide), &mut pad));
     }
 }
