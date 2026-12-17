@@ -292,6 +292,11 @@ impl Link {
             peers: vec![Peer {
                 number: other,
                 name: name.clone(),
+                addr: self
+                    .connection
+                    .as_ref()
+                    .and_then(|c| c.stream.peer_addr().ok())
+                    .map(|a| a.ip()),
                 ..Peer::default()
             }],
             cable: Some(cable),
