@@ -1687,6 +1687,19 @@ impl Engine {
         match self.peers.get_mut(&info.node_id) {
             Some(peer) => {
                 if peer.info.public_key == info.public_key {
+                    // A member that loses the server may drop its relayed
+                    // sessions (versions up to 0.13 do so at once). Once it
+                    // is back, a relayed session nothing arrived on for a
+                    // while is renewed right away instead of carrying
+                    // traffic into a session the member no longer has.
+                    if info.online
+                        && peer.session.is_some()
+                        && peer.direct.is_none()
+                        && now.saturating_duration_since(peer.last_rx) >= STALE_AFTER
+                    {
+                        peer.renew = true;
+                        peer.next_handshake = now;
+                    }
                     peer.info = info;
                 } else {
                     let mut old = std::mem::replace(peer, Peer::new(info, now));

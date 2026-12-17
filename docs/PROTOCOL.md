@@ -268,6 +268,10 @@ Peer ↔ peer:
 - Peer sessions are end to end: they survive server restarts and outages,
   and a peer the server reports offline keeps its session while it still
   answers (20 s).
+- A member that loses the server may drop its relayed peer sessions
+  (versions up to 0.13 do). When it is reported online again and nothing
+  arrived on a relayed session with it for 3 s, a new session is set up at
+  once.
 - While game traffic flows, the path it takes is probed every 300 ms (every
   150 ms after a lost probe). A lost probe makes each packet also travel the
   next best path; three in a row leave the path at once. A probe counts as
