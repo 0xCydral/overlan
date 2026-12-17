@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::{Facts, Item, Layer, Menu, Overlay, items};
+use crate::session::speed::SpeedView;
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
 
@@ -36,6 +37,10 @@ fn player(number: usize, name: &str, signal: Signal) -> PlayerView {
     }
 }
 
+fn speed(number: usize, name: &str, fps: Option<f64>) -> SpeedView {
+    SpeedView::new(number, name, number == 1, fps, Some(60.1))
+}
+
 fn facts(status: Status) -> Facts {
     Facts {
         title: "Contra".into(),
@@ -44,6 +49,7 @@ fn facts(status: Status) -> Facts {
             player(1, "Jean", Signal::Me),
             player(2, "Ana", Signal::Good { ping_ms: Some(38) }),
         ],
+        speeds: vec![speed(1, "Jean", Some(60.0)), speed(2, "Ana", Some(59.7))],
         settings: Settings::default(),
         items: items(false),
         menu: None,
@@ -64,6 +70,7 @@ fn menu(mut facts: Facts, selected: usize) -> Facts {
 
 type Scene = (&'static str, Facts, Vec<&'static str>);
 
+#[allow(clippy::too_many_lines)] // one list of scenes
 fn scenes() -> Vec<Scene> {
     let mut solo_menu = menu(facts(Status::Solo), 1);
     solo_menu.paused = true;
@@ -96,6 +103,39 @@ fn scenes() -> Vec<Scene> {
     lobby_full.players = four.players.clone();
     let mut left = facts(Status::Left);
     left.fresh = true;
+    // Four players: one PC a little behind, one far behind, one on an
+    // Overlan Play that does not tell its speed (v0.14.0).
+    let mut fps_slow = four.clone();
+    fps_slow.speeds = vec![
+        speed(1, "Jean", Some(60.0)),
+        speed(2, "Maximiliano Alejandro", Some(52.4)),
+        speed(3, "🎮 Dani", Some(38.0)),
+        speed(4, "Bruno", None),
+    ];
+    let mut fps_hidden = fps_slow.clone();
+    fps_hidden.settings.show_fps = false;
+    // The same game on the slow PC (player 2): it is marked as this one.
+    let mut fps_guest = facts(Status::Playing { ping_ms: Some(38) });
+    fps_guest.players = vec![
+        PlayerView {
+            number: 1,
+            name: "Jean".into(),
+            me: false,
+            signal: Signal::Good { ping_ms: Some(38) },
+        },
+        PlayerView {
+            number: 2,
+            name: "Ana".into(),
+            me: true,
+            signal: Signal::Me,
+        },
+    ];
+    fps_guest.speeds = vec![
+        SpeedView::new(1, "Jean", false, Some(60.0), Some(60.1)),
+        SpeedView::new(2, "Ana", true, Some(41.0), Some(60.1)),
+    ];
+    let mut fps_players_hidden = fps_slow.clone();
+    fps_players_hidden.settings.show_players = false;
     vec![
         ("solo", facts(Status::Solo), vec![]),
         ("menu-solo", solo_menu, vec![]),
@@ -134,6 +174,10 @@ fn scenes() -> Vec<Scene> {
             vec!["¡A jugar!"],
         ),
         ("playing-4", four, vec!["Bruno entró", "Ana salió de la partida"]),
+        ("fps-slow", fps_slow, vec![]),
+        ("fps-hidden", fps_hidden, vec![]),
+        ("fps-guest", fps_guest, vec![]),
+        ("fps-only", fps_players_hidden, vec![]),
         (
             "toast-slow",
             facts(Status::Solo),
@@ -250,6 +294,7 @@ fn every_menu_item_has_a_label() {
         Item::Mute,
         Item::Quality,
         Item::ShowPlayers,
+        Item::ShowFps,
         Item::Fullscreen,
         Item::Controls,
         Item::Quit,

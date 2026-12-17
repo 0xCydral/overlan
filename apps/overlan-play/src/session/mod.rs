@@ -5,6 +5,7 @@ mod link;
 mod lobby;
 mod netsim;
 mod rollback;
+pub(crate) mod speed;
 mod timing;
 
 use anyhow::{Result, bail};
@@ -101,20 +102,22 @@ pub(crate) enum Session {
 }
 
 impl Session {
-    /// Advances the game by one frame with the local player's buttons.
-    pub(crate) fn step(&mut self, core: Option<&mut Core>, local: Pad) -> Result<()> {
+    /// Advances the game by one frame with the local player's buttons;
+    /// returns the frames that ran.
+    pub(crate) fn step(&mut self, core: Option<&mut Core>, local: Pad) -> Result<u32> {
         if let Self::View(viewer) = self {
+            // Pictures are counted as the window shows them.
             viewer.step(local);
-            return Ok(());
+            return Ok(0);
         }
         let Some(core) = core else {
             bail!("no game is loaded");
         };
         match self {
-            Self::View(_) => Ok(()),
+            Self::View(_) => Ok(0),
             Self::Share(share) => {
                 share.step(core, local);
-                Ok(())
+                Ok(1)
             }
             Self::Solo => {
                 host::with(|h| {
@@ -122,7 +125,7 @@ impl Session {
                     h.inputs[0] = local;
                 });
                 core.run();
-                Ok(())
+                Ok(1)
             }
             Self::Lobby(lobby) => {
                 if let Some(started) = lobby.step(local, core.av.timing.fps)? {
@@ -133,14 +136,44 @@ impl Session {
                     core.set_view(started.local);
                     *self = Self::Rollback(Box::new(started.rollback));
                 }
-                Ok(())
+                Ok(0)
             }
             Self::Rollback(rollback) => rollback.step(core, local),
-            Self::SyncTest(test) => test.step(core, local),
+            Self::SyncTest(test) => test.step(core, local).map(|()| 1),
             Self::Link(link) => {
                 link.step(core, local);
-                Ok(())
+                Ok(1)
             }
+        }
+    }
+
+    /// Whether this game waits for the other players' (rollback): their
+    /// slowness then shows up as waiting here, see [`speed::Meter`].
+    pub(crate) fn waits_for_others(&self) -> bool {
+        matches!(self, Self::Rollback(_))
+    }
+
+    /// This PC's speed, once a second: `fps` frames per second (`None`
+    /// when no frame ran) of a game meant to run at `nominal`. The session
+    /// tells the other players.
+    pub(crate) fn report_speed(&mut self, fps: Option<f64>, nominal: f64) {
+        match self {
+            Self::Rollback(rollback) => rollback.report_speed(fps, nominal),
+            Self::Link(link) => link.report_speed(fps, nominal),
+            Self::Share(share) => share.report_speed(fps, nominal),
+            Self::View(viewer) => viewer.report_speed(fps),
+            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => {}
+        }
+    }
+
+    /// How fast every player's game runs (empty when playing alone).
+    pub(crate) fn speeds(&self) -> Vec<speed::SpeedView> {
+        match self {
+            Self::Rollback(rollback) => rollback.speeds(),
+            Self::Link(link) => link.speeds(),
+            Self::Share(share) => share.speeds(),
+            Self::View(viewer) => viewer.speeds(),
+            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Vec::new(),
         }
     }
 

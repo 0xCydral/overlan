@@ -17,6 +17,8 @@
 //! over it (who is in the room, when the game starts, who left) and both
 //! ends send [`Notice::Alive`] every [`ALIVE_EVERY`]; a connection that
 //! closes or goes quiet for [`ALIVE_TIMEOUT`] means that player left.
+//! While playing, `Alive` also carries how fast each game runs
+//! ([`FrameRate`]): older players read it as a plain `Alive`.
 //!
 //! Everything is plain blocking `std` networking with timeouts, so it works
 //! from the player's threads and from the app (through a blocking task).
@@ -48,8 +50,9 @@ pub const VERSION: u32 = 3;
 const MAX_LINE: usize = 16 * 1024;
 /// Longest [`Notice`] line (one can carry every player's game save).
 const MAX_NOTICE: usize = 8 * 1024 * 1024;
-/// How often both ends of a seat say they are still there.
-pub const ALIVE_EVERY: Duration = Duration::from_secs(2);
+/// How often both ends of a seat say they are still there (and how fast
+/// their games run, see [`FrameRate`]).
+pub const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// A seat silent for this long has been left.
 pub const ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one exchange may take.
@@ -539,13 +542,68 @@ pub struct Peer {
     pub address: SocketAddr,
 }
 
+/// How fast one player's game runs, as its own PC measures it: the frames
+/// it manages on its own, leaving out the time it spent waiting for the
+/// other players. A slow PC shows here, not on the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameRate {
+    /// 1-based player number.
+    pub player: u8,
+    /// Frames per second, in tenths.
+    pub fps: u16,
+    /// The rate the game should run at, in tenths (0: not known).
+    #[serde(default)]
+    pub nominal: u16,
+}
+
+impl FrameRate {
+    /// `fps` and `nominal` in frames per second (`nominal` 0: not known).
+    #[must_use]
+    pub fn new(player: u8, fps: f64, nominal: f64) -> Self {
+        Self {
+            player,
+            fps: tenths(fps),
+            nominal: tenths(nominal),
+        }
+    }
+
+    /// Frames per second.
+    #[must_use]
+    pub fn fps(&self) -> f64 {
+        f64::from(self.fps) / 10.0
+    }
+
+    /// The rate the game should run at, if known.
+    #[must_use]
+    pub fn nominal(&self) -> Option<f64> {
+        (self.nominal > 0).then(|| f64::from(self.nominal) / 10.0)
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to u16
+fn tenths(value: f64) -> u16 {
+    if value.is_finite() {
+        (value * 10.0).round().clamp(0.0, f64::from(u16::MAX)) as u16
+    } else {
+        0
+    }
+}
+
 /// What travels over a seat's connection once it is taken (not in
 /// [`Mode::Link`], where the connection is the cable).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Notice {
-    /// Still here (both ways, every [`ALIVE_EVERY`]).
-    Alive,
+    /// Still here (both ways, every [`ALIVE_EVERY`]), with how fast the
+    /// games run while playing: a guest tells its own, the host everyone's.
+    ///
+    /// The rates are an extra field of `Alive` rather than a notice of
+    /// their own: older players (v0.14.0) take a notice they do not know
+    /// for a broken connection, but read this one as a plain `Alive`.
+    Alive {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rates: Vec<FrameRate>,
+    },
     /// Who is in the room (host to guests, on every change).
     Roster {
         players: Vec<Member>,
@@ -579,18 +637,26 @@ pub fn send_notice(stream: &mut TcpStream, notice: &Notice) -> io::Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
     Notice(Notice),
+    /// How fast the games run (carried by a [`Notice::Alive`]).
+    Rates(Vec<FrameRate>),
     /// The connection closed or went quiet for [`ALIVE_TIMEOUT`]: the other
     /// end left.
     Gone,
 }
 
 /// A seat's connection, listened to on a thread of its own, that says
-/// [`Notice::Alive`] every [`ALIVE_EVERY`]. Dropping it closes the
-/// connection.
+/// [`Notice::Alive`] (with the rates last given to [`Listener::report`])
+/// every [`ALIVE_EVERY`]. Dropping it closes the connection.
 #[derive(Debug)]
 pub struct Listener {
     heard: Receiver<Heard>,
-    stream: TcpStream,
+    /// Both the alive thread and [`Listener::send`] write: one line at a
+    /// time, so their lines never interleave.
+    stream: Arc<Mutex<TcpStream>>,
+    /// To close the connection without waiting for a write in progress.
+    closer: TcpStream,
+    /// The rates the next `Alive` carries.
+    rates: Arc<Mutex<Vec<FrameRate>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -599,7 +665,11 @@ impl Listener {
         let reading = stream.try_clone()?;
         reading.set_read_timeout(Some(ALIVE_TIMEOUT))?;
         stream.set_write_timeout(Some(EXCHANGE_TIMEOUT))?;
-        let mut talking = stream.try_clone()?;
+        let closer = stream.try_clone()?;
+        let stream = Arc::new(Mutex::new(stream));
+        let talking = stream.clone();
+        let rates = Arc::new(Mutex::new(Vec::new()));
+        let reporting = rates.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let (tell, heard) = mpsc::channel();
         thread::spawn(move || {
@@ -614,11 +684,16 @@ impl Listener {
                     Ok(_) if line.last() != Some(&b'\n') => None,
                     Ok(_) => serde_json::from_slice::<Notice>(&line).ok(),
                 };
-                let Some(notice) = notice else {
-                    let _ = tell.send(Heard::Gone);
-                    return;
+                let heard = match notice {
+                    None => {
+                        let _ = tell.send(Heard::Gone);
+                        return;
+                    }
+                    Some(Notice::Alive { rates }) if rates.is_empty() => continue,
+                    Some(Notice::Alive { rates }) => Heard::Rates(rates),
+                    Some(notice) => Heard::Notice(notice),
                 };
-                if notice != Notice::Alive && tell.send(Heard::Notice(notice)).is_err() {
+                if tell.send(heard).is_err() {
                     return;
                 }
             }
@@ -626,13 +701,26 @@ impl Listener {
         let stopped = stop.clone();
         thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
-                if send_notice(&mut talking, &Notice::Alive).is_err() {
+                let rates = reporting.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if send_locked(&talking, &Notice::Alive { rates }).is_err() {
                     return;
                 }
                 thread::sleep(ALIVE_EVERY);
             }
         });
-        Ok(Self { heard, stream, stop })
+        Ok(Self {
+            heard,
+            stream,
+            closer,
+            rates,
+            stop,
+        })
+    }
+
+    /// Sets the rates every `Alive` carries from now on. It never waits on
+    /// the network: the alive thread sends them.
+    pub fn report(&self, rates: Vec<FrameRate>) {
+        *self.rates.lock().unwrap_or_else(PoisonError::into_inner) = rates;
     }
 
     /// The next thing heard, if any.
@@ -646,14 +734,19 @@ impl Listener {
 
     /// Sends `notice` to the other end.
     pub fn send(&mut self, notice: &Notice) -> io::Result<()> {
-        send_notice(&mut self.stream, notice)
+        send_locked(&self.stream, notice)
     }
+}
+
+/// Sends `notice` over a connection shared between threads.
+fn send_locked(stream: &Mutex<TcpStream>, notice: &Notice) -> io::Result<()> {
+    send_notice(&mut stream.lock().unwrap_or_else(PoisonError::into_inner), notice)
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        let _ = self.closer.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -835,6 +928,93 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         Ok(())
+    }
+
+    fn heard_within(listener: &Listener, wait: Duration) -> Option<Heard> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(heard) = listener.next() {
+                return Some(heard);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn rates_ride_on_alive_both_ways() -> Result<(), Error> {
+        let room = Room::open(0, table(Mode::Rollback))?;
+        let (_, stream) = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
+        let guest_end = Listener::new(stream)?;
+        let host_end = Listener::new(next_guest(&room).stream)?;
+        let own = vec![FrameRate::new(2, 41.26, 60.0988)];
+        guest_end.report(own.clone());
+        let wait = ALIVE_EVERY * 3;
+        assert_eq!(heard_within(&host_end, wait), Some(Heard::Rates(own)));
+        let everyone = vec![FrameRate::new(1, 60.0, 60.0), FrameRate::new(2, 41.3, 60.1)];
+        host_end.report(everyone.clone());
+        assert_eq!(heard_within(&guest_end, wait), Some(Heard::Rates(everyone)));
+        assert_eq!(FrameRate::new(2, 41.26, 60.0988).fps, 413);
+        assert_eq!(FrameRate::new(2, 41.26, 0.0).nominal(), None);
+        assert_eq!(FrameRate::new(2, f64::NAN, 1e9).fps, 0);
+        assert_eq!(FrameRate::new(2, 1.0, 1e9).nominal, u16::MAX);
+        Ok(())
+    }
+
+    /// `Notice` exactly as v0.14.0 has it (`git show v0.14.0:crates/overlan-lobby/src/lib.rs`):
+    /// how a player of that version reads what this one sends. The
+    /// cross-version test in `overlan-compat` runs the real v0.14.0 code.
+    mod v0_14_0 {
+        use super::{Deserialize, Member, Peer, Serialize};
+
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub(super) enum Notice {
+            Alive,
+            Roster {
+                players: Vec<Member>,
+                #[serde(default)]
+                max_players: u8,
+            },
+            Start {
+                players: Vec<Member>,
+                peers: Vec<Peer>,
+                #[serde(default)]
+                extra: String,
+            },
+            Save {
+                data: String,
+            },
+            Left {
+                player: u8,
+            },
+        }
+    }
+
+    #[test]
+    fn v0_14_0_reads_an_alive_with_rates_as_alive() {
+        let alive = Notice::Alive {
+            rates: vec![FrameRate::new(1, 59.9, 60.0), FrameRate::new(2, 38.0, 60.0)],
+        };
+        let line = serde_json::to_string(&alive).unwrap_or_else(|e| panic!("{e}"));
+        assert!(line.len() < 120, "small enough to send every second: {line}");
+        let old: v0_14_0::Notice = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert_eq!(old, v0_14_0::Notice::Alive);
+        // Without rates the line is exactly the old one.
+        let empty = serde_json::to_string(&Notice::Alive { rates: Vec::new() }).unwrap_or_default();
+        assert_eq!(
+            empty,
+            serde_json::to_string(&v0_14_0::Notice::Alive).unwrap_or_default()
+        );
+        // And what v0.14.0 sends reads as an `Alive` without rates.
+        let new: Notice = serde_json::from_str(&empty).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(new, Notice::Alive { rates: Vec::new() });
+        // A rate without its nominal (or with fields added later) still reads.
+        let rate: FrameRate =
+            serde_json::from_str(r#"{"player":3,"fps":512,"later":true}"#).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((rate.player, rate.fps, rate.nominal), (3, 512, 0));
     }
 
     #[test]

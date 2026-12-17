@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{Heard, Listener};
+use overlan_lobby::{FrameRate, Heard, Listener};
 
 use super::adpcm;
 use super::repair::{Counts, Repair};
@@ -24,6 +24,7 @@ use super::wire::{self, Packet};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
 use crate::pad::Pad;
+use crate::session::speed::{Rates, SpeedView};
 use crate::session::{PlayerView, Signal, Status};
 
 /// Announce ourselves this often (keeps the host's seat and NAT mapping).
@@ -93,6 +94,12 @@ pub(crate) struct ShareViewer {
     /// (only meaningful when both clocks agree, as in tests on one PC).
     latency: Spread,
     latency_since: Instant,
+    /// How many pictures a second this viewer shows, and how many the
+    /// stream sends (from the host).
+    own_rate: Option<FrameRate>,
+    stream: Option<FrameRate>,
+    /// The host's speed.
+    rates: Rates,
 }
 
 impl std::fmt::Debug for ShareViewer {
@@ -145,6 +152,9 @@ impl ShareViewer {
             names: (String::new(), String::new(), 2),
             latency: Spread::default(),
             latency_since: Instant::now(),
+            own_rate: None,
+            stream: None,
+            rates: Rates::default(),
         })
     }
 
@@ -225,13 +235,7 @@ impl ShareViewer {
             self.last_hello = Some(now);
             self.send(&Packet::Hello);
         }
-        if let Some(seat) = &self.seat
-            && std::iter::from_fn(|| seat.next()).any(|h| h == Heard::Gone)
-        {
-            tracing::info!("the host stopped sharing");
-            self.seat = None;
-            self.host_gone = true;
-        }
+        self.watch_seat(now);
         self.collect();
         let (last_packet, last_picture, ping_ms) = {
             let inbox = lock(&self.inbox);
@@ -293,6 +297,55 @@ impl ShareViewer {
         // The old picture's pixels go back for the next one.
         lock(&self.inbox).spare = std::mem::take(&mut picture.frame.pixels);
         true
+    }
+
+    /// Follows the seat: the host leaving, and how fast everyone goes.
+    fn watch_seat(&mut self, now: Instant) {
+        let Some(seat) = &self.seat else { return };
+        let me = self.names.2;
+        while let Some(heard) = seat.next() {
+            match heard {
+                Heard::Gone => {
+                    tracing::info!("the host stopped sharing");
+                    self.seat = None;
+                    self.host_gone = true;
+                    return;
+                }
+                Heard::Rates(rates) => {
+                    // This viewer's own line says what the stream sends.
+                    if let Some(stream) = rates.iter().find(|r| r.player == me) {
+                        self.stream = Some(*stream);
+                    }
+                    self.rates.hear(&rates, me, now);
+                }
+                Heard::Notice(_) => {}
+            }
+        }
+    }
+
+    /// Tells the host how many pictures a second this viewer shows.
+    pub(crate) fn report_speed(&mut self, fps: Option<f64>) {
+        self.own_rate = fps.map(|fps| FrameRate::new(self.names.2, fps, 0.0));
+        if let Some(seat) = &self.seat {
+            seat.report(self.own_rate.into_iter().collect());
+        }
+    }
+
+    /// The host's speed and this viewer's: the pictures a second it shows
+    /// next to what the stream sends.
+    pub(crate) fn speeds(&self) -> Vec<SpeedView> {
+        let (host, me, number) = &self.names;
+        let host_rate = self.rates.get(1, Instant::now());
+        vec![
+            SpeedView::heard(1, host, host_rate, None),
+            SpeedView::new(
+                usize::from(*number),
+                me,
+                true,
+                self.own_rate.map(|r| r.fps()),
+                self.stream.and_then(|r| r.nominal()),
+            ),
+        ]
     }
 
     fn send(&self, packet: &Packet<'_>) {

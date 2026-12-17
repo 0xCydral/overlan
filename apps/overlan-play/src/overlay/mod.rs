@@ -1,5 +1,6 @@
-//! What Overlan Play draws over the game: who plays and their ping, short
-//! notices, the waiting room, connection messages and the menu.
+//! What Overlan Play draws over the game: who plays and their ping, how
+//! fast each player's game runs, short notices, the waiting room,
+//! connection messages and the menu.
 //!
 //! The overlay is a picture the size of the window with a few opaque
 //! panels (flat, Overlan's colours). It is drawn on the CPU only when
@@ -14,6 +15,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use self::text::{Fonts, Weight};
+use crate::session::speed::{Pace, SpeedView};
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
 use crate::share::quality::Quality;
@@ -67,6 +69,7 @@ pub(crate) enum Item {
     Mute,
     Quality,
     ShowPlayers,
+    ShowFps,
     Fullscreen,
     Controls,
     Quit,
@@ -86,6 +89,8 @@ pub(crate) struct Facts {
     pub(crate) title: String,
     pub(crate) status: Status,
     pub(crate) players: Vec<PlayerView>,
+    /// How fast each player's game runs (empty when playing alone).
+    pub(crate) speeds: Vec<SpeedView>,
     pub(crate) settings: Settings,
     /// The menu's entries (they depend on the session).
     pub(crate) items: Vec<Item>,
@@ -191,6 +196,9 @@ impl Overlay {
         if !lobby && facts.menu.is_none() && facts.settings.show_players && facts.players.len() > 1 {
             painter.players(&facts.players);
         }
+        if !lobby && facts.menu.is_none() && facts.settings.show_fps && facts.speeds.len() > 1 {
+            painter.speeds(&facts.speeds);
+        }
         painter.toasts(&scene.toasts);
     }
 }
@@ -258,6 +266,10 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
             "Mostrar jugadores y ping",
             if settings.show_players { "Sí" } else { "No" }.to_owned(),
         ),
+        Item::ShowFps => (
+            "Mostrar FPS de cada jugador",
+            if settings.show_fps { "Sí" } else { "No" }.to_owned(),
+        ),
         Item::Fullscreen => (
             "Pantalla completa",
             if facts.fullscreen { "Sí" } else { "No" }.to_owned(),
@@ -268,7 +280,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
 }
 
 /// The keyboard layout, for the controls page.
-const CONTROLS: [(&str, &str); 10] = [
+const CONTROLS: [(&str, &str); 11] = [
     ("Flechas", "Cruceta / stick izquierdo"),
     ("X  ·  Z", "A  ·  B"),
     ("S  ·  A", "X  ·  Y"),
@@ -277,6 +289,7 @@ const CONTROLS: [(&str, &str); 10] = [
     ("Enter  ·  Retroceso", "Start  ·  Select"),
     ("I  J  K  L", "Stick derecho"),
     ("F11", "Pantalla completa"),
+    ("F3", "Mostrar u ocultar los FPS"),
     ("Esc", "Menú"),
     ("Mando", "Guide, o Select + Start: menú"),
 ];
@@ -443,6 +456,52 @@ impl Painter<'_> {
             self.text(x, baseline, name, size, Weight::Regular, color::TEXT);
             let ping_x = rect.x + rect.w - pad - self.width(ping, size, Weight::Regular);
             self.text(ping_x, baseline, ping, size, Weight::Regular, color::TEXT_2);
+        }
+    }
+
+    /// Every player's frames per second, small, in the top-right corner:
+    /// the speed in the player's colour when it falls behind.
+    fn speeds(&mut self, speeds: &[SpeedView]) {
+        let (w, _) = self.window();
+        let (pad, row, size) = (self.px(8.0), self.px(20.0), 12.0);
+        let lines: Vec<(String, String, u32)> = speeds.iter().map(speed_line).collect();
+        let name_w = lines
+            .iter()
+            .map(|(name, _, _)| self.width(name, size, Weight::Regular))
+            .max()
+            .unwrap_or(0);
+        let fps_w = lines
+            .iter()
+            .map(|(_, fps, _)| self.width(fps, size, Weight::Bold))
+            .max()
+            .unwrap_or(0);
+        let width = pad * 2 + name_w + self.px(14.0) + fps_w;
+        let rows = i32::try_from(lines.len()).unwrap_or(0);
+        let mut rect = Rect {
+            x: w - self.px(12.0) - width,
+            y: self.px(12.0),
+            w: width,
+            h: pad * 2 + row * rows - self.px(4.0),
+        };
+        // A narrow window with long names: below the players, not over them.
+        let gap = self.px(8.0);
+        if let Some(below) = self
+            .layer
+            .rects
+            .iter()
+            .filter(|r| r.x < rect.x + rect.w + gap && rect.x < r.x + r.w + gap && r.y < rect.y + rect.h)
+            .map(|r| r.y + r.h + gap)
+            .max()
+        {
+            rect.y = below;
+        }
+        self.panel(rect);
+        for (index, (name, fps, colour)) in lines.iter().enumerate() {
+            let top = rect.y + pad + row * i32::try_from(index).unwrap_or(0);
+            let baseline = top + self.px(12.0);
+            self.text(rect.x + pad, baseline, name, size, Weight::Regular, color::TEXT_2);
+            let fps_x = rect.x + rect.w - pad - self.width(fps, size, Weight::Bold);
+            self.text(fps_x, baseline, fps, size, Weight::Bold, *colour);
         }
     }
 
@@ -814,6 +873,24 @@ fn player_line(player: &PlayerView) -> (String, String, u32) {
     (name, ping, colour)
 }
 
+/// A line of the speeds panel: who, their frames per second and its colour
+/// (plain at full speed, amber when clearly behind, red when far behind).
+fn speed_line(speed: &SpeedView) -> (String, String, u32) {
+    let mut name = format!("{}  {}", speed.number, elide(&speed.name, 16));
+    if speed.me {
+        name.push_str(" (tú)");
+    }
+    let Some(fps) = speed.fps else {
+        return (name, "— fps".to_owned(), color::MUTED);
+    };
+    let colour = match speed.pace {
+        Pace::Full => color::TEXT,
+        Pace::Slow => color::WARN,
+        Pace::VerySlow => color::DANGER,
+    };
+    (name, format!("{fps} fps"), colour)
+}
+
 /// Green while the ping feels local, yellow when noticeable, red beyond.
 fn ping_colour(ms: u32) -> u32 {
     match ms {
@@ -839,7 +916,13 @@ pub(crate) fn items(sharing: bool) -> Vec<Item> {
     if sharing {
         items.push(Item::Quality);
     }
-    items.extend([Item::ShowPlayers, Item::Fullscreen, Item::Controls, Item::Quit]);
+    items.extend([
+        Item::ShowPlayers,
+        Item::ShowFps,
+        Item::Fullscreen,
+        Item::Controls,
+        Item::Quit,
+    ]);
     items
 }
 
@@ -877,6 +960,7 @@ mod tests {
                     signal: Signal::Good { ping_ms: Some(42) },
                 },
             ],
+            speeds: Vec::new(),
             settings: Settings::default(),
             items: items(false),
             menu: None,
@@ -938,6 +1022,48 @@ mod tests {
         assert_eq!(elide("Mario Kart Super Circuit", 10), "Mario Kar…");
         assert_eq!(next_quality(Quality::Auto, false), Quality::Low);
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
+    }
+
+    #[test]
+    fn the_speeds_panel_shows_who_falls_behind_and_hides() {
+        let line = |fps, me| speed_line(&SpeedView::new(2, "AkiraRub", me, fps, Some(60.0)));
+        assert_eq!(
+            line(Some(59.6), false),
+            ("2  AkiraRub".into(), "60 fps".into(), color::TEXT)
+        );
+        assert_eq!(line(Some(50.0), true).1, "50 fps");
+        assert_eq!(line(Some(50.0), true).0, "2  AkiraRub (tú)");
+        assert_eq!(line(Some(50.0), false).2, color::WARN);
+        assert_eq!(line(Some(38.0), false).2, color::DANGER);
+        assert_eq!(
+            line(None, false).1,
+            "— fps",
+            "an older Overlan Play does not tell"
+        );
+        assert_eq!(line(None, false).2, color::MUTED);
+
+        let mut overlay = Overlay::new();
+        let now = Instant::now();
+        let mut playing = facts(Status::Playing { ping_ms: Some(42) });
+        playing.speeds = vec![
+            SpeedView::new(1, "Jean", true, Some(60.0), Some(60.0)),
+            SpeedView::new(2, "AkiraRub", false, Some(41.0), Some(60.0)),
+        ];
+        assert!(overlay.update(&playing, (800, 600), 1.0, now));
+        let rects = overlay.layer().rects.clone();
+        assert_eq!(rects.len(), 2, "players and speeds");
+        assert!(
+            rects[1].x + rects[1].w <= 800 && rects[1].x > 400,
+            "top right: {:?}",
+            rects[1]
+        );
+        playing.settings.show_fps = false;
+        assert!(overlay.update(&playing, (800, 600), 1.0, now));
+        assert_eq!(overlay.layer().rects.len(), 1, "hidden");
+        playing.settings.show_fps = true;
+        playing.speeds.truncate(1);
+        assert!(overlay.update(&playing, (800, 600), 1.0, now));
+        assert_eq!(overlay.layer().rects.len(), 1, "nothing to compare alone");
     }
 
     #[test]

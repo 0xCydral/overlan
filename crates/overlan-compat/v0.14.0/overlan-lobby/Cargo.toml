@@ -1,0 +1,22 @@
+# Frozen copy of overlan-lobby as released in Overlan v0.14.0 (see ../README.md).
+# Only this manifest differs from the tag: the package is renamed so it can
+# sit next to the current crate, and dependencies are spelled out because
+# this copy is not a workspace member.
+[package]
+name = "overlan-lobby-v014"
+version = "0.14.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"

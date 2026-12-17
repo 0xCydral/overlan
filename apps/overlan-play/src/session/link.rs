@@ -6,19 +6,24 @@
 //! Wire format of each packet: `u32` length of the payload, `u16` sender id
 //! (both little endian), then the payload. A quiet cable sends an empty
 //! packet from [`HEARTBEAT_ID`] every second, so a dead connection shows.
+//!
+//! Once a second a heartbeat also carries how fast this PC's game runs
+//! ([`encode_rate`]). Older players (v0.14.0) drop heartbeats unread,
+//! whatever they carry, so they keep playing and just never tell theirs.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use overlan_lobby::Room;
+use overlan_lobby::{FrameRate, Room};
 
 use super::Status;
+use super::speed::{self, Rates, SpeedView};
 use crate::libretro::host::{self, Packet};
 use crate::libretro::{Core, netpacket};
 use crate::pad::Pad;
@@ -52,6 +57,34 @@ pub(crate) struct Link {
     connection: Option<Connection>,
     /// The other player was connected and left.
     left: bool,
+    /// This player's name and the other's.
+    names: (String, String),
+    /// How fast this PC's game runs.
+    own_rate: Option<FrameRate>,
+}
+
+/// Marks a heartbeat that carries a speed ([`encode_rate`]).
+const RATE_TAG: u8 = b'r';
+
+/// A speed as a heartbeat's payload: the tag, then the frames per second
+/// and the normal rate in tenths (`u16`, little endian).
+fn encode_rate(rate: FrameRate) -> Vec<u8> {
+    let mut data = vec![RATE_TAG];
+    data.extend_from_slice(&rate.fps.to_le_bytes());
+    data.extend_from_slice(&rate.nominal.to_le_bytes());
+    data
+}
+
+/// The speed a heartbeat carries from player `player`, if any.
+fn decode_rate(data: &[u8], player: u8) -> Option<FrameRate> {
+    match data {
+        [RATE_TAG, f0, f1, n0, n1, ..] => Some(FrameRate {
+            player,
+            fps: u16::from_le_bytes([*f0, *f1]),
+            nominal: u16::from_le_bytes([*n0, *n1]),
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -68,11 +101,16 @@ struct Connection {
     heard: Arc<AtomicU64>,
     opened: Instant,
     frames: u32,
+    /// The speed the writer thread sends with its next heartbeat.
+    report: Arc<Mutex<Option<FrameRate>>>,
+    /// The other player's speed, as the reader thread last heard it.
+    rates: Arc<Mutex<Rates>>,
 }
 
 impl Link {
-    /// Holds the cable in `room`; fails if the core has no link cable.
-    pub(crate) fn host(room: Room) -> Result<Self> {
+    /// Holds the cable in `room` as player `name`; fails if the core has
+    /// no link cable.
+    pub(crate) fn host(room: Room, name: &str) -> Result<Self> {
         ensure_supported()?;
         netpacket::start(HOST_ID);
         tracing::info!("link cable: waiting for the other player");
@@ -80,17 +118,62 @@ impl Link {
             end: End::Host(room),
             connection: None,
             left: false,
+            names: (name.to_owned(), String::new()),
+            own_rate: None,
         })
     }
 
-    /// Plugs into the host's cable over `stream` (from joining its room).
-    pub(crate) fn join(stream: TcpStream) -> Result<Self> {
+    /// Plugs into the cable of `host` over `stream` (from joining its
+    /// room) as player `name`.
+    pub(crate) fn join(stream: TcpStream, name: &str, host: &str) -> Result<Self> {
         ensure_supported()?;
         Ok(Self {
             end: End::Guest(Some(stream)),
             connection: None,
             left: false,
+            names: (
+                if name.is_empty() { "Jugador 2" } else { name }.to_owned(),
+                if host.is_empty() { "Anfitrión" } else { host }.to_owned(),
+            ),
+            own_rate: None,
         })
+    }
+
+    /// This PC's player number (the host is 1) and the other's.
+    fn numbers(&self) -> (usize, usize) {
+        match self.end {
+            End::Host(_) => (1, 2),
+            End::Guest(_) => (2, 1),
+        }
+    }
+
+    /// Tells the other player how fast this game runs (with the next
+    /// heartbeat).
+    pub(crate) fn report_speed(&mut self, fps: Option<f64>, nominal: f64) {
+        let (me, _) = self.numbers();
+        self.own_rate = fps.map(|fps| FrameRate::new(speed::wire_number(me), fps, nominal));
+        if let Some(connection) = &self.connection {
+            *connection.report.lock().unwrap_or_else(PoisonError::into_inner) = self.own_rate;
+        }
+    }
+
+    /// This player's speed and the other's, while the cable is plugged in.
+    pub(crate) fn speeds(&self) -> Vec<SpeedView> {
+        let Some(connection) = &self.connection else {
+            return Vec::new();
+        };
+        let (me, other) = self.numbers();
+        let rate = connection
+            .rates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(speed::wire_number(other), Instant::now());
+        let mut speeds = vec![
+            SpeedView::own(me, &self.names.0, self.own_rate),
+            SpeedView::heard(other, &self.names.1, rate, self.own_rate),
+        ];
+        speeds.sort_by_key(|s| s.number);
+        speeds
     }
 
     pub(crate) fn step(&mut self, core: &mut Core, local: Pad) {
@@ -126,7 +209,14 @@ impl Link {
         }
         let stream = match &mut self.end {
             End::Host(room) => match room.guest() {
-                Some(guest) if netpacket::connected(GUEST_ID) => guest.stream,
+                Some(guest) if netpacket::connected(GUEST_ID) => {
+                    self.names.1 = if guest.name.is_empty() {
+                        format!("Jugador {}", guest.player)
+                    } else {
+                        guest.name
+                    };
+                    guest.stream
+                }
                 _ => return,
             },
             End::Guest(pending) => match pending.take() {
@@ -138,7 +228,8 @@ impl Link {
             End::Host(_) => HOST_ID,
             End::Guest(_) => GUEST_ID,
         };
-        match Connection::open(stream, from) {
+        let (_, other) = self.numbers();
+        match Connection::open(stream, from, speed::wire_number(other)) {
             Ok((connection, inbox)) => {
                 host::set_inbox(Some(inbox));
                 host::set_outbound(Some(connection.outbound.clone()));
@@ -194,8 +285,9 @@ fn ensure_supported() -> Result<()> {
 }
 
 impl Connection {
-    /// Starts the reader and writer threads; this PC sends as `from`.
-    fn open(stream: TcpStream, from: u16) -> io::Result<(Self, Receiver<Packet>)> {
+    /// Starts the reader and writer threads; this PC sends as `from`, the
+    /// other end is player `other`.
+    fn open(stream: TcpStream, from: u16, other: u8) -> io::Result<(Self, Receiver<Packet>)> {
         stream.set_nodelay(true)?;
         let reader = stream.try_clone()?;
         let mut writer = stream.try_clone()?;
@@ -203,14 +295,25 @@ impl Connection {
         let received = Arc::new(AtomicU64::new(0));
         let sent = Arc::new(AtomicU64::new(0));
         let heard = Arc::new(AtomicU64::new(0));
+        let report = Arc::new(Mutex::new(None));
+        let rates = Arc::new(Mutex::new(Rates::default()));
         let opened = Instant::now();
         let (inbox_tx, inbox) = mpsc::channel();
         let (outbound, outbox) = mpsc::channel::<Packet>();
         let flag = alive.clone();
         let count = received.clone();
         let last = heard.clone();
+        let hearing = rates.clone();
         thread::spawn(move || {
-            let mut heard = || last.store(millis_since(opened), Ordering::Relaxed);
+            let mut heard = |beat: &[u8]| {
+                last.store(millis_since(opened), Ordering::Relaxed);
+                if let Some(rate) = decode_rate(beat, other) {
+                    hearing
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .hear(&[rate], 0, Instant::now());
+                }
+            };
             if let Err(error) = read_packets(reader, &inbox_tx, &count, &mut heard) {
                 tracing::debug!(%error, "cable reader stopped");
             }
@@ -218,20 +321,35 @@ impl Connection {
         });
         let flag = alive.clone();
         let count = sent.clone();
+        let reporting = report.clone();
         thread::spawn(move || {
+            let mut last_report = Instant::now();
             loop {
-                let (id, data) = match outbox.recv_timeout(HEARTBEAT_EVERY) {
-                    Ok((_, data)) => (from, data),
-                    Err(RecvTimeoutError::Timeout) => (HEARTBEAT_ID, Vec::new()),
+                let mut packets = match outbox.recv_timeout(HEARTBEAT_EVERY) {
+                    Ok((_, data)) => vec![(from, data)],
+                    Err(RecvTimeoutError::Timeout) => Vec::new(),
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
-                if let Err(error) = write_packet(&mut writer, id, &data) {
-                    tracing::warn!(%error, "the cable connection broke");
-                    flag.store(false, Ordering::Relaxed);
-                    return;
+                // A heartbeat when the cable was quiet, and one with this
+                // PC's speed once a second however busy it is.
+                let rate = (last_report.elapsed() >= speed::REPORT_EVERY)
+                    .then(|| *reporting.lock().unwrap_or_else(PoisonError::into_inner))
+                    .flatten();
+                if let Some(rate) = rate {
+                    last_report = Instant::now();
+                    packets.push((HEARTBEAT_ID, encode_rate(rate)));
+                } else if packets.is_empty() {
+                    packets.push((HEARTBEAT_ID, Vec::new()));
                 }
-                if id != HEARTBEAT_ID {
-                    count.fetch_add(1, Ordering::Relaxed);
+                for (id, data) in packets {
+                    if let Err(error) = write_packet(&mut writer, id, &data) {
+                        tracing::warn!(%error, "the cable connection broke");
+                        flag.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    if id != HEARTBEAT_ID {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         });
@@ -245,6 +363,8 @@ impl Connection {
                 frames: 0,
                 heard,
                 opened,
+                report,
+                rates,
             },
             inbox,
         ))
@@ -276,12 +396,13 @@ impl Connection {
 }
 
 /// Reads packets into `inbox` until the connection ends; `heard` runs for
-/// every packet, heartbeats included.
+/// every packet, heartbeats included, with what a heartbeat carries (empty
+/// for the core's packets).
 fn read_packets(
     mut stream: impl Read,
     inbox: &Sender<Packet>,
     count: &AtomicU64,
-    heard: &mut impl FnMut(),
+    heard: &mut impl FnMut(&[u8]),
 ) -> io::Result<()> {
     let mut header = [0u8; 6];
     loop {
@@ -293,10 +414,11 @@ fn read_packets(
         }
         let mut data = vec![0u8; len];
         stream.read_exact(&mut data)?;
-        heard();
         if from == HEARTBEAT_ID {
+            heard(&data);
             continue;
         }
+        heard(&[]);
         count.fetch_add(1, Ordering::Relaxed);
         if inbox.send((from, data)).is_err() {
             return Ok(());
@@ -326,7 +448,7 @@ mod tests {
         write_packet(&mut wire, 1, b"trade").unwrap_or_else(|e| panic!("{e}"));
         write_packet(&mut wire, 0, b"").unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = mpsc::channel();
-        let end = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut || {});
+        let end = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut |_| {});
         assert_eq!(end.map_err(|e| e.kind()), Err(io::ErrorKind::UnexpectedEof));
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
@@ -341,9 +463,54 @@ mod tests {
         write_packet(&mut wire, 1, b"trade").unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = mpsc::channel();
         let mut heard = 0;
-        let _ = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut || heard += 1);
+        let _ = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut |_| heard += 1);
         assert_eq!(heard, 2);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![(1, b"trade".to_vec())]);
+    }
+
+    /// The reader of v0.14.0 (`git show v0.14.0:apps/overlan-play/src/session/link.rs`),
+    /// as it handles packets: a heartbeat is skipped whatever it carries.
+    fn v0_14_0_read_packets(mut stream: impl Read, inbox: &Sender<Packet>) -> io::Result<()> {
+        let mut header = [0u8; 6];
+        loop {
+            stream.read_exact(&mut header)?;
+            let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            let from = u16::from_le_bytes([header[4], header[5]]);
+            if len > MAX_PACKET {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "packet too large"));
+            }
+            let mut data = vec![0u8; len];
+            stream.read_exact(&mut data)?;
+            if from == HEARTBEAT_ID {
+                continue;
+            }
+            if inbox.send((from, data)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+
+    #[test]
+    fn a_heartbeat_carries_the_speed_and_v0_14_0_skips_it() {
+        let rate = FrameRate::new(1, 42.5, 59.7);
+        let mut wire = Vec::new();
+        write_packet(&mut wire, HEARTBEAT_ID, &encode_rate(rate)).unwrap_or_else(|e| panic!("{e}"));
+        write_packet(&mut wire, 1, b"trade").unwrap_or_else(|e| panic!("{e}"));
+        write_packet(&mut wire, HEARTBEAT_ID, b"").unwrap_or_else(|e| panic!("{e}"));
+        let (tx, rx) = mpsc::channel();
+        let mut beats = Vec::new();
+        let _ = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut |beat| {
+            beats.push(decode_rate(beat, 1));
+        });
+        assert_eq!(beats, vec![Some(rate), None, None]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![(1, b"trade".to_vec())]);
+        // v0.14.0 hands the core exactly the same and nothing else.
+        let (tx, rx) = mpsc::channel();
+        let end = v0_14_0_read_packets(wire.as_slice(), &tx);
+        assert_eq!(end.map_err(|e| e.kind()), Err(io::ErrorKind::UnexpectedEof));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![(1, b"trade".to_vec())]);
+        assert_eq!(decode_rate(b"x", 1), None);
+        assert_eq!(decode_rate(&[RATE_TAG, 1], 1), None);
     }
 
     #[test]
@@ -353,7 +520,7 @@ mod tests {
         wire.extend_from_slice(&0u16.to_le_bytes());
         let (tx, _rx) = mpsc::channel();
         assert_eq!(
-            read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut || {}).map_err(|e| e.kind()),
+            read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut |_| {}).map_err(|e| e.kind()),
             Err(io::ErrorKind::InvalidData)
         );
         assert!(write_packet(&mut Vec::new(), 0, &vec![0; MAX_PACKET + 1]).is_err());

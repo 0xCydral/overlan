@@ -28,6 +28,7 @@ use crate::overlay::{self, Facts, Item, Menu, Overlay};
 use crate::pad::Pad;
 use crate::pointer::{Mouse, Touch};
 use crate::save;
+use crate::session::speed::Meter;
 use crate::session::{News, Session, Status};
 use crate::settings::Settings;
 use crate::video::Presenter;
@@ -110,8 +111,11 @@ pub(crate) struct App {
     last_status: Option<Status>,
     /// When the status last changed.
     status_since: Instant,
-    /// How fast the game really runs (debug log).
+    /// How fast the game really runs (debug log, slowness warning) and how
+    /// fast this PC manages on its own (told to the other players).
     speed: Speed,
+    /// Pictures of a shared screen shown since the last tick (watching).
+    presented: u32,
     /// When the player was last told the game runs slowly.
     slow_warned: Option<Instant>,
     /// The test player (see [`Bot`]).
@@ -119,7 +123,8 @@ pub(crate) struct App {
     error: Option<anyhow::Error>,
 }
 
-/// Frames run and the time they took, logged every few seconds.
+/// Frames run and the time they took, logged every few seconds; and this
+/// PC's own speed, measured every second (see [`Meter`]).
 #[derive(Debug)]
 struct Speed {
     since: Instant,
@@ -127,6 +132,7 @@ struct Speed {
     busy: Duration,
     /// The slowest frame.
     worst: Duration,
+    meter: Meter,
 }
 
 impl Speed {
@@ -138,7 +144,14 @@ impl Speed {
             frames: 0,
             busy: Duration::ZERO,
             worst: Duration::ZERO,
+            meter: Meter::new(Instant::now()),
         }
+    }
+
+    /// Starts the log's figures over, keeping the meter.
+    fn restart(&mut self) {
+        let meter = std::mem::replace(&mut self.meter, Meter::new(Instant::now()));
+        *self = Self { meter, ..Self::new() };
     }
 
     /// Counts a frame; every few seconds, returns how many frames a second
@@ -164,7 +177,7 @@ impl Speed {
                 sound_ms = format!("{queued_ms:.0}"),
                 "speed"
             );
-            *self = Self::new();
+            self.restart();
             return Some(fps);
         }
         None
@@ -225,6 +238,7 @@ impl App {
             last_status: None,
             status_since: Instant::now(),
             speed: Speed::new(),
+            presented: 0,
             slow_warned: None,
             bot: Bot::from_env(),
             error: None,
@@ -319,6 +333,7 @@ impl App {
             }
             // The menu takes the controls; alone, it also pauses the game.
             let paused = self.menu.is_some() && self.session.can_pause();
+            let mut counted = None;
             if !paused {
                 let pad = match &mut self.bot {
                     Some(bot) => {
@@ -333,12 +348,15 @@ impl App {
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
                 self.update_touch();
                 let started = Instant::now();
-                if let Err(error) = self.session.step(self.core.as_mut(), local) {
-                    tracing::error!(%error, "the session stopped");
-                    self.error = Some(error);
-                    event_loop.exit();
-                    return;
-                }
+                let frames_run = match self.session.step(self.core.as_mut(), local) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        tracing::error!(%error, "the session stopped");
+                        self.error = Some(error);
+                        event_loop.exit();
+                        return;
+                    }
+                };
                 if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio) {
                     self.warn_if_slow(fps, now);
                 }
@@ -346,6 +364,8 @@ impl App {
                 if let Err(error) = self.share_frame(&sound) {
                     tracing::warn!(%error, "sharing the picture failed");
                 }
+                // A viewer runs no game: its frames are the pictures it shows.
+                counted = Some(frames_run + std::mem::take(&mut self.presented));
                 ran = true;
             }
             if paused {
@@ -354,8 +374,18 @@ impl App {
             }
             let pace = self.session.pace();
             self.audio.set_pace(pace);
-            self.next_frame += self.frame_time.mul_f64(pace);
+            let slot = self.frame_time.mul_f64(pace);
+            if let Some(count) = counted {
+                let waits = self.session.waits_for_others();
+                self.speed.meter.tick(count, slot, self.frame_time, waits);
+            }
+            self.next_frame += slot;
             frames += 1;
+        }
+        if let Some(fps) = self.speed.meter.sample(now) {
+            let nominal = 1.0 / self.frame_time.as_secs_f64();
+            tracing::debug!(fps = ?fps.map(|f| format!("{f:.1}")), "own speed");
+            self.session.report_speed(fps, nominal);
         }
         if now >= self.next_frame {
             self.next_frame = now + self.frame_time; // too far behind: resync
@@ -434,6 +464,7 @@ impl App {
             title: self.game.clone(),
             status: self.session.status(),
             players: self.session.players(),
+            speeds: self.session.speeds(),
             settings: self.settings.clone(),
             items: overlay::items(sharing),
             menu: self.menu,
@@ -542,6 +573,10 @@ impl App {
                 self.settings.show_players = !self.settings.show_players;
                 self.settings_changed();
             }
+            Item::ShowFps => {
+                self.settings.show_fps = !self.settings.show_fps;
+                self.settings_changed();
+            }
             Item::Fullscreen => self.toggle_fullscreen(),
             Item::Controls if nav == Nav::Accept => {
                 if let Some(menu) = &mut self.menu {
@@ -634,7 +669,10 @@ impl App {
         };
         let geometry = self.av.geometry;
         let layer = self.overlay.layer();
+        let watching = matches!(self.session, Session::View(_));
+        let mut fresh = false;
         let result = host::with(|h| {
+            fresh = h.frame_ready;
             h.frame_ready = false;
             let aspect = shown_aspect(geometry, &h.frame);
             match screen {
@@ -644,6 +682,9 @@ impl App {
         });
         if let Err(error) = result {
             tracing::warn!(%error, "drawing failed");
+        } else if fresh && watching {
+            // What a viewer really shows (see `tick`).
+            self.presented += 1;
         }
     }
 
@@ -656,6 +697,11 @@ impl App {
             match code {
                 KeyCode::F11 => {
                     self.toggle_fullscreen();
+                    return;
+                }
+                KeyCode::F3 => {
+                    self.settings.show_fps = !self.settings.show_fps;
+                    self.settings_changed();
                     return;
                 }
                 KeyCode::Escape => {
