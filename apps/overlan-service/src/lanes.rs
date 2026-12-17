@@ -136,7 +136,7 @@ mod bench {
         let target = sink.local_addr().unwrap_or_else(|e| panic!("addr: {e}"));
         let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("out: {e}"));
         let payload = [0u8; 1200];
-        let work = |_: &()| {
+        let work = || {
             // One datagram out, as the actor's `pump` does per packet.
             let _ = out.send_to(&payload, target);
         };
@@ -157,11 +157,11 @@ mod bench {
                     .unwrap_or_else(|_| panic!("send"));
                 let mut handled = 0;
                 while handled <= backlog {
-                    let Some((event, queued)) = lanes.recv().await else {
+                    let Some(((), queued)) = lanes.recv().await else {
                         break;
                     };
                     handled += 1;
-                    work(&event);
+                    work();
                     // The small one is the last bulk event, or the first fast one.
                     if (!two_lanes && handled == backlog + 1) || (two_lanes && handled == 1) {
                         waits[i] = queued.elapsed();
