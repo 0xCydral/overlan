@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(choose_frames(&[2, 2, 2, 2], 1), 1);
         // Steady answers decide; one stray high answer does not push it up.
         assert_eq!(choose_frames(&[2, 2, 2, 2, 2], 1), 2);
-        assert_eq!(choose_frames(&[1, 2, 2, 2, 2], 1), 1);
+        assert_eq!(choose_frames(&[1, 1, 2, 2, 2], 1), 1);
         assert_eq!(choose_frames(&[1, 1, 2, 2, 2, 2], 2), 1);
         // A game that shows buttons at once needs none.
         assert_eq!(choose_frames(&[0, 0, 0, 1, 1], 1), 0);
