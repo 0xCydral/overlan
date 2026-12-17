@@ -302,8 +302,8 @@ impl App {
                     return;
                 }
                 self.speed.frame(started.elapsed());
-                self.after_frame();
-                if let Err(error) = self.share_frame() {
+                let sound = self.after_frame();
+                if let Err(error) = self.share_frame(&sound) {
                     tracing::warn!(%error, "sharing the picture failed");
                 }
                 ran = true;
@@ -499,8 +499,9 @@ impl App {
         }
     }
 
-    /// Picks up what the core produced during a frame.
-    fn after_frame(&mut self) {
+    /// Picks up what the core produced during a frame and plays its sound;
+    /// returns that sound, which a shared game also sends to its viewers.
+    fn after_frame(&mut self) -> Vec<i16> {
         let (audio, av_info, geometry) =
             host::with(|h| (std::mem::take(&mut h.audio), h.av_info.take(), h.geometry.take()));
         if let Some(info) = av_info {
@@ -519,18 +520,19 @@ impl App {
             }
         }
         self.audio.push(&audio);
+        audio
     }
 
     /// Sends the frame to the viewers when sharing; an OpenGL picture is
     /// read back from the graphics card first.
-    fn share_frame(&mut self) -> Result<()> {
+    fn share_frame(&mut self, sound: &[i16]) -> Result<()> {
         if !self.session.shares() {
             return Ok(());
         }
         if let Some(Screen::Gl(presenter)) = &mut self.screen {
             host::with(|h| presenter.read_back(&mut h.frame));
         }
-        self.session.send_shared(self.core.as_ref())
+        self.session.send_shared(self.core.as_ref(), sound)
     }
 
     fn redraw(&mut self) {

@@ -216,9 +216,9 @@ impl Session {
     }
 
     /// Streams the frame that just ran (sharing only).
-    pub(crate) fn send_shared(&mut self, core: Option<&Core>) -> Result<()> {
+    pub(crate) fn send_shared(&mut self, core: Option<&Core>, sound: &[i16]) -> Result<()> {
         match (self, core) {
-            (Self::Share(share), Some(core)) => share.send(core),
+            (Self::Share(share), Some(core)) => share.send(core, sound),
             _ => Ok(()),
         }
     }

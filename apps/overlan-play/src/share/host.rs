@@ -182,8 +182,8 @@ impl ShareHost {
         }
     }
 
-    /// Streams the frame that just ran to every viewer.
-    pub(crate) fn send(&mut self, core: &Core) -> Result<()> {
+    /// Streams the frame that just ran, and its `sound`, to every viewer.
+    pub(crate) fn send(&mut self, core: &Core, sound: &[i16]) -> Result<()> {
         if self.viewers.is_empty() {
             return Ok(());
         }
@@ -191,7 +191,7 @@ impl ShareHost {
         if self.shown.is_multiple_of(self.rate.send_every()) || self.key {
             self.send_picture(core)?;
         }
-        self.send_sound(core);
+        self.send_sound(core.av.timing.sample_rate, sound);
         let now = Instant::now();
         if self
             .last_alive
@@ -300,13 +300,15 @@ impl ShareHost {
         Ok(())
     }
 
-    fn send_sound(&mut self, core: &Core) {
-        let samples = host::with(|h| h.audio.clone());
+    /// Sends `samples` (interleaved stereo). The caller hands them over: the
+    /// frame loop has already taken them out of the host to play them here,
+    /// so reading the host's buffer at this point would always find it empty.
+    fn send_sound(&mut self, sample_rate: f64, samples: &[i16]) {
         if samples.is_empty() {
             return;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // sample rates fit
-        let rate = core.av.timing.sample_rate.round() as u32;
+        let rate = sample_rate.round() as u32;
         // One block per datagram.
         for chunk in samples.chunks((wire::MAX_PAYLOAD - 16) * 2) {
             let block = self.audio.encode(chunk);
