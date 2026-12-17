@@ -7,10 +7,13 @@ pub(crate) mod adpcm;
 pub(crate) mod encoder;
 pub(crate) mod external;
 mod host;
+mod ltr;
 pub(crate) mod opus;
+mod profile;
 pub(crate) mod quality;
 mod repair;
 mod stats;
+mod stream;
 pub(crate) mod video;
 mod viewer;
 pub(crate) mod wire;
@@ -40,3 +43,11 @@ fn roomy(socket: &std::net::UdpSocket) {
 #[cfg(test)]
 #[path = "wire_v0_14_1.rs"]
 mod wire_v0_14_1;
+
+/// Test knob `OVERLAN_PLAY_SHARE_KEYS_ONLY=1`: neither repair a loss from a
+/// long-term reference nor split viewers into streams, as v0.14.x (a lost
+/// picture costs a key frame), to compare against the same build.
+pub(crate) fn keys_only() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| std::env::var_os("OVERLAN_PLAY_SHARE_KEYS_ONLY").is_some())
+}

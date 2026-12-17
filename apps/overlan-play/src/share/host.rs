@@ -5,7 +5,6 @@
 //! its sound, so any source of pictures can use it; [`ShareHost::step`] and
 //! [`ShareHost::send`] connect it to the emulator.
 
-use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -14,11 +13,14 @@ use anyhow::{Context, Result};
 use overlan_lobby::{FrameRate, Heard, Listener, Room};
 
 use super::adpcm;
-use super::encoder::VideoEncoder;
+use super::encoder::{Request, VideoEncoder};
+use super::ltr::{self, Action};
 use super::opus;
+use super::profile::{self, Candidate, Health, Move};
 use super::quality::{self, Quality, Rate};
 use super::stats::{self, Spread, Timing};
-use super::wire::{self, Packet, Picture};
+use super::stream::{Stream, Which};
+use super::wire::{self, Kind, Packet, Picture};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
@@ -37,10 +39,19 @@ const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// How often the host measures each viewer's ping.
 const PING_EVERY: Duration = Duration::from_secs(1);
-/// Frames kept to send again when a viewer asks (about two seconds).
-const KEEP_FRAMES: usize = 120;
 /// A viewer's report older than this no longer counts.
 const REPORT_FRESH: Duration = Duration::from_secs(3);
+/// The lighter stream's bitrate scale at most.
+const LOW_SCALE: f64 = 0.6;
+/// A frame of the game, in milliseconds (the budget of both encoders).
+const FRAME_MS: f64 = 1000.0 / 60.0;
+/// How often viewers are reassigned to streams.
+const BALANCE_EVERY: Duration = Duration::from_millis(500);
+/// After the PC proved unable to encode two streams, the lighter one is not
+/// tried again for this long.
+const LOW_BAN: Duration = Duration::from_secs(60);
+/// A lighter stream nobody follows is dropped after this long.
+const LOW_IDLE: Duration = Duration::from_secs(5);
 /// Key requests this soon after a viewer's first key frame went out may
 /// have crossed it on the way: not counted as loss.
 const KEY_SETTLE: Duration = Duration::from_secs(1);
@@ -68,6 +79,16 @@ struct Viewer {
     /// They announced they can play Opus sound; until then (and always for a
     /// v0.14.x viewer, which cannot) they get ADPCM.
     opus: bool,
+    /// What they announced they can do beyond v0.14.x (see [`wire::CAP_RECOVER`]).
+    caps: u8,
+    /// The stream they follow, since when, and how well it goes for them.
+    stream: Which,
+    since: Instant,
+    health: Health,
+    /// Times they went back to the main stream and struggled again, and when
+    /// they last went back.
+    strikes: u32,
+    returned: Option<Instant>,
 }
 
 /// A shared game.
@@ -76,15 +97,19 @@ pub(crate) struct ShareHost {
     room: Room,
     socket: UdpSocket,
     viewers: Vec<Viewer>,
-    encoder: Option<VideoEncoder>,
-    rate: Rate,
+    /// The main stream and the lighter one (see [`Which`]).
+    streams: [Stream; 2],
+    /// Whether the lighter stream is in use, and since when it has had no
+    /// viewer; it is not started again before `low_banned`.
+    low_empty: Option<Instant>,
+    low_banned: Option<Instant>,
+    /// The last time viewers were reassigned to streams.
+    last_balance: Option<Instant>,
+    /// Pixels of the last picture (to guess what encoding costs).
+    pixels: u32,
     frame: u32,
     /// Frames run, to send every other one at low quality.
     shown: u32,
-    key: bool,
-    last_key: Option<Instant>,
-    /// The datagrams of the last frames sent, to send again on request.
-    sent: VecDeque<(u32, Vec<Vec<u8>>)>,
     audio: adpcm::Encoder,
     audio_seq: u32,
     /// Opus sound, for the viewers that can play it (none: it was not
@@ -115,6 +140,14 @@ struct Figures {
     pictures: u32,
     keys: u32,
     key_requests: u32,
+    recover_requests: u32,
+    recoveries: u32,
+    /// Viewers moved between the main and the lower stream.
+    moves: u32,
+    /// Largest picture of any kind, of a key picture, of a recovery (bytes).
+    biggest: usize,
+    biggest_key: usize,
+    biggest_recovery: usize,
     nacks: u32,
     /// Fragments sent again.
     resent: u32,
@@ -136,6 +169,12 @@ impl Figures {
             pictures: 0,
             keys: 0,
             key_requests: 0,
+            recover_requests: 0,
+            recoveries: 0,
+            moves: 0,
+            biggest: 0,
+            biggest_key: 0,
+            biggest_recovery: 0,
             nacks: 0,
             resent: 0,
             bytes: 0,
@@ -191,13 +230,13 @@ impl ShareHost {
             room,
             socket,
             viewers: Vec::new(),
-            encoder: None,
-            rate: Rate::new(quality),
+            streams: [Stream::new(quality), Stream::new(Quality::Auto)],
+            low_empty: None,
+            low_banned: None,
+            last_balance: None,
+            pixels: 0,
             frame: 0,
             shown: 0,
-            key: true,
-            last_key: None,
-            sent: VecDeque::new(),
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
             opus: new_opus(),
@@ -216,9 +255,9 @@ impl ShareHost {
 
     /// Changes the picture quality.
     pub(crate) fn set_quality(&mut self, quality: Quality) {
-        if quality != self.rate.quality() {
+        if quality != self.streams[0].rate.quality() {
             tracing::info!(?quality, "shared picture quality changed");
-            self.rate = Rate::new(quality);
+            self.streams[0].rate = Rate::new(quality);
         }
     }
 
@@ -262,7 +301,7 @@ impl ShareHost {
     /// Whether a viewer waits for a key frame (a picture source that only
     /// sends changes should then send its last picture again).
     pub(crate) fn wants_key(&self) -> bool {
-        self.key && !self.viewers.is_empty()
+        self.streams.iter().any(|s| s.key) && !self.viewers.is_empty()
     }
 
     /// Every viewer's controls by player number, about to be played.
@@ -302,8 +341,15 @@ impl ShareHost {
                 keyed: None,
                 seat,
                 opus: false,
+                caps: 0,
+                stream: Which::Main,
+                since: now,
+                health: Health::new(now),
+                strikes: 0,
+                returned: None,
             });
-            self.key = true;
+            // A newcomer starts on the main stream, from a key picture.
+            self.streams[0].key = true;
         }
     }
 
@@ -422,7 +468,7 @@ impl ShareHost {
         self.send_sound(sample_rate, sound);
         if let Some((frame, aspect)) = picture {
             self.shown = self.shown.wrapping_add(1);
-            if self.shown.is_multiple_of(self.rate.send_every()) || self.key {
+            if self.shown.is_multiple_of(self.streams[0].rate.send_every()) || self.streams[0].key {
                 self.send_picture(frame, aspect)?;
             }
         }
@@ -432,7 +478,8 @@ impl ShareHost {
             .is_none_or(|t| now.duration_since(t) >= ALIVE_EVERY)
         {
             self.last_alive = Some(now);
-            self.broadcast(&Packet::Hello { caps: 0 }.encode());
+            let caps = self.caps();
+            self.broadcast(&Packet::Hello { caps }.encode());
         }
         if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
             self.last_ping = Some(now);
@@ -454,16 +501,23 @@ impl ShareHost {
             pictures = figures.pictures,
             keys = figures.keys,
             key_requests = figures.key_requests,
+            recover_requests = figures.recover_requests,
+            recoveries = figures.recoveries,
+            moves = figures.moves,
+            biggest_kb = figures.biggest / 1024,
+            biggest_key_kb = figures.biggest_key / 1024,
+            biggest_recovery_kb = figures.biggest_recovery / 1024,
+            low_viewers = self.viewers.iter().filter(|v| v.stream == Which::Low).count(),
             nacks = figures.nacks,
             resent = figures.resent,
             kbps = stats::kbps(figures.bytes, figures.since, now),
             audio_kbps = stats::kbps(figures.audio_bytes, figures.since, now),
             opus_viewers = self.viewers.iter().filter(|v| v.opus).count(),
             encode_ms = figures.encode.show(),
-            encoder = self.encoder.as_ref().map_or("-", VideoEncoder::label),
+            encoder = self.streams[0].encoder.as_ref().map_or("-", VideoEncoder::label),
             input_ms = figures.input.show(),
             parity_group = figures.parity_group,
-            scale = format!("{:.2}", self.rate.current()),
+            scale = format!("{:.2}", self.streams[0].rate.current()),
             ?pings,
             ?losses,
             "share host figures"
@@ -476,6 +530,7 @@ impl ShareHost {
         u32::try_from(now.duration_since(self.epoch).as_millis()).unwrap_or(u32::MAX)
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per kind of packet
     fn receive(&mut self, now: Instant) {
         let mut buffer = [0u8; 2048];
         loop {
@@ -486,11 +541,17 @@ impl ShareHost {
                 Err(_) => continue,
             };
             let stamp_now = self.stamp(now);
-            let Some(viewer) = self.viewers.iter_mut().find(|v| v.addr == from) else {
+            let Some(index) = self.viewers.iter().position(|v| v.addr == from) else {
                 continue; // only seated players are heard
             };
-            viewer.seen = now;
-            match Packet::decode(&buffer[..len]) {
+            self.viewers[index].seen = now;
+            let packet = Packet::decode(&buffer[..len]);
+            let viewer_counts = matches!(
+                packet,
+                Some(Packet::KeyRequest | Packet::Recover { .. } | Packet::Report { .. })
+            ) && self.speaks_for_stream(index, now);
+            let viewer = &mut self.viewers[index];
+            match packet {
                 Some(Packet::Input { seq, pad, stamp }) => {
                     if viewer
                         .seq
@@ -505,27 +566,61 @@ impl ShareHost {
                 }
                 Some(Packet::KeyRequest) => {
                     self.figures.key_requests += 1;
-                    if self
+                    let which = viewer.stream;
+                    let stream = &mut self.streams[which.index()];
+                    if stream
                         .last_key
                         .is_none_or(|t| now.duration_since(t) > KEY_REQUEST_GAP)
                     {
-                        self.key = true;
+                        stream.key = true;
                         // A picture lost for good (not the first one a new
                         // viewer waits for): the network may be struggling.
                         if viewer
                             .keyed
                             .is_some_and(|sent| now.duration_since(sent) > KEY_SETTLE)
                         {
-                            self.rate.loss(now);
+                            viewer.health.trouble(now);
+                            if viewer_counts {
+                                stream.rate.loss(now);
+                            }
                         }
                     }
+                }
+                Some(Packet::Recover { newest }) => {
+                    self.figures.recover_requests += 1;
+                    let which = viewer.stream;
+                    let stream = &mut self.streams[which.index()];
+                    // A recovery already on its way (sent after what the
+                    // viewer has heard of) is what it is waiting for.
+                    let served = stream
+                        .last_recovery
+                        .is_some_and(|sent| newest < sent && self.frame.wrapping_sub(sent) < 30);
+                    if !served {
+                        stream.recover = true;
+                        if viewer
+                            .keyed
+                            .is_some_and(|sent| now.duration_since(sent) > KEY_SETTLE)
+                        {
+                            viewer.health.trouble(now);
+                            if viewer_counts {
+                                stream.rate.loss(now);
+                            }
+                        }
+                    }
+                }
+                Some(Packet::LtrMark { frame, idr, num }) => {
+                    let player = viewer.player;
+                    self.streams[viewer.stream.index()]
+                        .gate
+                        .hear(player, ltr::Mark { frame, idr, num }, now);
                 }
                 Some(Packet::Nack { frame, missing }) => {
                     self.figures.nacks += 1;
                     // On a full connection copies only add to the queue;
                     // the viewer skips to a key frame instead.
-                    if !self.rate.congested(now) {
-                        self.resend(frame, &missing, from);
+                    let which = viewer.stream;
+                    if !self.streams[which.index()].rate.congested(now) {
+                        self.resend(which, frame, &missing, from);
                     }
                 }
                 Some(Packet::Report {
@@ -533,13 +628,21 @@ impl ShareHost {
                     queued_ms,
                 }) => {
                     viewer.loss = Some((loss_permille, now));
-                    self.rate.report(loss_permille, queued_ms, now);
+                    viewer.health.report(loss_permille, queued_ms, now);
+                    // A viewer judged on its own does not drag the stream it
+                    // shares down while others do fine; it moves instead.
+                    if viewer_counts {
+                        self.streams[viewer.stream.index()]
+                            .rate
+                            .report(loss_permille, queued_ms, now);
+                    }
                 }
                 Some(Packet::Ping { stamp }) => {
                     let _ = self.socket.send_to(&Packet::Pong { stamp }.encode(), from);
                 }
                 Some(Packet::Hello { caps }) => {
                     viewer.opus = plays_opus(caps, self.opus.is_some());
+                    viewer.caps = caps;
                 }
                 Some(Packet::Pong { stamp }) => {
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
@@ -550,10 +653,10 @@ impl ShareHost {
         }
     }
 
-    /// Sends fragments of a recent frame again to one viewer (`missing`
-    /// empty: all of it).
-    fn resend(&mut self, frame: u32, missing: &[u16], to: SocketAddr) {
-        let Some((_, datagrams)) = self.sent.iter().find(|(f, _)| *f == frame) else {
+    /// Sends fragments of a recent frame of stream `which` again to one
+    /// viewer (`missing` empty: all of it).
+    fn resend(&mut self, which: Which, frame: u32, missing: &[u16], to: SocketAddr) {
+        let Some((_, datagrams)) = self.streams[which.index()].sent.iter().find(|(f, _)| *f == frame) else {
             return; // too old: the viewer will ask for a key frame
         };
         let indices: Vec<usize> = if missing.is_empty() {
@@ -576,10 +679,12 @@ impl ShareHost {
         self.figures.bytes += bytes;
     }
 
-    /// The worst loss viewers reported lately, per thousand.
-    fn worst_loss(&self, now: Instant) -> u16 {
+    /// The worst loss the viewers of stream `which` reported lately, per
+    /// thousand.
+    fn worst_loss(&self, which: Which, now: Instant) -> u16 {
         self.viewers
             .iter()
+            .filter(|v| v.stream == which)
             .filter_map(|v| v.loss)
             .filter(|(_, at)| now.duration_since(*at) < REPORT_FRESH)
             .map(|(loss, _)| loss)
@@ -587,19 +692,97 @@ impl ShareHost {
             .unwrap_or(0)
     }
 
+    /// What the host announces it can do (see [`wire::CAP_RECOVER`]).
+    fn caps(&self) -> u8 {
+        let recovers = !super::keys_only()
+            && self.streams[0]
+                .encoder
+                .as_ref()
+                .is_some_and(VideoEncoder::recovers);
+        if recovers { wire::CAP_RECOVER } else { 0 }
+    }
+
+    /// Whether a viewer's reports speak for the stream it follows: not when
+    /// it struggles while another viewer of the same stream does not, and
+    /// can move to the lighter one.
+    fn speaks_for_stream(&mut self, index: usize, now: Instant) -> bool {
+        if super::keys_only() {
+            return true;
+        }
+        let me = &mut self.viewers[index];
+        if me.stream != Which::Main || me.caps & wire::CAP_PROFILES == 0 || !me.health.struggling(now) {
+            return true;
+        }
+        let which = me.stream;
+        let others_fine = self
+            .viewers
+            .iter_mut()
+            .enumerate()
+            .any(|(i, v)| i != index && v.stream == which && !v.health.struggling(now));
+        !others_fine
+    }
+
     fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
         let now = Instant::now();
-        let scale = self.rate.scale(now);
-        self.encoder = VideoEncoder::for_frame(self.encoder.take(), frame, scale)?;
-        let Some(encoder) = &mut self.encoder else {
-            return Ok(());
-        };
-        let begun = Instant::now();
-        let (bitstream, key) = encoder.encode(frame, self.key)?;
-        self.figures.encode.add(begun.elapsed());
-        if bitstream.is_empty() {
+        self.pixels = frame.width * frame.height;
+        self.settle(now);
+        let number = self.frame.wrapping_add(1);
+        if !self.send_stream(Which::Main, frame, aspect, number, now)? {
             return Ok(());
         }
+        self.frame = number;
+        self.figures.pictures += 1;
+        self.stream.0 += 1;
+        // The lighter stream gets the even pictures, from the same source.
+        if self.viewers.iter().any(|v| v.stream == Which::Low) && number.is_multiple_of(2) {
+            self.send_stream(Which::Low, frame, aspect, number, now)?;
+        }
+        Ok(())
+    }
+
+    /// Encodes `frame` as picture `number` of stream `which` and sends it to
+    /// the viewers that follow it; `false` when nothing came out.
+    fn send_stream(
+        &mut self,
+        which: Which,
+        frame: &Frame,
+        aspect: f32,
+        number: u32,
+        now: Instant,
+    ) -> Result<bool> {
+        let index = which.index();
+        let low = which == Which::Low;
+        let scale = if low {
+            // Lighter than the main stream, whatever that is.
+            let own = self.streams[index].rate.scale(now);
+            own.min(LOW_SCALE)
+        } else {
+            self.streams[index].rate.scale(now)
+        };
+        let stream = &mut self.streams[index];
+        stream.encoder = VideoEncoder::for_stream(stream.encoder.take(), frame, scale, low)?;
+        let Some(encoder) = &mut stream.encoder else {
+            return Ok(false);
+        };
+        let request = if stream.key {
+            Request::Key
+        } else if stream.recover {
+            Request::Recover
+        } else {
+            Request::Next
+        };
+        let begun = Instant::now();
+        let output = encoder.encode_with(frame, request)?;
+        let took = begun.elapsed();
+        stream.encode.add(took);
+        stream.note_encode_time(took);
+        if !low {
+            self.figures.encode.add(took);
+        }
+        if output.bitstream.is_empty() {
+            return Ok(false);
+        }
+        stream.recover = false;
         let aspect = if aspect > 0.0 {
             aspect
         } else {
@@ -613,38 +796,199 @@ impl ShareHost {
             height: u16::try_from(frame.height & !1).unwrap_or(u16::MAX),
             aspect_milli: (aspect * 1000.0).round() as u16,
         };
-        if key {
-            self.key = false;
-            self.last_key = Some(now);
-            for viewer in &mut self.viewers {
+        let size = output.bitstream.len();
+        self.figures.biggest = self.figures.biggest.max(size);
+        if output.key {
+            stream.key = false;
+            stream.last_key = Some(now);
+            stream.gate.reset(number);
+            for viewer in self.viewers.iter_mut().filter(|v| v.stream == which) {
                 viewer.keyed.get_or_insert(now);
             }
             self.figures.keys += 1;
+            self.figures.biggest_key = self.figures.biggest_key.max(size);
         }
-        self.figures.pictures += 1;
-        self.stream.0 += 1;
-        self.frame = self.frame.wrapping_add(1);
-        // Key frames are big and everything after them needs them: more
+        if output.recovery {
+            stream.last_recovery = Some(number);
+            self.figures.recoveries += 1;
+            self.figures.biggest_recovery = self.figures.biggest_recovery.max(size);
+        }
+        // Key frames are big and everything after them needs them, and a
+        // recovery is what a viewer that lost pictures waits for: more
         // parity for them.
         // On a full connection more parity only adds to what is dropped.
-        let loss = if self.rate.congested(now) {
-            0
-        } else {
-            self.worst_loss(now)
-        };
+        let congested = self.streams[index].rate.congested(now);
+        let loss = if congested { 0 } else { self.worst_loss(which, now) };
         let group = quality::parity_group(loss);
-        let group = if key { group.div_ceil(2) } else { group };
-        self.figures.parity_group = group;
-        let parity = wire::parity_for(bitstream.len().div_ceil(wire::CHUNK).max(1), group);
-        let datagrams = wire::fragments(self.frame, key, picture, wire::wall_ms(), &bitstream, parity);
+        let group = if output.key || output.recovery {
+            group.div_ceil(2)
+        } else {
+            group
+        };
+        if !low {
+            self.figures.parity_group = group;
+        }
+        let parity = wire::parity_for(output.bitstream.len().div_ceil(wire::CHUNK).max(1), group);
+        let kind = Kind {
+            key: output.key,
+            recovery: output.recovery,
+            half: low,
+        };
+        let datagrams = wire::fragments(number, kind, picture, wire::wall_ms(), &output.bitstream, parity);
         for datagram in &datagrams {
-            self.broadcast(datagram);
+            self.broadcast_stream(which, datagram);
         }
-        self.sent.push_back((self.frame, datagrams));
-        while self.sent.len() > KEEP_FRAMES {
-            self.sent.pop_front();
+        self.streams[index].keep(number, datagrams);
+        Ok(true)
+    }
+
+    /// Before a picture: tells each encoder what viewers confirmed, and moves
+    /// viewers between streams.
+    fn settle(&mut self, now: Instant) {
+        for which in Which::BOTH {
+            let players: Vec<u8> = self
+                .viewers
+                .iter()
+                .filter(|v| v.stream == which && v.caps & wire::CAP_RECOVER != 0)
+                .map(|v| v.player)
+                .collect();
+            let stream = &mut self.streams[which.index()];
+            for action in stream.gate.actions(&players, now) {
+                let Some(encoder) = &mut stream.encoder else {
+                    continue;
+                };
+                match action {
+                    Action::Confirm(mark) => encoder.ltr_confirmed(mark.idr, mark.num),
+                    Action::Fail(mark) => encoder.ltr_failed(mark.idr, mark.num),
+                }
+            }
         }
-        Ok(())
+        self.balance(now);
+    }
+
+    /// Whether a lighter stream may run: the PC has time to encode it, and
+    /// the host did not choose a quality that makes it pointless.
+    fn low_allowed(&self, now: Instant) -> bool {
+        if super::keys_only()
+            || self.streams[0].rate.quality() == Quality::Low
+            || self.low_banned.is_some_and(|until| now < until)
+        {
+            return false;
+        }
+        profile::affordable(self.streams[0].encode_ms(), self.low_cost_ms(), FRAME_MS)
+    }
+
+    /// What encoding a picture of the lighter stream takes, measured or
+    /// guessed.
+    fn low_cost_ms(&self) -> f64 {
+        let low = &self.streams[1];
+        if low.encoder.is_some() && low.encode_ms() > 0.0 {
+            low.encode_ms()
+        } else {
+            profile::guess_encode_ms(self.pixels)
+        }
+    }
+
+    /// Reassigns viewers to streams (a few times a second at most).
+    fn balance(&mut self, now: Instant) {
+        if self
+            .last_balance
+            .is_some_and(|t| now.duration_since(t) < BALANCE_EVERY)
+        {
+            return;
+        }
+        self.last_balance = Some(now);
+        // A lighter stream the PC cannot keep up with is dropped.
+        let low_in_use = self.viewers.iter().any(|v| v.stream == Which::Low);
+        if low_in_use
+            && self.streams[1].encoder.is_some()
+            && !profile::affordable(self.streams[0].encode_ms(), self.low_cost_ms(), FRAME_MS)
+        {
+            tracing::warn!(
+                main_ms = self.streams[0].encode_ms(),
+                low_ms = self.low_cost_ms(),
+                "the PC cannot encode two streams: everyone follows the main one"
+            );
+            self.low_banned = Some(now + LOW_BAN);
+            let players: Vec<u8> = self
+                .viewers
+                .iter()
+                .filter(|v| v.stream == Which::Low)
+                .map(|v| v.player)
+                .collect();
+            for player in players {
+                self.move_viewer(player, Which::Main, now);
+            }
+        }
+        let allowed = self.low_allowed(now);
+        let candidates: Vec<Candidate> = self
+            .viewers
+            .iter_mut()
+            .map(|v| Candidate {
+                player: v.player,
+                stream: v.stream,
+                can_split: v.caps & wire::CAP_PROFILES != 0,
+                struggling: v.health.struggling(now),
+                calm_for: v.health.calm_for(now),
+                on_stream_for: now.duration_since(v.since),
+                hold: profile::hold_for(v.strikes),
+            })
+            .collect();
+        match profile::decide(&candidates, allowed) {
+            Some(Move::ToLow(player)) => self.move_viewer(player, Which::Low, now),
+            Some(Move::ToMain(player)) => self.move_viewer(player, Which::Main, now),
+            None => {}
+        }
+        // A lighter stream nobody follows is not worth an encoder.
+        if self.viewers.iter().any(|v| v.stream == Which::Low) {
+            self.low_empty = None;
+        } else if self.streams[1].encoder.is_some() {
+            let since = *self.low_empty.get_or_insert(now);
+            if now.duration_since(since) >= LOW_IDLE {
+                tracing::info!("the lighter stream is no longer needed");
+                self.streams[1] = Stream::new(Quality::Auto);
+                self.low_empty = None;
+            }
+        }
+    }
+
+    /// Moves a viewer to stream `to`; the stream starts from a key picture.
+    fn move_viewer(&mut self, player: u8, to: Which, now: Instant) {
+        let Some(viewer) = self.viewers.iter_mut().find(|v| v.player == player) else {
+            return;
+        };
+        if viewer.stream == to {
+            return;
+        }
+        match to {
+            Which::Low => {
+                // Struggling again soon after coming back: stay longer.
+                viewer.strikes = if viewer
+                    .returned
+                    .is_some_and(|back| now.duration_since(back) < Duration::from_secs(120))
+                {
+                    viewer.strikes + 1
+                } else {
+                    0
+                };
+            }
+            Which::Main => viewer.returned = Some(now),
+        }
+        tracing::info!(
+            player,
+            name = %viewer.name,
+            ?to,
+            strikes = viewer.strikes,
+            "a viewer follows another stream"
+        );
+        viewer.stream = to;
+        viewer.since = now;
+        viewer.keyed = None;
+        viewer.health.restart(now);
+        let stream = &mut self.streams[to.index()];
+        stream.key = true;
+        stream.recover = false;
+        self.figures.moves += 1;
     }
 
     /// Sends `samples` (interleaved stereo). The caller hands them over: the
@@ -698,6 +1042,16 @@ impl ShareHost {
         }
         self.figures.bytes += sent;
         self.figures.audio_bytes += sent;
+    }
+
+    /// Sends `datagram` to the viewers that follow stream `which`.
+    fn broadcast_stream(&mut self, which: Which, datagram: &[u8]) {
+        let mut count = 0;
+        for viewer in self.viewers.iter().filter(|v| v.stream == which) {
+            let _ = self.socket.send_to(datagram, viewer.addr);
+            count += 1;
+        }
+        self.figures.bytes += (datagram.len() * count) as u64;
     }
 
     fn broadcast(&mut self, datagram: &[u8]) {

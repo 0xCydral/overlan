@@ -44,6 +44,14 @@ const REPORT_EVERY: Duration = Duration::from_millis(500);
 const RECEIVE_WAIT: Duration = Duration::from_millis(4);
 /// Ping assumed before it is measured.
 const DEFAULT_PING_MS: u32 = 100;
+/// A long-term reference mark is sent this many times, this far apart: it
+/// is the only way the host learns the viewer holds it, and it travels over
+/// UDP.
+const MARK_COPIES: u8 = 3;
+const MARK_GAP: Duration = Duration::from_millis(80);
+/// A request to go on from a long-term reference is asked for this many
+/// times before a key frame is asked for instead.
+const RECOVER_TRIES: u32 = 3;
 
 /// Wakes the window when a picture is ready.
 pub(crate) type Waker = Box<dyn Fn() + Send>;
@@ -147,13 +155,18 @@ impl ShareViewer {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let opus = new_opus();
-        let caps = if opus.is_some() { wire::CAP_OPUS } else { 0 };
+        let caps = (if opus.is_some() { wire::CAP_OPUS } else { 0 })
+            | if super::keys_only() {
+                0
+            } else {
+                wire::CAP_RECOVER | wire::CAP_PROFILES
+            };
         let worker = {
             let (inbox, stop) = (inbox.clone(), stop.clone());
             let decoder = VideoDecoder::new()?;
             thread::Builder::new()
                 .name("share-viewer".into())
-                .spawn(move || Receiver::new(receiving, host, decoder, opus, inbox).run(&stop))?
+                .spawn(move || Receiver::new(receiving, host, decoder, opus, inbox, caps).run(&stop))?
         };
         Ok(Self {
             socket,
@@ -402,6 +415,15 @@ struct Receiver {
     last_key_request: Option<Instant>,
     /// The decoder failed: a key frame is needed.
     broken: bool,
+    /// What the host said it can do ([`wire::CAP_RECOVER`]...).
+    host_caps: u8,
+    /// What this viewer announces it can do.
+    caps: u8,
+    /// A request to go on from a long-term reference: when it was last made
+    /// and how many times.
+    recovering: Option<(Instant, u32)>,
+    /// The newest long-term reference mark decoded, still to be sent again.
+    mark: Option<(Packet<'static>, u8, Instant)>,
     /// How late pictures arrive (see [`Delays`]).
     delays: Delays,
     sound: Gaps,
@@ -441,6 +463,9 @@ struct Figures {
     shown: u32,
     key_requests: u32,
     nacks: u32,
+    /// Requests to go on from a long-term reference, and pictures that did.
+    recover_requests: u32,
+    recovered: u32,
     bytes: u64,
     decode: Timing,
     /// Time between two pictures decoded, in milliseconds.
@@ -456,6 +481,8 @@ impl Figures {
             shown: 0,
             key_requests: 0,
             nacks: 0,
+            recover_requests: 0,
+            recovered: 0,
             bytes: 0,
             decode: Timing::default(),
             gaps: Spread::default(),
@@ -555,6 +582,7 @@ impl Receiver {
         decoder: VideoDecoder,
         opus: Option<opus::Receiver>,
         inbox: Arc<Mutex<Inbox>>,
+        caps: u8,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -568,6 +596,10 @@ impl Receiver {
             last_ping: None,
             last_key_request: None,
             broken: false,
+            host_caps: 0,
+            caps,
+            recovering: None,
+            mark: None,
             delays: Delays::default(),
             sound: Gaps::default(),
             opus,
@@ -636,6 +668,11 @@ impl Receiver {
                 self.deliver(opus::RATE, &sound);
             }
             Some(Packet::Ping { stamp }) => self.send(&Packet::Pong { stamp }),
+            Some(Packet::Hello { caps }) => {
+                // The host tells what it can do in its own hello.
+                self.host_caps = caps;
+                self.repair.set_recoverable(self.recovers());
+            }
             Some(Packet::Pong { stamp }) => {
                 let ping = self.stamp(now).wrapping_sub(stamp);
                 self.ping_ms = Some(ping);
@@ -678,6 +715,14 @@ impl Receiver {
             match decoded {
                 Ok(true) => {
                     self.broken = false;
+                    if frame.key || frame.recovery {
+                        // Back on track: nothing more to ask for.
+                        self.recovering = None;
+                        if frame.recovery {
+                            self.figures.recovered += 1;
+                        }
+                    }
+                    self.note_marking(frame.frame, now);
                     shown = Some(Picture {
                         frame: target,
                         aspect_milli: frame.picture.aspect_milli,
@@ -723,9 +768,14 @@ impl Receiver {
             self.figures.nacks += 1;
             self.send(&Packet::Nack { frame, missing });
         }
+        if let Some(newest) = requests.recover {
+            self.ask_to_recover(newest, now);
+        }
+        self.keep_recovering(now);
         if requests.key || ((self.repair.needs_key() || self.broken) && self.key_request_due(now)) {
             self.request_key(now);
         }
+        self.repeat_mark(now);
         if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
             self.last_ping = Some(now);
             let stamp = self.stamp(now);
@@ -736,6 +786,80 @@ impl Receiver {
             self.report();
         }
         self.log_figures(now);
+    }
+
+    /// Whether this viewer and the host can repair a loss without a key frame.
+    fn recovers(&self) -> bool {
+        self.caps & wire::CAP_RECOVER != 0 && self.host_caps & wire::CAP_RECOVER != 0
+    }
+
+    /// The picture `frame` was decoded: when it marked a long-term reference
+    /// the host is told, so that it can refer to it once every viewer holds it.
+    fn note_marking(&mut self, frame: u32, now: Instant) {
+        if !self.recovers() {
+            return;
+        }
+        let marking = self.decoder.marking();
+        if let Some(num) = marking.marked {
+            let packet = Packet::LtrMark {
+                frame,
+                idr: marking.idr,
+                num,
+            };
+            self.send(&packet);
+            self.mark = Some((packet, MARK_COPIES - 1, now + MARK_GAP));
+        }
+    }
+
+    /// Sends the newest mark again, a few times: the host needs every viewer's.
+    fn repeat_mark(&mut self, now: Instant) {
+        let Some((packet, left, at)) = self.mark.take() else {
+            return;
+        };
+        if now < at {
+            self.mark = Some((packet, left, at));
+            return;
+        }
+        self.send(&packet);
+        if left > 1 {
+            self.mark = Some((packet, left - 1, now + MARK_GAP));
+        }
+    }
+
+    /// Pictures stayed missing: asks the host for one that refers to a
+    /// long-term reference (the newest picture heard of is `newest`).
+    fn ask_to_recover(&mut self, newest: u32, now: Instant) {
+        self.recovering = Some((now, 1));
+        self.figures.recover_requests += 1;
+        self.send(&Packet::Recover { newest });
+    }
+
+    /// While a recovery is awaited: asks again after a while, and in the end
+    /// for a key frame, which always works.
+    fn keep_recovering(&mut self, now: Instant) {
+        let Some((asked, tries)) = self.recovering else {
+            return;
+        };
+        if !self.repair.waiting_for_recovery() {
+            self.recovering = None;
+            return;
+        }
+        let ping = Duration::from_millis(u64::from(self.ping_ms.unwrap_or(DEFAULT_PING_MS)));
+        let wait = (ping.mul_f64(1.5) + Duration::from_millis(60)).max(Duration::from_millis(90));
+        if now.duration_since(asked) < wait {
+            return;
+        }
+        if tries >= RECOVER_TRIES {
+            tracing::debug!("no recovery came: asking for a key frame");
+            self.recovering = None;
+            self.repair.give_up_to_key();
+            self.request_key(now);
+            return;
+        }
+        let newest = self.repair.newest_frame().unwrap_or(0);
+        self.figures.recover_requests += 1;
+        self.send(&Packet::Recover { newest });
+        self.recovering = Some((now, tries + 1));
     }
 
     fn key_request_due(&self, now: Instant) -> bool {
@@ -786,6 +910,8 @@ impl Receiver {
             lost = counts.given_up - before.given_up,
             nacks = figures.nacks,
             key_requests = figures.key_requests,
+            recover_requests = figures.recover_requests,
+            recovered = figures.recovered,
             kbps = stats::kbps(figures.bytes, figures.since, now),
             decode_ms = figures.decode.show(),
             gap_ms = figures.gaps.show(),

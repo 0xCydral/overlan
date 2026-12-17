@@ -33,8 +33,34 @@ use super::quality::MAX_SCALE;
 use super::video::bits_per_second;
 use crate::libretro::host::Frame;
 
-/// A periodic key frame even without requests, so a lost one heals.
-const KEY_EVERY_FRAMES: u32 = 300;
+/// A periodic key frame even without requests, as a last resort against a
+/// picture that went wrong without anyone noticing. Losses are repaired
+/// without key frames (see [`Request::Recover`]), so it is rare: a key frame
+/// is a spike every viewer sees.
+const KEY_EVERY_FRAMES: u32 = 1800;
+
+/// What the host asks of the encoder for a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Request {
+    /// The next picture, as usual.
+    Next,
+    /// A key picture.
+    Key,
+    /// A picture that refers to the long-term reference every viewer has
+    /// confirmed, instead of the picture before it (a key picture when there
+    /// is none): repairs a loss without a key picture's size.
+    Recover,
+}
+
+/// An encoded picture.
+#[derive(Debug)]
+pub(crate) struct Encoded {
+    pub(crate) bitstream: Vec<u8>,
+    /// A key picture.
+    pub(crate) key: bool,
+    /// Refers to a long-term reference (see [`Request::Recover`]).
+    pub(crate) recovery: bool,
+}
 
 /// The encoder the tester asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +104,12 @@ pub(crate) struct VideoEncoder {
     cropped: Vec<u32>,
     /// The next picture must be a key picture: the encoder changed.
     key_next: bool,
+    /// The long-term reference every viewer holds (its key frame period and
+    /// `frame_num`), once they confirmed it.
+    confirmed: Option<(u32, i32)>,
+    /// A reference just confirmed: the encoder takes the news in with the
+    /// next picture, after which it can refer to it.
+    confirm_pending: Option<(u32, i32)>,
 }
 
 enum Backend {
@@ -96,9 +128,11 @@ impl std::fmt::Debug for VideoEncoder {
 }
 
 impl VideoEncoder {
-    fn new(size: (u32, u32), scale: f64) -> Result<Self> {
+    fn new(size: (u32, u32), scale: f64, low: bool) -> Result<Self> {
         let bps = bits_per_second(size, scale);
-        let choice = Choice::get();
+        // The lighter stream is always on the CPU: the hardware encoder is
+        // the main stream's, and this one costs little at half the pictures.
+        let choice = if low { Choice::Cpu } else { Choice::get() };
         let backend = match choice {
             Choice::Cpu => {
                 tracing::info!(
@@ -122,7 +156,7 @@ impl VideoEncoder {
         };
         let backend = match backend {
             Some(backend) => backend,
-            None => Backend::Cpu(Box::new(Cpu::new(size, bps)?)),
+            None => Backend::Cpu(Box::new(Cpu::at(size, bps, if low { 30.0 } else { 60.0 })?)),
         };
         Ok(Self {
             backend,
@@ -130,12 +164,26 @@ impl VideoEncoder {
             scale,
             cropped: Vec::new(),
             key_next: false,
+            confirmed: None,
+            confirm_pending: None,
         })
     }
 
     /// An encoder for `frame`'s size (even width and height: H.264's colour
     /// planes are half size) at `scale` times the usual bitrate.
+    #[cfg(test)]
     pub(crate) fn for_frame(current: Option<Self>, frame: &Frame, scale: f64) -> Result<Option<Self>> {
+        Self::for_stream(current, frame, scale, false)
+    }
+
+    /// As [`Self::for_frame`], for the lighter stream (`low`): on the CPU, for
+    /// half the pictures.
+    pub(crate) fn for_stream(
+        current: Option<Self>,
+        frame: &Frame,
+        scale: f64,
+        low: bool,
+    ) -> Result<Option<Self>> {
         let size = (frame.width & !1, frame.height & !1);
         if size.0 == 0 || size.1 == 0 {
             return Ok(None);
@@ -149,10 +197,10 @@ impl VideoEncoder {
                     Ok(Some(encoder))
                 } else {
                     // Once, rather than trying again on every picture.
-                    Self::new(size, scale).map(Some)
+                    Self::new(size, scale, low).map(Some)
                 }
             }
-            _ => Self::new(size, scale).map(Some),
+            _ => Self::new(size, scale, low).map(Some),
         }
     }
 
@@ -181,15 +229,71 @@ impl VideoEncoder {
         changed
     }
 
+    #[cfg(test)]
     /// Encodes `frame`; returns the bitstream and whether it is a key frame.
     pub(crate) fn encode(&mut self, frame: &Frame, key: bool) -> Result<(Vec<u8>, bool)> {
+        let request = if key { Request::Key } else { Request::Next };
+        self.encode_with(frame, request).map(|e| (e.bitstream, e.key))
+    }
+
+    /// Encodes `frame` as asked.
+    pub(crate) fn encode_with(&mut self, frame: &Frame, request: Request) -> Result<Encoded> {
         let mut cropped = std::mem::take(&mut self.cropped);
         let result = even_pixels(frame, self.size, &mut cropped).and_then(|pixels| {
-            let key = key || std::mem::take(&mut self.key_next);
-            self.encode_pixels(pixels, key)
+            let key = request == Request::Key || std::mem::take(&mut self.key_next);
+            let recover = !key && request == Request::Recover && self.confirmed.is_some();
+            if recover {
+                self.recover_from_reference();
+            }
+            let (bitstream, is_key) =
+                self.encode_pixels(pixels, key || (request == Request::Recover && !recover))?;
+            if is_key {
+                // A key picture starts the references over.
+                self.confirmed = None;
+                self.confirm_pending = None;
+            } else if let Some(confirmed) = self.confirm_pending.take() {
+                self.confirmed = Some(confirmed);
+            }
+            Ok(Encoded {
+                bitstream,
+                key: is_key,
+                recovery: recover && !is_key,
+            })
         });
         self.cropped = cropped;
         result
+    }
+
+    /// Whether this encoder can mark and use long-term references at all.
+    pub(crate) fn recovers(&self) -> bool {
+        match &self.backend {
+            Backend::Cpu(_) => true,
+            #[cfg(windows)]
+            Backend::Hardware(_) => false,
+        }
+    }
+
+    /// Every viewer decoded the picture that marked a long-term reference:
+    /// pictures may refer to it from now on.
+    pub(crate) fn ltr_confirmed(&mut self, idr: u32, num: i32) {
+        if let Backend::Cpu(cpu) = &mut self.backend {
+            cpu.ltr_confirmed(idr, num);
+            self.confirm_pending = Some((idr, num));
+        }
+    }
+
+    /// The marked reference did not arrive everywhere: another is marked.
+    pub(crate) fn ltr_failed(&mut self, idr: u32, num: i32) {
+        if let Backend::Cpu(cpu) = &mut self.backend {
+            cpu.ltr_failed(idr, num);
+        }
+    }
+
+    /// Makes the next picture refer to the confirmed reference.
+    fn recover_from_reference(&mut self) {
+        if let (Backend::Cpu(cpu), Some((idr, num))) = (&mut self.backend, self.confirmed) {
+            cpu.recover_from(idr, num);
+        }
     }
 
     fn encode_pixels(&mut self, pixels: &[u32], key: bool) -> Result<(Vec<u8>, bool)> {
@@ -201,6 +305,8 @@ impl VideoEncoder {
                 hardware::Outcome::SwitchAfter(encoded, cpu) => {
                     self.backend = Backend::Cpu(Box::new(cpu));
                     self.key_next = true;
+                    self.confirmed = None;
+                    self.confirm_pending = None;
                     Ok(encoded)
                 }
                 hardware::Outcome::Failed(mut cpu) => {
@@ -529,6 +635,8 @@ mod tests {
             scale,
             cropped: Vec::new(),
             key_next: false,
+            confirmed: None,
+            confirm_pending: None,
         })
     }
 
@@ -552,6 +660,8 @@ mod tests {
             scale,
             cropped: Vec::new(),
             key_next: false,
+            confirmed: None,
+            confirm_pending: None,
         })
     }
 

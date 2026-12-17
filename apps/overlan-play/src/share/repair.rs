@@ -26,6 +26,7 @@ const MAX_REPAIR_SPAN: u32 = 30;
 pub(crate) struct Assembled {
     pub(crate) frame: u32,
     pub(crate) key: bool,
+    pub(crate) recovery: bool,
     pub(crate) picture: Picture,
     pub(crate) stamp: u32,
     pub(crate) bitstream: Vec<u8>,
@@ -36,6 +37,8 @@ struct Partial {
     count: usize,
     parity: usize,
     key: bool,
+    recovery: bool,
+    half: bool,
     picture: Picture,
     stamp: u32,
     size: usize,
@@ -56,6 +59,8 @@ impl Partial {
             count,
             parity,
             key: fragment.key,
+            recovery: fragment.recovery,
+            half: fragment.half,
             picture: fragment.picture,
             stamp: fragment.stamp,
             size: fragment.size as usize,
@@ -102,6 +107,9 @@ pub(crate) struct Requests {
     pub(crate) nacks: Vec<(u32, Vec<u16>)>,
     /// The stream is broken beyond repair: a key frame is needed.
     pub(crate) key: bool,
+    /// The stream is broken but the host can go on from a long-term
+    /// reference: the newest frame heard of, for the request.
+    pub(crate) recover: Option<u32>,
 }
 
 /// The frames on their way to the decoder.
@@ -116,7 +124,25 @@ pub(crate) struct Repair {
     overdue: Option<Instant>,
     /// Frames whose copies sent again helped.
     helped: Vec<u32>,
+    /// Picture numbers step by this much in the stream being followed (2 in
+    /// a lower-rate one).
+    stride: u32,
+    /// After a give-up, what the decoder can go on from.
+    resume: Resume,
+    /// A lost frame can be made up for with a long-term reference (the host
+    /// and this viewer have the means, and a reference to go back to).
+    recoverable: bool,
     pub(crate) counts: Counts,
+}
+
+/// What a stream broken beyond repair resumes from.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    /// Only a key frame.
+    #[default]
+    Key,
+    /// A key frame or a picture that refers to a long-term reference.
+    Recovery,
 }
 
 impl Repair {
@@ -187,19 +213,64 @@ impl Repair {
         }
     }
 
+    /// How much picture numbers step by in the stream being followed.
+    fn stride(&self) -> u32 {
+        self.stride.max(1)
+    }
+
+    /// Tells whether a lost frame can be made up for with a long-term
+    /// reference instead of a key frame (see [`Requests::recover`]).
+    pub(crate) fn set_recoverable(&mut self, recoverable: bool) {
+        self.recoverable = recoverable;
+    }
+
     /// The next frame for the decoder, if it is complete. After a give-up
-    /// (or at the start) frames are skipped until a complete key frame.
+    /// (or at the start) frames are skipped until a complete key frame, or,
+    /// when a recovery was asked for, a picture that refers to a long-term
+    /// reference. A complete key frame that comes while an older one is still
+    /// missing makes up for it.
     pub(crate) fn pop(&mut self, now: Instant) -> Option<Assembled> {
         if self.next.is_none() {
-            let key = self
+            let recovery = self.resume == Resume::Recovery;
+            let start = self
                 .frames
                 .iter()
-                .find(|(_, p)| p.key && p.complete())
+                .find(|(_, p)| p.complete() && (p.key || (recovery && p.recovery)))
                 .map(|(&f, _)| f)?;
-            self.frames.retain(|&f, _| f >= key);
-            self.next = Some(key);
+            self.frames.retain(|&f, _| f >= start);
+            self.next = Some(start);
+            self.stride = if self.frames.get(&start).is_some_and(|p| p.half) {
+                2
+            } else {
+                1
+            };
+            self.overdue = None;
         }
-        let next = self.next?;
+        let mut next = self.next?;
+        if !self.frames.get(&next).is_some_and(Partial::complete) {
+            // A key frame already here makes the missing ones before it moot.
+            let key = self
+                .frames
+                .range(next.wrapping_add(1)..)
+                .find(|(_, p)| p.key && p.complete())
+                .map(|(&f, _)| f);
+            if let Some(key) = key {
+                tracing::debug!(
+                    from = next,
+                    to = key,
+                    "a key frame is here: no need to wait for the pictures before it"
+                );
+                self.frames.retain(|&f, _| f >= key);
+                self.stride = if self.frames.get(&key).is_some_and(|p| p.half) {
+                    2
+                } else {
+                    1
+                };
+                self.overdue = None;
+                self.next = Some(key);
+                next = key;
+            }
+        }
         let partial = match self.frames.get(&next) {
             Some(partial) if partial.complete() => self.frames.remove(&next)?,
             _ => {
@@ -210,11 +281,12 @@ impl Repair {
                 return None;
             }
         };
+        self.stride = if partial.half { 2 } else { 1 };
         // The wait carries over to the next frame when that one is missing
         // too: a chain of late repairs must not add up to seconds of lag.
         let held = self.overdue.take();
-        self.next = Some(next.wrapping_add(1));
-        let following = next.wrapping_add(1);
+        let following = next.wrapping_add(self.stride());
+        self.next = Some(following);
         if !self.frames.get(&following).is_some_and(Partial::complete)
             && self.newest.is_some_and(|(newest, _)| newest > following)
         {
@@ -235,6 +307,7 @@ impl Repair {
         Some(Assembled {
             frame: next,
             key: partial.key,
+            recovery: partial.recovery,
             picture: partial.picture,
             stamp: partial.stamp,
             bitstream,
@@ -257,7 +330,8 @@ impl Repair {
                 "pictures stopped for a while: asking for a key frame"
             );
             self.counts.given_up += 1;
-            self.give_up();
+            // Old pictures are not worth showing: a key frame, not a repair.
+            self.give_up(false);
             requests.key = true;
             return requests;
         }
@@ -265,17 +339,21 @@ impl Repair {
             .overdue
             .is_some_and(|since| now.duration_since(since) >= patience)
         {
-            tracing::debug!(frame = next, "a picture stayed missing: asking for a key frame");
+            tracing::debug!(frame = next, "a picture stayed missing: giving up on it");
             self.counts.given_up += 1;
-            self.give_up();
-            requests.key = true;
+            self.give_up(self.recoverable);
+            if self.resume == Resume::Recovery {
+                requests.recover = Some(newest);
+            } else {
+                requests.key = true;
+            }
             return requests;
         }
         // Frames before the newest are missing pieces only if nothing
         // newer is on its way for them (fragments travel in order; a little
         // grace for the network shuffling them).
         let grace = Duration::from_millis(3);
-        for frame in next..newest {
+        for frame in (next..newest).step_by(self.stride() as usize) {
             let partial = self.frames.get_mut(&frame);
             let due = |nacked: Option<Instant>| nacked.is_none_or(|t| now.duration_since(t) >= retry);
             match partial {
@@ -297,6 +375,8 @@ impl Repair {
                             count: 0,
                             parity: 0,
                             key: false,
+                            recovery: false,
+                            half: false,
                             picture: Picture {
                                 width: 0,
                                 height: 0,
@@ -324,11 +404,19 @@ impl Repair {
         requests
     }
 
-    /// Drops everything until the next key frame.
-    fn give_up(&mut self) {
+    /// Drops everything until the next key frame, or (`recoverable`) the next
+    /// picture that refers to a long-term reference.
+    fn give_up(&mut self, recoverable: bool) {
+        self.resume = if recoverable {
+            Resume::Recovery
+        } else {
+            Resume::Key
+        };
         self.next = None;
         self.overdue = None;
-        self.frames.retain(|_, p| p.key && p.count > 0);
+        let recovery = recoverable;
+        self.frames
+            .retain(|_, p| p.count > 0 && (p.key || (recovery && p.recovery)));
     }
 
     /// Forgets everything (the host started over).
@@ -337,18 +425,35 @@ impl Repair {
         self.next = None;
         self.overdue = None;
         self.helped.clear();
+        self.resume = Resume::Key;
     }
 
     /// Whether a key frame is needed before anything can be shown.
     pub(crate) fn needs_key(&self) -> bool {
-        self.next.is_none()
+        self.next.is_none() && self.resume == Resume::Key
+    }
+
+    /// Whether a picture that refers to a long-term reference is awaited.
+    pub(crate) fn waiting_for_recovery(&self) -> bool {
+        self.next.is_none() && self.resume == Resume::Recovery
+    }
+
+    /// Stops waiting for a recovery: only a key frame will do.
+    pub(crate) fn give_up_to_key(&mut self) {
+        self.resume = Resume::Key;
+        self.frames.retain(|_, p| p.key && p.count > 0);
+    }
+
+    /// The newest frame heard of.
+    pub(crate) fn newest_frame(&self) -> Option<u32> {
+        self.newest.map(|(frame, _)| frame)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::share::wire::{Packet, fragments};
+    use crate::share::wire::{Kind, Packet, fragments};
 
     const PICTURE: Picture = Picture {
         width: 256,
@@ -369,7 +474,7 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)] // any bytes will do
     fn frame(number: u32, key: bool, size: usize, parity: u8) -> (Vec<u8>, Vec<(Fragment, Vec<u8>)>) {
         let bitstream: Vec<u8> = (0..size).map(|i| (i * 31 + number as usize) as u8).collect();
-        let datagrams = fragments(number, key, PICTURE, number * 16, &bitstream, parity);
+        let datagrams = fragments(number, Kind::key(key), PICTURE, number * 16, &bitstream, parity);
         (bitstream, split(&datagrams))
     }
 
