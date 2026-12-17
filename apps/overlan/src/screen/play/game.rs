@@ -61,6 +61,8 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
         Together::Rollback => {
             let (icon, title, text) = if console == Console::Gba {
                 (Icon::Link, Key::ModeLink, Key::PlayTogetherGba)
+            } else if console == Console::Ds {
+                (Icon::Signal, Key::ModeDsWireless, Key::PlayTogetherDs)
             } else {
                 (Icon::Network, Key::WayEachOwn, Key::PlayTogetherRollback)
             };

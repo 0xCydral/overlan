@@ -125,8 +125,9 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
         args.extend(["--option".into(), format!("{key}={value}").into()]);
     }
     // Dolphin keeps a whole folder (memory cards, its settings, caches) in
-    // the saves folder, which is otherwise the game's own folder.
-    if game.console == Console::GameCube {
+    // the saves folder, which is otherwise the game's own folder; melonDS DS
+    // would put a "melonDS DS" folder there.
+    if matches!(game.console, Console::GameCube | Console::Ds) {
         args.extend([
             "--save-dir".into(),
             data.join("saves").join(game.console.id()).into(),
@@ -142,7 +143,7 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
         Way::Host => args.extend([
             "--host".into(),
             "--mode".into(),
-            "rollback".into(),
+            host_mode(game.console).into(),
             "--delay".into(),
             game.console.input_delay().to_string().into(),
         ]),
@@ -150,6 +151,16 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
         Way::Join(ip) => args.extend(["--join".into(), ip.to_string().into()]),
     }
     args
+}
+
+/// How a hosted room plays: rollback, or the core's own link (the DS's
+/// wireless; each console runs on its own PC).
+fn host_mode(console: Console) -> &'static str {
+    if console == Console::Ds {
+        "link"
+    } else {
+        "rollback"
+    }
 }
 
 /// Starts the player.
@@ -281,6 +292,27 @@ mod tests {
         );
         let snes = text(&arguments(data, &game(), Way::Alone, ME));
         assert!(!snes.iter().any(|a| a == "--option" || a == "--save-dir"));
+    }
+
+    #[test]
+    fn ds_hosts_a_wireless_link_with_its_own_saves() {
+        let data = Path::new("data");
+        let ds = Game {
+            console: Console::Ds,
+            ..game()
+        };
+        let host = text(&arguments(data, &ds, Way::Host, ME));
+        assert!(host.windows(2).any(|w| w == ["--mode", "link"]));
+        assert!(
+            host.windows(2)
+                .any(|w| w == ["--option", "melonds_mac_address_mode=username"])
+        );
+        assert!(host.iter().any(|a| a == "--save-dir"));
+        let players = host
+            .iter()
+            .position(|a| a == "--players")
+            .map(|i| host[i + 1].clone());
+        assert_eq!(players.as_deref(), Some("2"));
     }
 
     #[test]

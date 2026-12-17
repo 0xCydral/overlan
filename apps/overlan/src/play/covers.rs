@@ -62,6 +62,7 @@ const fn repositories(console: Console) -> &'static [&'static str] {
         Console::Genesis => &["Sega_-_Mega_Drive_-_Genesis"],
         Console::GameBoy => &["Nintendo_-_Game_Boy", "Nintendo_-_Game_Boy_Color"],
         Console::Gba => &["Nintendo_-_Game_Boy_Advance"],
+        Console::Ds => &["Nintendo_-_Nintendo_DS"],
         Console::Ps1 => &["Sony_-_PlayStation"],
         Console::N64 => &["Nintendo_-_Nintendo_64"],
         Console::GameCube => &["Nintendo_-_GameCube"],

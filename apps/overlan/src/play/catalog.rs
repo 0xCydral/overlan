@@ -37,6 +37,7 @@ pub(crate) enum Console {
     Genesis,
     GameBoy,
     Gba,
+    Ds,
     Ps1,
     N64,
     GameCube,
@@ -120,12 +121,13 @@ impl Core {
 }
 
 impl Console {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Nes,
         Self::Snes,
         Self::Genesis,
         Self::GameBoy,
         Self::Gba,
+        Self::Ds,
         Self::Ps1,
         Self::N64,
         Self::GameCube,
@@ -141,6 +143,7 @@ impl Console {
             Self::Genesis => "genesis",
             Self::GameBoy => "gb",
             Self::Gba => "gba",
+            Self::Ds => "nds",
             Self::Ps1 => "ps1",
             Self::N64 => "n64",
             Self::GameCube => "gc",
@@ -161,6 +164,7 @@ impl Console {
             Self::Genesis => "Genesis / Mega Drive",
             Self::GameBoy => "Game Boy / Color",
             Self::Gba => "Game Boy Advance",
+            Self::Ds => "Nintendo DS",
             Self::Ps1 => "PlayStation",
             Self::N64 => "Nintendo 64",
             Self::GameCube => "GameCube",
@@ -177,6 +181,7 @@ impl Console {
             Self::Genesis => "Genesis",
             Self::GameBoy => "Game Boy",
             Self::Gba => "GBA",
+            Self::Ds => "Nintendo DS",
             Self::Ps1 => "PlayStation",
             Self::N64 => "Nintendo 64",
             Self::GameCube => "GameCube",
@@ -193,6 +198,7 @@ impl Console {
             Self::Genesis => "MD",
             Self::GameBoy => "GB",
             Self::Gba => "GBA",
+            Self::Ds => "NDS",
             Self::Ps1 => "PS1",
             Self::N64 => "N64",
             Self::GameCube => "GC",
@@ -211,6 +217,7 @@ impl Console {
             Self::Genesis => &["md", "gen", "smd"],
             Self::GameBoy => &["gb", "gbc"],
             Self::Gba => &["gba"],
+            Self::Ds => &["nds"],
             // Disc images; a `.bin` track is reached through its `.cue`.
             Self::Ps1 => &["cue", "chd", "pbp", "iso"],
             Self::N64 => &["n64", "z64", "v64"],
@@ -231,8 +238,9 @@ impl Console {
     pub(crate) const fn together(self) -> Together {
         match self {
             // GBA: the linked GBAs built into Overlan Play, each player with
-            // their own save.
-            Self::Nes | Self::Snes | Self::Gba => Together::Rollback,
+            // their own save. DS: each player runs their own console and the
+            // core's wireless goes over the game room (link mode).
+            Self::Nes | Self::Snes | Self::Gba | Self::Ds => Together::Rollback,
             // Their emulators do not replay a frame exactly (Mupen64Plus-Next
             // loads a state a frame late; Genesis Plus GX and PCSX ReARMed
             // keep timing out of their states), so rollback would desync;
@@ -249,7 +257,7 @@ impl Console {
     /// Whether friends may join the screen: only consoles that had several
     /// controllers on one screen (a handheld is one player's screen).
     pub(crate) const fn can_share(self) -> bool {
-        !matches!(self, Self::GameBoy | Self::Gba | Self::Switch)
+        !matches!(self, Self::GameBoy | Self::Gba | Self::Ds | Self::Switch)
     }
 
     /// The most players a game takes, with the console's multiplayer
@@ -259,6 +267,8 @@ impl Console {
             // Eight consoles in one local wireless game.
             Self::Switch => 8,
             Self::Snes => 5,
+            // One link connection: the host and one friend.
+            Self::Ds => 2,
             Self::Nes | Self::Genesis | Self::Ps1 | Self::N64 | Self::GameCube | Self::Ps2 | Self::Gba => 4,
             Self::GameBoy => 1,
         }
@@ -421,6 +431,30 @@ impl Console {
                 system: None,
                 options: &[],
             },
+            Self::Ds => Core {
+                name: "melonDS DS",
+                license: "GPL-3.0",
+                packaging: Packaging::Core,
+                windows: Pinned {
+                    file: "melondsds_libretro.dll",
+                    size: 5_300_907,
+                    sha256: "45960a6afff917ed80dd2270b418fbd6552e1c6e61c4926908fb231d4d0d66fe",
+                },
+                linux: Pinned {
+                    file: "melondsds_libretro.so",
+                    size: 5_381_936,
+                    sha256: "3a2533677b458e1f2199748a001465a95c7a2e5f8b725ba054e1db93ebe39b77",
+                },
+                system: None,
+                options: &[
+                    // Every player's console needs its own wireless address:
+                    // derived from their name instead of the shared firmware.
+                    ("melonds_mac_address_mode", "username"),
+                    // Only homebrew reads a virtual SD card; with it on, some
+                    // freeze on a white screen and flood the log.
+                    ("melonds_homebrew_sdcard", "disabled"),
+                ],
+            },
             Self::GameCube => Core {
                 name: "Dolphin",
                 license: "GPL-2.0-or-later",
@@ -514,6 +548,9 @@ mod tests {
         assert_eq!(Console::Snes.max_players(), 5);
         assert!(!Console::Switch.can_share());
         assert_eq!(Console::Switch.together(), Together::Lan);
+        assert!(!Console::Ds.can_share());
+        assert_eq!(Console::Ds.max_players(), 2);
+        assert_eq!(Console::for_extension("NDS"), Some(Console::Ds));
         for console in Console::ALL {
             let together = console.together() != Together::Alone;
             assert_eq!(together, console.max_players() > 1, "{console:?}");

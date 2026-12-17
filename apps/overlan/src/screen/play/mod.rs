@@ -570,6 +570,9 @@ pub(crate) const fn mode_look(console: Console) -> (Icon, Key, Key) {
         Together::Rollback if matches!(console, Console::Gba) => {
             (Icon::Link, Key::ModeLink, Key::ModeLinkHelp)
         }
+        Together::Rollback if matches!(console, Console::Ds) => {
+            (Icon::Signal, Key::ModeDsWireless, Key::ModeDsWirelessHelp)
+        }
         Together::Rollback => (Icon::Network, Key::ModeRollback, Key::ModeRollbackHelp),
         Together::Share => (Icon::Monitor, Key::ModeShare, Key::ModeShareHelp),
         Together::Lan => (Icon::Network, Key::ModeLan, Key::ModeLanHelp),
