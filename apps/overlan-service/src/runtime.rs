@@ -1189,17 +1189,19 @@ impl<P: Platform> Service<P> {
         let (Some(updater), Some(status)) = (&self.updater, &self.update_status) else {
             return;
         };
-        let context = ApplyContext {
+        let mut context = ApplyContext {
             ready: status.update.as_ref().is_some_and(|update| update.ready),
             found_at_startup: status.found_at_startup,
             joining: self.join.is_some(),
             idle_for: self.meter.idle_for(now),
-            others_online: self
-                .link
-                .as_ref()
-                .is_some_and(|link| link.engine.peers().iter().any(|peer| peer.info.online)),
+            game_open: false,
             attempts: status.attempts,
         };
+        if !should_apply(&context) {
+            return;
+        }
+        // Listing the running programs only once the rest says yes.
+        context.game_open = game_open();
         if should_apply(&context) {
             info!(
                 idle_secs = context.idle_for.as_secs(),
@@ -1527,6 +1529,18 @@ fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Whether a game is open on this PC: an update must not close it.
+#[cfg(windows)]
+fn game_open() -> bool {
+    crate::windows::play::game_open()
+}
+
+/// Whether a game is open on this PC (Linux installs update by hand).
+#[cfg(not(windows))]
+fn game_open() -> bool {
+    false
 }
 
 #[cfg(test)]

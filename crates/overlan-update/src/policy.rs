@@ -76,9 +76,8 @@ pub struct ApplyContext {
     pub joining: bool,
     /// How long the adapter has been quiet.
     pub idle_for: Duration,
-    /// Another member of the network is online (a quiet game, such as a
-    /// turn-based one, may still be going on).
-    pub others_online: bool,
+    /// A game is open on this PC (Overlan Play), alone or online.
+    pub game_open: bool,
     /// How many times this release was already launched.
     pub attempts: u32,
 }
@@ -87,16 +86,19 @@ pub struct ApplyContext {
 ///
 /// - never without a ready installer, during a join, or after
 ///   [`MAX_ATTEMPTS`] launches of the same release;
+/// - never while a game is open on this PC;
 /// - at once when the installer was left from before the start (typically
 ///   after a restart, when nobody is connected yet);
-/// - otherwise after [`IDLE_BEFORE_APPLY`] of quiet while no other member
-///   is online.
+/// - otherwise after [`IDLE_BEFORE_APPLY`] of quiet on this PC's adapter.
+///   Other members being online does not hold it back: in a group where
+///   someone is always connected, updates would never be applied, and
+///   then rooms refuse the outdated player.
 #[must_use]
 pub fn should_apply(context: &ApplyContext) -> bool {
-    if !context.ready || context.joining || context.attempts >= MAX_ATTEMPTS {
+    if !context.ready || context.joining || context.game_open || context.attempts >= MAX_ATTEMPTS {
         return false;
     }
-    context.found_at_startup || (context.idle_for >= IDLE_BEFORE_APPLY && !context.others_online)
+    context.found_at_startup || context.idle_for >= IDLE_BEFORE_APPLY
 }
 
 /// The last release the service launched and how many times.
@@ -153,18 +155,20 @@ mod tests {
             found_at_startup: false,
             joining: false,
             idle_for: Duration::ZERO,
-            others_online: false,
+            game_open: false,
             attempts: 0,
         }
     }
 
     #[test]
-    fn never_while_another_member_is_online() {
+    fn never_while_a_game_is_open() {
         let mut c = context();
         c.idle_for = IDLE_BEFORE_APPLY * 4;
-        c.others_online = true;
+        c.game_open = true;
         assert!(!should_apply(&c));
-        c.others_online = false;
+        c.found_at_startup = true;
+        assert!(!should_apply(&c));
+        c.game_open = false;
         assert!(should_apply(&c));
     }
 
