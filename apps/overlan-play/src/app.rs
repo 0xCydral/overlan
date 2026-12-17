@@ -152,7 +152,7 @@ impl Speed {
             let fps = f64::from(self.frames) / elapsed.as_secs_f64();
             let per_frame = self.busy.as_secs_f64() * 1000.0 / f64::from(self.frames.max(1));
             let (new, same) = host::with(|h| std::mem::take(&mut h.pictures));
-            let (underruns, queued_ms) = audio.take_stats();
+            let (underruns, breaks, queued_ms) = audio.take_stats();
             tracing::info!(
                 fps = format!("{fps:.1}"),
                 ms_per_frame = format!("{per_frame:.1}"),
@@ -160,6 +160,7 @@ impl Speed {
                 new,
                 same,
                 underruns,
+                breaks,
                 sound_ms = format!("{queued_ms:.0}"),
                 "speed"
             );
