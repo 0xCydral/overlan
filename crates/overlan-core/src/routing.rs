@@ -48,8 +48,9 @@ pub(crate) const RACE_MARGIN_MS: u32 = 30;
 /// When the best path loses packets, a copy also travels a second path up
 /// to this much slower: a late copy beats a retransmission.
 pub(crate) const RACE_LOSSY_MARGIN_MS: u32 = 150;
-/// Loss (percent) on the best path that enables the wider race margin.
-pub(crate) const RACE_LOSSY_PCT: u8 = 2;
+/// Loss (percent) on the best path that enables the wider race margin: any
+/// measured loss, since a late copy is worth more to a game than none.
+pub(crate) const RACE_LOSSY_PCT: u8 = 1;
 /// Each percent of loss counts as this many ms of latency.
 const LOSS_WEIGHT_MS: u32 = 4;
 /// Jitter counts at 1/this of its value: a steady path beats a jumpy one
@@ -136,6 +137,10 @@ pub(crate) struct Stability {
     pending: Option<(Route, u8)>,
     /// When the route last changed.
     switched_at: Option<Instant>,
+    /// When the latest voluntary switch happened: the hold counts from it.
+    /// Leaving a dead path starts no hold, so the better path it fell back
+    /// from can win again as soon as it proves itself.
+    held_since: Option<Instant>,
     /// Recent switches (within [`FLAP_WINDOW`]).
     recent: VecDeque<Instant>,
     /// The previous route, carrying copies until then.
@@ -156,7 +161,7 @@ impl Stability {
 
     /// Time left before another (non-emergency) switch is allowed.
     pub(crate) fn hold_left(&self, now: Instant) -> Duration {
-        self.switched_at.map_or(Duration::ZERO, |at| {
+        self.held_since.map_or(Duration::ZERO, |at| {
             (at + self.hold()).saturating_duration_since(now)
         })
     }
@@ -187,6 +192,9 @@ impl Stability {
 
     fn switch(&mut self, from: Route, smooth: bool, reason: Reason, now: Instant) {
         self.moved(now);
+        if reason == Reason::Switched {
+            self.held_since = Some(now);
+        }
         self.handover = smooth.then_some((from, now + HANDOVER));
         self.reason = Some(reason);
     }
@@ -534,6 +542,22 @@ mod tests {
         assert_eq!(st.reason(), Some(Reason::Replaced));
         // No copies on a dead path.
         assert_eq!(choice.and_then(|c| c.race), None);
+    }
+
+    #[test]
+    fn leaving_a_dead_path_starts_no_hold() {
+        let direct_dead = [c(Route::Direct, Some(UNREACHABLE)), c(Route::Relay, Some(80))];
+        let direct_back = [c(Route::Direct, Some(30)), c(Route::Relay, Some(80))];
+        let mut st = Stability::default();
+        let (mut t, mut route) = (Instant::now(), Route::Direct);
+        run(&mut route, &direct_dead, &mut st, &mut t, 1);
+        assert_eq!(route, Route::Relay);
+        assert_eq!(st.reason(), Some(Reason::Replaced));
+        assert_eq!(st.hold_left(t), Duration::ZERO);
+        // The faster path is back: it only has to prove itself.
+        run(&mut route, &direct_back, &mut st, &mut t, usize::from(SWITCH_CONFIRM));
+        assert_eq!(route, Route::Direct);
+        assert_eq!(st.reason(), Some(Reason::Switched));
     }
 
     #[test]

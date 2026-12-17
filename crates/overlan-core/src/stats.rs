@@ -3,8 +3,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// A probe unanswered after this long counts as lost.
+/// A probe unanswered after this long counts as lost, at most.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Once a path is measured, its probes time out sooner: after its round
+/// trip, plus its round trip or four times its jitter (whichever is more),
+/// plus this margin, but never sooner than [`PROBE_TIMEOUT_MIN`]. An answer
+/// that late is useless to a game anyway, and a path that stopped working
+/// is noticed in a few hundred milliseconds.
+const PROBE_TIMEOUT_MARGIN: Duration = Duration::from_millis(100);
+/// Lower bound of the adaptive probe timeout.
+pub const PROBE_TIMEOUT_MIN: Duration = Duration::from_millis(300);
 const HISTORY: usize = 30;
 const MEDIAN_OF: usize = 5;
 
@@ -20,10 +28,21 @@ pub struct LinkQuality {
 }
 
 /// Tracks outstanding probes and their results.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LinkStats {
     pending: HashMap<u32, Instant>,
     history: VecDeque<Option<u32>>,
+    timeout: Duration,
+}
+
+impl Default for LinkStats {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            history: VecDeque::new(),
+            timeout: PROBE_TIMEOUT,
+        }
+    }
 }
 
 impl LinkStats {
@@ -40,14 +59,16 @@ impl LinkStats {
         if let Some(sent) = self.pending.remove(&id) {
             let ms = u32::try_from(now.saturating_duration_since(sent).as_millis()).unwrap_or(u32::MAX);
             self.push(Some(ms));
+            self.timeout = self.adaptive_timeout();
         }
     }
 
     /// Expires unanswered probes as losses.
     pub fn expire(&mut self, now: Instant) {
+        let timeout = self.timeout;
         let mut lost = 0;
         self.pending.retain(|_, sent| {
-            let alive = now.saturating_duration_since(*sent) < PROBE_TIMEOUT;
+            let alive = now.saturating_duration_since(*sent) < timeout;
             if !alive {
                 lost += 1;
             }
@@ -62,6 +83,22 @@ impl LinkStats {
     pub fn reset(&mut self) {
         self.pending.clear();
         self.history.clear();
+        self.timeout = PROBE_TIMEOUT;
+    }
+
+    /// How long a probe may go unanswered before it counts as lost.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    fn adaptive_timeout(&self) -> Duration {
+        let q = self.quality();
+        let (Some(rtt), Some(jitter)) = (q.rtt_ms, q.jitter_ms) else {
+            return PROBE_TIMEOUT;
+        };
+        let spread = rtt.max(jitter.saturating_mul(4));
+        let ms = u64::from(rtt.saturating_add(spread));
+        (Duration::from_millis(ms) + PROBE_TIMEOUT_MARGIN).clamp(PROBE_TIMEOUT_MIN, PROBE_TIMEOUT)
     }
 
     fn push(&mut self, sample: Option<u32>) {

@@ -152,6 +152,11 @@ impl Session {
         Ok(len)
     }
 
+    /// How long ago the session was established.
+    pub fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.created)
+    }
+
     /// Timer state at `now`.
     pub fn timers(&self, now: Instant) -> SessionTimers {
         let age = now.saturating_duration_since(self.created);
