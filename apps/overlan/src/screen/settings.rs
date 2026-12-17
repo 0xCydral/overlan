@@ -7,7 +7,10 @@ use std::path::Path;
 
 use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Element, Length};
-use overlan_ipc::{AdminCommand, RequestKind, Role, Snapshot, UpdateInfo};
+use overlan_ipc::{
+    AdminCommand, ConnectionPrefs, PathChoice, RequestKind, Role, Snapshot, Status, Transport,
+    TransportChoice, UpdateInfo,
+};
 use overlan_ui::icon::Icon;
 use overlan_ui::style::button as button_style;
 use overlan_ui::theme::metrics::{ITEM_HEIGHT, RADIUS, SPACE_SM, TEXT_BASE, TEXT_SMALL};
@@ -17,6 +20,7 @@ use overlan_ui::widget::field::{select, selectable, slider};
 use overlan_ui::widget::input::field;
 use overlan_ui::widget::kit::page_header;
 use overlan_ui::widget::property::{setting, setting_with, settings_section, status};
+use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::toggle::toggle;
 
 use super::shell::centered_page;
@@ -131,6 +135,8 @@ pub(crate) enum Msg {
     Muted(bool),
     Quality(Quality),
     ShowPlayers(bool),
+    Transport(TransportChoice),
+    Path(PathChoice),
     Noop,
 }
 
@@ -232,9 +238,26 @@ impl State {
                 self.play_changed = true;
                 None
             }
+            Msg::Transport(transport) => change_connection(snapshot, |c| c.transport = transport),
+            Msg::Path(path) => change_connection(snapshot, |c| c.path = path),
             Msg::Noop => None,
         }
     }
+}
+
+/// Sends the connection choices with `change` applied, when it changes
+/// anything.
+fn change_connection(
+    snapshot: Option<&Snapshot>,
+    change: impl FnOnce(&mut ConnectionPrefs),
+) -> Option<Action> {
+    let current = snapshot?.connection?;
+    let mut connection = current;
+    change(&mut connection);
+    (connection != current).then_some(Action::Send(
+        RequestKind::SetConnection { connection },
+        Purpose::SetConnection,
+    ))
 }
 
 /// The page.
@@ -434,22 +457,162 @@ fn network_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> 
             .on_press_maybe(repairing.is_none().then_some(Msg::Repair)),
     ));
     let leaving = ctx.loading(|p| *p == Purpose::Leave);
-    page_blocks(vec![
+    let mut blocks = vec![
         section_head(lang.t(Key::SettingsNetwork), lang.t(Key::SettingsNetworkText)),
         overlan_ui::widget::property::settings_group(rows),
-        settings_section(
-            lang.t(Key::DangerZone),
-            vec![setting(
-                lang.t(Key::LeaveTitle),
-                lang.t(Key::LeaveText),
-                ui_button(lang.t(Key::LeaveButton))
-                    .variant(Variant::Danger)
-                    .icon(Icon::LogOut)
-                    .loading_maybe(leaving)
-                    .on_press_maybe(leaving.is_none().then_some(Msg::Leave)),
-            )],
+    ];
+    if let Some(prefs) = snapshot.connection {
+        blocks.push(connection_section(lang, snapshot, prefs));
+    }
+    blocks.push(settings_section(
+        lang.t(Key::DangerZone),
+        vec![setting(
+            lang.t(Key::LeaveTitle),
+            lang.t(Key::LeaveText),
+            ui_button(lang.t(Key::LeaveButton))
+                .variant(Variant::Danger)
+                .icon(Icon::LogOut)
+                .loading_maybe(leaving)
+                .on_press_maybe(leaving.is_none().then_some(Msg::Leave)),
+        )],
+    ));
+    page_blocks(blocks)
+}
+
+/// How this device connects: the user's choices, each with what it does
+/// and what is happening right now.
+fn connection_section<'a>(lang: Lang, snapshot: &Snapshot, prefs: ConnectionPrefs) -> Element<'a, Msg> {
+    let transport_help = match prefs.transport {
+        TransportChoice::Auto => Key::TransportAutoHelp,
+        TransportChoice::Udp => Key::TransportUdpHelp,
+        TransportChoice::Tcp => Key::TransportTcpHelp,
+    };
+    let (transport_now, transport_tone) = transport_now(lang, snapshot, prefs);
+    let transport = setting_with(
+        lang.t(Key::ServerTransportTitle),
+        column![
+            help_text(lang.t(transport_help)),
+            live_line(transport_tone, transport_now)
+        ]
+        .spacing(4),
+        segmented(
+            [
+                (lang.t(Key::ChoiceAuto), TransportChoice::Auto),
+                (lang.t(Key::ChoiceForceUdp), TransportChoice::Udp),
+                (lang.t(Key::ChoiceForceTcp), TransportChoice::Tcp),
+            ],
+            &prefs.transport,
+            Msg::Transport,
         ),
-    ])
+    );
+    let path_help = match prefs.path {
+        PathChoice::Auto => Key::PathAutoHelp,
+        PathChoice::Direct => Key::PathDirectHelp,
+        PathChoice::Shortcut => Key::PathShortcutHelp,
+        PathChoice::Relay => Key::PathRelayHelp,
+    };
+    let mut path_detail = column![help_text(lang.t(path_help))].spacing(4);
+    if let Some((now, tone)) = path_now(lang, snapshot, prefs) {
+        path_detail = path_detail.push(live_line(tone, now));
+    }
+    let path = setting_with(
+        lang.t(Key::PathChoiceTitle),
+        path_detail,
+        segmented(
+            [
+                (lang.t(Key::ChoiceAuto), PathChoice::Auto),
+                (lang.t(Key::ChoiceDirect), PathChoice::Direct),
+                (lang.t(Key::ChoiceShortcut), PathChoice::Shortcut),
+                (lang.t(Key::ChoiceRelay), PathChoice::Relay),
+            ],
+            &prefs.path,
+            Msg::Path,
+        ),
+    );
+    column![
+        text(lang.t(Key::ConnectionSection))
+            .size(TEXT_BASE)
+            .font(font::MEDIUM)
+            .color(color::TEXT),
+        help_text(lang.t(Key::ConnectionSectionText)),
+        overlan_ui::widget::property::settings_group(vec![transport, path]),
+    ]
+    .spacing(8)
+    .into()
+}
+
+/// What the server connection is doing now, against what was chosen.
+fn transport_now(lang: Lang, snapshot: &Snapshot, prefs: ConnectionPrefs) -> (String, iced::Color) {
+    let retry = || snapshot.udp_retry_in_secs.unwrap_or(0).to_string();
+    match (snapshot.status, snapshot.transport) {
+        (Status::Connected, Some(Transport::Udp)) if prefs.transport == TransportChoice::Tcp => {
+            (lang.t(Key::TransportNowUdpForcedTcp).to_owned(), color::WARN)
+        }
+        (Status::Connected, Some(Transport::Udp)) => {
+            (lang.t(Key::TransportNowUdp).to_owned(), color::SUCCESS)
+        }
+        (Status::Connected, Some(Transport::Tcp)) => match prefs.transport {
+            TransportChoice::Tcp => (lang.t(Key::TransportNowTcpChosen).to_owned(), color::SUCCESS),
+            TransportChoice::Udp => (
+                lang.tf(Key::TransportNowTcpForcedUdp, &[("secs", &retry())]),
+                color::WARN,
+            ),
+            TransportChoice::Auto => (
+                lang.tf(Key::TransportNowTcpBlocked, &[("secs", &retry())]),
+                color::WARN,
+            ),
+        },
+        _ => (lang.t(Key::TransportNowOffline).to_owned(), color::MUTED),
+    }
+}
+
+/// Whether the chosen path is in use with every online member, when one
+/// was chosen.
+fn path_now(lang: Lang, snapshot: &Snapshot, prefs: ConnectionPrefs) -> Option<(String, iced::Color)> {
+    if prefs.path == PathChoice::Auto || snapshot.status != Status::Connected {
+        return None;
+    }
+    let names: Vec<&str> = snapshot
+        .members
+        .iter()
+        .filter(|m| m.online && m.note.is_some())
+        .map(|m| m.name.as_str())
+        .collect();
+    Some(if names.is_empty() {
+        (lang.t(Key::PathNowAll).to_owned(), color::SUCCESS)
+    } else {
+        (
+            lang.tf(Key::PathNowSome, &[("names", &names.join(", "))]),
+            color::WARN,
+        )
+    })
+}
+
+fn help_text<'a>(body: &str) -> Element<'a, Msg> {
+    text(body.to_owned())
+        .size(TEXT_SMALL)
+        .color(color::MUTED)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
+/// A colored dot and a sentence that may wrap.
+fn live_line<'a>(tone: iced::Color, body: String) -> Element<'a, Msg> {
+    row![
+        container(space())
+            .width(6)
+            .height(6)
+            .style(move |_theme| overlan_ui::style::container::filled(tone, 3.0)),
+        text(body)
+            .size(TEXT_SMALL)
+            .color(color::TEXT_2)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn general_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
@@ -816,6 +979,61 @@ mod tests {
             connection: Some(overlan_ipc::ConnectionPrefs::default()),
             udp_retry_in_secs: None,
         }
+    }
+
+    #[test]
+    fn connection_choices_are_sent_only_when_they_change() {
+        let mut current = snapshot("Ana", "Friday", Role::Member);
+        let mut game = PlaySettings::default();
+        let mut state = State::default();
+        assert_eq!(
+            state.update(Msg::Transport(TransportChoice::Tcp), Some(&current), &mut game),
+            Some(Action::Send(
+                RequestKind::SetConnection {
+                    connection: ConnectionPrefs {
+                        transport: TransportChoice::Tcp,
+                        path: PathChoice::Auto,
+                    }
+                },
+                Purpose::SetConnection
+            ))
+        );
+        assert_eq!(
+            state.update(Msg::Path(PathChoice::Auto), Some(&current), &mut game),
+            None
+        );
+        // A service too old for the choices gets nothing.
+        current.connection = None;
+        assert_eq!(
+            state.update(Msg::Path(PathChoice::Relay), Some(&current), &mut game),
+            None
+        );
+    }
+
+    #[test]
+    fn the_live_transport_line_follows_the_engine() {
+        let mut current = snapshot("Ana", "Friday", Role::Member);
+        let auto = ConnectionPrefs::default();
+        current.transport = Some(Transport::Tcp);
+        current.udp_retry_in_secs = Some(40);
+        let (line, tone) = transport_now(Lang::Es, &current, auto);
+        assert_eq!(
+            line,
+            "Ahora: TCP. Tu red parece bloquear UDP; se vuelve a probar UDP en 40 s."
+        );
+        assert_eq!(tone, color::WARN);
+        let tcp = ConnectionPrefs {
+            transport: TransportChoice::Tcp,
+            ..auto
+        };
+        assert_eq!(
+            transport_now(Lang::En, &current, tcp).0,
+            "Now: TCP, as you chose."
+        );
+        current.transport = Some(Transport::Udp);
+        assert_eq!(transport_now(Lang::En, &current, auto).0, "Now: UDP.");
+        current.status = Status::Connecting;
+        assert_eq!(transport_now(Lang::En, &current, auto).0, "Now: not connected.");
     }
 
     #[test]

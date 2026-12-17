@@ -9,8 +9,8 @@
 use iced::widget::{column, container, row, space, stack, text};
 use iced::{Alignment, Element, Length, Point};
 use overlan_ipc::{
-    DirectState, Hosting, Member, PathInfo, PathKind, PathRole, Quality as LinkQuality, RequestKind, Role,
-    RouteInfo, RouteReason, Snapshot, Status, Transport,
+    DirectState, Hosting, Member, PathChoice, PathInfo, PathKind, PathNote, PathRole, Quality as LinkQuality,
+    RequestKind, Role, RouteInfo, RouteReason, Snapshot, Status, Transport, TransportChoice,
 };
 use overlan_ui::icon::Icon;
 use overlan_ui::style::container as shapes;
@@ -158,6 +158,7 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
             snapshot.me.as_ref().map_or("?", |me| me.name.as_str()),
             member,
             &snapshot.members,
+            snapshot.connection.unwrap_or_default().path,
         ),
         None => list_page(state, ctx, snapshot),
     }
@@ -266,8 +267,14 @@ fn self_strip<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
             value: ping_big(lang, quality.rtt_ms),
         });
         if let Some(transport) = snapshot.transport {
+            let tcp_chosen = snapshot
+                .connection
+                .is_some_and(|c| c.transport == TransportChoice::Tcp);
             let (key, explanation, tone) = match transport {
                 Transport::Udp => (Key::TransportUdp, Key::TransportUdpTip, color::TEXT),
+                Transport::Tcp if tcp_chosen => {
+                    (Key::TransportTcpChosen, Key::TransportTcpChosenTip, color::TEXT)
+                }
                 Transport::Tcp => (Key::TransportTcp, Key::TransportTcpTip, color::WARN),
             };
             stats.push(Stat {
@@ -572,7 +579,13 @@ fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64, last:
 // ----- a member's page ----------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
-fn member_page<'a>(ctx: &Ctx<'_>, me: &str, member: &'a Member, members: &'a [Member]) -> Element<'a, Msg> {
+fn member_page<'a>(
+    ctx: &Ctx<'_>,
+    me: &str,
+    member: &'a Member,
+    members: &'a [Member],
+    chosen: PathChoice,
+) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let node = member.node_id;
     let now = format::unix_now();
@@ -691,7 +704,7 @@ fn member_page<'a>(ctx: &Ctx<'_>, me: &str, member: &'a Member, members: &'a [Me
         blocks.push(
             column![
                 section_title(lang.t(Key::HowYouConnect)),
-                route_card(lang, me, member, members),
+                route_card(lang, me, member, members, chosen),
             ]
             .spacing(12)
             .into(),
@@ -792,7 +805,13 @@ fn link_line<'a>(tone: iced::Color, label: String, dashed: bool, icon: Icon) -> 
 
 /// How this device reaches the member: the route in use, and the backup
 /// that receives a copy, drawn between the two ends.
-fn route_card<'a>(lang: Lang, me: &str, member: &'a Member, members: &'a [Member]) -> Element<'a, Msg> {
+fn route_card<'a>(
+    lang: Lang,
+    me: &str,
+    member: &'a Member,
+    members: &'a [Member],
+    chosen: PathChoice,
+) -> Element<'a, Msg> {
     let main = member.paths.iter().find(|p| p.role == PathRole::Main && !p.dead);
     let backup = member
         .paths
@@ -849,7 +868,11 @@ fn route_card<'a>(lang: Lang, me: &str, member: &'a Member, members: &'a [Member
     .align_y(Alignment::Center);
 
     let mut why = column![].spacing(6);
-    if let Some(route) = &member.route {
+    if let Some(note) = member.note {
+        why = why.push(reason_line(Icon::Alert, note_text(lang, member, note)));
+    } else if chosen != PathChoice::Auto && member.path.is_some() {
+        why = why.push(reason_line(Icon::Info, lang.t(Key::PathChosenByYou).to_owned()));
+    } else if let Some(route) = &member.route {
         why = why.push(reason_line(Icon::Info, reason_text(lang, route)));
     }
     if member.racing {
@@ -1077,6 +1100,29 @@ pub(crate) fn reason_text(lang: Lang, route: &RouteInfo) -> String {
 }
 
 /// The state of the direct connection, in plain words.
+/// Why the path chosen in the settings is not the one in use with
+/// `member`, and what is used instead.
+pub(crate) fn note_text(lang: Lang, member: &Member, note: PathNote) -> String {
+    let key = match note {
+        PathNote::DirectBothStrict => Key::NoteDirectBothStrict,
+        PathNote::DirectServerTcp => Key::NoteDirectServerTcp,
+        PathNote::DirectNotOpen => Key::NoteDirectNotOpen,
+        PathNote::ShortcutUnsupported => Key::NoteShortcutUnsupported,
+        PathNote::ShortcutNoMember => Key::NoteShortcutNoMember,
+        PathNote::RelayServerDown => Key::NoteRelayServerDown,
+    };
+    let reason = lang.tf(key, &[("name", &member.name)]);
+    let using = member.path.map(|kind| match kind {
+        PathKind::Direct => Key::UsingDirect,
+        PathKind::Relay => Key::UsingRelay,
+        PathKind::Shortcut => Key::UsingShortcut,
+    });
+    match using {
+        Some(using) => format!("{reason} {}", lang.t(using)),
+        None => reason,
+    }
+}
+
 pub(crate) fn direct_text(lang: Lang, state: DirectState) -> String {
     match state {
         DirectState::Open => lang.t(Key::DirectOpen).to_owned(),
@@ -1136,6 +1182,23 @@ mod tests {
             up_to_date: Some(true),
             note: None,
         }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_honoured_says_why_and_what_is_used() {
+        let mut akira = member(None);
+        akira.name = "Akira".into();
+        akira.path = Some(PathKind::Relay);
+        assert_eq!(
+            note_text(Lang::Es, &akira, PathNote::DirectBothStrict),
+            "No se puede conectar directo con Akira: las dos redes son estrictas. Usando el servidor."
+        );
+        assert_eq!(
+            note_text(Lang::En, &akira, PathNote::DirectBothStrict),
+            "Can't connect directly with Akira: both networks are strict. Using the server."
+        );
+        akira.path = None;
+        assert!(note_text(Lang::En, &akira, PathNote::ShortcutNoMember).ends_with("directly."));
     }
 
     #[test]
