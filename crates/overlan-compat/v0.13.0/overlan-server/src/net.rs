@@ -1,0 +1,289 @@
+//! Network shell around [`ServerCore`].
+//!
+//! One actor task owns the core and processes events in order:
+//!
+//! ```text
+//! UDP socket ──┐
+//! TCP conns  ──┼──► events ──► actor (ServerCore) ──► UDP send / TCP writers
+//! 1 s ticker ──┘                      │
+//!                                     └──► state persistence (blocking pool)
+//! ```
+//!
+//! The core is never shared, so there are no locks on the hot path and the
+//! protocol logic stays single-threaded and deterministic.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use overlan_proto::limits::MAX_DATAGRAM_LEN;
+use overlan_proto::tcp::{FrameDecoder, encode_frame};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tracing::{debug, error, info, warn};
+
+use crate::core::{Endpoint, Outgoing, ServerCore};
+use crate::state::StateStore;
+
+/// Maximum concurrent TCP fallback connections.
+const MAX_TCP_CONNECTIONS: usize = 512;
+/// A TCP connection with no traffic for this long is closed.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Queue depth towards each TCP connection; excess datagrams are dropped,
+/// exactly like an overloaded UDP path.
+const TCP_WRITE_QUEUE: usize = 256;
+/// Depth of the shared event queue.
+const EVENT_QUEUE: usize = 4096;
+
+/// Listening configuration.
+#[derive(Debug, Clone)]
+pub struct ListenConfig {
+    /// UDP address (e.g. `0.0.0.0:443`).
+    pub udp: SocketAddr,
+    /// TCP fallback address, if enabled.
+    pub tcp: Option<SocketAddr>,
+    /// NAT probe address (UDP), if enabled.
+    pub probe: Option<SocketAddr>,
+}
+
+enum Event {
+    Datagram(Endpoint, Vec<u8>),
+    Probe(SocketAddr, Vec<u8>),
+    TcpOpened {
+        id: u64,
+        peer: SocketAddr,
+        writer: mpsc::Sender<Vec<u8>>,
+    },
+    TcpClosed {
+        id: u64,
+        peer: SocketAddr,
+    },
+}
+
+/// Runs the server until `shutdown` resolves, then persists state.
+pub async fn run(
+    mut core: ServerCore,
+    store: StateStore,
+    config: ListenConfig,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let udp = Arc::new(UdpSocket::bind(config.udp).await?);
+    info!(addr = %config.udp, "listening on UDP");
+    let (events_tx, mut events) = mpsc::channel::<Event>(EVENT_QUEUE);
+
+    tokio::spawn(udp_receiver(Arc::clone(&udp), events_tx.clone()));
+    if let Some(addr) = config.probe {
+        // A missing probe port only disables the NAT check; the network
+        // keeps working, so this is not fatal.
+        match UdpSocket::bind(addr).await {
+            Ok(probe) => {
+                info!(%addr, "listening on UDP (NAT probes)");
+                core.set_probe_port(addr.port());
+                tokio::spawn(probe_receiver(probe, events_tx.clone()));
+            }
+            Err(err) => warn!(%addr, %err, "NAT probe port unavailable; NAT checks are off"),
+        }
+    }
+    if let Some(addr) = config.tcp {
+        let listener = TcpListener::bind(addr).await?;
+        info!(%addr, "listening on TCP (fallback)");
+        tokio::spawn(tcp_acceptor(listener, events_tx.clone()));
+    }
+    drop(events_tx);
+
+    let mut tcp_writers: HashMap<u64, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut out: Vec<Outgoing> = Vec::with_capacity(64);
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            _ = ticker.tick() => core.tick(Instant::now(), &mut out),
+            event = events.recv() => match event {
+                Some(Event::Datagram(from, bytes)) => core.handle(from, &bytes, Instant::now(), &mut out),
+                Some(Event::Probe(from, bytes)) => core.handle_probe(from, &bytes, Instant::now(), &mut out),
+                Some(Event::TcpOpened { id, peer, writer }) => {
+                    debug!(id, %peer, "TCP connection opened");
+                    tcp_writers.insert(id, writer);
+                }
+                Some(Event::TcpClosed { id, peer }) => {
+                    tcp_writers.remove(&id);
+                    core.disconnected(Endpoint::Tcp { id, peer }, Instant::now(), &mut out);
+                }
+                None => break,
+            },
+        }
+        flush(&udp, &tcp_writers, &mut out).await;
+        if core.take_dirty() {
+            persist(&store, &core).await;
+        }
+    }
+    info!("shutting down");
+    persist(&store, &core).await;
+    Ok(())
+}
+
+async fn flush(udp: &UdpSocket, tcp: &HashMap<u64, mpsc::Sender<Vec<u8>>>, out: &mut Vec<Outgoing>) {
+    for item in out.drain(..) {
+        match item.to {
+            Endpoint::Udp(addr) => {
+                if let Err(err) = udp.send_to(&item.datagram, addr).await {
+                    debug!(%addr, %err, "UDP send failed");
+                }
+            }
+            Endpoint::Tcp { id, .. } => {
+                if let Some(writer) = tcp.get(&id) {
+                    // Full queue: drop, like UDP would.
+                    let _ = writer.try_send(item.datagram);
+                }
+            }
+        }
+    }
+}
+
+async fn persist(store: &StateStore, core: &ServerCore) {
+    let store = store.clone();
+    let state = core.state().clone();
+    match tokio::task::spawn_blocking(move || store.save(&state)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => error!(%err, "failed to save state"),
+        Err(err) => error!(%err, "state writer panicked"),
+    }
+}
+
+async fn udp_receiver(socket: Arc<UdpSocket>, events: mpsc::Sender<Event>) {
+    let mut buf = vec![0u8; MAX_DATAGRAM_LEN + 1];
+    loop {
+        match socket.recv_from(&mut buf).await {
+            Ok((len, from)) => {
+                if len == 0 || len > MAX_DATAGRAM_LEN {
+                    continue;
+                }
+                // Under overload, drop instead of buffering without bound.
+                let _ = events.try_send(Event::Datagram(Endpoint::Udp(from), buf[..len].to_vec()));
+            }
+            Err(err) if is_transient(&err) => {}
+            Err(err) => {
+                error!(%err, "UDP socket failed");
+                return;
+            }
+        }
+    }
+}
+
+/// Receives NAT probes. Nothing is ever sent from this socket: answers go
+/// over the client's session on the main port.
+async fn probe_receiver(socket: UdpSocket, events: mpsc::Sender<Event>) {
+    let mut buf = vec![0u8; MAX_DATAGRAM_LEN];
+    loop {
+        match socket.recv_from(&mut buf).await {
+            Ok((len, from)) => {
+                let _ = events.try_send(Event::Probe(from, buf[..len].to_vec()));
+            }
+            // Whatever arrives here (oversized datagrams, ICMP reports on
+            // Windows) must not stop the NAT check for everyone.
+            Err(err) => {
+                debug!(%err, "NAT probe receive error");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+/// Errors a UDP socket reports for a previous send (ICMP unreachable on
+/// Windows) that must not stop the receive loop.
+fn is_transient(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+    )
+}
+
+async fn tcp_acceptor(listener: TcpListener, events: mpsc::Sender<Event>) {
+    let next_id = Arc::new(AtomicU64::new(1));
+    let active = Arc::new(AtomicU64::new(0));
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                warn!(%err, "TCP accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if active.load(Ordering::Relaxed) >= MAX_TCP_CONNECTIONS as u64 {
+            debug!(%peer, "TCP connection limit reached");
+            continue;
+        }
+        let _ = stream.set_nodelay(true);
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        active.fetch_add(1, Ordering::Relaxed);
+        let events = events.clone();
+        let active = Arc::clone(&active);
+        tokio::spawn(async move {
+            serve_tcp(stream, id, peer, events).await;
+            active.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}
+
+async fn serve_tcp(stream: TcpStream, id: u64, peer: SocketAddr, events: mpsc::Sender<Event>) {
+    let (mut reader, mut writer) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(TCP_WRITE_QUEUE);
+    if events
+        .send(Event::TcpOpened { id, peer, writer: tx })
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let endpoint = Endpoint::Tcp { id, peer };
+
+    let write_task = tokio::spawn(async move {
+        let mut frame = Vec::with_capacity(MAX_DATAGRAM_LEN + 2);
+        while let Some(datagram) = rx.recv().await {
+            frame.clear();
+            if encode_frame(&mut frame, &datagram).is_err() || writer.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut decoder = FrameDecoder::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let read = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read(&mut buf)).await;
+        let n = match read {
+            Ok(Ok(0) | Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+        };
+        decoder.extend(&buf[..n]);
+        loop {
+            match decoder.next_frame() {
+                Ok(Some(datagram)) => {
+                    if events.send(Event::Datagram(endpoint, datagram)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    debug!(%peer, "invalid TCP framing, closing");
+                    write_task.abort();
+                    let _ = events.send(Event::TcpClosed { id, peer }).await;
+                    return;
+                }
+            }
+        }
+        if decoder.buffered() > 4 * MAX_DATAGRAM_LEN {
+            break;
+        }
+    }
+    write_task.abort();
+    let _ = events.send(Event::TcpClosed { id, peer }).await;
+}

@@ -1,0 +1,20 @@
+# Frozen copy of overlan-proto as released in Overlan v0.13.0 (see ../README.md).
+# Only this manifest differs from the tag: the package is renamed so it can
+# sit next to the current crate, and dependencies are spelled out because
+# this copy is not a workspace member.
+[package]
+name = "overlan-proto-v013"
+version = "0.13.0"
+edition = "2024"
+publish = false
+license = "LicenseRef-Proprietary"
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+thiserror = "2"

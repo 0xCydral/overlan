@@ -19,6 +19,7 @@ A self-hosted virtual LAN for playing games with friends over the internet.
 | `crates/overlan-proto` | Wire types and encoding |
 | `crates/overlan-crypto` | Noise sessions, replay protection, identities, invites |
 | `crates/overlan-core` | Client network engine |
+| `crates/overlan-compat` | Cross-version tests: the last release and this build in one simulated network (test-only) |
 | `crates/overlan-tun` | Platform virtual network devices |
 | `crates/overlan-sys` | Platform network configuration |
 | `crates/overlan-ipc` | GUI ↔ service protocol |
