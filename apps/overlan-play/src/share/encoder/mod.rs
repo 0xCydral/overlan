@@ -20,6 +20,7 @@ mod cpu;
 mod h264;
 #[cfg(windows)]
 mod media_foundation;
+mod slots;
 #[cfg(any(windows, test))]
 mod trial;
 mod yuv;
@@ -110,6 +111,8 @@ pub(crate) struct VideoEncoder {
     /// A reference just confirmed: the encoder takes the news in with the
     /// next picture, after which it can refer to it.
     confirm_pending: Option<(u32, i32)>,
+    /// The long-term reference slots of a hardware encoder.
+    slots: slots::Slots,
 }
 
 enum Backend {
@@ -166,6 +169,7 @@ impl VideoEncoder {
             key_next: false,
             confirmed: None,
             confirm_pending: None,
+            slots: slots::Slots::default(),
         })
     }
 
@@ -233,35 +237,57 @@ impl VideoEncoder {
     /// Encodes `frame`; returns the bitstream and whether it is a key frame.
     pub(crate) fn encode(&mut self, frame: &Frame, key: bool) -> Result<(Vec<u8>, bool)> {
         let request = if key { Request::Key } else { Request::Next };
-        self.encode_with(frame, request).map(|e| (e.bitstream, e.key))
+        self.encode_with(frame, request, 0).map(|e| (e.bitstream, e.key))
     }
 
-    /// Encodes `frame` as asked.
-    pub(crate) fn encode_with(&mut self, frame: &Frame, request: Request) -> Result<Encoded> {
+    /// Encodes `frame` (picture `number` on the wire) as asked.
+    pub(crate) fn encode_with(&mut self, frame: &Frame, request: Request, number: u32) -> Result<Encoded> {
         let mut cropped = std::mem::take(&mut self.cropped);
         let result = even_pixels(frame, self.size, &mut cropped).and_then(|pixels| {
             let key = request == Request::Key || std::mem::take(&mut self.key_next);
-            let recover = !key && request == Request::Recover && self.confirmed.is_some();
-            if recover {
+            let repair = !key && request == Request::Recover && self.can_repair();
+            let step = self.plan(key || (request == Request::Recover && !repair), repair, number);
+            if repair {
                 self.recover_from_reference();
             }
             let (bitstream, is_key) =
-                self.encode_pixels(pixels, key || (request == Request::Recover && !recover))?;
+                self.encode_pixels(pixels, key || (request == Request::Recover && !repair), step)?;
             if is_key {
                 // A key picture starts the references over.
                 self.confirmed = None;
                 self.confirm_pending = None;
+                self.slots.plan(true, false, number);
             } else if let Some(confirmed) = self.confirm_pending.take() {
                 self.confirmed = Some(confirmed);
             }
             Ok(Encoded {
                 bitstream,
                 key: is_key,
-                recovery: recover && !is_key,
+                recovery: repair && !is_key,
             })
         });
         self.cropped = cropped;
         result
+    }
+
+    /// What the picture does with the hardware encoder's references.
+    fn plan(&mut self, key: bool, repair: bool, number: u32) -> slots::Step {
+        match &self.backend {
+            Backend::Cpu(_) => slots::Step::Nothing,
+            #[cfg(windows)]
+            Backend::Hardware(run) if run.has_ltr() && !key => self.slots.plan(false, repair, number),
+            #[cfg(windows)]
+            Backend::Hardware(_) => slots::Step::Nothing,
+        }
+    }
+
+    /// Whether a repair can refer to a picture every viewer holds.
+    fn can_repair(&self) -> bool {
+        match &self.backend {
+            Backend::Cpu(_) => self.confirmed.is_some(),
+            #[cfg(windows)]
+            Backend::Hardware(_) => self.slots.can_repair(),
+        }
     }
 
     /// Whether this encoder can mark and use long-term references at all.
@@ -269,23 +295,30 @@ impl VideoEncoder {
         match &self.backend {
             Backend::Cpu(_) => true,
             #[cfg(windows)]
-            Backend::Hardware(_) => false,
+            Backend::Hardware(run) => run.has_ltr(),
         }
     }
 
-    /// Every viewer decoded the picture that marked a long-term reference:
-    /// pictures may refer to it from now on.
-    pub(crate) fn ltr_confirmed(&mut self, idr: u32, num: i32) {
-        if let Backend::Cpu(cpu) = &mut self.backend {
-            cpu.ltr_confirmed(idr, num);
-            self.confirm_pending = Some((idr, num));
+    /// Every viewer decoded the picture `number` that marked a long-term
+    /// reference (the decoder's numbers are `idr` and `num`): pictures may
+    /// refer to it from now on.
+    pub(crate) fn ltr_confirmed(&mut self, number: u32, idr: u32, num: i32) {
+        match &mut self.backend {
+            Backend::Cpu(cpu) => {
+                cpu.ltr_confirmed(idr, num);
+                self.confirm_pending = Some((idr, num));
+            }
+            #[cfg(windows)]
+            Backend::Hardware(_) => self.slots.confirm(number),
         }
     }
 
     /// The marked reference did not arrive everywhere: another is marked.
-    pub(crate) fn ltr_failed(&mut self, idr: u32, num: i32) {
-        if let Backend::Cpu(cpu) = &mut self.backend {
-            cpu.ltr_failed(idr, num);
+    pub(crate) fn ltr_failed(&mut self, number: u32, idr: u32, num: i32) {
+        match &mut self.backend {
+            Backend::Cpu(cpu) => cpu.ltr_failed(idr, num),
+            #[cfg(windows)]
+            Backend::Hardware(_) => self.slots.fail(number),
         }
     }
 
@@ -296,11 +329,11 @@ impl VideoEncoder {
         }
     }
 
-    fn encode_pixels(&mut self, pixels: &[u32], key: bool) -> Result<(Vec<u8>, bool)> {
+    fn encode_pixels(&mut self, pixels: &[u32], key: bool, step: slots::Step) -> Result<(Vec<u8>, bool)> {
         match &mut self.backend {
             Backend::Cpu(cpu) => cpu.encode(pixels, key),
             #[cfg(windows)]
-            Backend::Hardware(run) => match run.encode(pixels, key, self.scale) {
+            Backend::Hardware(run) => match run.encode(pixels, key, self.scale, step) {
                 hardware::Outcome::Encoded(encoded) => Ok(encoded),
                 hardware::Outcome::SwitchAfter(encoded, cpu) => {
                     self.backend = Backend::Cpu(Box::new(cpu));
@@ -348,6 +381,7 @@ mod hardware {
 
     use super::cpu::Cpu;
     use super::media_foundation::Hardware;
+    use super::slots::Step;
     use super::trial::{Trial, Verdict, Watch};
     use super::{Backend, bits_per_second};
 
@@ -465,6 +499,11 @@ mod hardware {
             self.encoder.name()
         }
 
+        /// Whether it keeps long-term references.
+        pub(super) fn has_ltr(&self) -> bool {
+            self.encoder.has_ltr()
+        }
+
         pub(super) fn set_bitrate(&mut self, bps: u32, most: u32) -> bool {
             if let Some(rival) = &mut self.rival {
                 rival.set_bitrate(bps, most);
@@ -475,12 +514,12 @@ mod hardware {
         /// Encodes `pixels`; on failure (or when the CPU proves quicker) a
         /// CPU encoder for `scale` comes back to take over. Only when even
         /// that cannot start is the picture lost (as an error).
-        pub(super) fn encode(&mut self, pixels: &[u32], key: bool, scale: f64) -> Outcome {
+        pub(super) fn encode(&mut self, pixels: &[u32], key: bool, scale: f64, step: Step) -> Outcome {
             let begun = Instant::now();
             let result = if self.fail_after.is_some_and(|after| self.pictures >= after) {
                 Err(anyhow!("a drill failure (OVERLAN_PLAY_ENCODER_FAIL_AFTER)"))
             } else {
-                self.encoder.encode(pixels, key)
+                self.encoder.encode_with(pixels, key, step)
             };
             let took = begun.elapsed();
             match result {
@@ -637,6 +676,7 @@ mod tests {
             key_next: false,
             confirmed: None,
             confirm_pending: None,
+            slots: slots::Slots::default(),
         })
     }
 
@@ -662,6 +702,7 @@ mod tests {
             key_next: false,
             confirmed: None,
             confirm_pending: None,
+            slots: slots::Slots::default(),
         })
     }
 

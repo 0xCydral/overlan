@@ -772,7 +772,7 @@ impl ShareHost {
             Request::Next
         };
         let begun = Instant::now();
-        let output = encoder.encode_with(frame, request)?;
+        let output = encoder.encode_with(frame, request, number)?;
         let took = begun.elapsed();
         stream.encode.add(took);
         stream.note_encode_time(took);
@@ -858,8 +858,8 @@ impl ShareHost {
                     continue;
                 };
                 match action {
-                    Action::Confirm(mark) => encoder.ltr_confirmed(mark.idr, mark.num),
-                    Action::Fail(mark) => encoder.ltr_failed(mark.idr, mark.num),
+                    Action::Confirm(mark) => encoder.ltr_confirmed(mark.frame, mark.idr, mark.num),
+                    Action::Fail(mark) => encoder.ltr_failed(mark.frame, mark.idr, mark.num),
                 }
             }
         }
