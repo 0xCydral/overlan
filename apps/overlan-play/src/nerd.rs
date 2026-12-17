@@ -500,7 +500,13 @@ impl Builder<'_> {
                 Row::new(
                     "Core",
                     s.core.map_or_else(
-                        || format!("{console} · pantalla compartida"),
+                        || {
+                            if s.console.is_some() {
+                                format!("{console} · pantalla compartida")
+                            } else {
+                                "pantalla compartida".to_owned()
+                            }
+                        },
                         |(name, version)| format!("{console} · {name} {version}"),
                     ),
                     Tone::Normal,

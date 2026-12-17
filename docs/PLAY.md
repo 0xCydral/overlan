@@ -398,9 +398,56 @@ alone. It shows:
 - the waiting room, connection messages (for a few seconds when everyone
   left) and short notices (who joined or left);
 - the menu: resume, volume, sound on or off, shared picture quality (when
-  sharing), show players, run-ahead, full screen, the keyboard controls and quit.
+  sharing), show players, advanced statistics, run-ahead, full screen, the
+  keyboard controls and quit.
   Playing alone the menu pauses the game; playing together it cannot (the
   others go on), so it only takes this player's controls while open.
+
+### Stats for nerds
+
+An advanced panel for the owner and advanced users, hidden by default.
+Ctrl+F3 shows or hides it, F4 switches between the full and the compact
+view (essentials only), and the menu entry "Estadísticas avanzadas" cycles
+no / compact / full. The choice is kept in the settings (`nerd`,
+`nerd_compact`); `OVERLAN_PLAY_NERD=1` (or `compact`) turns it on from the
+start without saving, for tests.
+
+Everything on it is measured, and shows "—" where it does not apply:
+
+- **Juego**: game, console and core name and version, resolution, frames
+  per second against the core's target, the time between frame starts
+  (average and p99), the work a frame took (step, sound, picture and sharing),
+  how late frames start (p50/p99, from the precise clock of `clock.rs`), how
+  old the buttons were at the start, run-ahead (frames, or why it is off),
+  CPU use of the process (100 % = one core), and a graph of the last ~4 s
+  of frame intervals (bars, with the frame budget as a blue line; amber
+  above 1.35 frames, red above 2).
+- **Red**, by way of playing: GGRS (rollback or lockstep) shows each peer's
+  ping and send queue, jitter, input delay, rewinds per second, replayed
+  frames, deepest rewind, stalls and desync checks; the cable shows packets
+  and heartbeats per second and when the other end was last heard; sharing
+  shows the encoder (hardware name or CPU), encode time, bitrate, pictures
+  and key frames per second, each viewer's ping, loss and frames per second,
+  and the repair counters (resent, NACKs, key requests); watching shows
+  pictures shown per second, bitrate, lost/rebuilt/repaired/given-up
+  packets, NACKs, key requests, display latency (average and worst) and
+  decode time. A second graph shows the round trip over 12 s.
+- **Sonido**: device rate, queue against its target, underruns and breaks
+  since the start, and how much the resampling rate is bent.
+- **Overlan**: whether each peer is reached directly, through a relay or
+  through another member. Not available yet (see below).
+
+It costs one boolean test per frame while hidden. Shown, each frame adds
+four numbers to fixed rings and, four times a second, the text is rebuilt
+and the overlay redrawn. Sessions describe themselves with a plain
+`nerd::Insight` of cumulative counters (rates are derived from them in
+`nerd.rs`, nothing is reset behind the logs), and the sound output fills a
+`nerd::AudioStats` (`Audio::stats`), the stable contract for any sound
+implementation. Packet loss for rollback is not exposed by GGRS and shows
+"—". The Overlan path (direct / relay / via a member) needs the route from
+the Overlan service, which Overlan Play does not talk to; the row is a
+placeholder (see the TODO in `nerd.rs`) until the app passes the routes in
+(an argument or `crates/overlan-ipc`).
 
 ### Frame timing and run-ahead
 

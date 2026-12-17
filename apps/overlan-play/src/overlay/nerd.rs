@@ -225,11 +225,23 @@ impl Painter<'_> {
             for row in &section.rows {
                 let baseline = top + self.px(12.0);
                 self.text(left, baseline, &row.label, 12.0, Weight::Regular, color::TEXT_2);
-                let value_w = self.width(&row.value, 12.0, Weight::Regular);
-                // A long value never runs into its label.
+                // A long value is cut short rather than run into its label.
                 let label_w = self.width(&row.label, 12.0, Weight::Regular);
-                let x = (right - value_w).max(left + label_w + self.px(10.0));
-                self.text(x, baseline, &row.value, 12.0, Weight::Regular, row.tone.colour());
+                let room = right - left - label_w - self.px(10.0);
+                let mut value = row.value.clone();
+                let mut value_w = self.width(&value, 12.0, Weight::Regular);
+                while value_w > room && value.chars().count() > 2 {
+                    value = super::elide(&value, value.chars().count() - 1);
+                    value_w = self.width(&value, 12.0, Weight::Regular);
+                }
+                self.text(
+                    right - value_w,
+                    baseline,
+                    &value,
+                    12.0,
+                    Weight::Regular,
+                    row.tone.colour(),
+                );
                 top += self.px(ROW);
             }
             if let Some(graph) = &section.graph {
