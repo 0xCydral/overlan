@@ -103,7 +103,8 @@ fn in_own_folder(command: &mut Command, program: &Path) {
     }
 }
 
-fn arguments(root: &Path, game: &Path) -> Vec<OsString> {
+/// Ryubing's arguments to start `game` with its data in `root`.
+pub(crate) fn arguments(root: &Path, game: &Path) -> Vec<OsString> {
     vec!["--root-data-dir".into(), root.into(), game.into()]
 }
 

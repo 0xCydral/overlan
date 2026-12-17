@@ -20,7 +20,7 @@ pub(crate) const UDP_PORT: u16 = 7310;
 pub(crate) struct Args {
     /// The emulator core (libretro .dll / .so). Not needed to watch a
     /// shared screen.
-    #[arg(long, required_unless_present = "join")]
+    #[arg(long, required_unless_present_any = ["join", "external"])]
     pub(crate) core: Option<PathBuf>,
 
     /// The game file. Not needed to watch a shared screen.
@@ -95,6 +95,15 @@ pub(crate) struct Args {
     /// netplay), with random buttons, instead of playing.
     #[arg(long)]
     pub(crate) synctest: bool,
+
+    /// Share the window of this program instead of running a core (an
+    /// emulator of its own, such as Ryubing). Its arguments follow `--`.
+    #[arg(long, requires = "host", conflicts_with = "core")]
+    pub(crate) external: Option<PathBuf>,
+
+    /// The external program's arguments (after `--`).
+    #[arg(last = true, requires = "external")]
+    pub(crate) external_arguments: Vec<std::ffi::OsString>,
 }
 
 /// `--mode` values.
@@ -137,6 +146,8 @@ impl Args {
             name: String::new(),
             settings: None,
             synctest: false,
+            external: None,
+            external_arguments: Vec::new(),
         }
     }
 
@@ -201,6 +212,34 @@ mod tests {
     fn watching_needs_neither_core_nor_game() {
         assert!(Args::try_parse_from(["overlan-play", "--join", "10.88.0.2"]).is_ok());
         assert!(Args::try_parse_from(["overlan-play", "--host"]).is_err());
+    }
+
+    #[test]
+    fn an_external_program_is_shared_without_a_core() {
+        let args = Args::try_parse_from([
+            "overlan-play",
+            "--game",
+            "Kart.nsp",
+            "--host",
+            "--mode",
+            "share",
+            "--external",
+            "Ryujinx.exe",
+            "--",
+            "--root-data-dir",
+            "switch",
+            "Kart.nsp",
+        ]);
+        let args = args.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            args.external.as_deref(),
+            Some(std::path::Path::new("Ryujinx.exe"))
+        );
+        assert_eq!(args.external_arguments, ["--root-data-dir", "switch", "Kart.nsp"]);
+        assert!(args.core.is_none());
+        // Only a host shares, and never a core and a program at once.
+        assert!(Args::try_parse_from(["overlan-play", "--game", "g", "--external", "p"]).is_err());
+        assert!(parse(&["--host", "--external", "p"]).is_err());
     }
 
     #[test]

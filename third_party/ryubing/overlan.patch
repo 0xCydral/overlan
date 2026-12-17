@@ -1,0 +1,695 @@
+diff --git a/src/Ryujinx.Input/HLE/NpadManager.cs b/src/Ryujinx.Input/HLE/NpadManager.cs
+index fcc527c..38816df 100644
+--- a/src/Ryujinx.Input/HLE/NpadManager.cs
++++ b/src/Ryujinx.Input/HLE/NpadManager.cs
+@@ -3,6 +3,7 @@ using Ryujinx.Common.Configuration.Hid;
+ using Ryujinx.Common.Configuration.Hid.Controller;
+ using Ryujinx.Common.Configuration.Hid.Keyboard;
+ using Ryujinx.HLE.HOS.Services.Hid;
++using Ryujinx.Input.Overlan;
+ using System;
+ using System.Buffers;
+ using System.Collections.Generic;
+@@ -180,8 +181,8 @@ namespace Ryujinx.Input.HLE
+         {
+             lock (_lock)
+             {
+-                _requestedInputConfig = inputConfig?.ToList() ?? [];
+-                _playerInputAssignments = playerInputAssignments?.ToList() ?? [];
++                _requestedInputConfig = RemotePads.WithRemotePlayers(inputConfig?.ToList() ?? []);
++                _playerInputAssignments = RemotePads.WithRemoteAssignments(playerInputAssignments?.ToList() ?? []);
+ 
+                 NpadController[] oldControllers = _controllers.ToArray();
+ 
+diff --git a/src/Ryujinx.Input/Overlan/CompositeGamepadDriver.cs b/src/Ryujinx.Input/Overlan/CompositeGamepadDriver.cs
+new file mode 100644
+index 0000000..14942e8
+--- /dev/null
++++ b/src/Ryujinx.Input/Overlan/CompositeGamepadDriver.cs
+@@ -0,0 +1,58 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++
++namespace Ryujinx.Input.Overlan
++{
++    /// <summary>Two gamepad drivers seen as one.</summary>
++    internal sealed class CompositeGamepadDriver : IGamepadDriver
++    {
++        private readonly IGamepadDriver _first;
++        private readonly IGamepadDriver _second;
++
++        public CompositeGamepadDriver(IGamepadDriver first, IGamepadDriver second)
++        {
++            _first = first;
++            _second = second;
++
++            _first.OnGamepadConnected += Connected;
++            _second.OnGamepadConnected += Connected;
++            _first.OnGamepadDisconnected += Disconnected;
++            _second.OnGamepadDisconnected += Disconnected;
++        }
++
++        public string DriverName => _first.DriverName;
++
++        public ReadOnlySpan<string> GamepadsIds => _first.GamepadsIds.ToArray().Concat(_second.GamepadsIds.ToArray()).ToArray();
++
++        public event Action<string> OnGamepadConnected;
++        public event Action<string> OnGamepadDisconnected;
++
++        private void Connected(string id) => OnGamepadConnected?.Invoke(id);
++
++        private void Disconnected(string id) => OnGamepadDisconnected?.Invoke(id);
++
++        public IGamepad GetGamepad(string id)
++        {
++            return id.StartsWith(RemotePads.IdPrefix, StringComparison.Ordinal) ? _second.GetGamepad(id) : _first.GetGamepad(id);
++        }
++
++        public IEnumerable<IGamepad> GetGamepads() => _first.GetGamepads().Concat(_second.GetGamepads());
++
++        public void Clear()
++        {
++            _first.Clear();
++            _second.Clear();
++        }
++
++        public void Dispose()
++        {
++            _first.OnGamepadConnected -= Connected;
++            _second.OnGamepadConnected -= Connected;
++            _first.OnGamepadDisconnected -= Disconnected;
++            _second.OnGamepadDisconnected -= Disconnected;
++            _first.Dispose();
++            _second.Dispose();
++        }
++    }
++}
+diff --git a/src/Ryujinx.Input/Overlan/RemoteGamepad.cs b/src/Ryujinx.Input/Overlan/RemoteGamepad.cs
+new file mode 100644
+index 0000000..8d49ce1
+--- /dev/null
++++ b/src/Ryujinx.Input/Overlan/RemoteGamepad.cs
+@@ -0,0 +1,128 @@
++using Ryujinx.Common.Configuration.Hid;
++using Ryujinx.HLE.HOS.Services.Hid;
++using System;
++using System.Buffers.Binary;
++using System.Numerics;
++
++namespace Ryujinx.Input.Overlan
++{
++    /// <summary>The buttons of a remote controller record, one bit each.</summary>
++    [Flags]
++    public enum RemoteButton : uint
++    {
++        A = 1 << 0,
++        B = 1 << 1,
++        X = 1 << 2,
++        Y = 1 << 3,
++        L = 1 << 4,
++        R = 1 << 5,
++        Zl = 1 << 6,
++        Zr = 1 << 7,
++        Minus = 1 << 8,
++        Plus = 1 << 9,
++        LeftStick = 1 << 10,
++        RightStick = 1 << 11,
++        DpadUp = 1 << 12,
++        DpadDown = 1 << 13,
++        DpadLeft = 1 << 14,
++        DpadRight = 1 << 15,
++    }
++
++    /// <summary>The state of one remote controller, as the last record said.</summary>
++    internal readonly record struct RemoteState(RemoteButton Buttons, short LeftX, short LeftY, short RightX, short RightY)
++    {
++        public static RemoteState Parse(ReadOnlySpan<byte> record)
++        {
++            return new RemoteState(
++                (RemoteButton)BinaryPrimitives.ReadUInt32LittleEndian(record[2..]),
++                BinaryPrimitives.ReadInt16LittleEndian(record[6..]),
++                BinaryPrimitives.ReadInt16LittleEndian(record[8..]),
++                BinaryPrimitives.ReadInt16LittleEndian(record[10..]),
++                BinaryPrimitives.ReadInt16LittleEndian(record[12..]));
++        }
++    }
++
++    /// <summary>
++    /// A Pro Controller held by a friend in Overlan Play. Its state is already in the
++    /// Switch's layout, so it ignores mappings.
++    /// </summary>
++    internal sealed class RemoteGamepad(RemoteGamepadDriver driver, int player) : IGamepad
++    {
++        private static readonly (GamepadButtonInputId Id, RemoteButton Button)[] _buttons =
++        [
++            (GamepadButtonInputId.A, RemoteButton.A),
++            (GamepadButtonInputId.B, RemoteButton.B),
++            (GamepadButtonInputId.X, RemoteButton.X),
++            (GamepadButtonInputId.Y, RemoteButton.Y),
++            (GamepadButtonInputId.LeftShoulder, RemoteButton.L),
++            (GamepadButtonInputId.RightShoulder, RemoteButton.R),
++            (GamepadButtonInputId.LeftTrigger, RemoteButton.Zl),
++            (GamepadButtonInputId.RightTrigger, RemoteButton.Zr),
++            (GamepadButtonInputId.Minus, RemoteButton.Minus),
++            (GamepadButtonInputId.Plus, RemoteButton.Plus),
++            (GamepadButtonInputId.LeftStick, RemoteButton.LeftStick),
++            (GamepadButtonInputId.RightStick, RemoteButton.RightStick),
++            (GamepadButtonInputId.DpadUp, RemoteButton.DpadUp),
++            (GamepadButtonInputId.DpadDown, RemoteButton.DpadDown),
++            (GamepadButtonInputId.DpadLeft, RemoteButton.DpadLeft),
++            (GamepadButtonInputId.DpadRight, RemoteButton.DpadRight),
++        ];
++
++        public static string NameOf(int player) => $"Overlan Player {player}";
++
++        public GamepadFeaturesFlag Features => GamepadFeaturesFlag.None;
++
++        public string Id { get; } = RemotePads.Id(player);
++
++        public string Name { get; } = NameOf(player);
++
++        public bool IsConnected => driver.IsConnected(player);
++
++        public bool IsPressed(GamepadButtonInputId inputId)
++        {
++            RemoteButton held = driver.State(player).Buttons;
++
++            foreach ((GamepadButtonInputId id, RemoteButton button) in _buttons)
++            {
++                if (id == inputId)
++                {
++                    return held.HasFlag(button);
++                }
++            }
++
++            return false;
++        }
++
++        public (float, float) GetStick(StickInputId inputId)
++        {
++            RemoteState state = driver.State(player);
++
++            return inputId switch
++            {
++                StickInputId.Left => (Axis(state.LeftX), Axis(state.LeftY)),
++                StickInputId.Right => (Axis(state.RightX), Axis(state.RightY)),
++                _ => (0, 0),
++            };
++        }
++
++        private static float Axis(short value) => Math.Clamp(value / (float)short.MaxValue, -1f, 1f);
++
++        public Vector3 GetMotionData(MotionInputId inputId) => Vector3.Zero;
++
++        public void SetTriggerThreshold(float triggerThreshold) { }
++
++        public void SetConfiguration(InputConfig configuration) { }
++
++        public void SetLed(uint packedRgb) { }
++
++        public bool HDRumble(VibrationValue left, VibrationValue right) => false;
++
++        public bool Rumble(float lowFrequency, float highFrequency, uint durationMs) => false;
++
++        public GamepadStateSnapshot GetMappedStateSnapshot() => GetStateSnapshot();
++
++        public GamepadStateSnapshot GetStateSnapshot() => IGamepad.GetStateSnapshot(this);
++
++        public void Dispose() { }
++    }
++}
+diff --git a/src/Ryujinx.Input/Overlan/RemoteGamepadDriver.cs b/src/Ryujinx.Input/Overlan/RemoteGamepadDriver.cs
+new file mode 100644
+index 0000000..472b61d
+--- /dev/null
++++ b/src/Ryujinx.Input/Overlan/RemoteGamepadDriver.cs
+@@ -0,0 +1,149 @@
++using System;
++using System.Collections.Generic;
++using System.Threading;
++
++namespace Ryujinx.Input.Overlan
++{
++    /// <summary>
++    /// The remote controllers: a controller shows up as connected while a friend holds it.
++    /// </summary>
++    internal sealed class RemoteGamepadDriver(int lastPlayer) : IGamepadDriver
++    {
++        private readonly Lock _lock = new();
++        private readonly RemoteState[] _states = new RemoteState[RemotePads.LastPlayer + 1];
++        private readonly bool[] _connected = new bool[RemotePads.LastPlayer + 1];
++        private string[] _ids = [];
++
++        public string DriverName => "Overlan";
++
++        public ReadOnlySpan<string> GamepadsIds
++        {
++            get
++            {
++                lock (_lock)
++                {
++                    return _ids;
++                }
++            }
++        }
++
++        public event Action<string> OnGamepadConnected;
++        public event Action<string> OnGamepadDisconnected;
++
++        public bool IsConnected(int player)
++        {
++            lock (_lock)
++            {
++                return _connected[player];
++            }
++        }
++
++        public RemoteState State(int player)
++        {
++            lock (_lock)
++            {
++                return _states[player];
++            }
++        }
++
++        /// <summary>Applies one record from Overlan Play.</summary>
++        public void Apply(ReadOnlySpan<byte> record)
++        {
++            int player = record[0];
++
++            if (player < RemotePads.FirstPlayer || player > lastPlayer)
++            {
++                return;
++            }
++
++            bool connected = (record[1] & 1) != 0;
++            bool changed;
++
++            lock (_lock)
++            {
++                _states[player] = connected ? RemoteState.Parse(record) : default;
++                changed = _connected[player] != connected;
++                _connected[player] = connected;
++
++                if (changed)
++                {
++                    RefreshIds();
++                }
++            }
++
++            if (changed)
++            {
++                (connected ? OnGamepadConnected : OnGamepadDisconnected)?.Invoke(RemotePads.Id(player));
++            }
++        }
++
++        /// <summary>Every controller goes away (Overlan Play closed the connection).</summary>
++        public void DisconnectAll()
++        {
++            List<string> gone = [];
++
++            lock (_lock)
++            {
++                for (int player = RemotePads.FirstPlayer; player <= lastPlayer; player++)
++                {
++                    if (_connected[player])
++                    {
++                        _connected[player] = false;
++                        _states[player] = default;
++                        gone.Add(RemotePads.Id(player));
++                    }
++                }
++
++                RefreshIds();
++            }
++
++            foreach (string id in gone)
++            {
++                OnGamepadDisconnected?.Invoke(id);
++            }
++        }
++
++        private void RefreshIds()
++        {
++            List<string> ids = [];
++
++            for (int player = RemotePads.FirstPlayer; player <= lastPlayer; player++)
++            {
++                if (_connected[player])
++                {
++                    ids.Add(RemotePads.Id(player));
++                }
++            }
++
++            _ids = ids.ToArray();
++        }
++
++        public IGamepad GetGamepad(string id)
++        {
++            for (int player = RemotePads.FirstPlayer; player <= lastPlayer; player++)
++            {
++                if (id == RemotePads.Id(player))
++                {
++                    return IsConnected(player) ? new RemoteGamepad(this, player) : null;
++                }
++            }
++
++            return null;
++        }
++
++        public IEnumerable<IGamepad> GetGamepads()
++        {
++            foreach (string id in GamepadsIds.ToArray())
++            {
++                IGamepad gamepad = GetGamepad(id);
++
++                if (gamepad != null)
++                {
++                    yield return gamepad;
++                }
++            }
++        }
++
++        public void Dispose() { }
++    }
++}
+diff --git a/src/Ryujinx.Input/Overlan/RemotePads.cs b/src/Ryujinx.Input/Overlan/RemotePads.cs
+new file mode 100644
+index 0000000..6c58f80
+--- /dev/null
++++ b/src/Ryujinx.Input/Overlan/RemotePads.cs
+@@ -0,0 +1,236 @@
++using Ryujinx.Common.Configuration.Hid;
++using Ryujinx.Common.Configuration.Hid.Controller;
++using Ryujinx.Common.Logging;
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Net;
++using System.Net.Sockets;
++using System.Text;
++using System.Threading;
++using ConfigGamepadInputId = Ryujinx.Common.Configuration.Hid.Controller.GamepadInputId;
++using ConfigStickInputId = Ryujinx.Common.Configuration.Hid.Controller.StickInputId;
++
++namespace Ryujinx.Input.Overlan
++{
++    /// <summary>
++    /// Pro Controllers for players 2 and up whose state comes from Overlan Play,
++    /// which streams this emulator's picture to friends and sends their buttons back.
++    /// </summary>
++    /// <remarks>
++    /// The emulator connects to Overlan Play, never the other way around: it opens
++    /// one TCP connection to the loopback port given on its command line and proves
++    /// with the token given there that it is the process Overlan Play started.
++    /// Nothing can connect to the emulator, so no other program can drive these
++    /// controllers.
++    ///
++    /// Protocol (little endian):
++    /// <list type="bullet">
++    /// <item>emulator to Overlan Play, once: <c>"OLRP"</c>, version (1), token length (u8), token (ASCII);</item>
++    /// <item>Overlan Play to emulator, any number of 16-byte records: player number (2 to 8),
++    /// flags (bit 0: connected), buttons (u32, see <see cref="RemoteButton"/>), left X, left Y,
++    /// right X, right Y (i16, up is positive), two reserved bytes.</item>
++    /// </list>
++    /// </remarks>
++    public static class RemotePads
++    {
++        public const string IdPrefix = "overlan-remote-";
++
++        /// <summary>The first player number the remote controllers take.</summary>
++        public const int FirstPlayer = 2;
++
++        /// <summary>The last player number the remote controllers take.</summary>
++        public const int LastPlayer = 8;
++
++        public const int RecordSize = 16;
++
++        private static readonly byte[] _magic = "OLRP"u8.ToArray();
++        private const byte Version = 1;
++        private static readonly TimeSpan _retryDelay = TimeSpan.FromMilliseconds(500);
++
++        private static RemoteGamepadDriver _driver;
++        private static int _players;
++
++        /// <summary>Whether this run takes controllers from Overlan Play.</summary>
++        public static bool Enabled => _driver != null;
++
++        /// <summary>
++        /// Starts taking controllers from Overlan Play at <paramref name="port"/> on the
++        /// loopback interface, for players 2 to <paramref name="players"/>.
++        /// </summary>
++        public static void Start(int port, string token, int players)
++        {
++            if (_driver != null)
++            {
++                return;
++            }
++
++            if (port is <= 0 or > ushort.MaxValue || string.IsNullOrEmpty(token) || token.Length > byte.MaxValue || !token.All(char.IsAsciiLetterOrDigit))
++            {
++                Logger.Error?.Print(LogClass.Hid, "Overlan remote controllers: invalid port or token");
++
++                return;
++            }
++
++            _players = Math.Clamp(players, FirstPlayer, LastPlayer);
++            _driver = new RemoteGamepadDriver(_players);
++
++            Thread thread = new(() => Run(new IPEndPoint(IPAddress.Loopback, port), token))
++            {
++                Name = "Overlan.RemotePads",
++                IsBackground = true,
++            };
++
++            thread.Start();
++
++            Logger.Info?.Print(LogClass.Hid, $"Overlan remote controllers for players {FirstPlayer} to {_players}");
++        }
++
++        /// <summary>The gamepad driver to use: <paramref name="driver"/>, plus the remote controllers when enabled.</summary>
++        public static IGamepadDriver Wrap(IGamepadDriver driver)
++        {
++            return _driver == null ? driver : new CompositeGamepadDriver(driver, _driver);
++        }
++
++        public static string Id(int player) => IdPrefix + player;
++
++        /// <summary>
++        /// The input configuration with the remote controllers as players 2 and up, replacing
++        /// whatever those players had.
++        /// </summary>
++        public static List<InputConfig> WithRemotePlayers(List<InputConfig> inputConfig)
++        {
++            if (_driver == null)
++            {
++                return inputConfig;
++            }
++
++            List<InputConfig> result = inputConfig?.Where(config => !IsRemotePlayer(config.PlayerIndex)).ToList() ?? [];
++
++            for (int player = FirstPlayer; player <= _players; player++)
++            {
++                result.Add(CreateConfig(player));
++            }
++
++            return result;
++        }
++
++        /// <summary>
++        /// The player assignments with the remote controllers as players 2 and up. Dynamic
++        /// assignment keeps a player without a remote controller disconnected instead of
++        /// falling back to the keyboard.
++        /// </summary>
++        public static List<PlayerInputAssignment> WithRemoteAssignments(List<PlayerInputAssignment> assignments)
++        {
++            if (_driver == null)
++            {
++                return assignments;
++            }
++
++            List<PlayerInputAssignment> result = assignments?.Where(assignment => !IsRemotePlayer(assignment.PlayerIndex)).ToList() ?? [];
++
++            for (int player = FirstPlayer; player <= _players; player++)
++            {
++                result.Add(new PlayerInputAssignment
++                {
++                    PlayerIndex = ToPlayerIndex(player),
++                    EnableDynamicInputSwap = true,
++                    Devices =
++                    [
++                        new AssignedInputDevice
++                        {
++                            Type = AssignedInputDeviceType.Controller,
++                            Id = Id(player),
++                        },
++                    ],
++                });
++            }
++
++            return result;
++        }
++
++        private static bool IsRemotePlayer(PlayerIndex index)
++        {
++            int player = (int)index + 1;
++
++            return index <= PlayerIndex.Player8 && player >= FirstPlayer && player <= _players;
++        }
++
++        private static PlayerIndex ToPlayerIndex(int player) => (PlayerIndex)(player - 1);
++
++        private static StandardControllerInputConfig CreateConfig(int player)
++        {
++            StandardControllerInputConfig config = InputConfigDefaults.CreateDefaultControllerConfiguration(
++                Id(player),
++                RemoteGamepad.NameOf(player),
++                ControllerType.ProController,
++                ToPlayerIndex(player),
++                isNintendoStyle: true);
++
++            // Overlan Play applies the dead zone where the stick is read.
++            config.DeadzoneLeft = 0;
++            config.DeadzoneRight = 0;
++            config.EnableDynamicGamepadSwap = true;
++            config.Motion.EnableMotion = false;
++            config.Rumble.EnableRumble = false;
++            config.LeftJoyconStick.Joystick = ConfigStickInputId.Left;
++            config.LeftJoyconStick.StickButton = ConfigGamepadInputId.LeftStick;
++            config.RightJoyconStick.Joystick = ConfigStickInputId.Right;
++            config.RightJoyconStick.StickButton = ConfigGamepadInputId.RightStick;
++
++            return config;
++        }
++
++        private static void Run(IPEndPoint endpoint, string token)
++        {
++            byte[] hello = [.. _magic, Version, (byte)token.Length, .. Encoding.ASCII.GetBytes(token)];
++            byte[] record = new byte[RecordSize];
++
++            while (true)
++            {
++                try
++                {
++                    using Socket socket = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
++
++                    socket.NoDelay = true;
++                    socket.Connect(endpoint);
++                    socket.Send(hello);
++
++                    Logger.Info?.Print(LogClass.Hid, "Overlan remote controllers connected");
++
++                    while (ReadExactly(socket, record))
++                    {
++                        _driver.Apply(record);
++                    }
++                }
++                catch (SocketException)
++                {
++                    // Overlan Play is not listening (yet, or any more).
++                }
++
++                _driver.DisconnectAll();
++
++                Thread.Sleep(_retryDelay);
++            }
++        }
++
++        private static bool ReadExactly(Socket socket, byte[] buffer)
++        {
++            int read = 0;
++
++            while (read < buffer.Length)
++            {
++                int count = socket.Receive(buffer, read, buffer.Length - read, SocketFlags.None);
++
++                if (count == 0)
++                {
++                    return false;
++                }
++
++                read += count;
++            }
++
++            return true;
++        }
++    }
++}
+diff --git a/src/Ryujinx/UI/Windows/MainWindow.axaml.cs b/src/Ryujinx/UI/Windows/MainWindow.axaml.cs
+index db490f3..a2f08b2 100644
+--- a/src/Ryujinx/UI/Windows/MainWindow.axaml.cs
++++ b/src/Ryujinx/UI/Windows/MainWindow.axaml.cs
+@@ -29,6 +29,7 @@ using Ryujinx.HLE.FileSystem;
+ using Ryujinx.HLE.HOS;
+ using Ryujinx.HLE.HOS.Services.Account.Acc;
+ using Ryujinx.Input.HLE;
++using Ryujinx.Input.Overlan;
+ using Ryujinx.Input.SDL3;
+ using Ryujinx.Input;
+ using System;
+@@ -110,7 +111,13 @@ namespace Ryujinx.Ava.UI.Windows
+             {
+                 AvaloniaKeyboardDriver keyboardDriver = new(this, KeyboardInputMode.Semantic);
+                 keyboardDriver.KeyPressed += PhysicalKeyLabelHelper.ObserveKeyPress;
+-                InputManager = new InputManager(keyboardDriver, new SDL3GamepadDriver());
++
++                if (CommandLineState.OverlanPadsPort is { } overlanPort)
++                {
++                    RemotePads.Start(overlanPort, CommandLineState.OverlanPadsToken, CommandLineState.OverlanPlayers);
++                }
++
++                InputManager = new InputManager(keyboardDriver, RemotePads.Wrap(new SDL3GamepadDriver()));
+ 
+                 _ = this.GetObservable(IsActiveProperty).Subscribe(it => ViewModel.IsActive = it);
+                 this.ScalingChanged += OnScalingChanged;
+diff --git a/src/Ryujinx/Utilities/CommandLineState.cs b/src/Ryujinx/Utilities/CommandLineState.cs
+index a4e6cd8..e122eca 100644
+--- a/src/Ryujinx/Utilities/CommandLineState.cs
++++ b/src/Ryujinx/Utilities/CommandLineState.cs
+@@ -29,6 +29,9 @@ namespace Ryujinx.Ava.Utilities
+         public static bool StartFullscreenArg { get; private set; }
+         public static bool HideAvailableUpdates { get; private set; }
+         public static bool OnlyLocalAmiibo { get; private set; }
++        public static int? OverlanPadsPort { get; private set; }
++        public static string OverlanPadsToken { get; private set; }
++        public static int OverlanPlayers { get; private set; } = 4;
+ 
+         public static void ParseArguments(string[] args)
+         {
+@@ -208,6 +211,35 @@ namespace Ryujinx.Ava.Utilities
+                         break;
+                     case "--software-gui":
+                         OverrideHardwareAcceleration = false;
++                        break;
++                    case "--overlan-pads":
++                    case "--overlan-token":
++                    case "--overlan-players":
++                        if (i + 1 >= args.Length)
++                        {
++                            Logger.Error?.Print(LogClass.Application, $"Invalid option '{arg}'");
++
++                            continue;
++                        }
++
++                        string value = args[++i];
++
++                        if (arg == "--overlan-token")
++                        {
++                            OverlanPadsToken = value;
++                        }
++                        else if (int.TryParse(value, out int number))
++                        {
++                            if (arg == "--overlan-pads")
++                            {
++                                OverlanPadsPort = number;
++                            }
++                            else
++                            {
++                                OverlanPlayers = number;
++                            }
++                        }
++
+                         break;
+                     default:
+                         LaunchPathArg = arg;

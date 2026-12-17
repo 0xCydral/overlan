@@ -56,7 +56,7 @@ enum Flow {
 /// The ways to play `console` with friends and alone, best first.
 fn options(lang: Lang, console: Console) -> Vec<Option_> {
     let players = console.max_players().to_string();
-    let friends = console.max_players().saturating_sub(1).to_string();
+    let friends = console.share_players().saturating_sub(1).to_string();
     let mut list = Vec::new();
     match console.together() {
         Together::Rollback => {
@@ -98,15 +98,29 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
             flow: Flow::Shared,
         }),
         // The game itself finds the others: starting is the same as alone.
-        Together::Lan => list.push(Option_ {
-            icon: Icon::Network,
-            title: Key::WayLocalWireless,
-            body: lang.tf(Key::PlayTogetherLan, &[("n", &players)]),
-            way: Way::Host,
-            button: Key::WaySoloButton,
-            recommended: true,
-            flow: Flow::EachOwn,
-        }),
+        Together::Lan => {
+            list.push(Option_ {
+                icon: Icon::Network,
+                title: Key::WayLocalWireless,
+                body: lang.tf(Key::PlayTogetherLan, &[("n", &players)]),
+                way: Way::Host,
+                button: Key::WaySoloButton,
+                recommended: true,
+                flow: Flow::EachOwn,
+            });
+            // For friends whose PC cannot run the game: they play on this one.
+            if console.can_share() {
+                list.push(Option_ {
+                    icon: Icon::Monitor,
+                    title: Key::PlayChoiceShare,
+                    body: lang.tf(Key::PlayChoiceShareLan, &[("n", &friends)]),
+                    way: Way::Share,
+                    button: Key::WayShareButton,
+                    recommended: false,
+                    flow: Flow::Shared,
+                });
+            }
+        }
         Together::Alone => {}
     }
     list.push(Option_ {

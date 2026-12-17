@@ -428,7 +428,7 @@ impl App {
         // Switch games open in Ryubing, which finds the other players
         // itself: every way to start is the same.
         if game.console == Console::Switch && game.archive.is_none() {
-            return self.start_switch(game);
+            return self.start_switch(game, way);
         }
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
             return self.player_problem();
@@ -448,7 +448,7 @@ impl App {
             None => return self.unpack(game, way, data),
         };
         if game.console == Console::Switch {
-            return self.start_switch(game);
+            return self.start_switch(game, way);
         }
         let me = self.player_name();
         let child = match launch::start(&player, &data, game, way, launch::Player { name: &me }) {
@@ -463,7 +463,16 @@ impl App {
                 );
             }
         };
-        let hosting = matches!(way, Way::Host | Way::Share);
+        if matches!(way, Way::Host | Way::Share) {
+            return self.run_hosted(child, &game.title);
+        }
+        self.running = Some(Running::new(child, game.title.clone()));
+        Task::none()
+    }
+
+    /// Keeps `child` as the running game, whose room (on Overlan Play's
+    /// usual port) is announced to the network while it runs.
+    pub(super) fn run_hosted(&mut self, child: Child, title: &str) -> Task<Message> {
         let previous = self
             .snapshot
             .as_ref()
@@ -471,22 +480,19 @@ impl App {
             .filter(|h| h.port != Some(overlan_lobby::ROOM_PORT));
         self.running = Some(Running {
             child,
-            title: game.title.clone(),
-            hosting,
+            title: title.to_owned(),
+            hosting: true,
             previous,
             stopped: false,
         });
-        if hosting {
-            let room = Hosting {
-                game: game.title.chars().take(MAX_GAME_CHARS).collect(),
-                port: Some(overlan_lobby::ROOM_PORT),
-            };
-            return self.send(
-                RequestKind::SetHosting { hosting: Some(room) },
-                Purpose::SetHosting,
-            );
-        }
-        Task::none()
+        let room = Hosting {
+            game: title.chars().take(MAX_GAME_CHARS).collect(),
+            port: Some(overlan_lobby::ROOM_PORT),
+        };
+        self.send(
+            RequestKind::SetHosting { hosting: Some(room) },
+            Purpose::SetHosting,
+        )
     }
 
     fn start_watching(&mut self, address: IpAddr, title: String) -> Task<Message> {
@@ -511,7 +517,7 @@ impl App {
     }
 
     /// Overlan Play is not next to the app.
-    fn player_problem(&mut self) -> Task<Message> {
+    pub(super) fn player_problem(&mut self) -> Task<Message> {
         let lang = self.lang;
         self.show_problem(Problem::new(
             lang.t(Key::ProblemPlayerTitle),

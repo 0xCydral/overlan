@@ -110,7 +110,7 @@ pub(crate) enum Message {
     /// The dialog for a Switch file closed.
     SwitchFilePicked(SwitchFile, Option<PathBuf>),
     /// A Switch game was checked and Ryubing prepared (or not).
-    SwitchPrepared(Box<Game>, Result<(), SwitchStartError>),
+    SwitchPrepared(Box<Game>, Way, Result<(), SwitchStartError>),
     /// The games folder was scanned.
     LibraryScanned(Vec<Game>),
     /// A game's cover was fetched (or it has none).
@@ -464,7 +464,7 @@ impl App {
             Message::GameUnpacked(game, way, result) => self.game_unpacked(*game, way, result),
             Message::SwitchSetUp(status, result) => self.switch_set_up(*status, result),
             Message::SwitchFilePicked(file, path) => self.switch_file_picked(file, path),
-            Message::SwitchPrepared(game, result) => self.switch_prepared(*game, result),
+            Message::SwitchPrepared(game, way, result) => self.switch_prepared(*game, way, result),
             Message::LibraryScanned(games) => self.library_scanned(games),
             Message::CoverFetched(path, cover) => {
                 self.play

@@ -3754,6 +3754,7 @@ dependencies = [
  "openh264",
  "overlan-lobby",
  "png 0.18.1",
+ "rand 0.8.8",
  "raw-window-handle",
  "sdl3-sys",
  "serde",
@@ -3761,6 +3762,8 @@ dependencies = [
  "softbuffer",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "winit",
 ]
 

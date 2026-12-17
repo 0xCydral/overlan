@@ -6,7 +6,7 @@
 //! keys, prepares Ryubing's configuration (both off the UI thread, Ryubing
 //! is run briefly to list the controllers) and then opens the game.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::Task;
 use overlan_ui::widget::toast;
@@ -16,7 +16,7 @@ use super::{App, Message};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::components;
-use crate::play::launch::Way;
+use crate::play::launch::{self, Way};
 use crate::play::library::Game;
 use crate::play::switch::firmware::FirmwareError;
 use crate::play::switch::keys::KeysError;
@@ -135,8 +135,9 @@ impl App {
     }
 
     /// Checks the game and prepares Ryubing, then starts it
-    /// ([`Self::switch_prepared`]).
-    pub(super) fn start_switch(&mut self, game: &Game) -> Task<Message> {
+    /// ([`Self::switch_prepared`]): on its own, or shared through Overlan Play
+    /// (`way` [`Way::Share`]).
+    pub(super) fn start_switch(&mut self, game: &Game, way: Way) -> Task<Message> {
         let Some(data) = self.play_data.clone() else {
             return self.show_toast(toast::Kind::Err, Key::PlayInstallFailedDisk);
         };
@@ -183,6 +184,7 @@ impl App {
             move |result| {
                 Message::SwitchPrepared(
                     Box::new(game.clone()),
+                    way,
                     result.unwrap_or_else(|| Err(SwitchStartError::Disk("stopped".to_owned()))),
                 )
             },
@@ -192,6 +194,7 @@ impl App {
     pub(super) fn switch_prepared(
         &mut self,
         game: Game,
+        way: Way,
         result: Result<(), SwitchStartError>,
     ) -> Task<Message> {
         self.preparing = false;
@@ -213,6 +216,9 @@ impl App {
         ) else {
             return self.start_problem(Some((&game, Way::Host)), &game.title.clone(), "");
         };
+        if way == Way::Share {
+            return self.share_switch(&game, &program, &data);
+        }
         tracing::info!(game = %game.title, "starting Ryubing");
         match ryubing::start(&program, &switch::root(&data), &game.path) {
             Ok(child) => {
@@ -222,6 +228,33 @@ impl App {
             Err(error) => {
                 tracing::warn!(%error, "cannot start Ryubing");
                 self.start_problem(Some((&game, Way::Host)), &game.title.clone(), &error.to_string())
+            }
+        }
+    }
+}
+
+impl App {
+    /// Starts Overlan Play sharing Ryubing's window: Overlan Play opens the
+    /// room and starts Ryubing, and friends play as players 2 and up.
+    fn share_switch(&mut self, game: &Game, program: &Path, data: &Path) -> Task<Message> {
+        let Some(player) = launch::player() else {
+            return self.player_problem();
+        };
+        let me = self.player_name();
+        let ryubing = ryubing::arguments(&switch::root(data), &game.path);
+        tracing::info!(game = %game.title, "sharing Ryubing's screen");
+        match launch::share_program(
+            &player,
+            data,
+            game,
+            program,
+            ryubing,
+            launch::Player { name: &me },
+        ) {
+            Ok(child) => self.run_hosted(child, &game.title),
+            Err(error) => {
+                tracing::warn!(%error, "cannot start Overlan Play");
+                self.start_problem(Some((game, Way::Share)), &game.title.clone(), &error.to_string())
             }
         }
     }

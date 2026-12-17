@@ -255,9 +255,23 @@ impl Console {
     }
 
     /// Whether friends may join the screen: only consoles that had several
-    /// controllers on one screen (a handheld is one player's screen).
+    /// controllers on one screen (a handheld is one player's screen). The
+    /// Switch's screen is Ryubing's window, which only Windows can capture.
     pub(crate) const fn can_share(self) -> bool {
-        !matches!(self, Self::GameBoy | Self::Gba | Self::Ds | Self::Switch)
+        match self {
+            Self::GameBoy | Self::Gba | Self::Ds => false,
+            Self::Switch => cfg!(windows),
+            _ => true,
+        }
+    }
+
+    /// The most players on one shared screen, the host included (Switch
+    /// games split one screen four ways at most).
+    pub(crate) const fn share_players(self) -> u8 {
+        match self {
+            Self::Switch => 4,
+            _ => self.max_players(),
+        }
     }
 
     /// The most players a game takes, with the console's multiplayer
@@ -546,7 +560,9 @@ mod tests {
         assert_eq!(Console::Gba.together(), Together::Rollback);
         assert_eq!(Console::N64.together(), Together::Share);
         assert_eq!(Console::Snes.max_players(), 5);
-        assert!(!Console::Switch.can_share());
+        assert_eq!(Console::Switch.can_share(), cfg!(windows));
+        assert_eq!(Console::Switch.share_players(), 4);
+        assert_eq!(Console::Snes.share_players(), 5);
         assert_eq!(Console::Switch.together(), Together::Lan);
         assert!(!Console::Ds.can_share());
         assert_eq!(Console::Ds.max_players(), 2);
