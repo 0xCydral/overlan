@@ -95,6 +95,11 @@ pub(crate) struct Args {
     /// netplay), with random buttons, instead of playing.
     #[arg(long)]
     pub(crate) synctest: bool,
+
+    /// Runs the linked DS consoles without a window, driven by this script
+    /// (a test of the DS link; see `pairtest.rs`).
+    #[arg(long, hide = true)]
+    pub(crate) pair_test: Option<PathBuf>,
 }
 
 /// `--mode` values.
@@ -137,6 +142,7 @@ impl Args {
             name: String::new(),
             settings: None,
             synctest: false,
+            pair_test: None,
         }
     }
 

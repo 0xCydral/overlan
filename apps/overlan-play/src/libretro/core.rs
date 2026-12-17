@@ -12,7 +12,9 @@ use libloading::Library;
 
 use super::ffi::{self, GameInfo, SystemAvInfo, SystemInfo};
 use super::host::{self, MAX_PORTS};
+use super::pair::{self, DsPair};
 use crate::gba::{self, GbaLink};
+use crate::pad::Pad;
 
 /// libretro cores keep global state: only one may be loaded per process.
 static LOADED: AtomicBool = AtomicBool::new(false);
@@ -59,16 +61,23 @@ pub(crate) struct Core {
     console: Option<String>,
     /// The game file (the linked GBAs restart with it).
     game: std::path::PathBuf,
+    /// The core library (the DS pair loads its own copies of it).
+    library: std::path::PathBuf,
 }
 
 enum Engine {
-    Libretro(Libretro),
+    Libretro(Box<Libretro>),
     Gba(Box<GbaLink>),
+    /// Nintendo DS consoles linked in this process (see [`super::pair`]).
+    DsPair(Box<DsPair>),
 }
 
 /// A libretro core library with its game.
-struct Libretro {
+pub(super) struct Libretro {
     api: Api,
+    /// This is the process's one ordinary core (see [`LOADED`]); private
+    /// copies of a core (the DS pair) do not count.
+    exclusive: bool,
     // Kept alive for the core: the game path and, when the core reads the
     // game from memory, its bytes.
     _path: CString,
@@ -94,6 +103,7 @@ impl Core {
         let mut core = Self::load_engine(core_path, game)?;
         core.console = console.map(str::to_owned);
         core.game = game.to_path_buf();
+        core.library = core_path.to_path_buf();
         Ok(core)
     }
 
@@ -108,24 +118,245 @@ impl Core {
                 av: GbaLink::av(),
                 console: None,
                 game: game.to_path_buf(),
+                library: std::path::PathBuf::new(),
             });
         }
         if LOADED.swap(true, Ordering::SeqCst) {
             bail!("a core is already loaded");
         }
-        let loaded = Self::load_inner(core_path, game);
-        if loaded.is_err() {
-            LOADED.store(false, Ordering::SeqCst);
+        match Libretro::open(core_path, game, |_| Ok(())) {
+            Ok((mut core, info, av)) => {
+                core.exclusive = true;
+                Ok(Self {
+                    engine: Engine::Libretro(Box::new(core)),
+                    info,
+                    av,
+                    console: None,
+                    game: game.to_path_buf(),
+                    library: std::path::PathBuf::new(),
+                })
+            }
+            Err(error) => {
+                LOADED.store(false, Ordering::SeqCst);
+                Err(error)
+            }
         }
-        loaded
     }
 
-    fn load_inner(core_path: &Path, game: &Path) -> Result<Self> {
+    /// Sets the consoles up for `players` players before (or while) a game
+    /// played together runs: the linked GBAs get one console per player,
+    /// other consoles their multiplayer adapter when more than two play.
+    /// Every PC of a rollback game calls it the same way before the first
+    /// frame.
+    pub(crate) fn prepare_players(&mut self, players: usize) {
+        let console = self.console.clone().unwrap_or_default();
+        if let Engine::Gba(link) = &mut self.engine {
+            let players = players.clamp(1, gba::MAX_PLAYERS);
+            if link.players() != players {
+                match GbaLink::new(&self.game, players) {
+                    Ok(mut new) => {
+                        new.set_view(link.view());
+                        **link = new;
+                    }
+                    Err(error) => tracing::error!(%error, "cannot link {players} GBAs"),
+                }
+            }
+            return;
+        }
+        let many = players > 2;
+        match console.as_str() {
+            // Multitap in port 2: players 2 to 5 are ports 2 to 5.
+            "snes" => self.plug(1, if many { "multitap" } else { "" }),
+            // Four Score: players 3 and 4 on ports 3 and 4.
+            "nes" => {
+                for port in [2, 3] {
+                    self.plug(port, if many { "gamepad" } else { "" });
+                }
+            }
+            // Team Player in port 2: player 1 on port 1, players 2 to 5 on
+            // the adapter.
+            "genesis" => self.plug(1, if many { "teamplayer" } else { "" }),
+            // Multitap in port 1: players 1 to 4.
+            "ps1" => host::with(|h| {
+                h.set_option("pcsx_rearmed_multitap", if many { "port 1" } else { "disabled" });
+            }),
+            _ => {}
+        }
+        tracing::info!(players, %console, "controllers set up");
+    }
+
+    /// Starts a game played together, the same way on every PC before its
+    /// first frame: linked GBAs get each player's cartridge save and start
+    /// their clocks at `clock_ms`; a DS that can be linked in this process
+    /// becomes one console per player (see [`DsPair`]).
+    pub(crate) fn start_link(&mut self, names: &[String], saves: &[Option<Vec<u8>>], clock_ms: i64) {
+        match &mut self.engine {
+            Engine::Gba(link) => {
+                link.set_clock(clock_ms);
+                for (player, save) in saves.iter().enumerate() {
+                    if let Some(save) = save
+                        && !link.set_save(player, save)
+                    {
+                        tracing::warn!(player = player + 1, "this player's save does not fit: blank save");
+                    }
+                }
+            }
+            Engine::Libretro(_) if pair::supported(&self.library) && names.len() >= 2 => {
+                let config = pair::Config {
+                    core: self.library.clone(),
+                    game: self.game.clone(),
+                    system_dir: host::with(|h| h.system_dir()),
+                    save_dir: host::with(|h| h.save_dir()),
+                    options: host::with(|h| h.option_overrides()),
+                    names: names.to_vec(),
+                    saves: saves.to_vec(),
+                    clock_ms,
+                };
+                match DsPair::start(&config) {
+                    Ok(pair) => self.engine = Engine::DsPair(Box::new(pair)),
+                    // Every other PC runs the pair: this game will not match theirs.
+                    Err(error) => tracing::error!("cannot start the linked consoles: {error:#}"),
+                }
+            }
+            Engine::Libretro(_) | Engine::DsPair(_) => {}
+        }
+    }
+
+    /// The cartridge save of player `player`'s console, when every PC runs
+    /// every player's console (linked GBAs, the DS pair).
+    pub(crate) fn link_save(&mut self, player: usize) -> Option<Vec<u8>> {
+        match &mut self.engine {
+            Engine::Gba(link) => link.save(player),
+            Engine::DsPair(pair) => pair.save(player),
+            Engine::Libretro(_) => None,
+        }
+    }
+
+    /// Whether every player's console runs here now (linked GBAs, or a DS
+    /// link that started): the cartridge saves are each console's own.
+    pub(crate) fn runs_every_console(&self) -> bool {
+        matches!(self.engine, Engine::Gba(_) | Engine::DsPair(_))
+    }
+
+    /// Whether a game played together runs every player's console on every
+    /// PC, each starting with its player's own save (linked GBAs, and a DS
+    /// whose wireless is linked in this process).
+    pub(crate) fn links_consoles(&self) -> bool {
+        match self.engine {
+            Engine::Gba(_) | Engine::DsPair(_) => true,
+            Engine::Libretro(_) => pair::supported(&self.library),
+        }
+    }
+
+    /// Packs this PC's touch into its pad, when the touch has to travel
+    /// (every PC runs every player's DS).
+    pub(crate) fn with_touch(&self, pad: Pad) -> Pad {
+        if matches!(self.engine, Engine::DsPair(_)) {
+            pair::pack_touch(pad, host::with(|h| h.touch))
+        } else {
+            pad
+        }
+    }
+
+    /// Plugs the device whose name contains `name` (any case) into `port`;
+    /// an empty name means a plain joypad.
+    fn plug(&mut self, port: usize, name: &str) {
+        let Engine::Libretro(core) = &self.engine else {
+            return;
+        };
+        let device = if name.is_empty() {
+            Some(ffi::input::DEVICE_JOYPAD)
+        } else {
+            host::with(|h| {
+                h.controllers.get(port).and_then(|types| {
+                    types
+                        .iter()
+                        .find(|(desc, _)| desc.to_lowercase().contains(name))
+                        .map(|(_, id)| *id)
+                })
+            })
+        };
+        let Some(device) = device else {
+            tracing::warn!(port, name, "the core has no such controller");
+            return;
+        };
+        core.plug(port, device);
+        tracing::debug!(port, device, name, "controller plugged");
+    }
+
+    /// Shows this PC's player (linked consoles show one of several; other
+    /// cores have one picture).
+    pub(crate) fn set_view(&mut self, player: usize) {
+        match &mut self.engine {
+            Engine::Gba(link) => link.set_view(player),
+            Engine::DsPair(pair) => pair.set_view(player),
+            Engine::Libretro(_) => {}
+        }
+    }
+
+    /// Runs one video frame.
+    pub(crate) fn run(&mut self) {
+        match &mut self.engine {
+            Engine::Libretro(core) => core.run(),
+            Engine::Gba(link) => link.run(),
+            Engine::DsPair(pair) => pair.run(),
+        }
+    }
+
+    /// The whole emulated machine, for rollback.
+    pub(crate) fn save_state(&mut self) -> Option<Vec<u8>> {
+        match &mut self.engine {
+            Engine::Libretro(core) => core.save_state(),
+            Engine::Gba(link) => link.save_state(),
+            // Lockstep only: the consoles may be stopped mid-frame.
+            Engine::DsPair(_) => None,
+        }
+    }
+
+    /// Restores a state from [`save_state`](Self::save_state).
+    pub(crate) fn load_state(&mut self, state: &[u8]) -> bool {
+        match &mut self.engine {
+            Engine::Libretro(core) => core.load_state(state),
+            Engine::Gba(link) => link.load_state(state),
+            Engine::DsPair(_) => false,
+        }
+    }
+
+    /// The console's main memory, when the core exposes it: what the game
+    /// actually computes, without the bookkeeping a save state also holds.
+    pub(crate) fn system_ram(&mut self) -> Option<&[u8]> {
+        match &mut self.engine {
+            Engine::Gba(link) => Some(link.fingerprint()),
+            Engine::DsPair(pair) => Some(pair.fingerprint()),
+            Engine::Libretro(core) => core.memory(ffi::MEMORY_SYSTEM_RAM).map(|m| &*m),
+        }
+    }
+
+    /// The battery-backed save memory of the cartridge, if it has one.
+    pub(crate) fn save_ram(&mut self) -> Option<&mut [u8]> {
+        match &mut self.engine {
+            Engine::Libretro(core) => core.memory(ffi::MEMORY_SAVE_RAM),
+            Engine::Gba(_) | Engine::DsPair(_) => None,
+        }
+    }
+}
+
+impl Libretro {
+    /// Loads the core library at `core_path`, lets `prepare` adjust it
+    /// before any of its code runs (besides the library's own
+    /// initializers; `prepare` gets an address inside the library), and starts `game` with the calling thread's
+    /// [`host`] state, which [`host::reset`] must have set up.
+    pub(super) fn open(
+        core_path: &Path,
+        game: &Path,
+        prepare: impl FnOnce(*const c_void) -> Result<()>,
+    ) -> Result<(Self, CoreInfo, SystemAvInfo)> {
         // SAFETY: loading a core runs its initializers; cores are libraries
         // Overlan ships (or the user chose) for exactly this purpose.
         let library = unsafe { Library::new(core_path) }
             .with_context(|| format!("cannot load the core {}", core_path.display()))?;
         let api = Api::resolve(&library)?;
+        prepare(api.run as *const c_void)?;
 
         // SAFETY: the entry points come from the core and follow libretro.h;
         // the callbacks are the frontend's `extern "C"` functions.
@@ -179,7 +410,7 @@ impl Core {
         };
         let mut av = SystemAvInfo::default();
         // SAFETY: `game_info` and the buffers it points to outlive the call
-        // (they are stored in the returned `Core`).
+        // (they are stored in the returned `Libretro`).
         unsafe {
             if !(api.load_game)(&raw const game_info) {
                 (api.deinit)();
@@ -193,187 +424,51 @@ impl Core {
         }
         tracing::info!(core = %info.name, version = %info.version, fps = av.timing.fps, rate = av.timing.sample_rate, "game started");
         tracing::debug!(geometry = ?av.geometry, "the core's picture");
-        Ok(Self {
-            engine: Engine::Libretro(Libretro {
-                api,
-                _path: path,
-                _data: data,
-                _library: library,
-            }),
-            info,
-            av,
-            console: None,
-            game: game.to_path_buf(),
-        })
-    }
-
-    /// Sets the consoles up for `players` players before (or while) a game
-    /// played together runs: the linked GBAs get one console per player,
-    /// other consoles their multiplayer adapter when more than two play.
-    /// Every PC of a rollback game calls it the same way before the first
-    /// frame.
-    pub(crate) fn prepare_players(&mut self, players: usize) {
-        let console = self.console.clone().unwrap_or_default();
-        if let Engine::Gba(link) = &mut self.engine {
-            let players = players.clamp(1, gba::MAX_PLAYERS);
-            if link.players() != players {
-                match GbaLink::new(&self.game, players) {
-                    Ok(mut new) => {
-                        new.set_view(link.view());
-                        **link = new;
-                    }
-                    Err(error) => tracing::error!(%error, "cannot link {players} GBAs"),
-                }
-            }
-            return;
-        }
-        let many = players > 2;
-        match console.as_str() {
-            // Multitap in port 2: players 2 to 5 are ports 2 to 5.
-            "snes" => self.plug(1, if many { "multitap" } else { "" }),
-            // Four Score: players 3 and 4 on ports 3 and 4.
-            "nes" => {
-                for port in [2, 3] {
-                    self.plug(port, if many { "gamepad" } else { "" });
-                }
-            }
-            // Team Player in port 2: player 1 on port 1, players 2 to 5 on
-            // the adapter.
-            "genesis" => self.plug(1, if many { "teamplayer" } else { "" }),
-            // Multitap in port 1: players 1 to 4.
-            "ps1" => host::with(|h| {
-                h.set_option("pcsx_rearmed_multitap", if many { "port 1" } else { "disabled" });
-            }),
-            _ => {}
-        }
-        tracing::info!(players, %console, "controllers set up");
-    }
-
-    /// Linked GBAs: puts each player's cartridge save in their GBA and
-    /// starts the cartridge clocks at `clock_ms`, the same on every PC.
-    pub(crate) fn start_link(&mut self, saves: &[Option<Vec<u8>>], clock_ms: i64) {
-        let Engine::Gba(link) = &mut self.engine else {
-            return;
+        let core = Self {
+            api,
+            exclusive: false,
+            _path: path,
+            _data: data,
+            _library: library,
         };
-        link.set_clock(clock_ms);
-        for (player, save) in saves.iter().enumerate() {
-            if let Some(save) = save
-                && !link.set_save(player, save)
-            {
-                tracing::warn!(player = player + 1, "this player's save does not fit: blank save");
-            }
-        }
-    }
-
-    /// Linked GBAs: the cartridge save of GBA `player`.
-    pub(crate) fn link_save(&mut self, player: usize) -> Option<Vec<u8>> {
-        match &mut self.engine {
-            Engine::Gba(link) => link.save(player),
-            Engine::Libretro(_) => None,
-        }
-    }
-
-    /// Whether this is the built-in linked GBAs.
-    pub(crate) fn is_linked_gba(&self) -> bool {
-        matches!(self.engine, Engine::Gba(_))
-    }
-
-    /// Plugs the device whose name contains `name` (any case) into `port`;
-    /// an empty name means a plain joypad.
-    fn plug(&mut self, port: usize, name: &str) {
-        let Engine::Libretro(core) = &self.engine else {
-            return;
-        };
-        let device = if name.is_empty() {
-            Some(ffi::input::DEVICE_JOYPAD)
-        } else {
-            host::with(|h| {
-                h.controllers.get(port).and_then(|types| {
-                    types
-                        .iter()
-                        .find(|(desc, _)| desc.to_lowercase().contains(name))
-                        .map(|(_, id)| *id)
-                })
-            })
-        };
-        let Some(device) = device else {
-            tracing::warn!(port, name, "the core has no such controller");
-            return;
-        };
-        #[allow(clippy::cast_possible_truncation)] // a port number
-        // SAFETY: the game is loaded; the device id comes from the core.
-        unsafe {
-            (core.api.set_controller_port_device)(port as c_uint, device);
-        }
-        tracing::debug!(port, device, name, "controller plugged");
-    }
-
-    /// Shows this PC's player (linked GBAs show one of several consoles;
-    /// other cores have one picture).
-    pub(crate) fn set_view(&mut self, player: usize) {
-        if let Engine::Gba(link) = &mut self.engine {
-            link.set_view(player);
-        }
+        Ok((core, info, av))
     }
 
     /// Runs one video frame.
-    pub(crate) fn run(&mut self) {
-        match &mut self.engine {
-            // SAFETY: the game is loaded; callbacks are installed.
-            Engine::Libretro(core) => unsafe { (core.api.run)() },
-            Engine::Gba(link) => link.run(),
+    pub(super) fn run(&mut self) {
+        // SAFETY: the game is loaded; callbacks are installed.
+        unsafe { (self.api.run)() }
+    }
+
+    fn plug(&self, port: usize, device: c_uint) {
+        #[allow(clippy::cast_possible_truncation)] // a port number
+        // SAFETY: the game is loaded; the device id comes from the core.
+        unsafe {
+            (self.api.set_controller_port_device)(port as c_uint, device);
         }
     }
 
-    /// The whole emulated machine, for rollback.
-    pub(crate) fn save_state(&mut self) -> Option<Vec<u8>> {
-        let core = match &mut self.engine {
-            Engine::Libretro(core) => core,
-            Engine::Gba(link) => return link.save_state(),
-        };
+    pub(super) fn save_state(&mut self) -> Option<Vec<u8>> {
         // SAFETY: the buffer has the size the core asked for.
         unsafe {
-            let size = (core.api.serialize_size)();
+            let size = (self.api.serialize_size)();
             let mut state = vec![0u8; size];
-            (core.api.serialize)(state.as_mut_ptr().cast(), size).then_some(state)
+            (self.api.serialize)(state.as_mut_ptr().cast(), size).then_some(state)
         }
     }
 
-    /// Restores a state from [`save_state`](Self::save_state).
-    pub(crate) fn load_state(&mut self, state: &[u8]) -> bool {
-        match &mut self.engine {
-            // SAFETY: the core only reads `state.len()` bytes.
-            Engine::Libretro(core) => unsafe { (core.api.unserialize)(state.as_ptr().cast(), state.len()) },
-            Engine::Gba(link) => link.load_state(state),
-        }
+    pub(super) fn load_state(&mut self, state: &[u8]) -> bool {
+        // SAFETY: the core only reads `state.len()` bytes.
+        unsafe { (self.api.unserialize)(state.as_ptr().cast(), state.len()) }
     }
 
-    /// The console's main memory, when the core exposes it: what the game
-    /// actually computes, without the bookkeeping a save state also holds.
-    pub(crate) fn system_ram(&mut self) -> Option<&[u8]> {
-        if matches!(self.engine, Engine::Gba(_)) {
-            let Engine::Gba(link) = &mut self.engine else {
-                return None;
-            };
-            return Some(link.fingerprint());
-        }
-        self.memory(ffi::MEMORY_SYSTEM_RAM).map(|m| &*m)
-    }
-
-    /// The battery-backed save memory of the cartridge, if it has one.
-    pub(crate) fn save_ram(&mut self) -> Option<&mut [u8]> {
-        self.memory(ffi::MEMORY_SAVE_RAM)
-    }
-
-    fn memory(&mut self, id: c_uint) -> Option<&mut [u8]> {
-        let Engine::Libretro(core) = &mut self.engine else {
-            return None;
-        };
+    /// One of the core's memories (`MEMORY_*`), if it exposes it.
+    pub(super) fn memory(&mut self, id: c_uint) -> Option<&mut [u8]> {
         // SAFETY: the core owns this memory for as long as the game runs; the
         // borrow of `self` keeps it from being unloaded meanwhile.
         unsafe {
-            let size = (core.api.get_memory_size)(id);
-            let data = (core.api.get_memory_data)(id);
+            let size = (self.api.get_memory_size)(id);
+            let data = (self.api.get_memory_data)(id);
             if data.is_null() || size == 0 {
                 None
             } else {
@@ -390,7 +485,9 @@ impl Drop for Libretro {
             (self.api.unload_game)();
             (self.api.deinit)();
         }
-        LOADED.store(false, Ordering::SeqCst);
+        if self.exclusive {
+            LOADED.store(false, Ordering::SeqCst);
+        }
     }
 }
 

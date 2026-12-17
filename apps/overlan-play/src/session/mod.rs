@@ -3,6 +3,7 @@
 
 mod link;
 mod lobby;
+mod netsim;
 mod rollback;
 
 use anyhow::{Result, bail};
@@ -127,7 +128,7 @@ impl Session {
                     // Every PC sets the consoles up the same way before the
                     // first frame.
                     core.prepare_players(started.players);
-                    core.start_link(&started.saves, started.clock_ms);
+                    core.start_link(&started.names, &started.saves, started.clock_ms);
                     core.set_view(started.local);
                     *self = Self::Rollback(Box::new(started.rollback));
                 }

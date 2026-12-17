@@ -20,7 +20,7 @@ use ggrs::{
 
 use overlan_lobby::{Heard, Listener, Notice, Room};
 
-use super::{News, PlayerView, Signal, Status};
+use super::{News, PlayerView, Signal, Status, netsim};
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
 
@@ -84,6 +84,58 @@ pub(crate) struct Rollback {
     news: Vec<News>,
     /// The host keeps its room open so others see the game is on.
     room: Option<Room>,
+    /// Lockstep instead of rollback (see [`Lockstep`]).
+    lockstep: Option<Lockstep>,
+    /// The game's frames per second.
+    frame_rate: f64,
+}
+
+/// A game that cannot rewind (every player's DS runs on every PC, see
+/// `libretro::pair`) runs in lockstep: a frame runs once everyone's
+/// buttons for it arrived. The input delay follows the ping so that they
+/// arrive in time and the game never waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lockstep {
+    /// The input delay in use (frames).
+    delay: usize,
+    /// Checks in a row that found a shorter delay would do.
+    calmer: u32,
+    /// Frames the game waited for someone's buttons (stats).
+    stalls: u32,
+    /// Ticks lost to waiting that are not made up yet: when the buttons
+    /// come, the game runs a second frame in a tick to catch up.
+    owed: u32,
+    /// Ticks skipped on a wait recommendation (stats).
+    skipped: u32,
+}
+
+/// Most lost ticks a lockstep game makes up for.
+const LOCKSTEP_MAX_OWED: u32 = 8;
+
+/// Input delay a lockstep game starts with, before the ping is known.
+const LOCKSTEP_START_DELAY: usize = 3;
+/// Longest input delay of a lockstep game (frames).
+const LOCKSTEP_MAX_DELAY: usize = 15;
+/// Frames between two looks at the ping in lockstep.
+const LOCKSTEP_CHECK_EVERY: u32 = 60;
+/// Checks in a row that must agree before the delay shrinks (it grows at
+/// once).
+const LOCKSTEP_CALM_CHECKS: u32 = 5;
+/// Ping (ms) to spare before a lockstep delay shrinks.
+const LOCKSTEP_SHRINK_ROOM_MS: u32 = 10;
+
+/// Frames of input delay a lockstep game needs at `ping_ms`: the trip one
+/// way, plus a frame of slack for jitter.
+fn lockstep_delay(ping_ms: u32, fps: f64) -> usize {
+    let frame_ms = 1000.0 / fps.max(1.0);
+    let frames = (f64::from(ping_ms) / 2.0 + frame_ms) / frame_ms;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )] // small numbers, clamped to 1..=15
+    let frames = frames.ceil().clamp(1.0, LOCKSTEP_MAX_DELAY as f64) as usize;
+    frames
 }
 
 /// Rewind figures, logged every [`STATS_EVERY`] frames.
@@ -115,34 +167,53 @@ impl Rollback {
 
     /// Starts a session with `players` (index = player handle; exactly one
     /// has no address: this PC's).
+    /// `lockstep` for games that cannot rewind (see [`Lockstep`]).
     pub(crate) fn start(
         players: Vec<Player>,
         socket: UdpNonBlockingSocket,
         delay: usize,
         fps: f64,
+        lockstep: bool,
     ) -> Result<Self> {
         let local = players
             .iter()
             .position(|p| p.address.is_none())
             .context("no local player")?;
+        let frame_rate = fps;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // fps is ~50-60
         let fps = fps.round().max(1.0) as usize;
+        let delay = if lockstep {
+            delay.max(LOCKSTEP_START_DELAY)
+        } else {
+            delay
+        };
         let mut builder = SessionBuilder::<Netplay>::new()
             .with_num_players(players.len())?
             .with_fps(fps)?
             .with_input_delay(delay)
             .with_disconnect_notify_delay(NOTIFY_AFTER)
             .with_disconnect_timeout(DROP_AFTER)
-            .with_desync_detection_mode(DesyncDetection::On { interval: 60 });
+            .with_desync_detection_mode(if lockstep {
+                // Checksums come with saved states, which lockstep never takes.
+                DesyncDetection::Off
+            } else {
+                DesyncDetection::On { interval: 60 }
+            });
+        // Lockstep keeps GGRS's prediction window and simply never runs a
+        // frame early (see `advance`): GGRS's own lockstep (a window of 0)
+        // keeps only the newest received input, so it cannot read packets
+        // that repeat unacknowledged ones, and buttons get through once a
+        // round trip, in bursts (about 30 fps at 150 ms of ping).
         for (handle, player) in players.iter().enumerate() {
             let kind = player.address.map_or(PlayerType::Local, PlayerType::Remote);
             builder = builder.add_player(kind, handle)?;
         }
-        let session = builder.start_p2p_session(socket)?;
+        let session = builder.start_p2p_session(netsim::Socket::new(socket))?;
         tracing::info!(
             players = players.len(),
             player = local + 1,
             delay,
+            lockstep,
             "rollback session started"
         );
         let reach = players
@@ -168,6 +239,14 @@ impl Rollback {
             stats: Stats::default(),
             news: Vec::new(),
             room: None,
+            lockstep: lockstep.then_some(Lockstep {
+                delay,
+                calmer: 0,
+                stalls: 0,
+                owed: 0,
+                skipped: 0,
+            }),
+            frame_rate,
         })
     }
 
@@ -195,8 +274,44 @@ impl Rollback {
         }
         if self.wait > 0 {
             self.wait -= 1;
+            if let Some(lockstep) = &mut self.lockstep {
+                lockstep.skipped += 1;
+            }
             return Ok(());
         }
+        let advanced = self.advance(core, local)?;
+        let Some(lockstep) = &mut self.lockstep else {
+            return Ok(());
+        };
+        if !advanced {
+            lockstep.stalls += 1;
+            lockstep.owed = (lockstep.owed + 1).min(LOCKSTEP_MAX_OWED);
+        } else if lockstep.owed > 0 {
+            // Late buttons cost a tick; make it up while they flow, or the
+            // wait echoes back and forth between the PCs and halves the
+            // frame rate.
+            lockstep.owed -= 1;
+            if !self.advance(core, local)?
+                && let Some(lockstep) = &mut self.lockstep
+            {
+                lockstep.owed += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the next frame if it can; false when it has to wait.
+    fn advance(&mut self, core: &mut Core, local: Pad) -> Result<bool> {
+        self.adapt_delay();
+        let lockstep = self.lockstep.is_some();
+        // Lockstep: wait for everyone's buttons for this frame. The first
+        // frame needs no wait: everyone's first frames are blank (the
+        // input delay), and our own buttons only count once it ran.
+        let frame = self.session.current_frame();
+        if lockstep && frame > 0 && self.session.confirmed_frame() < frame {
+            return Ok(false);
+        }
+        let local = core.with_touch(local);
         self.session.add_local_input(self.local, local)?;
         match self.session.advance_frame() {
             Ok(requests) => {
@@ -204,17 +319,84 @@ impl Rollback {
                     .iter()
                     .filter(|r| matches!(r, GgrsRequest::AdvanceFrame { .. }))
                     .count();
-                let replayed = u32::try_from(advances.saturating_sub(1)).unwrap_or(u32::MAX);
                 for request in requests {
-                    run(core, request);
+                    if lockstep {
+                        self.run_in_lockstep(core, request);
+                    } else {
+                        run(core, request);
+                    }
                 }
-                self.record(replayed);
-                Ok(())
+                if advances == 0 {
+                    return Ok(false);
+                }
+                self.record(u32::try_from(advances - 1).unwrap_or(u32::MAX));
+                Ok(true)
             }
             // Too far ahead of the others: skip this frame.
-            Err(GgrsError::PredictionThreshold) => Ok(()),
+            Err(GgrsError::PredictionThreshold) => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Lockstep runs only frames everyone's buttons are in for, so it
+    /// never rewinds: a save is just bookkeeping, and a rewind would mean
+    /// a bug.
+    fn run_in_lockstep(&mut self, core: &mut Core, request: GgrsRequest<Netplay>) {
+        match request {
+            GgrsRequest::SaveGameState { cell, frame } => cell.save(frame, None, None),
+            GgrsRequest::LoadGameState { frame, .. } => {
+                tracing::error!(frame, "lockstep asked to rewind");
+                self.desynced = true;
+            }
+            advance @ GgrsRequest::AdvanceFrame { .. } => run(core, advance),
+        }
+    }
+
+    /// Lockstep: keeps the input delay just long enough for the ping.
+    fn adapt_delay(&mut self) {
+        let Some(mut lockstep) = self.lockstep else {
+            return;
+        };
+        if self.session.current_frame() % i32::try_from(LOCKSTEP_CHECK_EVERY).unwrap_or(60) != 0 {
+            return;
+        }
+        let ping = (0..self.players.len())
+            .filter(|&h| h != self.local)
+            .filter_map(|h| self.ping(h))
+            .max();
+        let Some(ping) = ping else {
+            return;
+        };
+        let wanted = lockstep_delay(ping, self.frame_rate);
+        // Shrinking takes some room to spare, so a ping right at a frame
+        // boundary does not flip the delay back and forth.
+        let roomy = lockstep_delay(ping.saturating_add(LOCKSTEP_SHRINK_ROOM_MS), self.frame_rate);
+        let change = match wanted.cmp(&lockstep.delay) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less if roomy >= lockstep.delay => {
+                lockstep.calmer = 0;
+                false
+            }
+            std::cmp::Ordering::Less => {
+                lockstep.calmer += 1;
+                lockstep.calmer >= LOCKSTEP_CALM_CHECKS
+            }
+            std::cmp::Ordering::Equal => {
+                lockstep.calmer = 0;
+                false
+            }
+        };
+        if change {
+            match self.session.set_input_delay(self.local, wanted) {
+                Ok(()) => {
+                    tracing::info!(ping, from = lockstep.delay, to = wanted, "lockstep input delay");
+                    lockstep.delay = wanted;
+                    lockstep.calmer = 0;
+                }
+                Err(error) => tracing::warn!(%error, "cannot change the input delay"),
+            }
+        }
+        self.lockstep = Some(lockstep);
     }
 
     /// Players whose seat closed (or whom the host says left) are dropped.
@@ -399,9 +581,17 @@ impl Rollback {
                 replayed_frames = stats.replayed,
                 deepest = stats.deepest,
                 frames_ahead = self.session.frames_ahead(),
+                delay = self.lockstep.map(|l| l.delay),
+                stalls = self.lockstep.map(|l| l.stalls),
+                skipped = self.lockstep.map(|l| l.skipped),
+                owed = self.lockstep.map(|l| l.owed),
                 "last {STATS_EVERY} frames"
             );
             self.stats = Stats::default();
+            if let Some(lockstep) = &mut self.lockstep {
+                lockstep.stalls = 0;
+                lockstep.skipped = 0;
+            }
         }
     }
 
@@ -599,6 +789,16 @@ fn checksum(state: &[u8]) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lockstep_delay_covers_the_trip_one_way() {
+        assert_eq!(lockstep_delay(0, 60.0), 1);
+        assert_eq!(lockstep_delay(30, 60.0), 2);
+        assert_eq!(lockstep_delay(60, 60.0), 3);
+        assert_eq!(lockstep_delay(98, 60.0), 4);
+        assert_eq!(lockstep_delay(150, 60.0), 6);
+        assert_eq!(lockstep_delay(5000, 60.0), LOCKSTEP_MAX_DELAY);
+    }
 
     #[test]
     fn checksums_tell_states_apart() {
