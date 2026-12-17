@@ -53,10 +53,48 @@ pub(crate) fn core_path(data: &Path, console: Console) -> PathBuf {
     }
 }
 
-/// The emulator program of a console that uses one, once installed.
+/// The emulator program of a console that uses one, once installed; an
+/// earlier build still serves while the current one downloads.
 pub(crate) fn program(data: &Path, console: Console) -> Option<PathBuf> {
     let program = console.core().program()?;
-    is_installed(data, console).then(|| core_path(data, console).join(program))
+    if is_installed(data, console) {
+        return Some(core_path(data, console).join(program));
+    }
+    replaced(data, console)
+        .into_iter()
+        .find(|folder| folder.join(COMPLETE).is_file())
+        .map(|folder| folder.join(program))
+}
+
+/// Folders of earlier builds of a console's emulator (see
+/// `Packaging::Program::replaces`).
+fn replaced(data: &Path, console: Console) -> Vec<PathBuf> {
+    match console.core().packaging {
+        Packaging::Program { replaces, .. } => replaces.iter().map(|folder| dir(data).join(folder)).collect(),
+        Packaging::Core => Vec::new(),
+    }
+}
+
+/// Removes what is left of earlier builds once the current one is in
+/// place (an earlier build that was running while it got replaced).
+pub(crate) fn tidy(data: &Path, console: Console) {
+    if !is_installed(data, console) {
+        return;
+    }
+    for old in replaced(data, console) {
+        if old.exists() {
+            let _ = fs::remove_dir_all(old);
+        }
+    }
+}
+
+/// Whether an earlier build of the console's emulator is installed: it is
+/// updated on its own, without asking.
+pub(crate) fn is_outdated(data: &Path, console: Console) -> bool {
+    !is_installed(data, console)
+        && replaced(data, console)
+            .iter()
+            .any(|folder| folder.join(COMPLETE).is_file())
 }
 
 /// The folder an archive is unpacked into: its name without the extension.
@@ -165,6 +203,13 @@ fn install_emulator(data: &Path, console: Console) -> Result<(), InstallError> {
     let _ = fs::remove_file(&partial);
     if result.is_ok() {
         tracing::info!(core = pin.file, "component installed");
+        for old in replaced(data, console) {
+            if old.exists()
+                && let Err(error) = fs::remove_dir_all(&old)
+            {
+                tracing::warn!(%error, folder = %old.display(), "cannot remove an earlier build");
+            }
+        }
     }
     result
 }
@@ -241,6 +286,9 @@ pub(crate) fn remove(data: &Path, console: Console) -> io::Result<()> {
         Packaging::Core => fs::remove_file(path),
         Packaging::Program { .. } => fs::remove_dir_all(path),
     };
+    for old in replaced(data, console) {
+        let _ = fs::remove_dir_all(old);
+    }
     match result {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -288,6 +336,31 @@ mod tests {
         assert!(program(&data, Console::Switch).is_some_and(|p| p.starts_with(&folder)));
         remove(&data, Console::Switch)?;
         assert!(!is_installed(&data, Console::Switch));
+        fs::remove_dir_all(&data)
+    }
+
+    #[test]
+    fn an_earlier_build_serves_until_the_new_one_is_in_place() -> io::Result<()> {
+        let data = temp("outdated");
+        let Some(old) = replaced(&data, Console::Switch).into_iter().next() else {
+            return Ok(());
+        };
+        assert!(!is_outdated(&data, Console::Switch));
+        fs::create_dir_all(&old)?;
+        fs::write(old.join(COMPLETE), "the earlier build's hash")?;
+        assert!(is_outdated(&data, Console::Switch));
+        assert!(program(&data, Console::Switch).is_some_and(|p| p.starts_with(&old)));
+        // Nothing is tidied away before the new build is in place.
+        tidy(&data, Console::Switch);
+        assert!(old.exists());
+        let folder = core_path(&data, Console::Switch);
+        assert_ne!(folder, old);
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join(COMPLETE), Console::Switch.core().file().sha256)?;
+        assert!(!is_outdated(&data, Console::Switch));
+        assert!(program(&data, Console::Switch).is_some_and(|p| p.starts_with(&folder)));
+        tidy(&data, Console::Switch);
+        assert!(!old.exists());
         fs::remove_dir_all(&data)
     }
 

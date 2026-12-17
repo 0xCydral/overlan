@@ -85,6 +85,9 @@ pub(crate) enum Packaging {
         /// The program, relative to the unpacked folder.
         windows: &'static str,
         linux: &'static str,
+        /// Folders of earlier builds this one replaces: an install found
+        /// there is updated on its own, and the old folder removed.
+        replaces: &'static [&'static str],
     },
 }
 
@@ -115,7 +118,7 @@ impl Core {
     pub(crate) const fn program(&self) -> Option<&'static str> {
         match self.packaging {
             Packaging::Core => None,
-            Packaging::Program { windows, linux } => Some(if cfg!(windows) { windows } else { linux }),
+            Packaging::Program { windows, linux, .. } => Some(if cfg!(windows) { windows } else { linux }),
         }
     }
 }
@@ -495,18 +498,21 @@ impl Console {
                 // ubershaders never stall.
                 options: &[("dolphin_shader_compilation_mode", "1")],
             },
-            // The archives Ryubing publishes, unchanged.
+            // Ryubing 1.4.0 with Overlan's patch (`third_party/ryubing`):
+            // remote controls for screen sharing. Linux keeps the archive
+            // Ryubing publishes (no screen sharing there).
             Self::Switch => Core {
                 name: "Ryubing",
                 license: "MIT",
                 packaging: Packaging::Program {
                     windows: "publish/Ryujinx.exe",
                     linux: "publish/Ryujinx",
+                    replaces: &["ryujinx-1.4.0-win_x64"],
                 },
                 windows: Pinned {
-                    file: "ryujinx-1.4.0-win_x64.zip",
-                    size: 37_830_677,
-                    sha256: "e0af45d3aa00ca05efba2fed9cab5016fa2e303c9f20c5aff8028b5a10823a61",
+                    file: "ryujinx-1.4.0-overlan1-win_x64.zip",
+                    size: 38_947_994,
+                    sha256: "38e9505098894cea2a174484d81d0eab6dfb4d613962ba0b930f77c69758e35a",
                 },
                 linux: Pinned {
                     file: "ryujinx-1.4.0-linux_x64.tar.gz",

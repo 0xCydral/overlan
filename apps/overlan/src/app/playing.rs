@@ -58,6 +58,9 @@ impl Running {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlayFound {
     installed: BTreeSet<Console>,
+    /// Installed consoles whose emulator has a newer build: updated in the
+    /// background (the earlier build serves meanwhile).
+    outdated: Vec<Console>,
     /// Consoles with their BIOS in place, with a description of it.
     bios: BTreeMap<Console, String>,
     switch: switch::Status,
@@ -66,11 +69,19 @@ pub(crate) struct PlayFound {
 impl PlayFound {
     /// Reads it (blocking).
     fn read(data: &Path) -> Self {
+        let outdated: Vec<Console> = Console::ALL
+            .into_iter()
+            .filter(|&c| components::is_outdated(data, c))
+            .collect();
+        for console in Console::ALL {
+            components::tidy(data, console);
+        }
         Self {
             installed: Console::ALL
                 .into_iter()
-                .filter(|&c| components::is_installed(data, c))
+                .filter(|&c| components::is_installed(data, c) || outdated.contains(&c))
                 .collect(),
+            outdated,
             bios: Console::ALL
                 .into_iter()
                 .filter(|&c| c.bios_dir().is_some() && bios::is_ready(data, c))
@@ -125,6 +136,15 @@ impl App {
             self.play.bios = found.bios;
             self.play
                 .update(screen::Msg::Event(Event::SwitchStatus(found.switch)));
+            if let Some(data) = self.play_data.clone() {
+                let updates = found.outdated.into_iter().map(|console| {
+                    let data = data.clone();
+                    Task::perform(blocking(move || components::install(&data, console)), move |result| {
+                        Message::PlayUpdated(console, result.unwrap_or(Err(InstallError::Disk)))
+                    })
+                });
+                return Task::batch(updates.chain([self.scan_games()]));
+            }
         }
         self.scan_games()
     }

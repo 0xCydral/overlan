@@ -100,6 +100,8 @@ pub(crate) enum Message {
     /// What of Overlan Play is in place was read (at start-up).
     PlayFound(Option<Box<PlayFound>>),
     PlayInstalled(Console, Result<(), InstallError>),
+    /// A background update of an outdated emulator finished.
+    PlayUpdated(Console, Result<(), InstallError>),
     /// The BIOS dialog closed (`None`) or the picked file was added.
     BiosAdded(Console, Option<Result<String, BiosError>>),
     JoinResolved(IpAddr, Result<Joinable, JoinError>),
@@ -459,6 +461,14 @@ impl App {
             Message::FolderPicked(folder) => self.folder_picked(folder),
             Message::PlayFound(found) => self.play_found(found.map(|found| *found)),
             Message::PlayInstalled(console, result) => self.installed(console, result),
+            Message::PlayUpdated(console, result) => {
+                match result {
+                    Ok(()) => tracing::info!(console = console.name(), "emulator updated"),
+                    // The earlier build keeps serving; the next start tries again.
+                    Err(error) => tracing::warn!(console = console.name(), ?error, "emulator update failed"),
+                }
+                Task::none()
+            }
             Message::BiosAdded(console, result) => self.bios_added(console, result),
             Message::JoinResolved(address, result) => self.join_resolved(address, result),
             Message::GameUnpacked(game, way, result) => self.game_unpacked(*game, way, result),
