@@ -521,7 +521,8 @@ impl App {
             h.touch = if open {
                 Touch::default()
             } else {
-                self.mouse.touch(size.width, size.height, shown_aspect(geometry, &h.frame))
+                self.mouse
+                    .touch(size.width, size.height, shown_aspect(geometry, &h.frame))
             };
         });
     }

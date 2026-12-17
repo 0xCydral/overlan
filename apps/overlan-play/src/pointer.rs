@@ -90,8 +90,14 @@ mod tests {
 
     #[test]
     fn corners_and_center_of_a_full_window() {
-        assert_eq!(to_core((0.0, 0.0), 256, 384, 256.0 / 384.0), Some((-32767, -32767)));
-        assert_eq!(to_core((256.0, 384.0), 256, 384, 256.0 / 384.0), Some((32767, 32767)));
+        assert_eq!(
+            to_core((0.0, 0.0), 256, 384, 256.0 / 384.0),
+            Some((-32767, -32767))
+        );
+        assert_eq!(
+            to_core((256.0, 384.0), 256, 384, 256.0 / 384.0),
+            Some((32767, 32767))
+        );
         assert_eq!(to_core((128.0, 192.0), 256, 384, 256.0 / 384.0), Some((0, 0)));
     }
 
@@ -113,7 +119,10 @@ mod tests {
         mouse.button(true);
         assert!(mouse.touch(200, 200, 1.0).pressed);
         mouse.left();
-        assert!(mouse.touch(200, 200, 1.0).pressed, "dragging off the edge keeps touching");
+        assert!(
+            mouse.touch(200, 200, 1.0).pressed,
+            "dragging off the edge keeps touching"
+        );
         mouse.button(false);
         mouse.left();
         assert_eq!(mouse.touch(200, 200, 1.0), Touch::default());
