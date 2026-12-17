@@ -684,6 +684,30 @@ pub(crate) unsafe fn string(ptr: *const c_char) -> String {
     }
 }
 
+/// Keeps sound from the core: on the thread that runs it, with the frame;
+/// from any other thread, aside until [`take_audio`].
+fn push_audio(samples: &[i16]) {
+    if CORE_THREAD.get() {
+        try_with((), |host| host.audio.extend_from_slice(samples));
+    } else if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
+        && waiting.len() + samples.len() <= FOREIGN_AUDIO_MAX
+    {
+        waiting.extend_from_slice(samples);
+    }
+}
+
+/// The sound of the last frame (see [`push_audio`]), including what the
+/// core's own threads handed over meanwhile.
+pub(crate) fn take_audio(host: &mut Host) -> Vec<i16> {
+    let mut audio = std::mem::take(&mut host.audio);
+    if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
+        && !waiting.is_empty()
+    {
+        audio.append(&mut waiting);
+    }
+    audio
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,28 +737,4 @@ mod tests {
         convert(&[0x11, 0x22, 0x33, 0xFF], 1, 1, 4, pixel::XRGB8888, &mut out);
         assert_eq!(out, vec![u32::from_ne_bytes([0x11, 0x22, 0x33, 0])]);
     }
-}
-
-/// Keeps sound from the core: on the thread that runs it, with the frame;
-/// from any other thread, aside until [`take_audio`].
-fn push_audio(samples: &[i16]) {
-    if CORE_THREAD.get() {
-        try_with((), |host| host.audio.extend_from_slice(samples));
-    } else if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
-        && waiting.len() + samples.len() <= FOREIGN_AUDIO_MAX
-    {
-        waiting.extend_from_slice(samples);
-    }
-}
-
-/// The sound of the last frame (see [`push_audio`]), including what the
-/// core's own threads handed over meanwhile.
-pub(crate) fn take_audio(host: &mut Host) -> Vec<i16> {
-    let mut audio = std::mem::take(&mut host.audio);
-    if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
-        && !waiting.is_empty()
-    {
-        audio.append(&mut waiting);
-    }
-    audio
 }
