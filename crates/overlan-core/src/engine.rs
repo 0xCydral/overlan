@@ -332,9 +332,15 @@ struct Peer {
     next_ping: Instant,
     last_tx: Instant,
     next_connect: Instant,
+    /// A direct path worked with this peer: when it fails, hole punching
+    /// goes on without pause while a game runs, so it returns at once.
+    had_direct: bool,
     next_handshake: Instant,
     /// When the current session was installed.
     session_since: Instant,
+    /// Renew the session now: this side slept and the peer may have
+    /// dropped it.
+    renew: bool,
     /// Since when this peer has been online without a session.
     waiting_since: Option<Instant>,
     queue: VecDeque<Vec<u8>>,
@@ -377,8 +383,10 @@ impl Peer {
             next_ping: now,
             last_tx: now,
             next_connect: now,
+            had_direct: false,
             next_handshake: now,
             session_since: now,
+            renew: false,
             waiting_since: None,
             queue: VecDeque::new(),
         }
@@ -1060,7 +1068,7 @@ impl Engine {
         }
         if gap >= RESUME_GAP {
             info!(paused_secs = gap.as_secs(), "resumed after a pause");
-            self.network_changed(now);
+            self.wake(gap, now);
         }
         self.tick_server(now);
         self.tick_peers(now);
@@ -1274,6 +1282,53 @@ impl Engine {
             }
         }
         self.out.push_back(Output::Event(Event::PeersChanged));
+    }
+
+    /// The device woke from sleep. Call it when the host notices a jump of
+    /// the wall clock: on some systems the monotonic clock stops during
+    /// sleep, so [`Engine::tick`] cannot see the pause by itself.
+    pub fn resumed(&mut self, slept: Duration, now: Instant) {
+        self.clock = self.clock.max(now);
+        if self.removed {
+            return;
+        }
+        info!(slept_secs = slept.as_secs(), "resumed from sleep");
+        self.wake(slept, now);
+    }
+
+    /// After a pause NAT mappings and the server's session may be gone:
+    /// check the server link and every path at once instead of waiting for
+    /// the timers.
+    fn wake(&mut self, paused: Duration, now: Instant) {
+        self.network_changed(now);
+        // A link quiet for long is declared lost by the next tick instead.
+        if self.link.confirmed
+            && self.link.handshake.is_none()
+            && now.saturating_duration_since(self.link.last_rx) < SERVER_DEAD_AFTER
+        {
+            self.start_server_handshake(false, now);
+        }
+        if paused >= OFFLINE_KEEP {
+            // Members dropped the sessions with this silent device by now
+            // (and NAT mappings are gone): start over at once instead of
+            // sending into sessions only this side still has.
+            let nodes: Vec<NodeId> = self.peers.keys().copied().collect();
+            for node in nodes {
+                if let Some(peer) = self.peers.get_mut(&node)
+                    && (peer.session.is_some() || peer.handshake.is_some())
+                {
+                    let mut old = std::mem::replace(peer, Peer::new(peer.info.clone(), now));
+                    self.forget_peer_indices(&mut old);
+                }
+            }
+            self.out.push_back(Output::Event(Event::PeersChanged));
+        } else {
+            for peer in self.peers.values_mut() {
+                peer.next_ping = now;
+                peer.renew = peer.session.is_some();
+                peer.next_handshake = now;
+            }
+        }
     }
 
     /// The device woke up or its network changed: try everything that waits
@@ -1973,13 +2028,14 @@ impl Engine {
             && peer
                 .session
                 .as_ref()
-                .is_some_and(|s| s.timers(now).needs_rekey || s.age(now) >= REKEY_FALLBACK);
+                .is_some_and(|s| peer.renew || s.timers(now).needs_rekey || s.age(now) >= REKEY_FALLBACK);
         let can_reach = link_up || peer.direct.is_some();
         if (needs_rekey || (online && needs_session && (preferred || fallback)))
             && can_reach
             && now >= peer.next_handshake
         {
             peer.next_handshake = now + PEER_HANDSHAKE_TIMEOUT;
+            peer.renew = false;
             self.start_peer_handshake(node, now);
         }
         let Some(peer) = self.peers.get_mut(&node) else {
@@ -1990,8 +2046,10 @@ impl Engine {
         // member).
         let direct_alive =
             peer.direct.is_some() && routing::score(&peer.direct_stats) != Some(routing::UNREACHABLE);
+        peer.had_direct |= direct_alive;
         if online && link_up && !direct_alive && now >= peer.next_connect {
-            peer.next_connect = now + CONNECT_RETRY;
+            let busy = peer.had_direct && now < peer.active_until;
+            peer.next_connect = now + if busy { PROBE_WINDOW } else { CONNECT_RETRY };
             self.send_server(&ClientMessage::Connect(node), now);
         }
         let Some(peer) = self.peers.get_mut(&node) else {
@@ -2075,6 +2133,7 @@ impl Engine {
             return;
         };
         peer.next_watch = now + if suspect { WATCH_SUSPECT_EVERY } else { WATCH_EVERY };
+        let direct = peer.direct;
         match main {
             Via::Direct(..) => peer.direct_stats.sent(id, now),
             Via::Relay => peer.relay_stats.sent(id, now),
@@ -2085,6 +2144,17 @@ impl Engine {
             }
         }
         self.send_peer_to(node, &PeerMessage::Ping(id), main, now);
+        // Off the direct path, keep it measured as closely: traffic returns
+        // to it as soon as it works again.
+        if let Some(direct) = direct
+            && !matches!(main, Via::Direct(..))
+        {
+            let id = self.next_probe_id();
+            if let Some(peer) = self.peers.get_mut(&node) {
+                peer.direct_stats.sent(id, now);
+            }
+            self.send_peer_to(node, &PeerMessage::Ping(id), Via::direct(direct), now);
+        }
     }
 
     /// One probe on each usable path; answers come back on the same path.

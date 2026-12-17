@@ -35,6 +35,10 @@ pub(crate) const SWITCH_MARGIN_MS: u32 = 10;
 pub(crate) const SWITCH_MARGIN_PCT: u32 = 15;
 /// ...in this many evaluations in a row (one every 2 s).
 pub(crate) const SWITCH_CONFIRM: u8 = 5;
+/// Going back to a path that was left only because it stopped working
+/// needs one evaluation, as long as the route has not been switching much
+/// (at most this many switches within [`FLAP_WINDOW`]).
+const RETURN_MAX_SWITCHES: usize = 2;
 /// A new path is kept at least this long (unless it stops working).
 pub(crate) const HOLD_MIN: Duration = Duration::from_secs(30);
 /// Longest hold after repeated switching.
@@ -141,6 +145,8 @@ pub(crate) struct Stability {
     /// Leaving a dead path starts no hold, so the better path it fell back
     /// from can win again as soon as it proves itself.
     held_since: Option<Instant>,
+    /// The path left because it stopped working: it may come back quickly.
+    fled: Option<Route>,
     /// Recent switches (within [`FLAP_WINDOW`]).
     recent: VecDeque<Instant>,
     /// The previous route, carrying copies until then.
@@ -195,6 +201,7 @@ impl Stability {
         if reason == Reason::Switched {
             self.held_since = Some(now);
         }
+        self.fled = (reason == Reason::Replaced).then_some(from);
         self.handover = smooth.then_some((from, now + HANDOVER));
         self.reason = Some(reason);
     }
@@ -267,7 +274,9 @@ pub(crate) fn choose(
                     _ => 1,
                 };
                 stability.pending = Some((route, count));
-                if count < SWITCH_CONFIRM {
+                let back = stability.fled == Some(route) && stability.recent.len() <= RETURN_MAX_SWITCHES;
+                let needed = if back { 1 } else { SWITCH_CONFIRM };
+                if count < needed {
                     stability.reason = Some(Reason::Confirming { to: route, count });
                     current
                 } else if stability.hold_left(now) > Duration::ZERO {
@@ -554,16 +563,16 @@ mod tests {
         assert_eq!(route, Route::Relay);
         assert_eq!(st.reason(), Some(Reason::Replaced));
         assert_eq!(st.hold_left(t), Duration::ZERO);
-        // The faster path is back: it only has to prove itself.
-        run(
-            &mut route,
-            &direct_back,
-            &mut st,
-            &mut t,
-            usize::from(SWITCH_CONFIRM),
-        );
+        // The faster path is back: traffic returns at once.
+        run(&mut route, &direct_back, &mut st, &mut t, 1);
         assert_eq!(route, Route::Direct);
         assert_eq!(st.reason(), Some(Reason::Switched));
+        // A path that keeps dying has to prove itself again in full.
+        run(&mut route, &direct_dead, &mut st, &mut t, 1);
+        assert_eq!(route, Route::Relay);
+        run(&mut route, &direct_back, &mut st, &mut t, 1);
+        assert_eq!(route, Route::Relay);
+        assert!(matches!(st.reason(), Some(Reason::Confirming { .. })));
     }
 
     #[test]

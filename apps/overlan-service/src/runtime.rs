@@ -89,6 +89,11 @@ const NET_QUEUE: usize = 1024;
 const TUN_QUEUE: usize = 512;
 const TCP_QUEUE: usize = 256;
 const UPDATE_QUEUE: usize = 16;
+/// A wall clock ahead of the monotonic clock by this much means the device
+/// slept (the monotonic clock stops during sleep on some systems).
+const SLEEP_JUMP: Duration = Duration::from_secs(5);
+/// Socket buffers deep enough for a burst of game and video traffic.
+const UDP_BUFFER: usize = 1 << 20;
 
 #[derive(Debug)]
 enum NetEvent {
@@ -219,6 +224,7 @@ pub(crate) struct Service<P: Platform> {
     update_status: Option<updater::Status>,
     applying: bool,
     meter: ActivityMeter,
+    sleep: SleepDetector,
 }
 
 /// Runs the service until `shutdown` resolves.
@@ -303,6 +309,7 @@ impl<P: Platform> Service<P> {
             update_status: None,
             applying: false,
             meter: ActivityMeter::new(Instant::now()),
+            sleep: SleepDetector::new(Instant::now(), SystemTime::now()),
         })
     }
 
@@ -699,7 +706,11 @@ impl<P: Platform> Service<P> {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
+        let slept = self.sleep.check(now, SystemTime::now());
         if let Some(link) = self.link.as_mut() {
+            if let Some(slept) = slept {
+                link.engine.resumed(slept, now);
+            }
             link.engine.tick(now);
             if now >= link.next_locals {
                 link.next_locals = now + LOCALS_EVERY;
@@ -1316,11 +1327,46 @@ impl<P: Platform> Service<P> {
     }
 }
 
+/// Notices sleep by comparing the wall clock with the monotonic clock.
+#[derive(Debug)]
+struct SleepDetector {
+    instant: Instant,
+    wall: SystemTime,
+}
+
+impl SleepDetector {
+    fn new(instant: Instant, wall: SystemTime) -> Self {
+        Self { instant, wall }
+    }
+
+    /// How long the device slept since the last check, if it did. A wall
+    /// clock set forward by hand looks the same; that only costs a recheck.
+    fn check(&mut self, instant: Instant, wall: SystemTime) -> Option<Duration> {
+        let monotonic = instant.saturating_duration_since(self.instant);
+        let real = wall.duration_since(self.wall).unwrap_or_default();
+        self.instant = instant;
+        self.wall = wall;
+        let slept = real.saturating_sub(monotonic);
+        (slept >= SLEEP_JUMP).then_some(slept)
+    }
+}
+
 // ---------------------------------------------------------------------- tasks
 
 /// Opens a UDP socket on any free port of every IPv4 address.
 fn bind_udp() -> std::io::Result<UdpSocket> {
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let socket = socket2::Socket::from(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?);
+    // Small default buffers (64 KiB on Windows) drop bursts while the
+    // service is busy for a moment.
+    for (what, result) in [
+        ("receive", socket.set_recv_buffer_size(UDP_BUFFER)),
+        ("send", socket.set_send_buffer_size(UDP_BUFFER)),
+    ] {
+        if let Err(e) = result {
+            debug!("could not enlarge the UDP {what} buffer: {e}");
+        }
+    }
+    let socket = std::net::UdpSocket::from(socket);
     #[cfg(windows)]
     if let Err(e) = crate::windows::udp::ignore_unreachable(&socket) {
         debug!("could not turn off UDP reset reports: {e}");
@@ -1501,5 +1547,24 @@ mod tests {
         let list = local_endpoints(4000, None);
         assert!(list.iter().all(|a| a.port() == 4000));
         assert!(list.len() <= MAX_CANDIDATES / 2);
+    }
+
+    #[test]
+    fn sleep_is_noticed_when_only_the_wall_clock_moved() {
+        let (start, wall) = (Instant::now(), SystemTime::now());
+        let mut detector = SleepDetector::new(start, wall);
+        let tick = Duration::from_millis(100);
+        assert_eq!(detector.check(start + tick, wall + tick), None);
+        // Monotonic clock stopped for a minute of sleep.
+        assert_eq!(
+            detector.check(start + tick * 2, wall + Duration::from_secs(60)),
+            Some(Duration::from_millis(59_800))
+        );
+        assert_eq!(
+            detector.check(start + tick * 3, wall + Duration::from_secs(60) + tick),
+            None
+        );
+        // A wall clock set back is not sleep.
+        assert_eq!(detector.check(start + tick * 4, wall), None);
     }
 }

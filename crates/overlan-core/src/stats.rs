@@ -14,6 +14,10 @@ const PROBE_TIMEOUT_MARGIN: Duration = Duration::from_millis(100);
 /// Lower bound of the adaptive probe timeout.
 pub const PROBE_TIMEOUT_MIN: Duration = Duration::from_millis(300);
 const HISTORY: usize = 30;
+/// This many probes lost in a row make an outage: traffic left the path
+/// already, so once it answers again the outage no longer counts against
+/// it (its loss would otherwise keep it unused for a minute).
+const OUTAGE_RUN: usize = 3;
 const MEDIAN_OF: usize = 5;
 
 /// Summary of a link's quality.
@@ -58,6 +62,10 @@ impl LinkStats {
     pub fn answered(&mut self, id: u32, now: Instant) {
         if let Some(sent) = self.pending.remove(&id) {
             let ms = u32::try_from(now.saturating_duration_since(sent).as_millis()).unwrap_or(u32::MAX);
+            let run = self.lost_in_a_row();
+            if run >= OUTAGE_RUN {
+                self.history.truncate(self.history.len() - run);
+            }
             self.push(Some(ms));
             self.timeout = self.adaptive_timeout();
         }
@@ -160,6 +168,32 @@ mod tests {
         assert_eq!(q.rtt_ms, Some(20));
         assert_eq!(q.loss_pct, Some(16));
         assert_eq!(q.jitter_ms, Some(17)); // (20+10+20+20)/4 = 17
+    }
+
+    #[test]
+    fn an_outage_is_forgotten_once_the_path_answers_again() {
+        let t0 = Instant::now();
+        let mut s = LinkStats::default();
+        for id in 1..=5 {
+            s.sent(id, t0);
+            s.answered(id, t0 + Duration::from_millis(20));
+        }
+        // A single loss counts...
+        s.sent(6, t0);
+        s.expire(t0 + PROBE_TIMEOUT);
+        s.sent(7, t0);
+        s.answered(7, t0 + Duration::from_millis(20));
+        for id in 8..=11 {
+            s.sent(id, t0);
+        }
+        s.expire(t0 + PROBE_TIMEOUT);
+        assert_eq!(s.lost_in_a_row(), 4);
+        s.sent(12, t0);
+        s.answered(12, t0 + Duration::from_millis(20));
+        // ...but an outage does not once the path is back.
+        assert_eq!(s.lost_in_a_row(), 0);
+        assert_eq!(s.samples(), 7);
+        assert_eq!(s.quality().loss_pct, Some(12)); // 1 of 8
     }
 
     #[test]

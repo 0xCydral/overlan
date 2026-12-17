@@ -198,15 +198,17 @@ fn a_dead_direct_path_fails_over_to_the_relay_quickly() {
     let (x, y) = game(&mut net, 0, 1, secs(40));
     net.run(secs(5));
     net.blackout(Site::Host(0), Site::Host(1), secs(20));
-    net.run(secs(36));
+    net.run(secs(20));
+    // Back on the direct path soon after it works again, without flapping.
+    let back = net.run_until(secs(15), |n| n.is_direct(0, 1) && n.is_direct(1, 0));
+    eprintln!("back on the direct path after {back:?}");
+    assert!(back.is_some_and(|t| t < secs(4)), "back after {back:?}");
+    net.run(secs(20));
     for f in [x, y] {
         let r = net.report(f);
         show("direct blackout", &r);
         assert!(r.max_outage < ms(1500), "outage {:?}", r.max_outage);
     }
-    // Back on the direct path once it works again, without flapping.
-    let back = net.run_until(secs(60), |n| n.is_direct(0, 1) && n.is_direct(1, 0));
-    assert!(back.is_some(), "never went back to the direct path");
     assert!(
         net.path_changes(0, 1, start) <= 3,
         "{:?}",
@@ -344,6 +346,29 @@ fn waking_from_sleep_reconnects_quickly() {
         assert_eq!(r.received, r.sent);
     }
     assert_no_storm(&net, woke, 63);
+}
+
+#[test]
+fn waking_with_a_stopped_monotonic_clock_reconnects_quickly() {
+    for nap in [secs(12), secs(600)] {
+        let mut net = two_members(21);
+        net.sleep_frozen(0, nap);
+        net.run(nap);
+        let woke = net.now;
+        // The game resumes the moment the device wakes.
+        let (x, y) = game(&mut net, 0, 1, secs(10));
+        let back = net.run_until(secs(30), |n| {
+            n.hosts[0].engine.server().connected && n.is_direct(0, 1) && n.is_direct(1, 0)
+        });
+        assert!(back.is_some_and(|t| t < secs(3)), "back after {back:?}");
+        net.run(secs(12));
+        for f in [x, y] {
+            let r = net.report(f);
+            show("woke", &r);
+            assert!(r.max_outage < secs(1), "outage {:?}", r.max_outage);
+        }
+        assert_no_storm(&net, woke, 63);
+    }
 }
 
 #[test]

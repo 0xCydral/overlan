@@ -369,6 +369,10 @@ pub(crate) struct Host {
     /// Packets written to the TUN device.
     pub(crate) tun: Vec<Vec<u8>>,
     pub(crate) asleep_until: Option<Instant>,
+    /// How far the host's monotonic clock is behind (it stopped in sleep).
+    lag: Duration,
+    /// The host notices the sleep on its next tick (like the service does).
+    resume_pending: Option<Duration>,
     /// Datagrams sent, per whole second of simulated time.
     pub(crate) sent_per_sec: HashMap<u64, u32>,
     pub(crate) sent_total: u64,
@@ -383,6 +387,11 @@ pub(crate) struct Host {
 impl Host {
     fn asleep(&self, now: Instant) -> bool {
         self.asleep_until.is_some_and(|until| now < until)
+    }
+
+    /// The host's own monotonic clock.
+    fn clock(&self, now: Instant) -> Instant {
+        now.checked_sub(self.lag).unwrap_or(now)
     }
 }
 
@@ -651,6 +660,8 @@ impl Net {
             events: Vec::new(),
             tun: Vec::new(),
             asleep_until: None,
+            lag: Duration::ZERO,
+            resume_pending: None,
             sent_per_sec: HashMap::new(),
             sent_total: 0,
             tcp: None,
@@ -667,7 +678,7 @@ impl Net {
     }
 
     fn invite(&mut self) -> JoinCredentials {
-        let now = self.now;
+        let now = self.hosts[0].clock(self.now);
         self.hosts[0].engine.command(
             Command::Admin {
                 id: 4242,
@@ -781,6 +792,15 @@ impl Net {
     /// Host `i` sleeps for `d`: no ticks, nothing in or out.
     pub(crate) fn sleep(&mut self, i: usize, d: Duration) {
         self.hosts[i].asleep_until = Some(self.now + d);
+    }
+
+    /// Host `i` sleeps for `d` and its monotonic clock stops meanwhile, as
+    /// on Linux; the host notices the jump of the wall clock on waking.
+    pub(crate) fn sleep_frozen(&mut self, i: usize, d: Duration) {
+        let host = &mut self.hosts[i];
+        host.asleep_until = Some(self.now + d);
+        host.lag += d;
+        host.resume_pending = Some(d);
     }
 
     /// Host `i`'s NAT forgets its mappings (new public ports).
@@ -935,7 +955,12 @@ impl Net {
                 if self.hosts[i].asleep(now) {
                     return;
                 }
-                self.hosts[i].engine.tick(now);
+                let host = &mut self.hosts[i];
+                let clock = host.clock(now);
+                if let Some(slept) = host.resume_pending.take() {
+                    host.engine.resumed(slept, clock);
+                }
+                host.engine.tick(clock);
                 self.pump(i);
                 self.log_paths(i);
             }
@@ -980,7 +1005,8 @@ impl Net {
         payload[2..4].copy_from_slice(&u16::try_from(id).unwrap_or(u16::MAX).to_be_bytes());
         payload[4..8].copy_from_slice(&seq.to_be_bytes());
         let packet = udp_packet(self.address(from), self.address(to), FLOW_PORT, &payload);
-        self.hosts[from].engine.handle_tun(&packet, now);
+        let clock = self.hosts[from].clock(now);
+        self.hosts[from].engine.handle_tun(&packet, clock);
         self.pump(from);
     }
 
@@ -1075,7 +1101,8 @@ impl Net {
                 if self.hosts[host].tcp != Some(id) || self.hosts[host].asleep(now) {
                     return;
                 }
-                self.hosts[host].engine.handle_tcp(datagram, now);
+                let clock = self.hosts[host].clock(now);
+                self.hosts[host].engine.handle_tcp(datagram, clock);
                 self.pump(host);
             }
             Dest::Host { public, from } => {
@@ -1092,7 +1119,8 @@ impl Net {
                 let Some((&socket, _)) = host.sockets.iter().find(|(_, p)| **p == local) else {
                     return;
                 };
-                host.engine.handle_udp_on(socket, from, datagram, now);
+                let clock = host.clock(now);
+                host.engine.handle_udp_on(socket, from, datagram, clock);
                 self.pump(i);
             }
         }
