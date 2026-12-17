@@ -168,6 +168,22 @@ fn run(args: &Args) -> Result<()> {
             .and_then(Path::file_stem)
             .map_or_else(|| "Overlan Play".to_owned(), |s| s.to_string_lossy().into_owned())
     });
+    if let Some(program) = &args.external {
+        let game = args.game.as_deref().context("--game names the shared game")?;
+        let name = host_name(args);
+        let shared = share::external::Shared {
+            program,
+            args: &args.external_arguments,
+            game,
+            title: &title,
+            console: args.console.as_deref(),
+            players: args.players,
+            host_name: &name,
+            room_port: args.room_port,
+            udp_port: args.udp_port,
+        };
+        return share::external::run(&shared, &settings);
+    }
     let window = app::Window {
         title: title.clone(),
         settings,

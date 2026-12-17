@@ -12,6 +12,7 @@ use super::adpcm;
 use super::quality::{Quality, Rate};
 use super::video::VideoEncoder;
 use super::wire::{self, Packet, Picture};
+use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
 use crate::session::{News, PlayerView, Signal, Status};
@@ -103,10 +104,7 @@ impl ShareHost {
     }
 
     pub(crate) fn step(&mut self, core: &mut Core, local: Pad) {
-        let now = Instant::now();
-        self.seat_newcomers(now);
-        self.receive(now);
-        self.drop_leavers(now);
+        self.poll();
 
         // Enough controller ports for the highest seat taken.
         let ports = self
@@ -132,6 +130,25 @@ impl ShareHost {
             }
         });
         core.run();
+    }
+
+    /// Seats newcomers, hears every viewer and lets go of those who left.
+    pub(crate) fn poll(&mut self) {
+        let now = Instant::now();
+        self.seat_newcomers(now);
+        self.receive(now);
+        self.drop_leavers(now);
+    }
+
+    /// Each viewer's player number and controls, as last heard.
+    pub(crate) fn pads(&self) -> Vec<(u8, Pad)> {
+        self.viewers.iter().map(|v| (v.player, v.pad)).collect()
+    }
+
+    /// Whether a viewer waits for a key frame (a picture source that only
+    /// sends changes should then send its last picture again).
+    pub(crate) fn wants_key(&self) -> bool {
+        self.key && !self.viewers.is_empty()
     }
 
     fn seat_newcomers(&mut self, now: Instant) {
@@ -184,14 +201,29 @@ impl ShareHost {
 
     /// Streams the frame that just ran, and its `sound`, to every viewer.
     pub(crate) fn send(&mut self, core: &Core, sound: &[i16]) -> Result<()> {
+        let aspect = core.av.geometry.aspect_ratio;
+        let sample_rate = core.av.timing.sample_rate;
+        host::with(|h| self.send_media(Some((&h.frame, aspect)), sample_rate, sound))
+    }
+
+    /// Streams a new `picture` (with its display aspect ratio, 0 when its
+    /// pixels are square), if there is one, and `sound` to every viewer.
+    pub(crate) fn send_media(
+        &mut self,
+        picture: Option<(&Frame, f32)>,
+        sample_rate: f64,
+        sound: &[i16],
+    ) -> Result<()> {
         if self.viewers.is_empty() {
             return Ok(());
         }
-        self.shown = self.shown.wrapping_add(1);
-        if self.shown.is_multiple_of(self.rate.send_every()) || self.key {
-            self.send_picture(core)?;
+        if let Some((frame, aspect)) = picture {
+            self.shown = self.shown.wrapping_add(1);
+            if self.shown.is_multiple_of(self.rate.send_every()) || self.key {
+                self.send_picture(frame, aspect)?;
+            }
         }
-        self.send_sound(core.av.timing.sample_rate, sound);
+        self.send_sound(sample_rate, sound);
         let now = Instant::now();
         if self
             .last_alive
@@ -259,33 +291,27 @@ impl ShareHost {
         }
     }
 
-    fn send_picture(&mut self, core: &Core) -> Result<()> {
-        let aspect = core.av.geometry.aspect_ratio;
+    fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
         let now = Instant::now();
         let scale = self.rate.scale(now);
-        let (bitstream, key, picture) = host::with(|h| -> Result<_> {
-            let frame = &h.frame;
-            self.encoder = VideoEncoder::for_frame(self.encoder.take(), frame, scale)?;
-            let Some(encoder) = &mut self.encoder else {
-                return Ok((Vec::new(), false, None));
-            };
-            let (bitstream, key) = encoder.encode(frame, self.key)?;
-            let aspect = if aspect > 0.0 {
-                aspect
-            } else {
-                #[allow(clippy::cast_precision_loss)] // picture sizes are small
-                let ratio = frame.width as f32 / frame.height.max(1) as f32;
-                ratio
-            };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
-            let picture = Picture {
-                width: u16::try_from(frame.width & !1).unwrap_or(u16::MAX),
-                height: u16::try_from(frame.height & !1).unwrap_or(u16::MAX),
-                aspect_milli: (aspect * 1000.0).round() as u16,
-            };
-            Ok((bitstream, key, Some(picture)))
-        })?;
-        let Some(picture) = picture else { return Ok(()) };
+        self.encoder = VideoEncoder::for_frame(self.encoder.take(), frame, scale)?;
+        let Some(encoder) = &mut self.encoder else {
+            return Ok(());
+        };
+        let (bitstream, key) = encoder.encode(frame, self.key)?;
+        let aspect = if aspect > 0.0 {
+            aspect
+        } else {
+            #[allow(clippy::cast_precision_loss)] // picture sizes are small
+            let ratio = frame.width as f32 / frame.height.max(1) as f32;
+            ratio
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
+        let picture = Picture {
+            width: u16::try_from(frame.width & !1).unwrap_or(u16::MAX),
+            height: u16::try_from(frame.height & !1).unwrap_or(u16::MAX),
+            aspect_milli: (aspect * 1000.0).round() as u16,
+        };
         if bitstream.is_empty() {
             return Ok(());
         }

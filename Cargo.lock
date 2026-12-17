@@ -3752,6 +3752,7 @@ dependencies = [
  "libloading 0.9.1",
  "openh264",
  "overlan-lobby",
+ "rand 0.8.8",
  "raw-window-handle",
  "sdl3-sys",
  "serde",
@@ -3759,6 +3760,8 @@ dependencies = [
  "softbuffer",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "winit",
 ]
 
