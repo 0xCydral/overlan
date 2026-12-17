@@ -13,7 +13,6 @@ use overlan_ui::theme::metrics::{
     CONTENT_WIDTH, GUTTER, SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL,
 };
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::{Variant, button as ui_button, icon_button};
 use overlan_ui::widget::field::{filter, search_box};
 use overlan_ui::widget::kit::{
@@ -277,7 +276,7 @@ fn rooms<'a>(
                     .font(font::SEMIBOLD)
                     .color(color::TEXT),
                 row![
-                    avatar(&member.name, 18.0, None, color::SURFACE),
+                    initial(&member.name),
                     text(lang.tf(Key::PlayRoomBy, &[("name", &member.name)]))
                         .size(TEXT_SMALL)
                         .color(color::TEXT_2),
@@ -306,6 +305,21 @@ fn rooms<'a>(
             .spacing(12)
             .into(),
     )
+}
+
+/// A friend's initial in a small circle. Not `overlan_ui::widget::avatar`: its
+/// stack, inside this list, left the window's dialogs clipped to the list.
+fn initial<'a>(name: &str) -> Element<'a, Msg> {
+    let letter: String = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+    container(text(letter).size(8).font(font::MEDIUM).color(color::TEXT_2))
+        .width(18)
+        .height(18)
+        .center(18)
+        .style(|_theme| shapes::filled(color::ACTIVE, 9.0))
+        .into()
 }
 
 /// The compact view: one row per game, the key facts at the right.
