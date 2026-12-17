@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use overlan_crypto::StaticKey;
 use overlan_crypto::sign::OwnerKey;
+use overlan_ipc::ConnectionPrefs;
 use overlan_proto::types::Hosting;
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,10 @@ pub struct Profile {
     pub hosting: Option<Hosting>,
     /// Whether the user wants to be online.
     pub online: bool,
+    /// How the user wants this device to connect (absent in files from
+    /// older versions: automatic).
+    #[serde(default)]
+    pub connection: ConnectionPrefs,
 }
 
 impl Profile {
@@ -295,6 +300,10 @@ mod tests {
                 port: Some(5520),
             }),
             online: true,
+            connection: ConnectionPrefs {
+                transport: overlan_ipc::TransportChoice::Tcp,
+                path: overlan_ipc::PathChoice::Direct,
+            },
         };
         store.save_profile(&profile).unwrap_or_else(|e| panic!("{e}"));
         let loaded = store.profile().unwrap_or_else(|e| panic!("{e}"));
@@ -309,6 +318,18 @@ mod tests {
         store.forget_network().unwrap_or_else(|e| panic!("{e}"));
         assert!(store.profile().unwrap_or_else(|e| panic!("{e}")).is_none());
         assert!(store.owner_key().unwrap_or_else(|e| panic!("{e}")).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_profile_from_an_older_version_still_loads() {
+        let (store, dir) = temp_store();
+        let json = r#"{"server_key":"0707070707070707070707070707070707070707070707070707070707070707",
+            "endpoints":["203.0.113.9:443"],"network_name":"Friday","device_name":"Ana",
+            "move_sequence":0,"hosting":null,"online":true}"#;
+        fs::write(store.dir().join(NETWORK), json).unwrap_or_else(|e| panic!("{e}"));
+        let loaded = store.profile().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(loaded.map(|p| p.connection), Some(ConnectionPrefs::default()));
         let _ = fs::remove_dir_all(dir);
     }
 

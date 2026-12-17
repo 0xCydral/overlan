@@ -1,7 +1,8 @@
 //! Mapping between engine/protocol types and IPC types.
 
 use overlan_core::{
-    DirectStatus, Path, PathRole, PeerView, RouteReason, ServerTransport, stats::LinkQuality,
+    DirectStatus, Path, PathNote, PathPreference, PathRole, PeerView, Preferences, RouteReason,
+    ServerTransport, TransportPreference, stats::LinkQuality,
 };
 use overlan_ipc as ipc;
 use overlan_proto::NodeId;
@@ -109,6 +110,34 @@ pub(crate) fn member(peer: &PeerView) -> ipc::Member {
         nat_strict: peer.nat_hard,
         racing: peer.racing,
         up_to_date: Some(peer.modern),
+        note: peer.note.map(path_note),
+    }
+}
+
+fn path_note(note: PathNote) -> ipc::PathNote {
+    match note {
+        PathNote::DirectBothStrict => ipc::PathNote::DirectBothStrict,
+        PathNote::DirectServerTcp => ipc::PathNote::DirectServerTcp,
+        PathNote::DirectNotOpen => ipc::PathNote::DirectNotOpen,
+        PathNote::ShortcutUnsupported => ipc::PathNote::ShortcutUnsupported,
+        PathNote::ShortcutNoMember => ipc::PathNote::ShortcutNoMember,
+        PathNote::RelayServerDown => ipc::PathNote::RelayServerDown,
+    }
+}
+
+pub(crate) fn preferences(prefs: ipc::ConnectionPrefs) -> Preferences {
+    Preferences {
+        transport: match prefs.transport {
+            ipc::TransportChoice::Auto => TransportPreference::Auto,
+            ipc::TransportChoice::Udp => TransportPreference::Udp,
+            ipc::TransportChoice::Tcp => TransportPreference::Tcp,
+        },
+        path: match prefs.path {
+            ipc::PathChoice::Auto => PathPreference::Auto,
+            ipc::PathChoice::Direct => PathPreference::Direct,
+            ipc::PathChoice::Shortcut => PathPreference::Shortcut,
+            ipc::PathChoice::Relay => PathPreference::Relay,
+        },
     }
 }
 

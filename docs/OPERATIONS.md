@@ -255,6 +255,7 @@ Things to know:
 | "Connecting…" for a long time | The server port (UDP and TCP) is reachable; `overlan-server.sh status` |
 | Members see each other but a game does not | Settings → *Repair network*; the game may need the host's Overlan IP typed in |
 | Traffic goes through the relay | Normal behind strict NATs; it still works, with a little more latency |
+| "TCP" shown as the connection for a long time | The network blocks UDP; the app keeps trying UDP and moves back on its own. Settings → Network → *Server connection* shows when it tries next and lets you force UDP or TCP |
 
 The service log is in `%ProgramData%\Overlan\logs\service.log` (Windows) or
 `journalctl -u overlan` (Linux). `overlan-service ctl status` prints the

@@ -53,6 +53,17 @@ pub(crate) fn build(snapshot: &Snapshot, app_version: &str) -> String {
             .map_or_else(|| "unknown".to_owned(), |a| a.to_string()),
         nat(snapshot.nat_strict)
     );
+    if let Some(connection) = snapshot.connection {
+        let retry = snapshot
+            .udp_retry_in_secs
+            .map(|s| format!(", UDP retry in {s} s"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "chosen: transport {:?}, path {:?}{retry}",
+            connection.transport, connection.path
+        );
+    }
 
     let _ = writeln!(out, "\nmembers ({}):", snapshot.members.len());
     for member in &snapshot.members {
@@ -125,6 +136,9 @@ fn member_lines(out: &mut String, member: &Member, all: &[Member]) {
             None => "unknown",
         }
     );
+    if let Some(note) = member.note {
+        let _ = writeln!(out, "    chosen path not in use: {note:?}");
+    }
     for path in &member.paths {
         let role = if path.dead {
             "dead"
@@ -251,6 +265,7 @@ mod tests {
             nat_strict: Some(true),
             racing: false,
             up_to_date: Some(true),
+            note: None,
         };
         let snapshot = Snapshot {
             service_version: "0.3.2".into(),
@@ -272,6 +287,8 @@ mod tests {
             chat: Vec::new(),
             problem: None,
             update: None,
+            connection: Some(overlan_ipc::ConnectionPrefs::default()),
+            udp_retry_in_secs: None,
         };
         let report = build(&snapshot, "0.3.2");
         assert!(report.contains("server: 130.94.105.228:443 over UDP"), "{report}");

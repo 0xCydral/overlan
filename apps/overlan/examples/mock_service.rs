@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use overlan_ipc::{
-    AdminCommand, ChatMessage, DirectState, Endpoint, Event, Failure, FailureCode, Hosting, InviteInfo,
-    IpcError, Listener, Member, PathInfo, PathKind, PathRole, Quality, Reader, Request, RequestKind,
-    Response, Role, RouteInfo, RouteReason, SelfInfo, ServerStats, ServiceMessage, Snapshot, Status,
-    Transport, UpdateInfo, Writer,
+    AdminCommand, ChatMessage, ConnectionPrefs, DirectState, Endpoint, Event, Failure, FailureCode, Hosting,
+    InviteInfo, IpcError, Listener, Member, PathChoice, PathInfo, PathKind, PathNote, PathRole, Quality,
+    Reader, Request, RequestKind, Response, Role, RouteInfo, RouteReason, SelfInfo, ServerStats,
+    ServiceMessage, Snapshot, Status, Transport, TransportChoice, UpdateInfo, Writer,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -228,6 +228,10 @@ impl Mock {
                     update: self.snapshot().update,
                 }
             }
+            RequestKind::SetConnection { connection } => {
+                self.mutate(|model| apply_connection(&mut model.snapshot, connection));
+                Response::Ok
+            }
             RequestKind::ApplyUpdate => {
                 if self.snapshot().update.is_some_and(|update| update.ready) {
                     Response::Ok
@@ -420,6 +424,8 @@ fn empty_snapshot() -> Snapshot {
         chat: Vec::new(),
         problem: None,
         update: None,
+        connection: Some(overlan_ipc::ConnectionPrefs::default()),
+        udp_retry_in_secs: None,
     }
 }
 
@@ -504,6 +510,7 @@ fn member(node_id: u32, name: &str, last: u8, online: bool) -> Member {
         nat_strict: None,
         racing: false,
         up_to_date: Some(true),
+        note: None,
     }
 }
 
@@ -577,6 +584,7 @@ fn sample_members(now: u64) -> Vec<Member> {
             direct: DirectState::ManyDoors { attempt: 2 },
             nat_strict: Some(true),
             up_to_date: Some(false),
+            note: None,
             ..online(3, "Luis", 4, PathKind::Relay, 96)
         },
         // The relay is clearly faster than the direct route.
@@ -789,5 +797,27 @@ async fn main() {
             }
             Err(error) => eprintln!("accept failed: {error}"),
         }
+    }
+}
+
+/// Plays out the connection choices the way the engine would: TCP when
+/// chosen, and a reason for every member the chosen path cannot reach.
+fn apply_connection(snapshot: &mut Snapshot, connection: ConnectionPrefs) {
+    snapshot.connection = Some(connection);
+    if snapshot.status == Status::Connected {
+        snapshot.transport = Some(match connection.transport {
+            TransportChoice::Tcp => Transport::Tcp,
+            TransportChoice::Auto | TransportChoice::Udp => Transport::Udp,
+        });
+    }
+    for member in &mut snapshot.members {
+        member.note = match connection.path {
+            _ if !member.online => None,
+            PathChoice::Direct if member.nat_strict == Some(true) => Some(PathNote::DirectBothStrict),
+            PathChoice::Shortcut if member.path != Some(PathKind::Shortcut) => {
+                Some(PathNote::ShortcutNoMember)
+            }
+            _ => None,
+        };
     }
 }

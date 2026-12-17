@@ -8,8 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use overlan_core::{
-    Engine, EngineConfig, Event, JoinCredentials, MAIN_SOCKET, Output, Path, ServerTransport, SocketId,
-    Transmit,
+    Command, Engine, EngineConfig, Event, JoinCredentials, MAIN_SOCKET, Output, Path, PathNote,
+    PathPreference, Preferences, ServerTransport, SocketId, Transmit,
 };
 use overlan_crypto::StaticKey;
 use overlan_crypto::sign::OwnerKey;
@@ -676,4 +676,98 @@ fn a_faster_relay_wins_once_and_traffic_stays_there() {
     assert!(changes <= 2, "{changes} path changes in 5 minutes");
     let rtt = net.rtt(a, b).unwrap_or(u32::MAX);
     assert!(rtt <= 40, "rtt {rtt}");
+}
+
+impl Net {
+    fn choose_path(&mut self, i: usize, path: PathPreference) {
+        let now = self.now;
+        self.hosts[i].engine.command(
+            Command::SetPreferences(Preferences {
+                path,
+                ..Preferences::default()
+            }),
+            now,
+        );
+        self.pump();
+    }
+
+    fn note(&self, from: usize, to: usize) -> Option<PathNote> {
+        let node = self.node(to);
+        self.hosts[from]
+            .engine
+            .peers()
+            .into_iter()
+            .find(|p| p.info.node_id == node)
+            .and_then(|p| p.note)
+    }
+}
+
+#[test]
+fn the_relay_chosen_by_the_user_carries_traffic_and_auto_brings_direct_back() {
+    let mut net = Net::new();
+    let a = net.join("A", NatKind::Open, [198, 51, 100, 10], 30);
+    let b = net.join("B", NatKind::Open, [203, 0, 113, 20], 30);
+    net.link(a, b, 10);
+    net.run(Duration::from_secs(10));
+    assert!(matches!(net.path(a, b), Some(Path::Direct(_))));
+    net.choose_path(a, PathPreference::Relay);
+    net.run(Duration::from_secs(3));
+    assert_eq!(net.path(a, b), Some(Path::Relay));
+    assert_eq!(net.note(a, b), None);
+    assert!(!net.racing(a, b), "a chosen path carries no copies");
+    assert_eq!(net.deliver_many(a, b, 10), 10);
+    net.choose_path(a, PathPreference::Auto);
+    let back = wait_for(&mut net, Duration::from_secs(60), |n| {
+        matches!(n.path(a, b), Some(Path::Direct(_)))
+    });
+    assert!(back.is_some(), "still {:?}", net.path(a, b));
+}
+
+#[test]
+fn direct_chosen_between_two_strict_routers_explains_why_and_uses_the_relay() {
+    let mut net = Net::new();
+    let a = net.join("A", NatKind::Hard, [198, 51, 100, 10], 30);
+    let b = net.join("B", NatKind::Hard, [203, 0, 113, 20], 30);
+    net.link(a, b, 20);
+    net.choose_path(a, PathPreference::Direct);
+    net.run(Duration::from_secs(20));
+    assert_eq!(net.path(a, b), Some(Path::Relay));
+    assert_eq!(net.note(a, b), Some(PathNote::DirectBothStrict));
+    assert_eq!(net.deliver_many(a, b, 10), 10);
+}
+
+#[test]
+fn a_chosen_shortcut_is_used_even_when_direct_is_faster() {
+    let mut net = Net::new();
+    let a = net.join("A", NatKind::Open, [198, 51, 100, 10], 60);
+    let b = net.join("B", NatKind::Open, [203, 0, 113, 20], 60);
+    let c = net.join("C", NatKind::Open, [203, 0, 113, 30], 60);
+    net.link(a, b, 20);
+    net.link(a, c, 25);
+    net.link(c, b, 25);
+    net.run(Duration::from_secs(15));
+    assert!(matches!(net.path(a, b), Some(Path::Direct(_))));
+    net.choose_path(a, PathPreference::Shortcut);
+    let took = wait_for(&mut net, Duration::from_secs(30), |n| {
+        n.path(a, b) == Some(Path::Shortcut(n.node(c)))
+    });
+    assert!(took.is_some(), "a->b {:?}", net.path(a, b));
+    assert_eq!(net.note(a, b), None);
+    assert_eq!(net.deliver_many(a, b, 20), 20);
+    // It stays: a chosen shortcut is not dropped for being slower.
+    net.run(Duration::from_secs(60));
+    assert_eq!(net.path(a, b), Some(Path::Shortcut(net.node(c))));
+}
+
+#[test]
+fn a_shortcut_chosen_without_a_member_in_between_explains_why() {
+    let mut net = Net::new();
+    let a = net.join("A", NatKind::Open, [198, 51, 100, 10], 30);
+    let b = net.join("B", NatKind::Open, [203, 0, 113, 20], 30);
+    net.link(a, b, 20);
+    net.choose_path(a, PathPreference::Shortcut);
+    net.run(Duration::from_secs(15));
+    assert!(matches!(net.path(a, b), Some(Path::Direct(_))));
+    assert_eq!(net.note(a, b), Some(PathNote::ShortcutNoMember));
+    assert_eq!(net.deliver_many(a, b, 10), 10);
 }

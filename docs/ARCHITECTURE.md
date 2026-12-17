@@ -181,7 +181,22 @@ Connection establishment, in order of preference:
    some CGNATs, restrictive networks). Traffic starts flowing on the relay
    right away, so users never wait for punching to finish.
 3. **TCP on port 443.** When UDP to the server is blocked entirely, the client
-   tunnels the same datagrams over a TCP stream to the server on 443.
+   tunnels the same datagrams over a TCP stream to the server on 443. The
+   fallback is not permanent: while on TCP the client tries a UDP handshake
+   in the background (15 s after connecting, then every 30 s doubling up to
+   5 min, and right away after a network change or a wake from sleep). The
+   first answer moves the link to UDP with the new session while the TCP
+   session stays valid for its grace period, so nothing drops. A probe the
+   server heard but could not answer is followed by a handshake over TCP,
+   which moves the server back to the TCP connection. Once UDP worked in a
+   run, the client tries it longer (5 handshakes per endpoint) before
+   falling back, since a failure then is most likely the network waking up.
+
+The user can override both choices in Settings > Network (client side only;
+the protocol and the server are unchanged): the server transport
+(automatic, UDP, TCP) and the path to members (automatic, direct, shortcut,
+relay). A choice that cannot be honoured falls back to the automatic one so
+the connection keeps working, and the app says why.
 
 The service upgrades from relay to direct transparently and falls back if a
 direct path goes silent.

@@ -30,6 +30,7 @@ pub(crate) enum Purpose {
     RemoveMember(String),
     Stats,
     PublishMove,
+    SetConnection,
 }
 
 /// A confirmation the user must give before something destructive happens.
