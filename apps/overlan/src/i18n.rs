@@ -341,6 +341,7 @@ catalog! {
     PlayTogetherShare => ("Up to {n} players on your screen, each with their own controller. Your friends do not need the game.", "Hasta {n} jugadores en tu pantalla, cada uno con su mando. Tus amigos no necesitan el juego."),
     PlayChoiceShare => ("Share screen", "Compartir pantalla"),
     PlayChoiceShareText => ("Up to {n} friends see your screen and play with their own controller. They do not need the game.", "Hasta {n} amigos ven tu pantalla y juegan con su propio mando. No necesitan el juego."),
+    PlayChoiceShareLan => ("Up to {n} friends play on your PC: they see your screen and use their own controller. Good when their PC cannot run the game; they do not need it.", "Hasta {n} amigos juegan en tu PC: ven tu pantalla y usan su propio mando. Ideal si su PC no puede con el juego; no lo necesitan."),
     PlayChoiceSoloText => ("Just you, without a game room.", "Solo t\u{fa}, sin abrir una sala."),
     PlaySolo => ("Play alone", "Jugar solo"),
     PlayInstall => ("Install {console} \u{b7} {size}", "Instalar {console} \u{b7} {size}"),

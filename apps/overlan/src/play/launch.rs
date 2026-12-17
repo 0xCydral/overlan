@@ -200,6 +200,56 @@ pub(crate) fn watch(
     spawn(program, data, args)
 }
 
+/// The arguments to share the window of `program` (an emulator of its own,
+/// Ryubing) running `game`; `program_args` start the game in it.
+pub(crate) fn share_program_arguments(
+    data: &Path,
+    game: &Game,
+    program: &Path,
+    program_args: Vec<OsString>,
+    player: Player<'_>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--host".into(),
+        "--mode".into(),
+        "share".into(),
+        "--game".into(),
+        game.path.clone().into(),
+        "--title".into(),
+        game.title.clone().into(),
+        "--console".into(),
+        game.console.id().into(),
+        "--settings".into(),
+        settings_file(data).into(),
+        "--players".into(),
+        game.console.share_players().max(2).to_string().into(),
+    ];
+    if !player.name.is_empty() {
+        args.extend(["--name".into(), player.name.into()]);
+    }
+    args.extend(["--external".into(), program.into(), "--".into()]);
+    args.extend(program_args);
+    args
+}
+
+/// Starts the player sharing `program`'s window (see
+/// [`share_program_arguments`]); the player starts the program.
+pub(crate) fn share_program(
+    player: &Path,
+    data: &Path,
+    game: &Game,
+    program: &Path,
+    program_args: Vec<OsString>,
+    me: Player<'_>,
+) -> io::Result<Child> {
+    tracing::info!(game = %game.title, program = %program.display(), "sharing a program's screen");
+    spawn(
+        player,
+        data,
+        share_program_arguments(data, game, program, program_args, me),
+    )
+}
+
 fn spawn(player: &Path, data: &Path, args: Vec<OsString>) -> io::Result<Child> {
     let logs = data.join("logs");
     fs::create_dir_all(&logs)?;
@@ -313,6 +363,38 @@ mod tests {
             .position(|a| a == "--players")
             .map(|i| host[i + 1].clone());
         assert_eq!(players.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_switch_game_is_shared_from_ryubings_window() {
+        let data = Path::new("data");
+        let kart = Game {
+            path: PathBuf::from("games").join("Kart.nsp"),
+            title: "Kart".into(),
+            console: Console::Switch,
+            together: Together::Lan,
+            ..game()
+        };
+        let program = Path::new("ryujinx").join("Ryujinx.exe");
+        let args = text(&share_program_arguments(
+            data,
+            &kart,
+            &program,
+            vec![
+                "--root-data-dir".into(),
+                "switch".into(),
+                kart.path.clone().into(),
+            ],
+            ME,
+        ));
+        assert_eq!(&args[..3], ["--host", "--mode", "share"]);
+        assert!(args.windows(2).any(|w| w == ["--players", "4"]));
+        assert!(args.windows(2).any(|w| w == ["--console", "switch"]));
+        assert!(!args.iter().any(|a| a == "--core"));
+        let program = program.to_string_lossy().into_owned();
+        let tail = ["--external", program.as_str(), "--", "--root-data-dir", "switch"];
+        assert_eq!(&args[args.len() - 6..args.len() - 1], tail);
+        assert!(args[args.len() - 1].ends_with("Kart.nsp"));
     }
 
     #[test]

@@ -106,6 +106,13 @@ impl App {
                 lang.t(Key::WaySoloButton),
                 start(Way::Host),
             ));
+            if console.can_share() {
+                entries.push(Entry::item(
+                    Icon::Monitor,
+                    lang.t(Key::PlayChoiceShare),
+                    start(Way::Share),
+                ));
+            }
         } else {
             match console.together() {
                 Together::Rollback => {

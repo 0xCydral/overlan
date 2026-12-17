@@ -211,13 +211,13 @@ mod host {
     fn start_program(shared: &Shared<'_>, pads: &PadBridge, players: u8) -> Result<Child> {
         let mut command = Command::new(shared.program);
         command
-            .args(shared.args)
             .arg("--overlan-pads")
             .arg(pads.port()?.to_string())
             .arg("--overlan-token")
             .arg(pads.token())
             .arg("--overlan-players")
             .arg(players.to_string())
+            .args(shared.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
