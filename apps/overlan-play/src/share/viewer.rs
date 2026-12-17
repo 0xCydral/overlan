@@ -254,8 +254,8 @@ impl ShareViewer {
             geometry: GameGeometry {
                 base_width: 256,
                 base_height: 224,
-                max_width: 1280,
-                max_height: 720,
+                max_width: 1920,
+                max_height: 1080,
                 aspect_ratio: 4.0 / 3.0,
             },
             timing: SystemTiming {

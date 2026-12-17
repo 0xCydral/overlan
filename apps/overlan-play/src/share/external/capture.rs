@@ -41,8 +41,9 @@ use super::window::Target;
 use crate::libretro::host::Frame;
 
 /// The largest picture shared: bigger game areas are halved on the GPU
-/// until they fit (the encoder's cost grows with the pixels).
-pub(crate) const MAX_SIZE: (u32, u32) = (1280, 720);
+/// until they fit (the encoder's cost grows with the pixels). A 1080p game
+/// stays at its native size.
+pub(crate) const MAX_SIZE: (u32, u32) = (1920, 1080);
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const BUFFERS: i32 = 2;
 
@@ -422,11 +423,15 @@ mod tests {
 
     #[test]
     fn big_pictures_are_halved_until_they_fit() {
+        assert_eq!(halvings((1920, 1080)), 0);
+        assert_eq!(level_size((1920, 1080), 0), (1920, 1080));
         assert_eq!(halvings((1280, 720)), 0);
-        assert_eq!(halvings((1920, 1080)), 1);
-        assert_eq!(level_size((1920, 1080), 1), (960, 540));
         assert_eq!(halvings((2560, 1440)), 1);
-        assert_eq!(halvings((3840, 2160)), 2);
-        assert_eq!(halvings((1281, 400)), 1);
+        assert_eq!(level_size((2560, 1440), 1), (1280, 720));
+        assert_eq!(halvings((3840, 2160)), 1);
+        assert_eq!(level_size((3840, 2160), 1), (1920, 1080));
+        assert_eq!(halvings((1921, 1080)), 1);
+        assert_eq!(halvings((1281, 400)), 0);
+        assert_eq!(halvings((1921, 400)), 1);
     }
 }
