@@ -230,7 +230,9 @@ impl Connection {
                     flag.store(false, Ordering::Relaxed);
                     return;
                 }
-                count.fetch_add(1, Ordering::Relaxed);
+                if id != HEARTBEAT_ID {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
             }
         });
         Ok((
