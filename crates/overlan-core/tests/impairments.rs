@@ -115,8 +115,9 @@ fn a_long_session_has_no_gaps_through_rekeys() {
             }
         }
     }
-    // Three peers at 60 pps each.
-    assert_no_storm(&net, start, 3 * 63);
+    // Three peers at 60 pps each; small packets also travel a second path
+    // (insurance copies), so twice that.
+    assert_no_storm(&net, start, 2 * 3 * 63);
 }
 
 #[test]
