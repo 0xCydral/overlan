@@ -130,11 +130,7 @@ fn member_lines(out: &mut String, member: &Member, all: &[Member]) {
         member
             .server_rtt_ms
             .map_or_else(|| "?".to_owned(), |ms| format!("{ms} ms")),
-        match member.up_to_date {
-            Some(true) => "current",
-            Some(false) => "older",
-            None => "unknown",
-        }
+        member.version.as_deref().unwrap_or("unknown")
     );
     if let Some(note) = member.note {
         let _ = writeln!(out, "    chosen path not in use: {note:?}");
@@ -265,6 +261,7 @@ mod tests {
             nat_strict: Some(true),
             racing: false,
             up_to_date: Some(true),
+            version: Some("0.14.0".into()),
             note: None,
         };
         let snapshot = Snapshot {

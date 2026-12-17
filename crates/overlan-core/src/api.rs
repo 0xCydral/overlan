@@ -246,6 +246,9 @@ pub struct PeerView {
     pub nat_hard: Option<bool>,
     /// The peer runs a version with fastest-path features (shortcuts).
     pub modern: bool,
+    /// The peer's app version, once it said (versions before 0.14 never
+    /// do).
+    pub version: Option<String>,
     /// Why the path the user asked for is not the one in use, if so.
     pub note: Option<PathNote>,
 }

@@ -464,6 +464,8 @@ pub struct Engine {
     me: Option<ServerHello>,
     net: Option<Ipv4Net>,
     peers: HashMap<NodeId, Peer>,
+    /// Members' app versions, as the server last told.
+    versions: HashMap<NodeId, String>,
     by_address: HashMap<Ipv4Addr, NodeId>,
     indices: HashMap<SessionIndex, IndexOwner>,
     out: VecDeque<Output>,
@@ -537,6 +539,7 @@ impl Engine {
             me: None,
             net: None,
             peers: HashMap::new(),
+            versions: HashMap::new(),
             by_address: HashMap::new(),
             indices: HashMap::new(),
             out: VecDeque::new(),
@@ -666,6 +669,7 @@ impl Engine {
                     direct: self.direct_status(p),
                     nat_hard: p.nat.as_ref().map(|(hard, _)| *hard),
                     modern: p.supports(FEATURE_SHORTCUTS),
+                    version: self.versions.get(&p.info.node_id).cloned(),
                 }
             })
             .collect();
@@ -1632,6 +1636,7 @@ impl Engine {
                     p.nat = Some((hard, ports));
                 }
             }
+            ServerMessage::Versions(list) => self.versions.extend(list),
             ServerMessage::Chat(entry) => self.out.push_back(Output::Event(Event::Chat(entry))),
             ServerMessage::ChatHistory(list) => self.out.push_back(Output::Event(Event::ChatHistory(list))),
             ServerMessage::Move(notice) => self.accept_move(notice, now),

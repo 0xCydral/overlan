@@ -468,6 +468,7 @@ fn come_online(snapshot: &mut Snapshot, now: u64) {
             member.nat_strict = sample.nat_strict;
             member.racing = sample.racing;
             member.up_to_date = sample.up_to_date;
+            member.version = sample.version;
         }
     }
 }
@@ -510,6 +511,7 @@ fn member(node_id: u32, name: &str, last: u8, online: bool) -> Member {
         nat_strict: None,
         racing: false,
         up_to_date: Some(true),
+        version: Some("0.14.0".into()),
         note: None,
     }
 }
@@ -584,6 +586,7 @@ fn sample_members(now: u64) -> Vec<Member> {
             direct: DirectState::ManyDoors { attempt: 2 },
             nat_strict: Some(true),
             up_to_date: Some(false),
+            version: Some("0.12.1".into()),
             note: None,
             ..online(3, "Luis", 4, PathKind::Relay, 96)
         },

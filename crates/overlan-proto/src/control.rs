@@ -421,7 +421,13 @@ pub enum ServerMessage {
         /// search when opening a direct path to it.
         ports: Vec<u16>,
     },
+    /// The app version members last connected with (all of them on a
+    /// welcome, one when it changes). Versions before 0.14 ignore it.
+    Versions(Vec<(NodeId, String)>),
 }
+
+/// Longest app version the server passes on.
+pub const MAX_VERSION_LEN: usize = 32;
 
 impl ServerMessage {
     /// Decodes and validates an untrusted message.
@@ -449,6 +455,14 @@ impl ServerMessage {
             Self::NetworkRenamed(name) => validate_network_name(name)?,
             Self::PeerNat { ports, .. } if ports.len() > MAX_CANDIDATES => {
                 return Err(DecodeError::Invalid("too many ports"));
+            }
+            Self::Versions(list) => {
+                if list.len() > MAX_MEMBERS {
+                    return Err(DecodeError::Invalid("too many versions"));
+                }
+                if list.iter().any(|(_, v)| v.len() > MAX_VERSION_LEN) {
+                    return Err(DecodeError::Invalid("version too long"));
+                }
             }
             _ => {}
         }
@@ -622,6 +636,7 @@ mod tests {
                 },
             },
             ServerMessage::Removed,
+            ServerMessage::Versions(vec![(NodeId(2), "0.14.0".into())]),
         ];
         for msg in messages {
             assert_eq!(ServerMessage::decode(&msg.encode()), Ok(msg));

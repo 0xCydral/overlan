@@ -591,3 +591,22 @@ fn moving_from_tcp_to_udp_keeps_the_member_online() {
     let out = owner.send(&mut h, &ClientMessage::Ping(3));
     assert!(owner.inbox(&h, &out).contains(&ServerMessage::Pong(3)));
 }
+
+#[test]
+fn members_see_the_app_version_each_other_runs() {
+    let (mut h, owner, _) = setup_owner();
+    let token = invite(&mut h, &owner, "luis");
+    let mut luis = Client::new(1007);
+    assert!(luis.connect(&mut h, "Luis", Some(&token), None));
+    let out = luis.keepalive(&mut h);
+    // Luis is welcomed with everyone's version, and the owner hears his.
+    let has = |inbox: &[ServerMessage], node: NodeId| {
+        inbox.iter().any(
+            |m| matches!(m, ServerMessage::Versions(v) if v.iter().any(|(n, v)| *n == node && v == "test")),
+        )
+    };
+    let inbox = luis.inbox(&h, &out);
+    assert!(has(&inbox, owner.node()));
+    assert!(has(&inbox, luis.node()));
+    assert!(has(&owner.inbox(&h, &out), luis.node()));
+}

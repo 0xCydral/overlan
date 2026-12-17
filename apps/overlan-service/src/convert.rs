@@ -110,6 +110,7 @@ pub(crate) fn member(peer: &PeerView) -> ipc::Member {
         nat_strict: peer.nat_hard,
         racing: peer.racing,
         up_to_date: Some(peer.modern),
+        version: peer.version.clone(),
         note: peer.note.map(path_note),
     }
 }

@@ -39,6 +39,9 @@ pub struct Member {
     pub created_at: u64,
     /// Unix seconds of the last session end.
     pub last_seen: u64,
+    /// The app version the member last connected with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
 }
 
 /// A pending invite. Only the token hash is stored.
@@ -181,6 +184,7 @@ impl State {
                 role,
                 created_at: now,
                 last_seen: now,
+                app_version: None,
             },
         );
         Some(node_id)

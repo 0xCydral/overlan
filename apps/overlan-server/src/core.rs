@@ -283,9 +283,15 @@ impl ServerCore {
         let Some(node) = self.authenticate(&pending.remote().0, &hello) else {
             return;
         };
-        let Some(member) = self.state.members.get(&node.0).cloned() else {
+        let Some(member) = self.state.members.get_mut(&node.0) else {
             return;
         };
+        // Shown to the other members (see `ServerMessage::Versions`).
+        if member.app_version.as_deref() != Some(hello.app_version.as_str()) {
+            member.app_version = Some(hello.app_version.clone());
+            self.dirty = true;
+        }
+        let member = member.clone();
         let server_hello = ServerHello {
             node_id: node,
             address: member.address,
@@ -595,7 +601,30 @@ impl ServerCore {
         if let Some(notice) = self.state.last_move.clone() {
             self.send(node, &ServerMessage::Move(notice), now, out);
         }
+        let versions: Vec<(NodeId, String)> = self
+            .state
+            .members
+            .values()
+            .filter_map(|m| m.app_version.clone().map(|v| (m.node_id, v)))
+            .collect();
+        if !versions.is_empty() {
+            self.send(node, &ServerMessage::Versions(versions), now, out);
+        }
         self.broadcast_peer(node, now, out);
+        // Its version may be new since the others last heard.
+        if let Some(version) = self
+            .state
+            .members
+            .get(&node.0)
+            .and_then(|m| m.app_version.clone())
+        {
+            self.broadcast(
+                &ServerMessage::Versions(vec![(node, version)]),
+                Some(node),
+                now,
+                out,
+            );
+        }
     }
 
     fn introduce(&mut self, a: NodeId, b: NodeId, now: Instant, out: &mut Vec<Outgoing>) {

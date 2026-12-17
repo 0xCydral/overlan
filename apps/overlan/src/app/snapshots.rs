@@ -148,6 +148,7 @@ fn member(index: u32, name: &str, online: bool) -> Member {
         nat_strict: Some(!direct),
         racing: false,
         up_to_date: Some(true),
+        version: Some("0.14.0".into()),
         note: None,
     }
 }

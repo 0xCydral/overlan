@@ -697,9 +697,8 @@ fn member_page<'a>(
         head.into(),
     ];
 
-    let version: Element<'a, Msg> = match member.up_to_date {
-        Some(true) => stat_value(lang.t(Key::AppCurrent), color::SUCCESS),
-        Some(false) => stat_value(lang.t(Key::AppOlder), color::WARN),
+    let version: Element<'a, Msg> = match member.version.as_deref() {
+        Some(version) => stat_value(version.to_owned(), version_tone(version)),
         None => stat_value(lang.t(Key::AppUnknown), color::TEXT_2),
     };
     let mut stats = Vec::new();
@@ -769,6 +768,19 @@ fn member_page<'a>(
 }
 
 /// A box standing for one end of a connection.
+/// This app's version: a member running another one shows in amber.
+const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Green for the same version as this app's, amber for any other: games
+/// together need the same one.
+fn version_tone(version: &str) -> iced::Color {
+    if version == OWN_VERSION {
+        color::SUCCESS
+    } else {
+        color::WARN
+    }
+}
+
 fn node_box<'a>(name: &str, caption: String) -> Element<'a, Msg> {
     container(
         row![
@@ -1196,6 +1208,12 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn another_version_than_this_apps_shows_in_amber() {
+        assert_eq!(version_tone(OWN_VERSION), color::SUCCESS);
+        assert_eq!(version_tone("0.0.1"), color::WARN);
+    }
+
     fn member(port: Option<u16>) -> Member {
         Member {
             node_id: 1,
@@ -1217,6 +1235,7 @@ mod tests {
             nat_strict: None,
             racing: false,
             up_to_date: Some(true),
+            version: Some("0.14.0".into()),
             note: None,
         }
     }

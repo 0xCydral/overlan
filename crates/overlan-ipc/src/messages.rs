@@ -504,6 +504,9 @@ pub struct Member {
     /// service is too old to tell).
     #[serde(default)]
     pub up_to_date: Option<bool>,
+    /// Their app version, once their Overlan said (0.14 and later).
+    #[serde(default)]
+    pub version: Option<String>,
     /// Why the path the user chose is not the one in use, if so.
     #[serde(default)]
     pub note: Option<PathNote>,
@@ -683,6 +686,7 @@ mod tests {
             nat_strict: Some(true),
             racing: true,
             up_to_date: Some(true),
+            version: Some("0.14.0".into()),
             note: Some(PathNote::DirectBothStrict),
         }
     }
@@ -696,6 +700,7 @@ mod tests {
         assert_eq!(member.paths, Vec::new());
         assert_eq!(member.direct, DirectState::Unavailable);
         assert_eq!(member.up_to_date, None);
+        assert_eq!(member.version, None);
         assert_eq!(member.note, None);
     }
 
