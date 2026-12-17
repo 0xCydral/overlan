@@ -7,6 +7,7 @@ pub(crate) mod adpcm;
 pub(crate) mod encoder;
 pub(crate) mod external;
 mod host;
+pub(crate) mod opus;
 pub(crate) mod quality;
 mod repair;
 mod stats;
@@ -34,3 +35,8 @@ fn roomy(socket: &std::net::UdpSocket) {
         }
     }
 }
+
+/// The last release that only knows ADPCM sound, to test against.
+#[cfg(test)]
+#[path = "wire_v0_14_1.rs"]
+mod wire_v0_14_1;

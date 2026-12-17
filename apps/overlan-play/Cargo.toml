@@ -51,6 +51,8 @@ glutin-winit = "0.5"
 glow = "0.16"
 raw-window-handle = "0.6"
 fontdue = "0.9"
+# Opus (libopus, built from source) for the shared screen's sound.
+opus = "0.4"
 
 # Only the joystick is built, so SDL must not insist on X11 or Wayland headers.
 [target.'cfg(target_os = "linux")'.dependencies]
