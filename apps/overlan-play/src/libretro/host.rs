@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 
 use crate::pad::Pad;
+use crate::pointer::Touch;
 
 use super::ffi::{
     self, GameGeometry, HwRenderCallback, NetpacketCallback, SystemAvInfo, env, hw, input, pixel,
@@ -54,6 +55,8 @@ pub(crate) struct Host {
     pub(crate) audio: Vec<i16>,
     /// The controls held on each port.
     pub(crate) inputs: [Pad; MAX_PORTS],
+    /// This PC's own touch (the mouse over the picture).
+    pub(crate) touch: Touch,
     /// `GET_AUDIO_VIDEO_ENABLE` bits: 1 = video, 2 = audio.
     pub(crate) av_enable: i32,
     options: Options,
@@ -86,6 +89,7 @@ impl Default for Host {
             pictures: (0, 0),
             audio: Vec::new(),
             inputs: [Pad::default(); MAX_PORTS],
+            touch: Touch::default(),
             av_enable: 3,
             options: Options::default(),
             controllers: Vec::new(),
@@ -542,6 +546,9 @@ unsafe extern "C" fn hw_proc_address(symbol: *const c_char) -> *const c_void {
 
 pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
     let device = device & input::DEVICE_MASK;
+    if device == input::DEVICE_POINTER {
+        return try_with(0, |host| pointer_state(host.touch, port, index, id));
+    }
     if device != input::DEVICE_JOYPAD && device != input::DEVICE_ANALOG {
         return 0;
     }
@@ -561,6 +568,20 @@ pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index:
             0
         }
     })
+}
+
+/// The touch, for the first player only (each PC touches its own screen).
+fn pointer_state(touch: Touch, port: c_uint, index: c_uint, id: c_uint) -> i16 {
+    if port != 0 || index != 0 {
+        return 0;
+    }
+    match id {
+        input::POINTER_X => touch.x,
+        input::POINTER_Y => touch.y,
+        // One finger at most: the count is 1 while it touches.
+        input::POINTER_PRESSED | input::POINTER_COUNT => i16::from(touch.pressed),
+        _ => 0,
+    }
 }
 
 pub(crate) unsafe extern "C" fn netpacket_send(_flags: i32, buf: *const c_void, len: usize, client_id: u16) {

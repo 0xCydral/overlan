@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
@@ -20,9 +20,11 @@ use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 use crate::audio::Audio;
 use crate::gl::GlPresenter;
 use crate::input::Input;
-use crate::libretro::{Core, SystemAvInfo, button, host, hw};
+use crate::libretro::host::Frame;
+use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::overlay::{self, Facts, Item, Menu, Overlay};
 use crate::pad::Pad;
+use crate::pointer::{Mouse, Touch};
 use crate::save;
 use crate::session::{News, Session, Status};
 use crate::settings::Settings;
@@ -85,6 +87,8 @@ pub(crate) struct App {
     /// Timing and picture shape: the core's, or the shared screen's.
     av: SystemAvInfo,
     input: Input,
+    /// The mouse, a touch screen for the DS.
+    mouse: Mouse,
     audio: Audio,
     game: String,
     save: Option<PathBuf>,
@@ -184,6 +188,7 @@ impl App {
             core,
             av,
             input: Input::new(),
+            mouse: Mouse::default(),
             audio,
             game: window.title,
             save,
@@ -294,6 +299,7 @@ impl App {
             let paused = self.menu.is_some() && self.session.can_pause();
             if !paused {
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
+                self.update_touch();
                 let started = Instant::now();
                 if let Err(error) = self.session.step(self.core.as_mut(), local) {
                     tracing::error!(%error, "the session stopped");
@@ -499,6 +505,22 @@ impl App {
         }
     }
 
+    /// Hands the core this PC's touch for the coming frame (nothing while
+    /// the menu is open).
+    fn update_touch(&self) {
+        let Some(window) = &self.window else { return };
+        let size = window.inner_size();
+        let geometry = self.av.geometry;
+        let open = self.menu.is_some();
+        host::with(|h| {
+            h.touch = if open {
+                Touch::default()
+            } else {
+                self.mouse.touch(size.width, size.height, shown_aspect(geometry, &h.frame))
+            };
+        });
+    }
+
     /// Picks up what the core produced during a frame and plays its sound;
     /// returns that sound, which a shared game also sends to its viewers.
     fn after_frame(&mut self) -> Vec<i16> {
@@ -543,13 +565,7 @@ impl App {
         let layer = self.overlay.layer();
         let result = host::with(|h| {
             h.frame_ready = false;
-            let aspect = if geometry.aspect_ratio > 0.0 {
-                geometry.aspect_ratio
-            } else {
-                #[allow(clippy::cast_precision_loss)] // picture sizes are small
-                let ratio = h.frame.width as f32 / h.frame.height.max(1) as f32;
-                ratio
-            };
+            let aspect = shown_aspect(geometry, &h.frame);
             match screen {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
                 Screen::Gl(presenter) => presenter.present(window, &h.frame, aspect, layer),
@@ -623,7 +639,17 @@ impl ApplicationHandler for App {
                     window.request_redraw();
                 }
             }
-            WindowEvent::Focused(false) => self.input.release_keys(),
+            WindowEvent::Focused(false) => {
+                self.input.release_keys();
+                self.mouse.button(false);
+            }
+            WindowEvent::CursorMoved { position, .. } => self.mouse.moved(position.x, position.y),
+            WindowEvent::CursorLeft { .. } => self.mouse.left(),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => self.mouse.button(state == ElementState::Pressed),
             WindowEvent::KeyboardInput { event, .. } => self.key(&event, event_loop),
             _ => {}
         }
@@ -633,6 +659,18 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             self.tick(event_loop);
         }
+    }
+}
+
+/// The shape the picture is shown at: the core's aspect ratio, or the
+/// frame's own when the core gives none.
+fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
+    if geometry.aspect_ratio > 0.0 {
+        geometry.aspect_ratio
+    } else {
+        #[allow(clippy::cast_precision_loss)] // picture sizes are small
+        let ratio = frame.width as f32 / frame.height.max(1) as f32;
+        ratio
     }
 }
 

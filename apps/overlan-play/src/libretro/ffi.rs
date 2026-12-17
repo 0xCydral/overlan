@@ -65,6 +65,12 @@ pub(crate) mod input {
 
     pub(crate) const DEVICE_JOYPAD: c_uint = 1;
     pub(crate) const DEVICE_ANALOG: c_uint = 5;
+    /// A touch screen or mouse pointer (the DS touch screen).
+    pub(crate) const DEVICE_POINTER: c_uint = 6;
+    pub(crate) const POINTER_X: c_uint = 0;
+    pub(crate) const POINTER_Y: c_uint = 1;
+    pub(crate) const POINTER_PRESSED: c_uint = 2;
+    pub(crate) const POINTER_COUNT: c_uint = 3;
     pub(crate) const DEVICE_MASK: c_uint = 0xFF;
     /// Asks for all 16 joypad buttons at once (with `GET_INPUT_BITMASKS`).
     pub(crate) const JOYPAD_MASK: c_uint = 256;

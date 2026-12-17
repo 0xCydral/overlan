@@ -26,6 +26,7 @@ mod input;
 mod libretro;
 mod overlay;
 mod pad;
+mod pointer;
 mod save;
 mod session;
 mod settings;
