@@ -30,6 +30,7 @@ use crate::theme::metrics::{ICON_SMALL, ITEM_HEIGHT, TEXT_BASE, TEXT_CAPTION};
 use crate::theme::{color, font};
 use crate::widget::anchor::{self, Align, Side};
 use crate::widget::button::icon_button;
+use crate::widget::tooltip::{Position, tip};
 
 /// Width of a menu.
 pub const MENU_WIDTH: f32 = 224.0;
@@ -83,12 +84,18 @@ pub fn anchored<'a, Message: 'a>(
     .into()
 }
 
-/// A "⋯" button that opens a menu under itself, see [`anchored`].
+/// A "⋯" button, named by a `label` tooltip, that opens a menu under
+/// itself, see [`anchored`].
 pub fn more_button<'a, Message: Clone + 'a>(
+    label: impl Into<String>,
     on_open: impl Fn(Rectangle) -> Message + 'a,
 ) -> Element<'a, Message> {
     let placeholder = on_open(Rectangle::default());
-    anchored(icon_button(Icon::More).on_press(placeholder), on_open)
+    tip(
+        anchored(icon_button(Icon::More).on_press(placeholder), on_open),
+        label,
+        Position::Top,
+    )
 }
 
 impl<Message, Theme, Renderer> std::fmt::Debug for ClickAt<'_, Message, Theme, Renderer> {

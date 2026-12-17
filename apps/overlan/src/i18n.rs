@@ -606,6 +606,7 @@ catalog! {
     SidebarPingTip => ("The state of this PC in your network.\n+ The number is your **ping to the Overlan server**.\n> Under 70 ms is great for playing.\n> Click for: connect or disconnect, copy your IP, repair.", "El estado de este equipo en tu red.\n+ El n\u{fa}mero es tu **ping al servidor de Overlan**.\n> Menos de 70 ms es ideal para jugar.\n> Haz clic para: conectar o desconectar, copiar tu IP, reparar."),
     ThisDevice => ("This PC", "Este equipo"),
     MenuDetails => ("View details", "Ver detalles"),
+    MenuMore => ("More actions", "M\u{e1}s acciones"),
     MenuMention => ("Mention in the chat", "Mencionar en el chat"),
     MenuRemove => ("Remove from the network", "Quitar de la red"),
     MenuReveal => ("Show in folder", "Mostrar en la carpeta"),

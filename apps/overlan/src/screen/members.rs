@@ -624,7 +624,7 @@ fn member_page<'a>(ctx: &Ctx<'_>, me: &str, member: &'a Member, members: &'a [Me
                 .on_press(Msg::Join(std::net::IpAddr::V4(member.address))),
         );
     }
-    actions = actions.push(more_button(move |at| Msg::Menu(at, node)));
+    actions = actions.push(more_button(lang.t(Key::MenuMore), move |at| Msg::Menu(at, node)));
 
     let head = row![
         avatar(&member.name, 42.0, Some(member.online), color::BG),
