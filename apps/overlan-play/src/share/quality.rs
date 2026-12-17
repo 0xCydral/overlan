@@ -34,7 +34,11 @@ impl Quality {
 }
 
 /// The lowest and highest automatic scale of the base bitrate.
-const AUTO_RANGE: (f64, f64) = (0.4, 1.8);
+const AUTO_RANGE: (f64, f64) = (0.4, MAX_SCALE);
+
+/// The highest scale of the base bitrate any quality uses (the encoder is
+/// set up for it, so the bitrate can always go back up in place).
+pub(crate) const MAX_SCALE: f64 = 1.8;
 /// Losses closer than this count once.
 const LOSS_GAP: Duration = Duration::from_secs(2);
 /// No loss for this long: try a higher bitrate.
@@ -159,7 +163,7 @@ impl Rate {
                 // Steps of 5%, so tiny changes do not restart the encoder.
                 (self.auto * 20.0).round() / 20.0
             }
-            Quality::High => 1.8,
+            Quality::High => MAX_SCALE,
             Quality::Medium => 1.0,
             Quality::Low => 0.5,
         }

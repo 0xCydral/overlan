@@ -84,8 +84,12 @@ impl VideoEncoder {
                 Ok(Some(encoder))
             }
             Some(mut encoder) if encoder.size == size => {
-                encoder.set_scale(scale);
-                Ok(Some(encoder))
+                if encoder.set_scale(scale) {
+                    Ok(Some(encoder))
+                } else {
+                    // Once, rather than trying again on every picture.
+                    Self::new(size.0, size.1, scale).map(Some)
+                }
             }
             _ => Self::new(size.0, size.1, scale).map(Some),
         }
@@ -94,8 +98,22 @@ impl VideoEncoder {
     /// Changes the bitrate to `scale` times the usual one, keeping the
     /// encoder: a new encoder would start with a (large) key frame.
     #[allow(unsafe_code)] // the crate has no safe way to change the bitrate
-    fn set_scale(&mut self, scale: f64) {
+    fn set_scale(&mut self, scale: f64) -> bool {
         let bps = bits_per_second(self.size, scale);
+        // OpenH264 refuses a bitrate above the layer's maximum, which starts
+        // as the first bitrate: raise it to the highest quality's first, or
+        // a better connection could never get a sharper picture back.
+        let mut most = openh264_sys2::SBitrateInfo {
+            iLayer: openh264_sys2::SPATIAL_LAYER_0,
+            iBitrate: i32::try_from(bits_per_second(self.size, super::quality::MAX_SCALE))
+                .unwrap_or(i32::MAX),
+        };
+        // SAFETY: as below.
+        let _ = unsafe {
+            self.encoder
+                .raw_api()
+                .set_option(openh264_sys2::ENCODER_OPTION_MAX_BITRATE, (&raw mut most).cast())
+        };
         let mut info = openh264_sys2::SBitrateInfo {
             iLayer: openh264_sys2::SPATIAL_LAYER_ALL,
             iBitrate: i32::try_from(bps).unwrap_or(i32::MAX),
@@ -110,8 +128,10 @@ impl VideoEncoder {
         if result == 0 {
             tracing::debug!(bps, "video bitrate changed");
             self.scale = scale;
+            true
         } else {
-            tracing::warn!(result, "cannot change the video bitrate");
+            tracing::warn!(result, bps, "cannot change the video bitrate in place");
+            false
         }
     }
 
@@ -197,6 +217,24 @@ mod tests {
 
     /// Encoding speed on a busy 720p picture that changes every frame:
     /// `cargo test --release -p overlan-play encode_speed -- --ignored --nocapture`.
+    #[test]
+    fn the_bitrate_changes_in_place_both_ways() -> Result<()> {
+        for (width, height) in [(256, 224), (1280, 702)] {
+            let frame = picture(width, height, 40);
+            let mut encoder = VideoEncoder::for_frame(None, &frame, 1.0)?.context("no encoder")?;
+            encoder.encode(&frame, true)?;
+            for scale in [0.5, 1.0, 1.5, 1.8, 0.4] {
+                assert!(encoder.set_scale(scale), "{width}x{height} at {scale}");
+                assert!(
+                    (encoder.scale - scale).abs() < 0.01,
+                    "{width}x{height} at {scale}"
+                );
+                encoder.encode(&frame, false)?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "a measurement, not a check"]
     #[allow(clippy::print_stdout)] // the measurement is the output
