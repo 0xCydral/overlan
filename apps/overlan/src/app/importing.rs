@@ -328,7 +328,8 @@ pub(crate) fn summary(lang: Lang, report: &Report, created: Option<&PathBuf>) ->
         1 => lang.t(Key::ImportTitleOne).to_owned(),
         n => lang.tf(Key::ImportTitleAdded, &[("n", &n.to_string())]),
     };
-    let look = if added.is_empty() {
+    // Files that were not games are fine; a copy that failed is not.
+    let look = if added.is_empty() || !report.failed.is_empty() {
         Look::Problem
     } else {
         Look::Done
@@ -408,6 +409,12 @@ mod tests {
         };
         assert_eq!(problem.title, "1 game added to your library");
         assert_eq!(problem.look, Look::Done);
+        let mut broken = mixed.clone();
+        broken.failed = vec![("Mario".into(), "disk full".into())];
+        let Summary::Box(warned) = summary(Lang::En, &broken, None) else {
+            panic!("a box");
+        };
+        assert_eq!(warned.look, Look::Problem, "a failed copy is a warning");
         let Some((_, items)) = problem.list else {
             panic!("a list");
         };

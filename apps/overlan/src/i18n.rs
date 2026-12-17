@@ -725,7 +725,7 @@ catalog! {
     ChatWhoReads => ("{n} online now", "{n} en l\u{ed}nea ahora"),
     ChatHint => ("Enter sends. Right-click a message to copy it.", "Enter env\u{ed}a. Clic derecho en un mensaje para copiarlo."),
     AdminInvites => ("Invites", "Invitaciones"),
-    AdminInvitesText => ("Create a code for each person who should join the network. A code works once.", "Crea un c\u{f3}digo para cada persona que deba unirse a la red. Cada c\u{f3}digo sirve una vez."),
+    AdminInvitesText => ("Create a code for each person who should join the network.", "Crea un c\u{f3}digo para cada persona que deba unirse a la red."),
     PendingEmptyText => ("Codes nobody has used yet show up here.", "Aqu\u{ed} aparecen los c\u{f3}digos que nadie ha usado todav\u{ed}a."),
     AdminMembersText => ("Everyone in the network. Removing someone disconnects them; they need a new invite to come back.", "Todas las personas de la red. Quitar a alguien lo desconecta; necesitar\u{e1} una invitaci\u{f3}n nueva para volver."),
     AdminNoMembers => ("Nobody else yet", "Todav\u{ed}a no hay nadie m\u{e1}s"),

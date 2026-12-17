@@ -63,6 +63,7 @@ pub(crate) enum Msg {
     InviteMenu(Rectangle, u32),
     Remove { node_id: u32, name: String },
     RefreshStats,
+    RefreshInvites,
     MoveTo(String),
     Move,
     Noop,
@@ -142,6 +143,7 @@ impl State {
             Msg::InviteMenu(at, id) => Some(Action::OpenMenu(at, MenuTarget::Invite(id))),
             Msg::Remove { node_id, name } => Some(Action::Ask(Dialog::RemoveMember { node_id, name })),
             Msg::RefreshStats => Some(admin(AdminCommand::Stats, Purpose::Stats)),
+            Msg::RefreshInvites => Some(admin(AdminCommand::ListInvites, Purpose::ListInvites)),
             Msg::MoveTo(text) => {
                 self.move_to = validate::limit(&text, MAX_MOVE_CHARS);
                 None
@@ -300,8 +302,15 @@ fn invites_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
         None if ctx.loading(|p| *p == Purpose::ListInvites).is_some() => {
             settings_group(vec![skeleton_row(ctx), skeleton_row(ctx)])
         }
-        None => settings_group(vec![setting(lang.t(Key::NoData), "", space())]),
-        Some(invites) if invites.is_empty() => settings_group(vec![setting(
+        None => settings_group(vec![setting(
+            lang.t(Key::NoData),
+            "",
+            ui_button(lang.t(Key::FixRetry))
+                .icon(Icon::Refresh)
+                .on_press(Msg::RefreshInvites),
+        )]),
+        // A code past its date cannot be used: it is not pending.
+        Some(invites) if invites.iter().all(|i| i.expires_at <= now) => settings_group(vec![setting(
             lang.t(Key::PendingEmpty),
             lang.t(Key::PendingEmptyText),
             space(),
@@ -309,6 +318,7 @@ fn invites_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
         Some(invites) => settings_group(
             invites
                 .iter()
+                .filter(|invite| invite.expires_at > now)
                 .map(|invite| invite_row(invite, lang, now))
                 .collect(),
         ),

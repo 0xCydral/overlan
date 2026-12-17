@@ -20,6 +20,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::catalog::{Console, Packaging, Pinned};
 
@@ -92,9 +93,22 @@ fn has_system(data: &Path, system: Pinned) -> bool {
     fs::read_to_string(system_mark(data, system)).is_ok_and(|mark| mark.trim() == system.sha256)
 }
 
+/// A console's installs and removals run one at a time, so a reinstall started while a
+/// removal is still deleting files waits for it instead of racing it.
+static CHANGING: [Mutex<()>; Console::ALL.len()] = [const { Mutex::new(()) }; Console::ALL.len()];
+
+fn changing(console: Console) -> MutexGuard<'static, ()> {
+    let index = Console::ALL
+        .iter()
+        .position(|c| *c == console)
+        .unwrap_or_default();
+    CHANGING[index].lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Downloads and installs the console's emulator and the system files it
 /// needs (blocking: run it off the UI thread).
 pub(crate) fn install(data: &Path, console: Console) -> Result<(), InstallError> {
+    let _one_at_a_time = changing(console);
     if let Some(system) = console.core().system
         && !has_system(data, system)
     {
@@ -221,6 +235,7 @@ fn extract(archive: &Path, into: &Path) -> Result<(), InstallError> {
 
 /// Removes the console's emulator.
 pub(crate) fn remove(data: &Path, console: Console) -> io::Result<()> {
+    let _one_at_a_time = changing(console);
     let path = core_path(data, console);
     let result = match console.core().packaging {
         Packaging::Core => fs::remove_file(path),

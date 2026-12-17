@@ -484,16 +484,33 @@ fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     head = head.push(space().width(END_WIDTH));
 
     let now = format::unix_now();
+    let connecting = snapshot.status == Status::Connecting;
     let mut table = column![table_header(head.into())].spacing(2);
     let count = members.len();
     for (position, member) in members.into_iter().enumerate() {
-        table = table.push(member_row(lang, cols, member, now, position + 1 == count));
+        table = table.push(member_row(
+            lang,
+            cols,
+            member,
+            now,
+            position + 1 == count,
+            connecting,
+        ));
     }
     table_frame(table)
 }
 
 /// One member: avatar and name, status, activity, ping, route, address.
-fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64, last: bool) -> Element<'a, Msg> {
+/// While this device is still connecting, nobody's state is known yet:
+/// `connecting` shows that instead of a stale "seen" time.
+fn member_row<'a>(
+    lang: Lang,
+    cols: Columns,
+    member: &'a Member,
+    now: u64,
+    last: bool,
+    connecting: bool,
+) -> Element<'a, Msg> {
     let node = member.node_id;
     let mut name = row![
         avatar(&member.name, 24.0, Some(member.online), color::SURFACE),
@@ -509,7 +526,9 @@ fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64, last:
         name = name.push(pill(Tone::Accent, lang.t(Key::RoleOwner), false));
     }
 
-    let status: Element<'a, Msg> = if member.online {
+    let status: Element<'a, Msg> = if connecting && !member.online {
+        pill(Tone::Neutral, lang.t(Key::StatusConnecting), true)
+    } else if member.online {
         pill(Tone::Success, lang.t(Key::StatusOnline), true)
     } else {
         let ago = format::ago(lang, now, member.last_seen);

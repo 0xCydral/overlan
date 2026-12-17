@@ -87,6 +87,9 @@ pub(crate) struct State {
     network: String,
     /// The game settings changed and must be saved.
     play_changed: bool,
+    /// The connection choices just asked for, shown at once while the
+    /// service applies them (the service's answer wins afterwards).
+    asked: Option<ConnectionPrefs>,
 }
 
 /// A labelled quality, for the drop-down.
@@ -238,26 +241,33 @@ impl State {
                 self.play_changed = true;
                 None
             }
-            Msg::Transport(transport) => change_connection(snapshot, |c| c.transport = transport),
-            Msg::Path(path) => change_connection(snapshot, |c| c.path = path),
+            Msg::Transport(transport) => self.change_connection(snapshot, |c| c.transport = transport),
+            Msg::Path(path) => self.change_connection(snapshot, |c| c.path = path),
             Msg::Noop => None,
         }
     }
 }
 
-/// Sends the connection choices with `change` applied, when it changes
-/// anything.
-fn change_connection(
-    snapshot: Option<&Snapshot>,
-    change: impl FnOnce(&mut ConnectionPrefs),
-) -> Option<Action> {
-    let current = snapshot?.connection?;
-    let mut connection = current;
-    change(&mut connection);
-    (connection != current).then_some(Action::Send(
-        RequestKind::SetConnection { connection },
-        Purpose::SetConnection,
-    ))
+impl State {
+    /// Sends the connection choices with `change` applied, when it changes
+    /// anything.
+    fn change_connection(
+        &mut self,
+        snapshot: Option<&Snapshot>,
+        change: impl FnOnce(&mut ConnectionPrefs),
+    ) -> Option<Action> {
+        let current = snapshot?.connection?;
+        let mut connection = current;
+        change(&mut connection);
+        if connection == current {
+            return None;
+        }
+        self.asked = Some(connection);
+        Some(Action::Send(
+            RequestKind::SetConnection { connection },
+            Purpose::SetConnection,
+        ))
+    }
 }
 
 /// The page.
@@ -462,7 +472,9 @@ fn network_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> 
         overlan_ui::widget::property::settings_group(rows),
     ];
     if let Some(prefs) = snapshot.connection {
-        blocks.push(connection_section(lang, snapshot, prefs));
+        let asking = ctx.loading(|p| *p == Purpose::SetConnection).is_some();
+        let shown = state.asked.filter(|_| asking).unwrap_or(prefs);
+        blocks.push(connection_section(lang, snapshot, shown));
     }
     blocks.push(settings_section(
         lang.t(Key::DangerZone),
@@ -798,7 +810,12 @@ fn consoles_page<'a>(ctx: &Ctx<'_>, play: &play::State) -> Element<'a, Msg> {
                 )
                 .into()
         } else {
-            ui_button(lang.t(Key::ComponentInstall))
+            let label = if installing {
+                Key::StatusInstalling
+            } else {
+                Key::ComponentInstall
+            };
+            ui_button(lang.t(label))
                 .size(Size::Small)
                 .icon(Icon::Download)
                 .loading_maybe(installing.then_some(ctx.seconds))
