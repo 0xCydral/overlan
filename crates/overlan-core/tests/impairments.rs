@@ -7,8 +7,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use overlan_core::Path;
-use support::{FlowReport, Impairment, NatKind, Net, Site};
+use support::{FlowReport, Impairment, NatKind, Net, Path, Site};
 
 /// A typical real-time game: 60 packets per second of 200 bytes.
 const GAME_EVERY: Duration = Duration::from_millis(16);

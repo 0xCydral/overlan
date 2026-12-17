@@ -19,8 +19,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use overlan_core::{MAIN_SOCKET, Output, Path, Transmit};
-use support::{NatKind, Net, udp_packet};
+use overlan_core::{MAIN_SOCKET, Output, Transmit};
+use support::{NatKind, Net, Path, udp_packet};
 
 struct Counting;
 
