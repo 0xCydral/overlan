@@ -14,9 +14,9 @@ use anyhow::{Context, Result};
 use overlan_lobby::{Heard, Listener, Room};
 
 use super::adpcm;
+use super::encoder::VideoEncoder;
 use super::quality::{self, Quality, Rate};
 use super::stats::{self, Spread, Timing};
-use super::video::VideoEncoder;
 use super::wire::{self, Packet, Picture};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
@@ -328,6 +328,7 @@ impl ShareHost {
             resent = figures.resent,
             kbps = stats::kbps(figures.bytes, figures.since, now),
             encode_ms = figures.encode.show(),
+            encoder = self.encoder.as_ref().map_or("-", VideoEncoder::label),
             input_ms = figures.input.show(),
             parity_group = figures.parity_group,
             scale = format!("{:.2}", self.rate.current()),
