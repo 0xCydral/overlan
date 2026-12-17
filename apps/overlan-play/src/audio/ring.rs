@@ -10,6 +10,7 @@
 //! stays silent until enough has been queued again, and fades back in.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Samples (both channels) the ring holds: a power of two, a few hundred
 /// milliseconds at any usual rate.
@@ -37,6 +38,9 @@ pub(crate) struct Ring {
     breaks: AtomicU64,
     /// Total breaks, never reset (the producer watches it).
     break_total: AtomicU64,
+    /// When the last break began, in microseconds after `epoch` (plus one).
+    break_micros: AtomicU64,
+    epoch: Instant,
     /// Frames the device must be able to take at once without a glitch: what it
     /// asks for per callback (`usize::MAX`: not known yet; 0: it takes whatever
     /// there is).
@@ -58,6 +62,8 @@ impl Ring {
             underruns: AtomicU64::new(0),
             breaks: AtomicU64::new(0),
             break_total: AtomicU64::new(0),
+            break_micros: AtomicU64::new(0),
+            epoch: Instant::now(),
             callback_frames: AtomicUsize::new(usize::MAX),
             device_micros: AtomicU32::new(0),
             broken: AtomicBool::new(false),
@@ -106,6 +112,17 @@ impl Ring {
             self.underruns.swap(0, Ordering::Relaxed),
             self.breaks.swap(0, Ordering::Relaxed),
         )
+    }
+
+    fn mark_break(&self) {
+        let micros = u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX - 1);
+        self.break_micros.store(micros + 1, Ordering::Relaxed);
+    }
+
+    /// How long ago the last break began.
+    pub(crate) fn since_break(&self) -> Option<Duration> {
+        let at = self.break_micros.load(Ordering::Relaxed).checked_sub(1)?;
+        self.epoch.elapsed().checked_sub(Duration::from_micros(at))
     }
 
     /// Breaks since the start (the producer compares it with its last look).
@@ -236,6 +253,7 @@ impl Player {
                         self.phase = Phase::Starved;
                         ring.breaks.fetch_add(1, Ordering::Relaxed);
                         ring.break_total.fetch_add(1, Ordering::Relaxed);
+                        ring.mark_break();
                         self.release()
                     }
                 }

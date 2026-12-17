@@ -64,6 +64,20 @@ smoothed frame advantage beyond 0.3 frames), the one ahead slows down by up
 to 12% instead of stopping for whole frames, and the sound is resampled to
 the same pace so it neither starves nor piles up.
 
+Sound output keeps the shortest queue that plays cleanly: the device pulls a
+few milliseconds at a time (on Windows through a shared `IAudioClient3` stream
+with the shortest period the driver offers, 10 ms on many sound cards, 3 ms on
+others; cpal with a small fixed buffer elsewhere), the game pushes a frame at a
+time into a lock-free queue, and the queue is held a margin above what the
+device pulls by bending the resampling rate by at most 0.5% (2.5% for a second
+after a pile-up). The margin starts at 5 ms, grows by how late the sound was
+after every break and gives back 10% for every 8 s of clean sound; a stream
+over a network never goes below 6 ms. When the queue does run dry the sound
+fades out and back in instead of clicking. Test knobs:
+`OVERLAN_PLAY_CPAL_AUDIO=1` (always use cpal), `OVERLAN_PLAY_AUDIO_PERIOD=<frames>`,
+`OVERLAN_PLAY_AUDIO_FILL=<tenths of a period>`, `OVERLAN_PLAY_SHARE_ADPCM=1`
+(behave like v0.14.x in a shared game), `OVERLAN_PLAY_OPUS_MS=<ms>`.
+
 Every game must start identical: same core build, same game file, same
 core options and no cartridge save (rollback sessions neither load nor
 write saves, except the linked GBAs, which carry every player's save).
@@ -89,8 +103,11 @@ players minus one join without a copy of the game or an emulator
 (`--join <ip>` alone). Each
 frame the host encodes the picture with OpenH264 (BSD, built from source:
 baseline profile, no frame skipping, key frames every 300 frames and on
-request; a bit rate change keeps the encoder) and the sound with IMA ADPCM, and sends both over UDP to every
-seated viewer. Video frames are cut into datagrams of at most 1100 bytes
+request; a bit rate change keeps the encoder) and the sound with Opus (libopus, BSD, built
+from source: 48 kHz stereo, restricted low-delay mode, 5 ms frames at 112 kbit/s, each datagram
+repeating the frame before it, Opus loss concealment for longer bursts), and sends both over UDP to every
+seated viewer. A viewer announces Opus in the byte after its hello; the host sends IMA ADPCM, as v0.14.x
+did, to every viewer that did not (and v0.14.x hosts and viewers ignore what they do not know). Video frames are cut into datagrams of at most 1100 bytes
 (under the tunnel MTU) and put back together by the viewer. Each frame
 carries XOR parity: fragment *i* belongs to group *i mod g* and every group
 has one parity datagram, so one loss per group is rebuilt without a round
@@ -101,8 +118,9 @@ round trips have passed; only then does the viewer skip to a key frame
 (at once after more than 30 frames missing in a row, a dropped connection,
 whose old pictures are not worth showing).
 Pictures are decoded on a receiving thread and handed to the window as they
-come; lost sound blocks are covered by repeating the last one quietly, then
-silence, so the sound queue never drains on loss. Viewers send
+come, and the sound goes straight from that thread into the sound queue; a lost
+Opus datagram is made up by the next one, longer bursts by Opus itself, and a lost ADPCM block by repeating
+the last one quietly, then silence, so the sound queue never drains on loss. Viewers send
 their buttons every frame; the host feeds them into the game as players 2,
 3 and 4, so no virtual controller driver is involved. Bit rate follows the
 picture size (1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
@@ -119,8 +137,9 @@ closes.
 Packets (version 3): `"OS" | version | kind`, then per kind: video (frame,
 index, count, parity group, flags: key and resent, width, height, aspect
 x1000, send stamp, frame size, data; indexes past `count` are parity),
-audio (seq, sample rate, ADPCM block), input (seq, buttons, send stamp),
-key request, hello (every second), bye, ping and pong (a stamp echoed back:
+audio (seq, sample rate, ADPCM block), Opus audio (seq, send stamp, the newest
+Opus frame and the one before it), input (seq, buttons, send stamp),
+key request, hello (every second; the viewer's capabilities, one byte), bye, ping and pong (a stamp echoed back:
 both sides show their ping), NACK (frame, missing indexes) and report
 (loss per mille, queueing in ms). The
 host only listens to the addresses that took a seat in its room.
@@ -426,12 +445,12 @@ Overlan itself will start the player with full arguments.
 | --- | --- |
 | `libretro` | The only `unsafe` code: core loading, the C callbacks (thread-local state), the netpacket calls |
 | `session` | Solo, waiting room, rollback (GGRS), link cable and the self-check |
-| `share` | Screen share: host, viewer, wire format, H.264, ADPCM, quality |
+| `share` | Screen share: host, viewer, wire format, H.264, Opus and ADPCM, quality |
 | `overlay` | The panels drawn over the game, and its text |
 | `settings` | The player's own settings file |
 | `gba` + `native/ol_link.c` | The linked GBAs (mGBA) |
 | `video` | Software scaling into the window (softbuffer), aspect-correct, sharp pixels |
-| `audio` | cpal output with linear resampling and dynamic rate control |
+| `audio` | Sound output: lock-free queue, cubic resampling with dynamic rate control, a queue length that adapts to glitches, WASAPI `IAudioClient3` on Windows (cpal elsewhere) |
 | `input` | Keyboard and gamepads as a libretro joypad mask |
 | `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings |
 | `save` | Cartridge saves with a one-time backup |

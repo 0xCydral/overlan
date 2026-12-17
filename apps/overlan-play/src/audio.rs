@@ -40,6 +40,9 @@ const GLITCH_EPISODE: Duration = Duration::from_secs(1);
 /// After the sound starts (or resumes from a pause) breaks are expected, as
 /// decoders and caches warm up, and do not make the queue longer.
 const GRACE: Duration = Duration::from_secs(3);
+/// The least margin of a stream over a network (milliseconds); more is learnt
+/// from the glitches it has.
+const LIVE_FLOOR_MS: f64 = 6.0;
 /// How long to wait before opening a device that failed again.
 const REOPEN_AFTER: Duration = Duration::from_secs(2);
 
@@ -111,7 +114,7 @@ pub(crate) fn push_live(rate: f64, samples: &[i16]) -> bool {
         return false;
     }
     feed.set_input_rate(rate);
-    feed.push(samples);
+    feed.push(samples, true);
     true
 }
 
@@ -194,7 +197,7 @@ impl Audio {
         if samples.len() < 2 || self.backend.is_none() {
             return;
         }
-        locked(&self.feed).push(samples);
+        locked(&self.feed).push(samples, false);
     }
 
     /// The device failed (unplugged, or the default changed): tries again
@@ -250,8 +253,9 @@ impl Feed {
             .map_or(FIRST_CALLBACK_MS, |frames| self.frames_to_ms(frames))
     }
 
-    /// Queues interleaved stereo samples.
-    fn push(&mut self, samples: &[i16]) {
+    /// Queues interleaved stereo samples; `live` ones come over a network, in
+    /// blocks that arrive when they please.
+    fn push(&mut self, samples: &[i16], live: bool) {
         let now = Instant::now();
         let gap = self.last_push.replace(now).map(|last| now.duration_since(last));
         let breaks = self.ring.break_total();
@@ -274,7 +278,11 @@ impl Feed {
                     .is_none_or(|t| now.duration_since(t) >= GLITCH_EPISODE)
             {
                 self.last_glitch = Some(now);
-                self.control.glitch();
+                let late = self
+                    .ring
+                    .since_break()
+                    .map_or(0.0, |ago| ago.as_secs_f64() * 1000.0);
+                self.control.glitch(late);
             }
         }
         let callback_ms = self.callback_ms();
@@ -285,6 +293,10 @@ impl Feed {
             // Starting or resuming: what the queue held before says nothing.
             self.control.restart();
             self.started = Some(now);
+        }
+        if live {
+            // Over a network sound arrives when it pleases: keep a little more.
+            self.control.set_floor(LIVE_FLOOR_MS);
         }
         let steer = self.control.steer(queue_ms, callback_ms, block_ms);
         if steer.cut_ms > 0.0 {

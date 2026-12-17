@@ -426,6 +426,8 @@ struct AudioFigures {
     /// From the host making the sound to it being decoded, in milliseconds
     /// (only meaningful when both clocks agree, as in tests on one PC).
     latency: Spread,
+    /// The loudest sample decoded: tells sound from silence in a muted test.
+    peak: u16,
     /// Whether Opus or ADPCM was heard in this window.
     opus_heard: bool,
     adpcm_heard: bool,
@@ -646,6 +648,8 @@ impl Receiver {
     /// sound queue, so it does not wait for the window's next frame; or, with
     /// no sound device to take it, to the window to drop.
     fn deliver(&mut self, rate: u32, sound: &[i16]) {
+        let peak = sound.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        self.audio.peak = self.audio.peak.max(peak);
         let live = !sound.is_empty() && crate::audio::push_live(f64::from(rate), sound);
         let mut inbox = lock(&self.inbox);
         inbox.rate = rate;
@@ -803,6 +807,7 @@ impl Receiver {
                 recovered = audio.recovered,
                 concealed = audio.concealed,
                 latency_ms = audio.latency.show(),
+                peak = audio.peak,
                 "share audio"
             );
         }

@@ -33,13 +33,20 @@ const TRIM_RATE: f64 = 0.004;
 const MIN_MARGIN_MS: f64 = 3.0;
 const START_MARGIN_MS: f64 = 5.0;
 const MAX_MARGIN_MS: f64 = 60.0;
+/// Sound later than this after the queue ran dry is a stall (milliseconds)...
+const MAX_LATE_MS: f64 = 25.0;
+/// ...and adds just this much to the margin.
+const STALL_MARGIN_MS: f64 = 3.0;
 /// Seconds of clean sound before the margin gives a little back.
-const RELAX_AFTER_SECS: f64 = 12.0;
+const RELAX_AFTER_SECS: f64 = 8.0;
 
 /// Steers the queue's length.
 #[derive(Debug, Clone)]
 pub(crate) struct RateControl {
     margin_ms: f64,
+    /// The margin never relaxes below this (a stream over a network needs more
+    /// than a game running here).
+    floor_ms: f64,
     /// The queue's length, smoothed (milliseconds).
     level_ms: Option<f64>,
     bend: f64,
@@ -55,6 +62,7 @@ impl Default for RateControl {
     fn default() -> Self {
         Self {
             margin_ms: START_MARGIN_MS,
+            floor_ms: MIN_MARGIN_MS,
             level_ms: None,
             bend: 1.0,
             trim: 0.0,
@@ -85,6 +93,12 @@ impl RateControl {
         self.margin_ms
     }
 
+    /// Sets how low the margin may go, lifting it to that now.
+    pub(crate) fn set_floor(&mut self, floor_ms: f64) {
+        self.floor_ms = floor_ms.clamp(MIN_MARGIN_MS, MAX_MARGIN_MS);
+        self.margin_ms = self.margin_ms.max(self.floor_ms);
+    }
+
     /// Forgets what was measured (the sound stopped and starts again), keeping
     /// the margin that was learnt.
     pub(crate) fn restart(&mut self) {
@@ -93,9 +107,18 @@ impl RateControl {
         self.catching_up = false;
     }
 
-    /// The sound broke up although the game was running: make room.
-    pub(crate) fn glitch(&mut self) {
-        self.margin_ms = (self.margin_ms * 1.5 + 2.0).min(MAX_MARGIN_MS);
+    /// The sound broke up although the game was running, and the next sound
+    /// came `late_ms` after the queue ran empty: had the margin been that
+    /// much longer (and a little more) there would have been no break.
+    pub(crate) fn glitch(&mut self, late_ms: f64) {
+        // Sound that came this much later is a stall, not jitter: no margin
+        // would have saved it at a latency worth having.
+        let add = if late_ms > MAX_LATE_MS {
+            STALL_MARGIN_MS
+        } else {
+            late_ms.max(0.0) + 2.0
+        };
+        self.margin_ms = (self.margin_ms + add).min(MAX_MARGIN_MS);
         self.clean_secs = 0.0;
     }
 
@@ -105,7 +128,7 @@ impl RateControl {
         self.clean_secs += block_ms / 1000.0;
         if self.clean_secs >= RELAX_AFTER_SECS {
             self.clean_secs = 0.0;
-            self.margin_ms = (self.margin_ms * 0.9 - 0.5).max(MIN_MARGIN_MS);
+            self.margin_ms = (self.margin_ms * 0.9 - 0.3).max(self.floor_ms);
         }
         let target = self.target_ms(callback_ms);
         let level = match self.level_ms {
@@ -344,11 +367,18 @@ mod tests {
     fn a_glitch_makes_room_and_clean_sound_gives_it_back() {
         let mut control = RateControl::default();
         let start = control.margin_ms();
-        control.glitch();
-        control.glitch();
-        assert!(control.margin_ms() > start * 2.0);
+        control.glitch(10.0);
+        assert!(
+            (control.margin_ms() - (start + 12.0)).abs() < 1e-9,
+            "the margin covers what was late"
+        );
+        control.glitch(1000.0);
+        assert!(
+            control.margin_ms() <= start + 12.0 + MAX_LATE_MS + 2.0 + 1e-9,
+            "one glitch adds a bounded amount"
+        );
         for _ in 0..200 {
-            control.glitch();
+            control.glitch(30.0);
         }
         assert!((control.margin_ms() - MAX_MARGIN_MS).abs() < 1e-9, "capped");
         for _ in 0..(60 * 60 * 20) {

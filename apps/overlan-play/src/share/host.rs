@@ -147,6 +147,12 @@ impl Figures {
     }
 }
 
+/// Whether a viewer that announced `caps` gets Opus: it must say it can play it
+/// (a v0.14.x viewer says nothing) and this host must have an Opus encoder.
+fn plays_opus(caps: u8, host_has_opus: bool) -> bool {
+    caps & wire::CAP_OPUS != 0 && host_has_opus
+}
+
 /// The Opus sender, unless it cannot start or the test knob `OVERLAN_PLAY_SHARE_ADPCM`
 /// asks for the old sound only.
 fn new_opus() -> Option<opus::Sender> {
@@ -533,7 +539,7 @@ impl ShareHost {
                     let _ = self.socket.send_to(&Packet::Pong { stamp }.encode(), from);
                 }
                 Some(Packet::Hello { caps }) => {
-                    viewer.opus = caps & wire::CAP_OPUS != 0 && self.opus.is_some();
+                    viewer.opus = plays_opus(caps, self.opus.is_some());
                 }
                 Some(Packet::Pong { stamp }) => {
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
@@ -737,5 +743,31 @@ impl ShareHost {
 
     pub(crate) fn take_news(&mut self) -> Vec<News> {
         std::mem::take(&mut self.news)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_viewers_that_announce_opus_get_it() {
+        // A v0.14.x viewer's hello carries nothing: it keeps getting ADPCM.
+        assert!(!plays_opus(0, true));
+        assert!(plays_opus(wire::CAP_OPUS, true));
+        // Capabilities this version does not know are ignored.
+        assert!(plays_opus(wire::CAP_OPUS | 0x80, true));
+        assert!(!plays_opus(0x80, true));
+        // A host that could not start its encoder falls back for everyone.
+        assert!(!plays_opus(wire::CAP_OPUS, false));
+    }
+
+    #[test]
+    fn a_viewer_without_opus_support_is_asked_for_nothing_new() {
+        // What a v0.14.x viewer sends is what a new host reads as "no Opus".
+        let hello = Packet::Hello { caps: 0 }.encode();
+        assert_eq!(Packet::decode(&hello), Some(Packet::Hello { caps: 0 }));
+        let old_style = &hello[..4]; // the Hello kind with no body at all
+        assert_eq!(Packet::decode(old_style), Some(Packet::Hello { caps: 0 }));
     }
 }
