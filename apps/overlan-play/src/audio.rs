@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::nerd::AudioStats;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
@@ -27,6 +28,10 @@ static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 static BREAKS: AtomicU64 = AtomicU64::new(0);
 /// Samples (both channels) to gather again before playing after a break.
 static REFILL: AtomicUsize = AtomicUsize::new(0);
+/// What `Audio::take_stats` already handed to the log (the advanced panel
+/// shows totals since the start).
+static TOTAL_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_BREAKS: AtomicU64 = AtomicU64::new(0);
 
 /// The sound device and the resampler feeding it.
 pub(crate) struct Audio {
@@ -41,6 +46,9 @@ pub(crate) struct Audio {
     /// How much longer than usual frames take now (see [`Audio::set_pace`]).
     pace: f64,
     scaled: Vec<i16>,
+    /// How much the resampling rate was bent by the last push (parts per
+    /// million).
+    bend_ppm: Option<i32>,
 }
 
 impl std::fmt::Debug for Audio {
@@ -77,6 +85,7 @@ impl Audio {
             gain: 1.0,
             pace: 1.0,
             scaled: Vec::new(),
+            bend_ppm: None,
         }
     }
 
@@ -103,11 +112,35 @@ impl Audio {
         let queued = self.buffer.lock().unwrap_or_else(PoisonError::into_inner).len() / 2;
         #[allow(clippy::cast_precision_loss)] // small buffer sizes
         let ms = queued as f64 * 1000.0 / self.out_rate;
-        (
+        let (underruns, breaks) = (
             UNDERRUNS.swap(0, Ordering::Relaxed),
             BREAKS.swap(0, Ordering::Relaxed),
-            ms,
-        )
+        );
+        TOTAL_UNDERRUNS.fetch_add(underruns, Ordering::Relaxed);
+        TOTAL_BREAKS.fetch_add(breaks, Ordering::Relaxed);
+        (underruns, breaks, ms)
+    }
+
+    /// What the advanced panel shows about the sound: the figures the
+    /// output already keeps, read without resetting any of them.
+    pub(crate) fn stats(&self) -> AudioStats {
+        if self.stream.is_none() {
+            return AudioStats::default();
+        }
+        let queued = self.buffer.lock().unwrap_or_else(PoisonError::into_inner).len() / 2;
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        AudioStats {
+            rate_hz: self.out_rate as u32,
+            queue_ms: (queued as f64 * 1000.0 / self.out_rate) as f32,
+            target_ms: (self.target * 1000.0 / self.out_rate) as f32,
+            underruns: TOTAL_UNDERRUNS.load(Ordering::Relaxed) + UNDERRUNS.load(Ordering::Relaxed),
+            breaks: TOTAL_BREAKS.load(Ordering::Relaxed) + BREAKS.load(Ordering::Relaxed),
+            bend_ppm: self.bend_ppm,
+        }
     }
 
     /// Queues interleaved stereo samples from the core.
@@ -130,6 +163,10 @@ impl Audio {
         #[allow(clippy::cast_precision_loss)] // buffer sizes are tiny
         let queued = (buffer.len() / 2) as f64;
         let error = ((self.target - queued) / self.target).clamp(-1.0, 1.0);
+        #[allow(clippy::cast_possible_truncation)] // within ±5000 ppm
+        {
+            self.bend_ppm = Some((-MAX_RATE_BEND * error * 1e6).round() as i32);
+        }
         self.resampler
             .process(samples, (1.0 - MAX_RATE_BEND * error) / self.pace, &mut buffer);
         // Far more than the target (sound that piled up while nothing

@@ -43,6 +43,11 @@ impl Spread {
         self.worst = self.worst.max(value);
     }
 
+    /// Average and worst so far (`None` when empty).
+    pub(crate) fn avg_max(&self) -> Option<(f64, f64)> {
+        (self.count > 0).then(|| (self.total / f64::from(self.count), self.worst))
+    }
+
     pub(crate) fn show(&self) -> String {
         if self.count == 0 {
             return "-".to_owned();
@@ -50,6 +55,9 @@ impl Spread {
         format!("{:.0}/{:.0}", self.total / f64::from(self.count), self.worst)
     }
 }
+
+/// How often a viewer hands its counters to the window.
+pub(crate) const PUBLISH_EVERY: Duration = Duration::from_millis(250);
 
 /// Whether the figures started at `since` are due for the log.
 pub(crate) fn due(since: Instant, now: Instant) -> bool {

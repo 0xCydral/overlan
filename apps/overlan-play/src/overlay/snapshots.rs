@@ -12,9 +12,10 @@
 #![allow(clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{Facts, Item, Layer, Menu, Overlay, items};
+use crate::nerd::{AudioStats, Cable, Hosting, Insight, Kind, Nerd, Peer, Rewinds, Sources, Watching};
 use crate::session::speed::SpeedView;
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
@@ -57,6 +58,7 @@ fn facts(status: Status) -> Facts {
         paused: false,
         fresh: true,
         controllers: Some(vec!["Xbox Wireless Controller".into()]),
+        nerd: None,
     }
 }
 
@@ -136,7 +138,7 @@ fn scenes() -> Vec<Scene> {
     ];
     let mut fps_players_hidden = fps_slow.clone();
     fps_players_hidden.settings.show_players = false;
-    vec![
+    let mut all = vec![
         ("solo", facts(Status::Solo), vec![]),
         ("menu-solo", solo_menu, vec![]),
         ("menu-sharing", share_menu, vec![]),
@@ -194,7 +196,9 @@ fn scenes() -> Vec<Scene> {
             vec!["Ana entró", "Bruno entró", "Carla entró"],
         ),
         ("watching", facts(Status::Watching { ping_ms: Some(60) }), vec![]),
-    ]
+    ];
+    all.extend(nerd_scenes());
+    all
 }
 
 /// The stand-in game: large flat blocks, bright and dark, so the panels
@@ -295,6 +299,7 @@ fn every_menu_item_has_a_label() {
         Item::Quality,
         Item::ShowPlayers,
         Item::ShowFps,
+        Item::Nerd,
         Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
@@ -302,4 +307,244 @@ fn every_menu_item_has_a_label() {
     ] {
         assert_ne!(super::item_text(item, &facts).0, "");
     }
+}
+
+/// A panel of the advanced statistics for a way of playing, from frames
+/// that mostly ran on time with a few hitches.
+fn nerd_facts(base: Facts, insight: Insight, compact: bool) -> Facts {
+    let mut nerd = Nerd::new();
+    let start = Instant::now();
+    let slot = Duration::from_micros(16_639);
+    let mut at = start;
+    let mut feed = |nerd: &mut Nerd, range: std::ops::Range<u64>| {
+        for i in range {
+            // A hitch now and then: one slow frame, then a quick one.
+            let (gap, work) = match i % 97 {
+                40 => (slot * 2, Duration::from_micros(9_000)),
+                41 => (slot / 2, Duration::from_micros(1_200)),
+                _ => (slot, Duration::from_micros(2_400 + (i % 7) * 150)),
+            };
+            at += gap;
+            nerd.frame(
+                at,
+                Duration::from_micros(40 + (i % 11) * 9),
+                Duration::from_micros(700 + (i % 5) * 60),
+                work,
+                slot,
+            );
+        }
+    };
+    feed(&mut nerd, 0..180);
+    let speeds = base.speeds.clone();
+    // A second of counters before, so the rates have a window.
+    let mut earlier = insight.clone();
+    if let Some(r) = &mut earlier.rewinds {
+        r.rewinds = r.rewinds.saturating_sub(31);
+        r.replayed = r.replayed.saturating_sub(52);
+        r.stalled = r.stalled.saturating_sub(1);
+    }
+    if let Some(h) = &mut earlier.hosting {
+        h.pictures -= 60;
+        h.keys -= 1;
+        h.bytes -= 262_000;
+        h.encode_us -= 60 * 2_300;
+        h.encodes -= 60;
+    }
+    if let Some(w) = &mut earlier.watching {
+        w.shown -= 60;
+        w.bytes -= 262_000;
+        w.decode_us -= 60 * 1_100;
+        w.decodes -= 60;
+    }
+    if let Some(c) = &mut earlier.cable {
+        c.sent -= 120;
+        c.received -= 118;
+        c.beats_out -= 1;
+        c.beats_in -= 1;
+    }
+    let audio = AudioStats {
+        rate_hz: 48_000,
+        queue_ms: 53.0,
+        target_ms: 50.1,
+        underruns: 0,
+        breaks: 0,
+        bend_ppm: Some(-180),
+    };
+    let sources = |insight: Insight| Sources {
+        console: Some("snes"),
+        core: Some(("Snes9x", "1.62.3")),
+        game: "Super Bomberman 3",
+        resolution: (256, 224),
+        target_fps: 60.1,
+        audio,
+        run_ahead: Some(crate::runahead::State::On(1)),
+        insight,
+        speeds: &speeds,
+    };
+    nerd.refresh(start, &sources(earlier), compact);
+    // The next second: sixty frames and the counters it moved.
+    feed(&mut nerd, 180..240);
+    // Fill the round trip history.
+    for step in 0..40u64 {
+        let mut with_ping = insight.clone();
+        for peer in &mut with_ping.peers {
+            peer.ping_ms =
+                Some(36 + u32::try_from((step * 7) % 23).unwrap_or(0) + if step == 30 { 70 } else { 0 });
+        }
+        nerd.refresh(start + Duration::from_millis(step), &sources(with_ping), compact);
+    }
+    nerd.refresh(start + Duration::from_secs(1), &sources(insight), compact);
+    let mut facts = base;
+    facts.settings.nerd = true;
+    facts.settings.nerd_compact = compact;
+    facts.nerd = nerd.view();
+    facts
+}
+
+fn peer(number: usize, name: &str, ping: u32) -> Peer {
+    Peer {
+        number,
+        name: name.into(),
+        ping_ms: Some(ping),
+        ..Peer::default()
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one list of scenes
+fn nerd_scenes() -> Vec<Scene> {
+    let rewinds = Rewinds {
+        frames: 3_600,
+        rewinds: 412,
+        replayed: 655,
+        deepest: 5,
+        stalled: 3,
+        input_delay: 2,
+        jitter_ms: Some(5.0),
+        checks: 60,
+        desync: false,
+    };
+    let rollback = Insight {
+        kind: Kind::Rollback,
+        peers: vec![peer(1, "Jean", 38)],
+        rewinds: Some(rewinds),
+        ..Insight::default()
+    };
+    let mut guest = facts(Status::Playing { ping_ms: Some(38) });
+    guest.players = vec![
+        PlayerView {
+            number: 1,
+            name: "Jean".into(),
+            me: false,
+            signal: Signal::Good { ping_ms: Some(38) },
+        },
+        PlayerView {
+            number: 2,
+            name: "Ana".into(),
+            me: true,
+            signal: Signal::Me,
+        },
+    ];
+    guest.speeds = vec![
+        SpeedView::new(1, "Jean", false, Some(60.0), Some(60.1)),
+        SpeedView::new(2, "Ana", true, Some(59.8), Some(60.1)),
+    ];
+    let host = Insight {
+        kind: Kind::ShareHost,
+        peers: vec![
+            Peer {
+                loss_permille: Some(8),
+                ..peer(2, "Ana", 41)
+            },
+            Peer {
+                loss_permille: Some(0),
+                ..peer(3, "Bruno", 77)
+            },
+        ],
+        hosting: Some(Hosting {
+            pictures: 4_000,
+            keys: 9,
+            key_requests: 4,
+            nacks: 31,
+            resent: 24,
+            bytes: 9_000_000,
+            encode_us: 4_000 * 2_300,
+            encodes: 4_000,
+            encoder: Some("H264 Encoder MFT (AMD)".into()),
+            scale: 1.0,
+        }),
+        ..Insight::default()
+    };
+    let viewer = Insight {
+        kind: Kind::ShareView,
+        peers: vec![peer(1, "Jean", 45)],
+        watching: Some(Watching {
+            shown: 3_900,
+            missed: 51,
+            rebuilt: 40,
+            repaired: 9,
+            lost: 1,
+            nacks: 12,
+            key_requests: 2,
+            bytes: 9_000_000,
+            decode_us: 3_900 * 1_100,
+            decodes: 3_900,
+            latency_ms: Some((38.0, 61.0)),
+        }),
+        ..Insight::default()
+    };
+    let mut host_facts = facts(Status::Sharing { viewers: 2 });
+    host_facts
+        .players
+        .push(player(3, "Bruno", Signal::Good { ping_ms: Some(77) }));
+    host_facts.speeds = vec![
+        speed(1, "Jean", Some(60.0)),
+        speed(2, "Ana", Some(59.7)),
+        speed(3, "Bruno", Some(58.2)),
+    ];
+    let mut view_facts = facts(Status::Watching { ping_ms: Some(45) });
+    view_facts.speeds = vec![
+        SpeedView::new(1, "Jean", false, Some(60.0), Some(60.1)),
+        SpeedView::new(2, "Ana", true, Some(59.2), Some(60.1)),
+    ];
+    let mut link_facts = facts(Status::Playing { ping_ms: None });
+    link_facts.players.clear();
+    let link = Insight {
+        kind: Kind::Link,
+        peers: vec![peer(2, "Ana", 0)],
+        cable: Some(Cable {
+            connected: true,
+            sent: 9_000,
+            received: 8_900,
+            beats_out: 120,
+            beats_in: 119,
+            heard_ms_ago: Some(14),
+        }),
+        ..Insight::default()
+    };
+    let mut link_insight = link;
+    link_insight.peers[0].ping_ms = None;
+    let mut solo = facts(Status::Solo);
+    solo.players.clear();
+    solo.speeds.clear();
+    vec![
+        (
+            "nerd-solo",
+            nerd_facts(solo.clone(), Insight::default(), false),
+            vec![],
+        ),
+        (
+            "nerd-solo-compact",
+            nerd_facts(solo, Insight::default(), true),
+            vec![],
+        ),
+        (
+            "nerd-rollback",
+            nerd_facts(guest.clone(), rollback.clone(), false),
+            vec![],
+        ),
+        ("nerd-rollback-compact", nerd_facts(guest, rollback, true), vec![]),
+        ("nerd-share-host", nerd_facts(host_facts, host, false), vec![]),
+        ("nerd-share-viewer", nerd_facts(view_facts, viewer, false), vec![]),
+        ("nerd-link", nerd_facts(link_facts, link_insight, false), vec![]),
+    ]
 }

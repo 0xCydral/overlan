@@ -28,6 +28,7 @@ mod guide;
 mod input;
 mod lagtest;
 mod libretro;
+mod nerd;
 mod net_priority;
 mod overlay;
 mod pad;

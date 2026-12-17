@@ -27,6 +27,11 @@ pub(crate) struct Settings {
     /// Run-ahead (see `runahead.rs`): consoles that allow it show the
     /// picture a frame ahead, so the game answers the buttons sooner.
     pub(crate) run_ahead: bool,
+    /// The advanced "stats for nerds" panel (see `nerd.rs`), hidden unless
+    /// turned on.
+    pub(crate) nerd: bool,
+    /// The panel shows only the essentials.
+    pub(crate) nerd_compact: bool,
 }
 
 impl Default for Settings {
@@ -38,6 +43,8 @@ impl Default for Settings {
             show_players: true,
             show_fps: true,
             run_ahead: true,
+            nerd: false,
+            nerd_compact: false,
         }
     }
 }
@@ -110,6 +117,8 @@ mod tests {
             show_players: false,
             show_fps: false,
             run_ahead: false,
+            nerd: true,
+            nerd_compact: true,
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);

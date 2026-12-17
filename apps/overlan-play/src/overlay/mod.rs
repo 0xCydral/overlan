@@ -7,6 +7,7 @@
 //! something on it changes; the presenters then copy just the panels over
 //! the game picture (see [`Layer::rects`]).
 
+pub(crate) mod nerd;
 #[cfg(test)]
 mod snapshots;
 mod text;
@@ -70,6 +71,7 @@ pub(crate) enum Item {
     Quality,
     ShowPlayers,
     ShowFps,
+    Nerd,
     RunAhead,
     Fullscreen,
     Controls,
@@ -105,6 +107,8 @@ pub(crate) struct Facts {
     /// What to call each connected controller, or `None` when gamepads
     /// are unavailable (the controls page lists them).
     pub(crate) controllers: Option<Vec<String>>,
+    /// The advanced panel, when it is on (refreshed a few times a second).
+    pub(crate) nerd: Option<std::sync::Arc<nerd::View>>,
 }
 
 /// What was drawn last, to redraw only on change.
@@ -200,6 +204,12 @@ impl Overlay {
         if !lobby && facts.menu.is_none() && facts.settings.show_fps && facts.speeds.len() > 1 {
             painter.speeds(&facts.speeds);
         }
+        if !lobby
+            && facts.menu.is_none()
+            && let Some(view) = &facts.nerd
+        {
+            painter.nerd(view);
+        }
         painter.toasts(&scene.toasts);
     }
 }
@@ -271,6 +281,17 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
             "Mostrar FPS de cada jugador",
             if settings.show_fps { "Sí" } else { "No" }.to_owned(),
         ),
+        Item::Nerd => (
+            "Estadísticas avanzadas",
+            if !settings.nerd {
+                "No"
+            } else if settings.nerd_compact {
+                "Compactas"
+            } else {
+                "Completas"
+            }
+            .to_owned(),
+        ),
         Item::RunAhead => (
             "Respuesta r\u{e1}pida (run-ahead)",
             if settings.run_ahead {
@@ -290,7 +311,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
 }
 
 /// The keyboard layout, for the controls page.
-const CONTROLS: [(&str, &str); 11] = [
+const CONTROLS: [(&str, &str); 12] = [
     ("Flechas", "Cruceta / stick izquierdo"),
     ("X  ·  Z", "A  ·  B"),
     ("S  ·  A", "X  ·  Y"),
@@ -300,6 +321,7 @@ const CONTROLS: [(&str, &str); 11] = [
     ("I  J  K  L", "Stick derecho"),
     ("F11", "Pantalla completa"),
     ("F3", "Mostrar u ocultar los FPS"),
+    ("Ctrl+F3  ·  F4", "Estadísticas avanzadas  ·  vista"),
     ("Esc", "Menú"),
     ("Mando", "Guide, o Select + Start: menú"),
 ];
@@ -929,6 +951,7 @@ pub(crate) fn items(sharing: bool) -> Vec<Item> {
     items.extend([
         Item::ShowPlayers,
         Item::ShowFps,
+        Item::Nerd,
         Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
@@ -979,6 +1002,7 @@ mod tests {
             paused: false,
             fresh: true,
             controllers: Some(vec!["DualSense".into()]),
+            nerd: None,
         }
     }
 
