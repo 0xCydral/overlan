@@ -22,7 +22,7 @@ fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 
-fn two_members(seed: u64, direct: Impairment, server_leg: Impairment) -> Net {
+fn two_members(seed: u64, direct: Impairment, server_leg: &Impairment) -> Net {
     let mut net = Net::new(seed);
     net.join("Ana", NatKind::Easy, [198, 51, 100, 10]);
     net.join("Ben", NatKind::Easy, [203, 0, 113, 20]);
@@ -55,7 +55,7 @@ fn input_row(label: &str, rtt_ms: u64, marked: bool, seed: u64) -> Row {
     // The relay is a detour through a server: slower than the direct path
     // but with its own, independent (clean) link.
     let server_leg = Impairment::delay_ms(one_way / 2 + 12).jitter_ms(2);
-    let mut net = two_members(seed, direct, server_leg);
+    let mut net = two_members(seed, direct, &server_leg);
     // 60 inputs a second, 80 bytes.
     let flow = net.flow(0, 1, ms(16), 80, secs(180));
     if marked {
@@ -155,7 +155,7 @@ fn a_path_that_cannot_carry_full_size_does_not_black_hole() {
     // Direct and relay both carry at most 1300-byte IP datagrams, the
     // narrower of the two (a VPN somewhere on the way).
     let narrow = Impairment::delay_ms(15).max_size(1300);
-    let mut net = two_members(21, narrow.clone(), narrow);
+    let mut net = two_members(21, narrow.clone(), &narrow);
     // The path narrowed after the first probes: the next check (every minute)
     // finds the limit within a few seconds.
     net.run(secs(75));
@@ -197,7 +197,7 @@ fn big_packets_take_the_path_that_carries_them() {
     // The direct path is narrow; the relay is not.
     let direct = Impairment::delay_ms(10).max_size(1200);
     let relay_leg = Impairment::delay_ms(20);
-    let mut net = two_members(22, direct, relay_leg);
+    let mut net = two_members(22, direct, &relay_leg);
     net.run(secs(75));
     let before = net.hosts[1].tun.len();
     let packet = big_packet(&net, 1380, true);
@@ -211,7 +211,7 @@ fn big_packets_take_the_path_that_carries_them() {
 
 #[test]
 fn full_paths_are_left_alone() {
-    let mut net = two_members(23, Impairment::delay_ms(15), Impairment::delay_ms(25));
+    let mut net = two_members(23, Impairment::delay_ms(15), &Impairment::delay_ms(25));
     net.run(secs(20));
     let before = net.hosts[1].tun.len();
     let packet = big_packet(&net, 1380, true);

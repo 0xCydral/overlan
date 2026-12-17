@@ -3,7 +3,7 @@
 //!
 //! The overlay MTU is 1380: a full packet becomes an outer datagram of about
 //! 1410 bytes (1445 through the relay). Most paths carry that, but a tunnel
-//! inside a tunnel (a VPN on the router, some mobile networks, PPPoE with
+//! inside a tunnel (a VPN on the router, some mobile networks, `PPPoE` with
 //! extra encapsulation) does not, and a datagram too big for a path vanishes
 //! silently: the game works until the first full-size packet.
 //!

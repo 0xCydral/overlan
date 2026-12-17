@@ -122,6 +122,7 @@ impl ShareViewer {
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
         super::roomy(&socket);
+        crate::net_priority::mark_inputs(&socket);
         let receiving = socket.try_clone()?;
         receiving.set_read_timeout(Some(RECEIVE_WAIT))?;
         tracing::info!(%host, port, "watching a shared game");

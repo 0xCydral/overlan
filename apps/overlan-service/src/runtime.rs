@@ -352,7 +352,7 @@ impl<P: Platform> Service<P> {
             MAIN_SOCKET,
             generation,
             self.net_tx.clone(),
-                self.net_fast_tx.clone(),
+            self.net_fast_tx.clone(),
         ));
 
         let now = Instant::now();
@@ -610,7 +610,12 @@ impl<P: Platform> Service<P> {
                     };
                     let (fast_tx, tx, rx) = lanes::channel(TUN_FAST_QUEUE, TUN_QUEUE);
                     let tasks = vec![
-                        tokio::spawn(tun_reader(Arc::clone(&tun), generation, net.clone(), net_fast.clone())),
+                        tokio::spawn(tun_reader(
+                            Arc::clone(&tun),
+                            generation,
+                            net.clone(),
+                            net_fast.clone(),
+                        )),
                         tokio::spawn(tun_writer(tun, rx)),
                     ];
                     NetEvent::TunReady(Box::new(TunLink {
@@ -1452,7 +1457,11 @@ async fn udp_reader(
             Ok((len, from)) => {
                 let event = NetEvent::Udp(id, from, buf[..len].to_vec());
                 // Small datagrams (inputs, probes, handshakes) first.
-                let lane = if priority::is_fast_datagram(len) { &fast } else { &net };
+                let lane = if priority::is_fast_datagram(len) {
+                    &fast
+                } else {
+                    &net
+                };
                 if lane.send(Tagged { generation, event }).await.is_err() {
                     return;
                 }
@@ -1548,7 +1557,11 @@ async fn tun_reader<T: TunDevice>(
             Ok(len) => {
                 let event = NetEvent::Tun(buf[..len].to_vec());
                 // Game inputs first: never behind a burst of video.
-                let lane = if priority::classify(&buf[..len]).is_fast() { &fast } else { &net };
+                let lane = if priority::classify(&buf[..len]).is_fast() {
+                    &fast
+                } else {
+                    &net
+                };
                 if lane.send(Tagged { generation, event }).await.is_err() {
                     return;
                 }
