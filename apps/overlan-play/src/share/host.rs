@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use overlan_lobby::{Heard, Listener, Room};
 
 use super::adpcm;
+use super::stats::{self, Timing};
 use super::quality::{Quality, Rate};
 use super::video::VideoEncoder;
 use super::wire::{self, Packet, Picture};
@@ -64,6 +65,32 @@ pub(crate) struct ShareHost {
     ports: usize,
     name: String,
     news: Vec<News>,
+    figures: Figures,
+}
+
+/// What the host logs every [`stats::EVERY`].
+#[derive(Debug)]
+struct Figures {
+    since: Instant,
+    pictures: u32,
+    keys: u32,
+    key_requests: u32,
+    /// Bytes sent to all viewers (pictures, sound and the rest).
+    bytes: u64,
+    encode: Timing,
+}
+
+impl Figures {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            pictures: 0,
+            keys: 0,
+            key_requests: 0,
+            bytes: 0,
+            encode: Timing::default(),
+        }
+    }
 }
 
 impl ShareHost {
@@ -91,6 +118,7 @@ impl ShareHost {
             ports: 0,
             name: name.to_owned(),
             news: Vec::new(),
+            figures: Figures::new(Instant::now()),
         })
     }
 
@@ -205,7 +233,26 @@ impl ShareHost {
             let stamp = self.stamp(now);
             self.broadcast(&Packet::Ping { stamp }.encode());
         }
+        self.log_figures(now);
         Ok(())
+    }
+
+    fn log_figures(&mut self, now: Instant) {
+        let figures = &self.figures;
+        if !stats::due(figures.since, now) {
+            return;
+        }
+        let pings: Vec<Option<u32>> = self.viewers.iter().map(|v| v.ping_ms).collect();
+        tracing::info!(
+            pictures = figures.pictures,
+            keys = figures.keys,
+            key_requests = figures.key_requests,
+            kbps = stats::kbps(figures.bytes, figures.since, now),
+            encode_ms = figures.encode.show(),
+            ?pings,
+            "share host figures"
+        );
+        self.figures = Figures::new(now);
     }
 
     /// Milliseconds since sharing started (ping stamps).
@@ -238,6 +285,7 @@ impl ShareHost {
                     }
                 }
                 Some(Packet::KeyRequest) => {
+                    self.figures.key_requests += 1;
                     if self
                         .last_key
                         .is_none_or(|t| now.duration_since(t) > KEY_REQUEST_GAP)
@@ -269,7 +317,9 @@ impl ShareHost {
             let Some(encoder) = &mut self.encoder else {
                 return Ok((Vec::new(), false, None));
             };
+            let begun = Instant::now();
             let (bitstream, key) = encoder.encode(frame, self.key)?;
+            self.figures.encode.add(begun.elapsed());
             let aspect = if aspect > 0.0 {
                 aspect
             } else {
@@ -292,7 +342,9 @@ impl ShareHost {
         if key {
             self.key = false;
             self.last_key = Some(now);
+            self.figures.keys += 1;
         }
+        self.figures.pictures += 1;
         self.frame = self.frame.wrapping_add(1);
         for datagram in wire::fragments(self.frame, key, picture, &bitstream) {
             self.broadcast(&datagram);
@@ -323,7 +375,8 @@ impl ShareHost {
         }
     }
 
-    fn broadcast(&self, datagram: &[u8]) {
+    fn broadcast(&mut self, datagram: &[u8]) {
+        self.figures.bytes += (datagram.len() * self.viewers.len()) as u64;
         for viewer in &self.viewers {
             let _ = self.socket.send_to(datagram, viewer.addr);
         }

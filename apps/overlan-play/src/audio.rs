@@ -3,6 +3,7 @@
 //! buffer neither runs dry nor grows (dynamic rate control).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -16,6 +17,9 @@ const TARGET_FRAMES: f64 = 3.0;
 const MAX_SECONDS: f64 = 0.2;
 
 type Shared = Arc<Mutex<VecDeque<f32>>>;
+
+/// Device callbacks that found the buffer short (sound broke up).
+static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 
 /// The sound device and the resampler feeding it.
 pub(crate) struct Audio {
@@ -72,6 +76,15 @@ impl Audio {
     /// Sets the volume (0.0 to 1.0).
     pub(crate) fn set_gain(&mut self, gain: f32) {
         self.gain = gain.clamp(0.0, 1.0);
+    }
+
+    /// Times the sound broke up since the last call, and the sound queued
+    /// now in milliseconds.
+    pub(crate) fn take_stats(&self) -> (u64, f64) {
+        let queued = self.buffer.lock().unwrap_or_else(PoisonError::into_inner).len() / 2;
+        #[allow(clippy::cast_precision_loss)] // small buffer sizes
+        let ms = queued as f64 * 1000.0 / self.out_rate;
+        (UNDERRUNS.swap(0, Ordering::Relaxed), ms)
     }
 
     /// Queues interleaved stereo samples from the core.
@@ -133,10 +146,16 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = usize::from(config.channels);
+    // Sound came at least once: running short from then on is a break.
+    let mut fed = false;
     let stream = device.build_output_stream(
         config,
         move |data: &mut [T], _| {
             let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            fed |= !buffer.is_empty();
+            if fed && buffer.len() / 2 < data.len() / channels.max(1) {
+                UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+            }
             for frame in data.chunks_mut(channels) {
                 let (left, right) = match (buffer.pop_front(), buffer.pop_front()) {
                     (Some(left), Some(right)) => (left, right),

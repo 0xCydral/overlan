@@ -93,9 +93,19 @@ struct Stats {
     rewinds: u32,
     replayed: u32,
     deepest: u32,
+    /// Frames the game stood still: too far ahead of the others.
+    stalled: u32,
+    /// Frames sat out on the session's advice.
+    waited: u32,
+    /// Time spent running frames (rewinds included).
+    busy: Duration,
+    worst: Duration,
+    /// States saved and the time it took.
+    saves: u32,
+    saving: Duration,
 }
 
-const STATS_EVERY: u32 = 600;
+const STATS_EVERY: u32 = 300;
 
 impl std::fmt::Debug for Rollback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -195,8 +205,10 @@ impl Rollback {
         }
         if self.wait > 0 {
             self.wait -= 1;
+            self.stats.waited += 1;
             return Ok(());
         }
+        let started = Instant::now();
         self.session.add_local_input(self.local, local)?;
         match self.session.advance_frame() {
             Ok(requests) => {
@@ -206,13 +218,22 @@ impl Rollback {
                     .count();
                 let replayed = u32::try_from(advances.saturating_sub(1)).unwrap_or(u32::MAX);
                 for request in requests {
+                    let saving = matches!(request, GgrsRequest::SaveGameState { .. });
+                    let begun = Instant::now();
                     run(core, request);
+                    if saving {
+                        self.stats.saves += 1;
+                        self.stats.saving += begun.elapsed();
+                    }
                 }
-                self.record(replayed);
+                self.record(replayed, started.elapsed());
                 Ok(())
             }
             // Too far ahead of the others: skip this frame.
-            Err(GgrsError::PredictionThreshold) => Ok(()),
+            Err(GgrsError::PredictionThreshold) => {
+                self.stats.stalled += 1;
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -382,9 +403,11 @@ impl Rollback {
         std::mem::take(&mut self.news)
     }
 
-    fn record(&mut self, replayed: u32) {
+    fn record(&mut self, replayed: u32, took: Duration) {
         let stats = &mut self.stats;
         stats.frames += 1;
+        stats.busy += took;
+        stats.worst = stats.worst.max(took);
         if replayed > 0 {
             stats.rewinds += 1;
             stats.replayed += replayed;
@@ -393,13 +416,19 @@ impl Rollback {
         if stats.frames >= STATS_EVERY {
             let pings: Vec<Option<u32>> = (0..self.players.len()).map(|h| self.ping(h)).collect();
             let stats = &self.stats;
+            let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1000.0);
             tracing::info!(
                 ?pings,
                 rewinds = stats.rewinds,
                 replayed_frames = stats.replayed,
                 deepest = stats.deepest,
+                stalled = stats.stalled,
+                waited = stats.waited,
+                avg_ms = ms(stats.busy / stats.frames.max(1)),
+                worst_ms = ms(stats.worst),
+                save_ms = ms(stats.saving / stats.saves.max(1)),
                 frames_ahead = self.session.frames_ahead(),
-                "last {STATS_EVERY} frames"
+                "netplay: last {STATS_EVERY} frames"
             );
             self.stats = Stats::default();
         }

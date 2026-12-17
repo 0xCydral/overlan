@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use overlan_lobby::{Heard, Listener};
 
 use super::adpcm;
+use super::stats::{self, Spread, Timing};
 use super::video::VideoDecoder;
 use super::wire::{Packet, Reassembler};
 use crate::libretro::host;
@@ -51,6 +52,34 @@ pub(crate) struct ShareViewer {
     host_gone: bool,
     /// The host's name, this player's and their number.
     names: (String, String, u8),
+    figures: Figures,
+}
+
+/// What the viewer logs every [`stats::EVERY`].
+#[derive(Debug)]
+struct Figures {
+    since: Instant,
+    shown: u32,
+    lost: u32,
+    key_requests: u32,
+    bytes: u64,
+    decode: Timing,
+    /// Longest time between two pictures shown, in milliseconds.
+    gaps: Spread,
+}
+
+impl Figures {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            shown: 0,
+            lost: 0,
+            key_requests: 0,
+            bytes: 0,
+            decode: Timing::default(),
+            gaps: Spread::default(),
+        }
+    }
 }
 
 impl ShareViewer {
@@ -82,6 +111,7 @@ impl ShareViewer {
                 .ok(),
             host_gone: false,
             names: (String::new(), String::new(), 2),
+            figures: Figures::new(Instant::now()),
         })
     }
 
@@ -167,6 +197,7 @@ impl ShareViewer {
             self.host_gone = true;
         }
         self.receive(now);
+        self.log_figures(now);
         if self.need_key
             && self
                 .last_key_request
@@ -174,6 +205,7 @@ impl ShareViewer {
         {
             self.last_key_request = Some(now);
             self.send(&Packet::KeyRequest);
+            self.figures.key_requests += 1;
         }
         self.status = if self.host_gone || now.duration_since(self.last_packet) >= QUIET_GONE {
             Status::HostLeft
@@ -189,6 +221,24 @@ impl ShareViewer {
         } else {
             self.status.clone()
         };
+    }
+
+    fn log_figures(&mut self, now: Instant) {
+        let figures = &self.figures;
+        if !stats::due(figures.since, now) {
+            return;
+        }
+        tracing::info!(
+            shown = figures.shown,
+            lost = figures.lost,
+            key_requests = figures.key_requests,
+            kbps = stats::kbps(figures.bytes, figures.since, now),
+            decode_ms = figures.decode.show(),
+            gap_ms = figures.gaps.show(),
+            ping_ms = ?self.ping_ms,
+            "share viewer figures"
+        );
+        self.figures = Figures::new(now);
     }
 
     /// Milliseconds since watching started (ping stamps).
@@ -208,6 +258,7 @@ impl ShareViewer {
                 continue;
             }
             self.last_packet = now;
+            self.figures.bytes += len as u64;
             match Packet::decode(&buffer[..len]) {
                 Some(Packet::Video {
                     frame,
@@ -221,6 +272,7 @@ impl ShareViewer {
                     let assembled = self.reassembler.push(frame, index, count, key, picture, data);
                     if self.reassembler.lost != lost {
                         self.need_key = true;
+                        self.figures.lost += self.reassembler.lost - lost;
                     }
                     let Some(assembled) = assembled else { continue };
                     if self.need_key && !assembled.key {
@@ -239,6 +291,7 @@ impl ShareViewer {
     }
 
     fn show(&mut self, bitstream: &[u8], aspect_milli: u16, now: Instant) {
+        let begun = Instant::now();
         let shown = host::with(|h| match self.decoder.decode(bitstream, &mut h.frame) {
             Ok(true) => {
                 h.frame_ready = true;
@@ -258,8 +311,13 @@ impl ShareViewer {
                 false
             }
         });
+        self.figures.decode.add(begun.elapsed());
         if shown {
             self.need_key = false;
+            self.figures.shown += 1;
+            if let Some(last) = self.last_picture {
+                self.figures.gaps.add(now.duration_since(last).as_secs_f64() * 1000.0);
+            }
             self.last_picture = Some(now);
         } else {
             self.need_key = true;
