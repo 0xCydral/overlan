@@ -3757,6 +3757,7 @@ dependencies = [
  "sdl3-sys",
  "serde",
  "serde_json",
+ "socket2",
  "softbuffer",
  "tracing",
  "tracing-subscriber",

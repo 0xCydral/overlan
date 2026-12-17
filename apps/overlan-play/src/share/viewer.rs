@@ -114,6 +114,7 @@ impl ShareViewer {
     pub(crate) fn start(host: SocketAddr, port: u16, seat: std::net::TcpStream) -> Result<Self> {
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
+        super::roomy(&socket);
         let receiving = socket.try_clone()?;
         receiving.set_read_timeout(Some(RECEIVE_WAIT))?;
         tracing::info!(%host, port, "watching a shared game");

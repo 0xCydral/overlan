@@ -46,6 +46,13 @@ const CONGESTED_LOSS: f64 = 80.0;
 /// Pictures arriving this much later than the quickest ones: a queue is
 /// building up on the way.
 const CONGESTED_QUEUE_MS: u16 = 40;
+/// After a sign of a full connection, extra parity and copies stay off this
+/// long: they would only add to what the connection cannot carry.
+const CONGESTION_HOLD: Duration = Duration::from_secs(3);
+/// Loss (per thousand) and queueing that together mean a full connection
+/// dropping what does not fit.
+const FULL_LOSS: u16 = 20;
+const FULL_QUEUE_MS: u16 = 20;
 
 /// About how many data fragments share one parity fragment, for the loss a
 /// viewer reports (per thousand): more loss, more parity.
@@ -71,6 +78,8 @@ pub(crate) struct Rate {
     loss_average: f64,
     /// Reports in a row that saw pictures queue up.
     queued_reports: u32,
+    /// Until when the connection counts as full.
+    congested_until: Option<Instant>,
 }
 
 impl Rate {
@@ -82,6 +91,7 @@ impl Rate {
             last_change: Instant::now(),
             loss_average: 0.0,
             queued_reports: 0,
+            congested_until: None,
         }
     }
 
@@ -113,12 +123,24 @@ impl Rate {
         } else {
             0
         };
-        if self.loss_average >= CONGESTED_LOSS || self.queued_reports >= 2 {
+        // A full connection queues and then drops; random loss does not
+        // queue. Only the first calls for sending less.
+        let dropping = loss_permille >= FULL_LOSS && queued_ms >= FULL_QUEUE_MS;
+        if dropping || queued_ms >= CONGESTED_QUEUE_MS {
+            self.congested_until = Some(now + CONGESTION_HOLD);
+        }
+        if dropping || self.loss_average >= CONGESTED_LOSS || self.queued_reports >= 2 {
             self.loss(now);
         } else if self.loss_average >= 10.0 || queued_ms >= 15 {
             // Not calm: no climbing for now.
             self.last_change = now;
         }
+    }
+
+    /// Whether the connection looks full: then lost pieces are not sent
+    /// again and parity stays at its minimum.
+    pub(crate) fn congested(&self, now: Instant) -> bool {
+        self.congested_until.is_some_and(|until| now < until)
     }
 
     /// The automatic scale now (for the log).
@@ -197,5 +219,21 @@ mod tests {
         rate.loss(now);
         assert!((rate.scale(now) - 1.8).abs() < f64::EPSILON);
         assert_eq!(Rate::new(Quality::Low).send_every(), 2);
+    }
+
+    #[test]
+    fn only_loss_with_a_queue_counts_as_a_full_connection() {
+        let start = Instant::now();
+        let mut rate = Rate::new(Quality::Auto);
+        // Random loss, no queue: repairs stay on, the bitrate stays.
+        rate.report(100, 0, start);
+        assert!(!rate.congested(start));
+        assert!((rate.scale(start) - 1.0).abs() < f64::EPSILON);
+        // Loss while pictures queue up: the connection is full.
+        let later = start + Duration::from_secs(1);
+        rate.report(60, 30, later);
+        assert!(rate.congested(later));
+        assert!(rate.scale(later) < 0.8);
+        assert!(!rate.congested(later + CONGESTION_HOLD + Duration::from_millis(1)));
     }
 }

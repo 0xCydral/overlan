@@ -20,7 +20,7 @@ use ggrs::{
 
 use overlan_lobby::{Heard, Listener, Notice, Room};
 
-use super::timing::{self, Ahead, DelayControl};
+use super::timing::{self, Ahead, Debt, DelayControl};
 use super::{News, PlayerView, Signal, Status};
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
@@ -82,8 +82,9 @@ pub(crate) struct Rollback {
     hosting: bool,
     desynced: bool,
     started: Instant,
-    /// Frames to sit out so the other games can catch up.
-    wait: u32,
+    /// Frames owed to the other games (GGRS said this one runs ahead),
+    /// paid by running slower.
+    debt: Debt,
     stats: Stats,
     news: Vec<News>,
     /// The host keeps its room open so others see the game is on.
@@ -106,7 +107,7 @@ struct Stats {
     deepest: u32,
     /// Frames the game stood still: too far ahead of the others.
     stalled: u32,
-    /// Frames sat out on the session's advice.
+    /// Frames GGRS advised sitting out (paid by running slower).
     waited: u32,
     /// Time spent running frames (rewinds included).
     busy: Duration,
@@ -192,7 +193,7 @@ impl Rollback {
             hosting: false,
             desynced: false,
             started: Instant::now(),
-            wait: 0,
+            debt: Debt::default(),
             stats: Stats::default(),
             news: Vec::new(),
             room: None,
@@ -226,11 +227,8 @@ impl Rollback {
         if self.session.current_state() != SessionState::Running || self.desynced {
             return Ok(());
         }
-        if self.wait > 0 {
-            self.wait -= 1;
-            self.stats.waited += 1;
-            return Ok(());
-        }
+        let pace = self.pace();
+        self.debt.pay(pace);
         let started = Instant::now();
         self.session.add_local_input(self.local, local)?;
         match self.session.advance_frame() {
@@ -338,7 +336,10 @@ impl Rollback {
                         self.drop_player(handle);
                     }
                 }
-                GgrsEvent::WaitRecommendation { skip_frames } => self.wait = skip_frames,
+                GgrsEvent::WaitRecommendation { skip_frames } => {
+                    self.debt.owe(skip_frames);
+                    self.stats.waited += skip_frames;
+                }
                 GgrsEvent::DesyncDetected { frame, addr, .. } => {
                     tracing::error!(frame, %addr, "the games no longer match");
                     self.desynced = true;
@@ -517,12 +518,13 @@ impl Rollback {
     }
 
     /// How much longer than usual the next frame should take: this game
-    /// slows down while it runs ahead of the others (see [`timing::Ahead`]).
+    /// slows down while it runs ahead of the others (see [`timing::Ahead`])
+    /// and while it owes frames GGRS asked it to sit out ([`Debt`]).
     pub(crate) fn pace(&self) -> f64 {
         (0..self.players.len())
             .filter(|&h| h != self.local && self.reach[h] == Reach::Playing)
             .map(|h| self.ahead[h].pace())
-            .fold(1.0, f64::max)
+            .fold(self.debt.pace(), f64::max)
     }
 }
 

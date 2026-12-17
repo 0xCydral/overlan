@@ -4,14 +4,16 @@
 //! players, which keeps them reliable and in order, as the core expects.
 //!
 //! Wire format of each packet: `u32` length of the payload, `u16` sender id
-//! (both little endian), then the payload.
+//! (both little endian), then the payload. A quiet cable sends an empty
+//! packet from [`HEARTBEAT_ID`] every second, so a dead connection shows.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use overlan_lobby::Room;
@@ -26,6 +28,13 @@ const MAX_PACKET: usize = 64 * 1024;
 /// The host is player 0; the one who joins is player 1.
 const HOST_ID: u16 = 0;
 const GUEST_ID: u16 = 1;
+/// Sender id of the empty packets that only say "still here"; the core
+/// never sees them.
+const HEARTBEAT_ID: u16 = u16::MAX;
+/// A heartbeat leaves when the cable has been quiet this long.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
+/// Nothing heard for this long: the connection is shown as unstable.
+const SILENT_AFTER: Duration = Duration::from_secs(3);
 
 /// Which end of the cable this PC holds.
 #[derive(Debug)]
@@ -55,6 +64,9 @@ struct Connection {
     /// Packets received and sent, counted by the reader and writer threads.
     received: Arc<AtomicU64>,
     sent: Arc<AtomicU64>,
+    /// Milliseconds since `opened` when the last packet arrived.
+    heard: Arc<AtomicU64>,
+    opened: Instant,
     frames: u32,
 }
 
@@ -165,6 +177,7 @@ impl Link {
 
     pub(crate) fn status(&self) -> Status {
         match (&self.connection, &self.end) {
+            (Some(connection), _) if connection.silent() => Status::Unstable,
             (Some(_), _) => Status::Playing { ping_ms: None },
             (None, _) if self.left => Status::Left,
             (None, End::Host(_)) => Status::Waiting,
@@ -189,12 +202,16 @@ impl Connection {
         let alive = Arc::new(AtomicBool::new(true));
         let received = Arc::new(AtomicU64::new(0));
         let sent = Arc::new(AtomicU64::new(0));
+        let heard = Arc::new(AtomicU64::new(0));
+        let opened = Instant::now();
         let (inbox_tx, inbox) = mpsc::channel();
         let (outbound, outbox) = mpsc::channel::<Packet>();
         let flag = alive.clone();
         let count = received.clone();
+        let last = heard.clone();
         thread::spawn(move || {
-            if let Err(error) = read_packets(reader, &inbox_tx, &count) {
+            let mut heard = || last.store(millis_since(opened), Ordering::Relaxed);
+            if let Err(error) = read_packets(reader, &inbox_tx, &count, &mut heard) {
                 tracing::debug!(%error, "cable reader stopped");
             }
             flag.store(false, Ordering::Relaxed);
@@ -202,8 +219,13 @@ impl Connection {
         let flag = alive.clone();
         let count = sent.clone();
         thread::spawn(move || {
-            for (_, data) in outbox {
-                if let Err(error) = write_packet(&mut writer, from, &data) {
+            loop {
+                let (id, data) = match outbox.recv_timeout(HEARTBEAT_EVERY) {
+                    Ok((_, data)) => (from, data),
+                    Err(RecvTimeoutError::Timeout) => (HEARTBEAT_ID, Vec::new()),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+                if let Err(error) = write_packet(&mut writer, id, &data) {
                     tracing::warn!(%error, "the cable connection broke");
                     flag.store(false, Ordering::Relaxed);
                     return;
@@ -219,6 +241,8 @@ impl Connection {
                 received,
                 sent,
                 frames: 0,
+                heard,
+                opened,
             },
             inbox,
         ))
@@ -236,7 +260,27 @@ impl Drop for Link {
     }
 }
 
-fn read_packets(mut stream: impl Read, inbox: &Sender<Packet>, count: &AtomicU64) -> io::Result<()> {
+/// Whole milliseconds from `since` to now.
+fn millis_since(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Connection {
+    /// Nothing, not even a heartbeat, arrived for a while.
+    fn silent(&self) -> bool {
+        let heard = Duration::from_millis(self.heard.load(Ordering::Relaxed));
+        self.opened.elapsed().saturating_sub(heard) > SILENT_AFTER
+    }
+}
+
+/// Reads packets into `inbox` until the connection ends; `heard` runs for
+/// every packet, heartbeats included.
+fn read_packets(
+    mut stream: impl Read,
+    inbox: &Sender<Packet>,
+    count: &AtomicU64,
+    heard: &mut impl FnMut(),
+) -> io::Result<()> {
     let mut header = [0u8; 6];
     loop {
         stream.read_exact(&mut header)?;
@@ -247,6 +291,10 @@ fn read_packets(mut stream: impl Read, inbox: &Sender<Packet>, count: &AtomicU64
         }
         let mut data = vec![0u8; len];
         stream.read_exact(&mut data)?;
+        heard();
+        if from == HEARTBEAT_ID {
+            continue;
+        }
         count.fetch_add(1, Ordering::Relaxed);
         if inbox.send((from, data)).is_err() {
             return Ok(());
@@ -276,12 +324,24 @@ mod tests {
         write_packet(&mut wire, 1, b"trade").unwrap_or_else(|e| panic!("{e}"));
         write_packet(&mut wire, 0, b"").unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = mpsc::channel();
-        let end = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0));
+        let end = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut || {});
         assert_eq!(end.map_err(|e| e.kind()), Err(io::ErrorKind::UnexpectedEof));
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             vec![(1, b"trade".to_vec()), (0, Vec::new())]
         );
+    }
+
+    #[test]
+    fn heartbeats_are_heard_but_never_reach_the_core() {
+        let mut wire = Vec::new();
+        write_packet(&mut wire, HEARTBEAT_ID, b"").unwrap_or_else(|e| panic!("{e}"));
+        write_packet(&mut wire, 1, b"trade").unwrap_or_else(|e| panic!("{e}"));
+        let (tx, rx) = mpsc::channel();
+        let mut heard = 0;
+        let _ = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut || heard += 1);
+        assert_eq!(heard, 2);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![(1, b"trade".to_vec())]);
     }
 
     #[test]
@@ -291,7 +351,7 @@ mod tests {
         wire.extend_from_slice(&0u16.to_le_bytes());
         let (tx, _rx) = mpsc::channel();
         assert_eq!(
-            read_packets(wire.as_slice(), &tx, &AtomicU64::new(0)).map_err(|e| e.kind()),
+            read_packets(wire.as_slice(), &tx, &AtomicU64::new(0), &mut || {}).map_err(|e| e.kind()),
             Err(io::ErrorKind::InvalidData)
         );
         assert!(write_packet(&mut Vec::new(), 0, &vec![0; MAX_PACKET + 1]).is_err());

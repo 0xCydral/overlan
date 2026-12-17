@@ -16,6 +16,10 @@ const MAX_NACKS: u32 = 4;
 const MAX_HELD: usize = 90;
 /// Frames older than this behind the newest are forgotten.
 const FORGET: u32 = 300;
+/// A run of this many frames missing in a row is a dropped connection, not
+/// loss: repairing it would show old pictures, so a key frame is asked for
+/// at once.
+const MAX_REPAIR_SPAN: u32 = 30;
 
 /// A complete frame, ready for the decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,8 +210,16 @@ impl Repair {
                 return None;
             }
         };
-        self.overdue = None;
+        // The wait carries over to the next frame when that one is missing
+        // too: a chain of late repairs must not add up to seconds of lag.
+        let held = self.overdue.take();
         self.next = Some(next.wrapping_add(1));
+        let following = next.wrapping_add(1);
+        if !self.frames.get(&following).is_some_and(Partial::complete)
+            && self.newest.is_some_and(|(newest, _)| newest > following)
+        {
+            self.overdue = held;
+        }
         self.counts.missed += u32::try_from(partial.count.saturating_sub(partial.arrived)).unwrap_or(0);
         if self.helped.contains(&next) {
             self.counts.resent += 1;
@@ -237,6 +249,18 @@ impl Repair {
         let (Some(next), Some((newest, newest_at))) = (self.next, self.newest) else {
             return requests;
         };
+        let span = newest.wrapping_sub(next);
+        if span > MAX_REPAIR_SPAN && span < u32::MAX / 2 {
+            tracing::debug!(
+                from = next,
+                to = newest,
+                "pictures stopped for a while: asking for a key frame"
+            );
+            self.counts.given_up += 1;
+            self.give_up();
+            requests.key = true;
+            return requests;
+        }
         if self
             .overdue
             .is_some_and(|since| now.duration_since(since) >= patience)
@@ -342,8 +366,9 @@ mod tests {
             .collect()
     }
 
+    #[allow(clippy::cast_possible_truncation)] // any bytes will do
     fn frame(number: u32, key: bool, size: usize, parity: u8) -> (Vec<u8>, Vec<(Fragment, Vec<u8>)>) {
-        let bitstream: Vec<u8> = (0..size).map(|i| (i as u32 * 31 + number) as u8).collect();
+        let bitstream: Vec<u8> = (0..size).map(|i| (i * 31 + number as usize) as u8).collect();
         let datagrams = fragments(number, key, PICTURE, number * 16, &bitstream, parity);
         (bitstream, split(&datagrams))
     }
@@ -406,7 +431,10 @@ mod tests {
         assert_eq!(asked.nacks, vec![(2, vec![0, 1])]);
         assert!(!asked.key);
         // Not again before a round trip.
-        assert!(repair.requests(later, retry, patience).nacks.is_empty());
+        assert_eq!(
+            repair.requests(later, retry, patience).nacks,
+            Vec::<(u32, Vec<u16>)>::new()
+        );
         // The copies arrive: both frames come out.
         for (mut f, d) in gone {
             f.resent = true;
@@ -434,5 +462,32 @@ mod tests {
             repair.push(f, d, later);
         }
         assert_eq!(repair.pop(later).map(|a| a.frame), Some(6));
+    }
+
+    #[test]
+    fn after_a_dropped_connection_a_key_frame_is_asked_for_at_once() {
+        let start = Instant::now();
+        let mut repair = Repair::default();
+        let (_, first) = frame(1, true, 100, 1);
+        for (f, d) in &first {
+            repair.push(f, d, start);
+        }
+        assert!(repair.pop(start).is_some());
+        // Everything shown: nothing to ask for.
+        let retry = Duration::from_millis(40);
+        let patience = Duration::from_millis(300);
+        let asked = repair.requests(start + Duration::from_millis(5), retry, patience);
+        assert!(asked.nacks.is_empty() && !asked.key);
+        // Two seconds of nothing, then pictures again: no NACKs for the old
+        // ones (they would only show the past), a key frame instead.
+        let back = start + Duration::from_secs(2);
+        let (_, later) = frame(121, false, 100, 1);
+        for (f, d) in &later {
+            repair.push(f, d, back);
+        }
+        let asked = repair.requests(back + Duration::from_millis(5), retry, patience);
+        assert!(asked.key);
+        assert_eq!(asked.nacks, Vec::<(u32, Vec<u16>)>::new());
+        assert!(repair.needs_key());
     }
 }

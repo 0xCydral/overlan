@@ -528,8 +528,8 @@ mod tests {
         let (mut all, f) = pieces(&datagrams);
         let (count, size) = (usize::from(f.count), f.size as usize);
         // A burst of three in a row: one per group.
-        for index in 3..6 {
-            all[index] = None;
+        for piece in &mut all[3..6] {
+            *piece = None;
         }
         for group in 0..3 {
             assert!(repair(&mut all, count, 3, size, group));

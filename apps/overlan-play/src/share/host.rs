@@ -39,6 +39,9 @@ const PING_EVERY: Duration = Duration::from_secs(1);
 const KEEP_FRAMES: usize = 120;
 /// A viewer's report older than this no longer counts.
 const REPORT_FRESH: Duration = Duration::from_secs(3);
+/// Key requests this soon after a viewer's first key frame went out may
+/// have crossed it on the way: not counted as loss.
+const KEY_SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct Viewer {
@@ -55,6 +58,9 @@ struct Viewer {
     ping_ms: Option<u32>,
     /// Their last report: fragments lost per thousand, and when.
     loss: Option<(u16, Instant)>,
+    /// When the first key frame since they sat down went out: before it
+    /// they cannot show anything, and asking for it is no sign of loss.
+    keyed: Option<Instant>,
     /// Their seat in the room: closes when they quit.
     seat: Option<Listener>,
 }
@@ -127,6 +133,7 @@ impl ShareHost {
     pub(crate) fn start(room: Room, port: u16, quality: Quality, name: &str) -> Result<Self> {
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
+        super::roomy(&socket);
         socket.set_nonblocking(true)?;
         tracing::info!(port, ?quality, "sharing the screen");
         Ok(Self {
@@ -230,6 +237,7 @@ impl ShareHost {
                 seen: now,
                 ping_ms: None,
                 loss: None,
+                keyed: None,
                 seat,
             });
             self.key = true;
@@ -362,14 +370,23 @@ impl ShareHost {
                         .is_none_or(|t| now.duration_since(t) > KEY_REQUEST_GAP)
                     {
                         self.key = true;
-                        // A picture lost for good: the network may be
-                        // struggling.
-                        self.rate.loss(now);
+                        // A picture lost for good (not the first one a new
+                        // viewer waits for): the network may be struggling.
+                        if viewer
+                            .keyed
+                            .is_some_and(|sent| now.duration_since(sent) > KEY_SETTLE)
+                        {
+                            self.rate.loss(now);
+                        }
                     }
                 }
                 Some(Packet::Nack { frame, missing }) => {
                     self.figures.nacks += 1;
-                    self.resend(frame, &missing, from);
+                    // On a full connection copies only add to the queue;
+                    // the viewer skips to a key frame instead.
+                    if !self.rate.congested(now) {
+                        self.resend(frame, &missing, from);
+                    }
                 }
                 Some(Packet::Report {
                     loss_permille,
@@ -456,13 +473,22 @@ impl ShareHost {
         if key {
             self.key = false;
             self.last_key = Some(now);
+            for viewer in &mut self.viewers {
+                viewer.keyed.get_or_insert(now);
+            }
             self.figures.keys += 1;
         }
         self.figures.pictures += 1;
         self.frame = self.frame.wrapping_add(1);
         // Key frames are big and everything after them needs them: more
         // parity for them.
-        let group = quality::parity_group(self.worst_loss(now));
+        // On a full connection more parity only adds to what is dropped.
+        let loss = if self.rate.congested(now) {
+            0
+        } else {
+            self.worst_loss(now)
+        };
+        let group = quality::parity_group(loss);
         let group = if key { group.div_ceil(2) } else { group };
         self.figures.parity_group = group;
         let parity = wire::parity_for(bitstream.len().div_ceil(wire::CHUNK).max(1), group);

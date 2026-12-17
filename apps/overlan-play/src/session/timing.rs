@@ -91,6 +91,37 @@ pub(crate) fn wanted_delay(
     late.saturating_sub(rewind).max(base).min(MAX_DELAY.max(base))
 }
 
+/// Frames this game still owes the others after GGRS said it runs ahead.
+///
+/// Sitting the frames out at once freezes the picture and drains the sound;
+/// instead the debt is paid by running slower (as [`Ahead`] does) until it
+/// is gone. A new recommendation replaces an older one, never adds to it.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Debt {
+    frames: f64,
+}
+
+impl Debt {
+    /// GGRS recommends sitting out `frames`.
+    pub(crate) fn owe(&mut self, frames: u32) {
+        self.frames = self.frames.max(f64::from(frames));
+    }
+
+    pub(crate) fn owed(self) -> bool {
+        self.frames > 0.0
+    }
+
+    /// How much longer than usual the next frame should take.
+    pub(crate) fn pace(self) -> f64 {
+        if self.owed() { 1.0 + MAX_SLOWDOWN } else { 1.0 }
+    }
+
+    /// A frame ran at `pace`: what it took beyond a frame pays the debt.
+    pub(crate) fn pay(&mut self, pace: f64) {
+        self.frames = (self.frames - (pace - 1.0).max(0.0)).max(0.0);
+    }
+}
+
 /// Raises the delay at once when the connection needs more, lowers it only
 /// after `CALM_CHECKS` checks in a row that need less (each change is felt).
 #[derive(Debug, Clone, Copy)]
@@ -189,5 +220,22 @@ mod tests {
         assert_eq!(control.check(2), None);
         assert_eq!(control.check(2), None);
         assert_eq!(control.check(2), Some(3));
+    }
+
+    #[test]
+    fn a_wait_is_paid_by_running_slower_not_by_freezing() {
+        let mut debt = Debt::default();
+        assert!((debt.pace() - 1.0).abs() < f64::EPSILON);
+        debt.owe(3);
+        debt.owe(1); // a smaller, later advice does not add up
+        let mut frames = 0;
+        while debt.owed() {
+            let pace = debt.pace();
+            assert!(pace <= 1.0 + MAX_SLOWDOWN + f64::EPSILON);
+            debt.pay(pace);
+            frames += 1;
+        }
+        // Three frames at 12% slower: about 25 frames, half a second.
+        assert!((24..=26).contains(&frames), "{frames}");
     }
 }

@@ -55,6 +55,15 @@ frontend to load an older save state, replay the frames with the real
 buttons and continue, all within one frame. Replayed frames are silent and
 only the newest picture is shown.
 
+The input delay chosen in the room is a floor: every 300 frames the delay
+follows the measured ping and jitter (half the round trip plus the jitter, in
+frames, minus the one or two frames a rollback can hide at the cost this PC
+pays for a replayed frame), up to 6 frames. It rises at once and falls after
+three calm checks. When one player runs ahead of the other (GGRS's
+smoothed frame advantage beyond 0.3 frames), the one ahead slows down by up
+to 12% instead of stopping for whole frames, and the sound is resampled to
+the same pace so it neither starves nor piles up.
+
 Every game must start identical: same core build, same game file, same
 core options and no cartridge save (rollback sessions neither load nor
 write saves, except the linked GBAs, which carry every player's save).
@@ -80,24 +89,40 @@ players minus one join without a copy of the game or an emulator
 (`--join <ip>` alone). Each
 frame the host encodes the picture with OpenH264 (BSD, built from source:
 baseline profile, no frame skipping, key frames every 300 frames and on
-request) and the sound with IMA ADPCM, and sends both over UDP to every
+request; a bit rate change keeps the encoder) and the sound with IMA ADPCM, and sends both over UDP to every
 seated viewer. Video frames are cut into datagrams of at most 1100 bytes
-(under the tunnel MTU) and put back together by the viewer; a frame with a
-missing piece is dropped and the viewer asks for a key frame. Viewers send
+(under the tunnel MTU) and put back together by the viewer. Each frame
+carries XOR parity: fragment *i* belongs to group *i mod g* and every group
+has one parity datagram, so one loss per group is rebuilt without a round
+trip (*g* goes from 10 at no loss to 2 at heavy loss, following the worst
+viewer's reported loss). A piece still missing is asked for again (NACK,
+up to 4 times, from the host's last 120 frames) until roughly two and a half
+round trips have passed; only then does the viewer skip to a key frame
+(at once after more than 30 frames missing in a row, a dropped connection,
+whose old pictures are not worth showing).
+Pictures are decoded on a receiving thread and handed to the window as they
+come; lost sound blocks are covered by repeating the last one quietly, then
+silence, so the sound queue never drains on loss. Viewers send
 their buttons every frame; the host feeds them into the game as players 2,
 3 and 4, so no virtual controller driver is involved. Bit rate follows the
 picture size (1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
 Mbit/s above) times the host's quality: High 1.8x, Medium 1x, Low 0.5x and
 30 pictures a second, or Automatic, which backs off 25% when a viewer
-loses a picture and climbs 15% after 10 s without loss (0.4x to 1.8x).
+loses a picture (repairs not counted), when its smoothed packet loss
+passes 8% or when its packets queue up more than 40 ms twice in a row, and
+climbs 15% after 10 s without loss (0.4x to 1.8x). Viewers report loss and
+queueing (from the host's send stamps) every 500 ms.
 Controller ports follow the highest seat taken (multitaps plug in when a
 third player joins). Viewers leave as soon as their seat connection
 closes.
 
-Packets: `"OS" | version | kind`, then per kind: video (frame, index, count,
-key flag, width, height, aspect x1000, data), audio (seq, sample rate,
-ADPCM block), input (seq, buttons), key request, hello (every second),
-bye, ping and pong (a stamp echoed back: both sides show their ping). The
+Packets (version 3): `"OS" | version | kind`, then per kind: video (frame,
+index, count, parity group, flags: key and resent, width, height, aspect
+x1000, send stamp, frame size, data; indexes past `count` are parity),
+audio (seq, sample rate, ADPCM block), input (seq, buttons, send stamp),
+key request, hello (every second), bye, ping and pong (a stamp echoed back:
+both sides show their ping), NACK (frame, missing indexes) and report
+(loss per mille, queueing in ms). The
 host only listens to the addresses that took a seat in its room.
 
 ### Link cable
@@ -108,7 +133,9 @@ its own save; the core hands the frontend the bytes that cross the cable and
 the frontend delivers them to the other player's core. Packets travel over
 the room's TCP connection (reliable and ordered, as the interface requires), framed
 as `u32 length | u16 sender id | payload`. The host is player 0 and the one
-who joins is player 1.
+who joins is player 1. A quiet cable sends an empty packet from sender
+65535 every second, so a connection that stops carrying anything shows as
+unstable after 3 s.
 
 gpSP's `gpsp_serial` option picks the cable protocol: `mul_poke` (Pokémon
 generation 3 cable), `rfu` (wireless adapter), `mul_aw1`/`mul_aw2` (Advance
@@ -328,7 +355,7 @@ core build, then answers with the player number, its UDP port, the input
 delay, its core options (rollback needs identical settings) and its name.
 The seat connection then stays open (see "Waiting room"); for the link
 cable it carries the cable instead. Rooms refuse players of another
-protocol version (2 since rooms took more than two players), and new
+protocol version (3 since the shared screen repairs lost pictures), and new
 players once the game started.
 
 The lobby crate is MIT/Apache: the proprietary app uses it to look into
