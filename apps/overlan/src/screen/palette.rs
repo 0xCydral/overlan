@@ -21,6 +21,8 @@ use crate::play::library::Game;
 
 /// The id of the search box, to focus it when the menu opens.
 pub(crate) const INPUT: &str = "command-menu";
+/// The id of the results list, to keep the highlighted result in view.
+pub(crate) const LIST: &str = "command-menu-results";
 /// Most results shown.
 const MAX_RESULTS: usize = 9;
 /// Width of the menu.
@@ -79,6 +81,11 @@ pub(crate) struct Item {
 impl State {
     pub(crate) fn query(&self) -> &str {
         &self.query
+    }
+
+    /// The index of the highlighted result.
+    pub(crate) const fn selected(&self) -> usize {
+        self.selected
     }
 
     /// Applies `msg`; returns the result to open, if any.
@@ -343,6 +350,7 @@ pub(crate) fn view<'a>(
         container(input).padding([14.0, 16.0]),
         divider(),
         scrollable(container(list).padding(6))
+            .id(LIST)
             .direction(overlan_ui::style::scrollable::direction())
             .style(overlan_ui::style::scrollable::scrollable)
             .height(Length::Shrink),

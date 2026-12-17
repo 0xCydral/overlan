@@ -542,7 +542,17 @@ impl App {
             self.snapshot.as_ref().map_or(&[][..], |s| s.members.as_slice()),
             owner,
         );
+        let moved = matches!(msg, palette::Msg::Move(_));
         match state.update(msg, items.len()) {
+            // Keep the highlighted result in view in a long list.
+            None if moved && items.len() > 1 => {
+                #[allow(clippy::cast_precision_loss)]
+                let y = state.selected() as f32 / (items.len() - 1) as f32;
+                iced::widget::operation::snap_to(
+                    palette::LIST,
+                    iced::widget::scrollable::RelativeOffset { x: 0.0, y },
+                )
+            }
             None => Task::none(),
             Some(choice) => {
                 self.palette = None;
