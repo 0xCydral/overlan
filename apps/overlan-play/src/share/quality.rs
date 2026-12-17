@@ -47,9 +47,6 @@ const LOSS_GAP: Duration = Duration::from_secs(2);
 /// No loss for this long: try a higher bitrate.
 const CALM: Duration = Duration::from_secs(10);
 
-/// Loss (per thousand) a viewer reports when the connection is full rather
-/// than merely lossy: back off.
-const CONGESTED_LOSS: f64 = 80.0;
 /// Pictures arriving this much later than the quickest ones: a queue is
 /// building up on the way.
 const CONGESTED_QUEUE_MS: u16 = 40;
@@ -140,7 +137,9 @@ impl Rate {
         if dropping || queued_ms >= CONGESTED_QUEUE_MS {
             self.congested_until = Some(now + CONGESTION_HOLD);
         }
-        if dropping || self.loss_average >= CONGESTED_LOSS || self.queued_reports >= 2 {
+        // Random loss without a queue is for parity and repairs; only loss
+        // that comes with a growing queue means the link carries too much.
+        if dropping || self.queued_reports >= 2 {
             self.loss(now);
         } else if self.loss_average >= 10.0 || queued_ms >= 15 {
             // Not calm: no climbing for now.
@@ -342,6 +341,17 @@ mod tests {
         assert!(rate.scale(later) < 0.8);
         assert!(parity_group(0) > parity_group(20));
         assert!(parity_group(20) > parity_group(200));
+    }
+
+    #[test]
+    fn sustained_random_loss_does_not_lower_the_picture_quality() {
+        let start = Instant::now();
+        let mut rate = Rate::new(Quality::Auto);
+        for report in 0..10 {
+            rate.report(180, 0, start + Duration::from_millis(report * 500));
+        }
+        assert!((rate.scale(start + Duration::from_secs(5)) - 1.0).abs() < f64::EPSILON);
+        assert!(!rate.congested(start + Duration::from_secs(5)));
     }
 
     #[test]
