@@ -7,6 +7,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # See apps/overlan-play/build.rs.
+  OVERLAN_REQUIRE_NASM: "1"
 
 jobs:
   linux:
@@ -19,8 +21,11 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - name: Dependencies
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev pkg-config nasm
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Builds from before nasm was required hold a plain-C OpenH264.
+          prefix-key: v1-nasm
       - run: cargo build --release --locked -p overlan-server -p overlan-service -p overlan -p overlan-play
       - name: Package
         run: |
@@ -64,7 +69,14 @@ jobs:
           # third_party/mgba: Overlan Play's built-in GBAs.
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
+      - name: nasm (OpenH264's fast paths)
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          Add-Content $env:GITHUB_PATH "C:\Program Files\NASM"
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-nasm
       - run: cargo build --release --locked -p overlan-service -p overlan -p overlan-play
       - name: Download and verify Wintun
         shell: pwsh

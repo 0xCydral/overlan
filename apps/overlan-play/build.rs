@@ -6,6 +6,21 @@
 
 use std::path::PathBuf;
 
+/// OpenH264 quietly falls back to plain C when `nasm` is missing, which makes
+/// the shared screen's encoder about twice as slow. Release builds set
+/// `OVERLAN_REQUIRE_NASM` so that never ships unnoticed.
+fn require_nasm() {
+    println!("cargo:rerun-if-env-changed=OVERLAN_REQUIRE_NASM");
+    if std::env::var_os("OVERLAN_REQUIRE_NASM").is_none() {
+        return;
+    }
+    let found = std::process::Command::new("nasm")
+        .arg("-v")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    assert!(found, "OVERLAN_REQUIRE_NASM is set but nasm is not on the PATH");
+}
+
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mgba = root.join("../../third_party/mgba");
@@ -16,6 +31,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/ol_link.c");
     println!("cargo:rerun-if-changed=native/ol_link.h");
     println!("cargo:rerun-if-env-changed=CMAKE");
+    require_nasm();
 
     let mut config = cmake::Config::new(&mgba);
     config.profile("Release").build_target("mgba");

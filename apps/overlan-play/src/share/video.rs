@@ -161,6 +161,37 @@ impl VideoDecoder {
 mod tests {
     use super::*;
 
+    /// Encoding speed on a busy 720p picture that changes every frame:
+    /// `cargo test --release -p overlan-play encode_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn encode_speed() -> Result<()> {
+        let (width, height) = (1280u32, 720u32);
+        let mut seed = 0x2545_f491_u32;
+        let mut frame = picture(width, height, 0);
+        let mut encoder = VideoEncoder::for_frame(None, &frame, 1.0)?.context("no encoder")?;
+        let frames = 120;
+        let started = std::time::Instant::now();
+        for n in 0..frames {
+            // Scroll the picture and scatter fresh 16x16 blocks, like a race.
+            frame.pixels.rotate_left(width as usize * 4 + 3);
+            for _ in 0..400 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let (bx, by) = (seed % (width / 16), (seed >> 8) % (height / 16));
+                for y in 0..16 {
+                    let row = ((by * 16 + y) * width + bx * 16) as usize;
+                    frame.pixels[row..row + 16].fill(seed & 0x00ff_ffff);
+                }
+            }
+            encoder.encode(&frame, n == 0)?;
+        }
+        let per_frame = started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+        println!("encode 1280x720: {per_frame:.1} ms per frame");
+        Ok(())
+    }
+
     fn picture(width: u32, height: u32, shade: u32) -> Frame {
         let pixels = (0..width * height)
             .map(|i| {
