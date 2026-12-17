@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, key::Named};
 use iced::widget::{column, container};
-use iced::{Element, Event, Length, Point, Size, Subscription, Task, Theme, clipboard, event, window};
+use iced::{Element, Event, Length, Rectangle, Size, Subscription, Task, Theme, clipboard, event, window};
 use overlan_ipc::{
     AdminCommand, ChatMessage, Endpoint, Event as ServiceEvent, Failure, FailureCode, InviteInfo,
     RequestKind, Response, Role, ServerStats, ServiceMessage, Snapshot, Status, UpdateInfo,
@@ -114,7 +114,7 @@ pub(crate) enum Message {
     ShowMember(u32),
     /// Copy a text to the clipboard.
     CopyText(String),
-    OpenMenu(Point, MenuTarget),
+    OpenMenu(Rectangle, MenuTarget),
     CloseMenu,
     OpenPalette,
     /// Connect or disconnect this device.
@@ -176,7 +176,7 @@ struct Toast {
 /// A context menu that is open.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OpenMenu {
-    at: Point,
+    at: Rectangle,
     target: MenuTarget,
 }
 
@@ -347,13 +347,18 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     fn handle(&mut self, message: Message) -> Task<Message> {
-        // Anything the user does closes an open context menu.
+        // Escape closes an open context menu and nothing else.
+        if matches!(message, Message::Key(keyboard::Key::Named(Named::Escape), _))
+            && self.menu.take().is_some()
+        {
+            return Task::none();
+        }
+        // Anything the user does, or a resize, closes an open context menu.
         if !matches!(
             message,
             Message::Frame(_)
                 | Message::Ipc(_)
                 | Message::PlayTick
-                | Message::Resized(_)
                 | Message::ToastExpired(_)
                 | Message::CoverFetched(..)
                 | Message::LibraryScanned(_)

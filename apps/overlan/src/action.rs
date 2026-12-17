@@ -4,7 +4,7 @@
 //! `update` returns an [`Action`] and the application carries it out, which
 //! keeps every screen a plain state machine.
 
-use iced::Point;
+use iced::Rectangle;
 use overlan_ipc::RequestKind;
 
 use crate::i18n::Lang;
@@ -79,8 +79,9 @@ pub(crate) enum Action {
     SetAdvanced(bool),
     /// Overlan Play work, in order.
     Play(Vec<crate::screen::play::Request>),
-    /// Open the context menu of `MenuTarget` at a window position.
-    OpenMenu(Point, MenuTarget),
+    /// Open the context menu of `MenuTarget` next to a window rectangle (a
+    /// button, or the pointer as an empty rectangle).
+    OpenMenu(Rectangle, MenuTarget),
     /// Go to another section.
     Navigate(Tab),
     /// Fetch cover art for the library, or stop.

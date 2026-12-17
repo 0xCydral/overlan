@@ -13,6 +13,7 @@ use overlan_ui::theme::{color, font};
 use overlan_ui::widget::avatar::{avatar, kbd};
 use overlan_ui::widget::button::{Size, Variant, button as ui_button};
 use overlan_ui::widget::kit::{Tab as TabItem, Tone, pill, tab_bar};
+use overlan_ui::widget::menu::anchored;
 use overlan_ui::widget::scroll::scroll;
 use overlan_ui::widget::section::divider;
 use overlan_ui::widget::tooltip::{Position, explain_with, tip};
@@ -156,13 +157,13 @@ fn network<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Message> {
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    let open = button(content)
-        .padding([6.0, 8.0])
-        .on_press(Message::OpenMenu(
-            iced::Point::new(56.0, 56.0),
-            MenuTarget::Network,
-        ))
-        .style(|_theme, status| button_style::row(false, RADIUS, status));
+    let open = anchored(
+        button(content)
+            .padding([6.0, 8.0])
+            .on_press(Message::OpenMenu(iced::Rectangle::default(), MenuTarget::Network))
+            .style(|_theme, status| button_style::row(false, RADIUS, status)),
+        |at| Message::OpenMenu(at, MenuTarget::Network),
+    );
     explain_with(
         open,
         Some(Icon::Globe),
@@ -246,19 +247,19 @@ fn now_playing<'a>(ctx: &Ctx<'_>, title: &str) -> Element<'a, Message> {
 }
 
 /// This device: its avatar opens the same menu as the network.
-fn me<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Message> {
+fn me(snapshot: &Snapshot) -> Element<'_, Message> {
     let Some(me) = &snapshot.me else {
         return space().into();
     };
     let online = snapshot.status == Status::Connected;
     tip(
-        button(avatar(&me.name, 32.0, Some(online), color::BG))
-            .padding(2)
-            .on_press(Message::OpenMenu(
-                iced::Point::new(ctx.window.width - 240.0, 56.0),
-                MenuTarget::Network,
-            ))
-            .style(|_theme, status| button_style::row(false, 999.0, status)),
+        anchored(
+            button(avatar(&me.name, 32.0, Some(online), color::BG))
+                .padding(2)
+                .on_press(Message::OpenMenu(iced::Rectangle::default(), MenuTarget::Network))
+                .style(|_theme, status| button_style::row(false, 999.0, status)),
+            |at| Message::OpenMenu(at, MenuTarget::Network),
+        ),
         format!("{} \u{b7} {}", me.name, me.address),
         Position::Bottom,
     )
@@ -274,7 +275,7 @@ pub(crate) fn header<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, bar: Header<'_>)
     if let Some((title, _)) = bar.running {
         top = top.push(now_playing(ctx, title));
     }
-    top = top.push(search(ctx)).push(me(ctx, snapshot));
+    top = top.push(search(ctx)).push(me(snapshot));
 
     let tab = |tab: Tab, key: Key, badge: u32| TabItem {
         label: lang.t(key).to_owned(),

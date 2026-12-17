@@ -7,7 +7,7 @@
 //! explains itself on hover.
 
 use iced::widget::{column, container, row, space, stack, text};
-use iced::{Alignment, Element, Length, Point};
+use iced::{Alignment, Element, Length, Rectangle};
 use overlan_ipc::{
     DirectState, Hosting, Member, PathInfo, PathKind, PathRole, Quality as LinkQuality, RequestKind, Role,
     RouteInfo, RouteReason, Snapshot, Status, Transport,
@@ -55,7 +55,7 @@ pub(crate) struct State {
 pub(crate) enum Msg {
     /// Open a member's page, or go back to the list.
     Select(Option<u32>),
-    Menu(Point, u32),
+    Menu(Rectangle, u32),
     Copy(String),
     OpenForm,
     CloseForm,
@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn a_right_click_opens_the_members_menu() {
         let mut state = State::default();
-        let at = Point::new(5.0, 6.0);
+        let at = Rectangle::new(iced::Point::new(5.0, 6.0), iced::Size::ZERO);
         assert_eq!(
             state.update(Msg::Menu(at, 9)),
             Some(Action::OpenMenu(at, MenuTarget::Member(9)))
