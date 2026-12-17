@@ -24,11 +24,7 @@ impl Timing {
     /// Average and worst, in milliseconds, for the log.
     pub(crate) fn show(&self) -> String {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        format!(
-            "{:.1}/{:.1}",
-            ms(self.total / self.count.max(1)),
-            ms(self.worst)
-        )
+        format!("{:.1}/{:.1}", ms(self.total / self.count.max(1)), ms(self.worst))
     }
 }
 
@@ -63,7 +59,11 @@ pub(crate) fn due(since: Instant, now: Instant) -> bool {
 /// Kilobits a second of `bytes` over `since..now`.
 pub(crate) fn kbps(bytes: u64, since: Instant, now: Instant) -> u64 {
     let seconds = now.duration_since(since).as_secs_f64().max(0.001);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
     let kbps = (bytes as f64 * 8.0 / 1000.0 / seconds) as u64;
     kbps
 }

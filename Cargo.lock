@@ -3751,6 +3751,7 @@ dependencies = [
  "glutin-winit",
  "libloading 0.9.1",
  "openh264",
+ "openh264-sys2",
  "overlan-lobby",
  "raw-window-handle",
  "sdl3-sys",

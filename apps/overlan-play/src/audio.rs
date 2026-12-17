@@ -15,6 +15,8 @@ const MAX_RATE_BEND: f64 = 0.005;
 const TARGET_FRAMES: f64 = 3.0;
 /// Never buffer more than this, in seconds (older sound is dropped).
 const MAX_SECONDS: f64 = 0.2;
+/// Sound queued beyond this many times the target is cut back to it.
+const PILE_UP: f64 = 2.5;
 
 type Shared = Arc<Mutex<VecDeque<f32>>>;
 
@@ -31,6 +33,8 @@ pub(crate) struct Audio {
     limit: usize,
     /// Volume, 0.0 to 1.0.
     gain: f32,
+    /// How much longer than usual frames take now (see [`Audio::set_pace`]).
+    pace: f64,
     scaled: Vec<i16>,
 }
 
@@ -64,6 +68,7 @@ impl Audio {
             target: frame * TARGET_FRAMES,
             limit,
             gain: 1.0,
+            pace: 1.0,
             scaled: Vec::new(),
         }
     }
@@ -71,6 +76,13 @@ impl Audio {
     /// The core changed its sample rate.
     pub(crate) fn set_input_rate(&mut self, in_rate: f64) {
         self.resampler = Resampler::new(in_rate, self.out_rate);
+    }
+
+    /// Frames take `pace` times as long as usual for now (a netplay game
+    /// letting the others catch up): the sound is stretched to match, so
+    /// it slows down a touch instead of running dry and crackling.
+    pub(crate) fn set_pace(&mut self, pace: f64) {
+        self.pace = pace.clamp(0.8, 1.25);
     }
 
     /// Sets the volume (0.0 to 1.0).
@@ -108,8 +120,18 @@ impl Audio {
         let queued = (buffer.len() / 2) as f64;
         let error = ((self.target - queued) / self.target).clamp(-1.0, 1.0);
         self.resampler
-            .process(samples, 1.0 - MAX_RATE_BEND * error, &mut buffer);
-        let excess = buffer.len().saturating_sub(self.limit);
+            .process(samples, (1.0 - MAX_RATE_BEND * error) / self.pace, &mut buffer);
+        // Far more than the target (sound that piled up while nothing
+        // played, or a burst from the network): skip to the target at once
+        // instead of bending for many seconds with the sound lagging behind.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // small sizes
+        let target = self.target as usize * 2;
+        let limit = if queued > self.target * PILE_UP {
+            target
+        } else {
+            self.limit
+        };
+        let excess = buffer.len().saturating_sub(limit);
         buffer.drain(..excess - excess % 2);
     }
 }

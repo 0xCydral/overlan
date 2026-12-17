@@ -1,6 +1,11 @@
 //! The sharing side: runs the game, streams it to every viewer and plays
 //! their buttons as players 2, 3, 4…
+//!
+//! The stream itself ([`ShareHost::send_frame`]) only needs a picture and
+//! its sound, so any source of pictures can use it; [`ShareHost::step`] and
+//! [`ShareHost::send`] connect it to the emulator.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -9,10 +14,11 @@ use anyhow::{Context, Result};
 use overlan_lobby::{Heard, Listener, Room};
 
 use super::adpcm;
-use super::stats::{self, Timing};
-use super::quality::{Quality, Rate};
+use super::quality::{self, Quality, Rate};
+use super::stats::{self, Spread, Timing};
 use super::video::VideoEncoder;
 use super::wire::{self, Packet, Picture};
+use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
 use crate::session::{News, PlayerView, Signal, Status};
@@ -20,6 +26,8 @@ use crate::session::{News, PlayerView, Signal, Status};
 /// A viewer silent for this long has left (their seat in the room usually
 /// says so much sooner).
 const VIEWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// A viewer silent for this long has connection trouble.
+const VIEWER_UNSTABLE: Duration = Duration::from_secs(2);
 /// Key frame requests closer than this are served once.
 const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
 /// Viewers hear from the host at least this often, even while the game
@@ -27,6 +35,10 @@ const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// How often the host measures each viewer's ping.
 const PING_EVERY: Duration = Duration::from_secs(1);
+/// Frames kept to send again when a viewer asks (about two seconds).
+const KEEP_FRAMES: usize = 120;
+/// A viewer's report older than this no longer counts.
+const REPORT_FRESH: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 struct Viewer {
@@ -37,8 +49,12 @@ struct Viewer {
     name: String,
     pad: Pad,
     seq: Option<u32>,
+    /// When the newest controls were read on the viewer (not yet played).
+    pad_stamp: Option<u32>,
     seen: Instant,
     ping_ms: Option<u32>,
+    /// Their last report: fragments lost per thousand, and when.
+    loss: Option<(u16, Instant)>,
     /// Their seat in the room: closes when they quit.
     seat: Option<Listener>,
 }
@@ -56,6 +72,8 @@ pub(crate) struct ShareHost {
     shown: u32,
     key: bool,
     last_key: Option<Instant>,
+    /// The datagrams of the last frames sent, to send again on request.
+    sent: VecDeque<(u32, Vec<Vec<u8>>)>,
     audio: adpcm::Encoder,
     audio_seq: u32,
     last_alive: Option<Instant>,
@@ -75,9 +93,16 @@ struct Figures {
     pictures: u32,
     keys: u32,
     key_requests: u32,
+    nacks: u32,
+    /// Fragments sent again.
+    resent: u32,
     /// Bytes sent to all viewers (pictures, sound and the rest).
     bytes: u64,
     encode: Timing,
+    /// Viewer controls: from being read there to being played here (only
+    /// meaningful when both clocks agree, as in tests on one PC).
+    input: Spread,
+    parity_group: usize,
 }
 
 impl Figures {
@@ -87,8 +112,12 @@ impl Figures {
             pictures: 0,
             keys: 0,
             key_requests: 0,
+            nacks: 0,
+            resent: 0,
             bytes: 0,
             encode: Timing::default(),
+            input: Spread::default(),
+            parity_group: 0,
         }
     }
 }
@@ -110,6 +139,7 @@ impl ShareHost {
             shown: 0,
             key: true,
             last_key: None,
+            sent: VecDeque::new(),
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
             last_alive: None,
@@ -122,7 +152,7 @@ impl ShareHost {
         })
     }
 
-    /// Changes the picture quality (the next picture is a key frame).
+    /// Changes the picture quality.
     pub(crate) fn set_quality(&mut self, quality: Quality) {
         if quality != self.rate.quality() {
             tracing::info!(?quality, "shared picture quality changed");
@@ -130,36 +160,51 @@ impl ShareHost {
         }
     }
 
+    /// Runs one frame of the game with the host's and every viewer's
+    /// controls.
     pub(crate) fn step(&mut self, core: &mut Core, local: Pad) {
-        let now = Instant::now();
-        self.seat_newcomers(now);
-        self.receive(now);
-        self.drop_leavers(now);
-
-        // Enough controller ports for the highest seat taken.
-        let ports = self
-            .viewers
-            .iter()
-            .map(|v| usize::from(v.player))
-            .max()
-            .unwrap_or(1)
-            .max(2);
+        let ports = self.poll();
         if ports != self.ports {
             self.ports = ports;
             core.prepare_players(ports);
         }
-
-        let viewers: Vec<(u8, Pad)> = self.viewers.iter().map(|v| (v.player, v.pad)).collect();
+        let pads = self.pads();
         host::with(|h| {
             h.inputs = [Pad::default(); host::MAX_PORTS];
             h.inputs[0] = local;
-            for (player, pad) in viewers {
+            for (player, pad) in pads {
                 if let Some(slot) = h.inputs.get_mut(usize::from(player.saturating_sub(1))) {
                     *slot = pad;
                 }
             }
         });
         core.run();
+    }
+
+    /// Follows the room and the viewers' packets; returns the controller
+    /// ports needed (enough for the highest seat taken).
+    pub(crate) fn poll(&mut self) -> usize {
+        let now = Instant::now();
+        self.seat_newcomers(now);
+        self.receive(now);
+        self.drop_leavers(now);
+        self.viewers
+            .iter()
+            .map(|v| usize::from(v.player))
+            .max()
+            .unwrap_or(1)
+            .max(2)
+    }
+
+    /// Every viewer's controls by player number, about to be played.
+    pub(crate) fn pads(&mut self) -> Vec<(u8, Pad)> {
+        let played = wire::wall_ms();
+        for viewer in &mut self.viewers {
+            if let Some(stamp) = viewer.pad_stamp.take() {
+                self.figures.input.add(f64::from(played.wrapping_sub(stamp)));
+            }
+        }
+        self.viewers.iter().map(|v| (v.player, v.pad)).collect()
     }
 
     fn seat_newcomers(&mut self, now: Instant) {
@@ -181,8 +226,10 @@ impl ShareHost {
                 name,
                 pad: Pad::default(),
                 seq: None,
+                pad_stamp: None,
                 seen: now,
                 ping_ms: None,
+                loss: None,
                 seat,
             });
             self.key = true;
@@ -212,14 +259,28 @@ impl ShareHost {
 
     /// Streams the frame that just ran, and its `sound`, to every viewer.
     pub(crate) fn send(&mut self, core: &Core, sound: &[i16]) -> Result<()> {
+        let aspect = core.av.geometry.aspect_ratio;
+        let sample_rate = core.av.timing.sample_rate;
+        host::with(|h| self.send_frame(&h.frame, aspect, sound, sample_rate))
+    }
+
+    /// Streams one picture (`aspect`: its display shape, 0 for its own) and
+    /// the sound that goes with it (interleaved stereo at `sample_rate`).
+    pub(crate) fn send_frame(
+        &mut self,
+        frame: &Frame,
+        aspect: f32,
+        sound: &[i16],
+        sample_rate: f64,
+    ) -> Result<()> {
         if self.viewers.is_empty() {
             return Ok(());
         }
         self.shown = self.shown.wrapping_add(1);
         if self.shown.is_multiple_of(self.rate.send_every()) || self.key {
-            self.send_picture(core)?;
+            self.send_picture(frame, aspect)?;
         }
-        self.send_sound(core.av.timing.sample_rate, sound);
+        self.send_sound(sample_rate, sound);
         let now = Instant::now();
         if self
             .last_alive
@@ -243,13 +304,20 @@ impl ShareHost {
             return;
         }
         let pings: Vec<Option<u32>> = self.viewers.iter().map(|v| v.ping_ms).collect();
+        let losses: Vec<Option<u16>> = self.viewers.iter().map(|v| v.loss.map(|l| l.0)).collect();
         tracing::info!(
             pictures = figures.pictures,
             keys = figures.keys,
             key_requests = figures.key_requests,
+            nacks = figures.nacks,
+            resent = figures.resent,
             kbps = stats::kbps(figures.bytes, figures.since, now),
             encode_ms = figures.encode.show(),
+            input_ms = figures.input.show(),
+            parity_group = figures.parity_group,
+            scale = format!("{:.2}", self.rate.current()),
             ?pings,
+            ?losses,
             "share host figures"
         );
         self.figures = Figures::new(now);
@@ -275,12 +343,15 @@ impl ShareHost {
             };
             viewer.seen = now;
             match Packet::decode(&buffer[..len]) {
-                Some(Packet::Input { seq, pad }) => {
+                Some(Packet::Input { seq, pad, stamp }) => {
                     if viewer
                         .seq
                         .is_none_or(|last| seq.wrapping_sub(last) < u32::MAX / 2 && seq != last)
                     {
                         viewer.seq = Some(seq);
+                        if viewer.pad != pad {
+                            viewer.pad_stamp = Some(stamp);
+                        }
                         viewer.pad = pad;
                     }
                 }
@@ -291,9 +362,21 @@ impl ShareHost {
                         .is_none_or(|t| now.duration_since(t) > KEY_REQUEST_GAP)
                     {
                         self.key = true;
-                        // A lost picture: the network may be struggling.
+                        // A picture lost for good: the network may be
+                        // struggling.
                         self.rate.loss(now);
                     }
+                }
+                Some(Packet::Nack { frame, missing }) => {
+                    self.figures.nacks += 1;
+                    self.resend(frame, &missing, from);
+                }
+                Some(Packet::Report {
+                    loss_permille,
+                    queued_ms,
+                }) => {
+                    viewer.loss = Some((loss_permille, now));
+                    self.rate.report(loss_permille, queued_ms, now);
                 }
                 Some(Packet::Ping { stamp }) => {
                     let _ = self.socket.send_to(&Packet::Pong { stamp }.encode(), from);
@@ -307,38 +390,69 @@ impl ShareHost {
         }
     }
 
-    fn send_picture(&mut self, core: &Core) -> Result<()> {
-        let aspect = core.av.geometry.aspect_ratio;
+    /// Sends fragments of a recent frame again to one viewer (`missing`
+    /// empty: all of it).
+    fn resend(&mut self, frame: u32, missing: &[u16], to: SocketAddr) {
+        let Some((_, datagrams)) = self.sent.iter().find(|(f, _)| *f == frame) else {
+            return; // too old: the viewer will ask for a key frame
+        };
+        let indices: Vec<usize> = if missing.is_empty() {
+            (0..datagrams.len()).collect()
+        } else {
+            missing.iter().map(|&i| usize::from(i)).collect()
+        };
+        let mut resent = 0;
+        let mut bytes = 0;
+        for index in indices {
+            if let Some(datagram) = datagrams.get(index) {
+                let mut copy = datagram.clone();
+                wire::mark_resent(&mut copy);
+                let _ = self.socket.send_to(&copy, to);
+                resent += 1;
+                bytes += copy.len() as u64;
+            }
+        }
+        self.figures.resent += resent;
+        self.figures.bytes += bytes;
+    }
+
+    /// The worst loss viewers reported lately, per thousand.
+    fn worst_loss(&self, now: Instant) -> u16 {
+        self.viewers
+            .iter()
+            .filter_map(|v| v.loss)
+            .filter(|(_, at)| now.duration_since(*at) < REPORT_FRESH)
+            .map(|(loss, _)| loss)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
         let now = Instant::now();
         let scale = self.rate.scale(now);
-        let (bitstream, key, picture) = host::with(|h| -> Result<_> {
-            let frame = &h.frame;
-            self.encoder = VideoEncoder::for_frame(self.encoder.take(), frame, scale)?;
-            let Some(encoder) = &mut self.encoder else {
-                return Ok((Vec::new(), false, None));
-            };
-            let begun = Instant::now();
-            let (bitstream, key) = encoder.encode(frame, self.key)?;
-            self.figures.encode.add(begun.elapsed());
-            let aspect = if aspect > 0.0 {
-                aspect
-            } else {
-                #[allow(clippy::cast_precision_loss)] // picture sizes are small
-                let ratio = frame.width as f32 / frame.height.max(1) as f32;
-                ratio
-            };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
-            let picture = Picture {
-                width: u16::try_from(frame.width & !1).unwrap_or(u16::MAX),
-                height: u16::try_from(frame.height & !1).unwrap_or(u16::MAX),
-                aspect_milli: (aspect * 1000.0).round() as u16,
-            };
-            Ok((bitstream, key, Some(picture)))
-        })?;
-        let Some(picture) = picture else { return Ok(()) };
+        self.encoder = VideoEncoder::for_frame(self.encoder.take(), frame, scale)?;
+        let Some(encoder) = &mut self.encoder else {
+            return Ok(());
+        };
+        let begun = Instant::now();
+        let (bitstream, key) = encoder.encode(frame, self.key)?;
+        self.figures.encode.add(begun.elapsed());
         if bitstream.is_empty() {
             return Ok(());
         }
+        let aspect = if aspect > 0.0 {
+            aspect
+        } else {
+            #[allow(clippy::cast_precision_loss)] // picture sizes are small
+            let ratio = frame.width as f32 / frame.height.max(1) as f32;
+            ratio
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
+        let picture = Picture {
+            width: u16::try_from(frame.width & !1).unwrap_or(u16::MAX),
+            height: u16::try_from(frame.height & !1).unwrap_or(u16::MAX),
+            aspect_milli: (aspect * 1000.0).round() as u16,
+        };
         if key {
             self.key = false;
             self.last_key = Some(now);
@@ -346,8 +460,19 @@ impl ShareHost {
         }
         self.figures.pictures += 1;
         self.frame = self.frame.wrapping_add(1);
-        for datagram in wire::fragments(self.frame, key, picture, &bitstream) {
-            self.broadcast(&datagram);
+        // Key frames are big and everything after them needs them: more
+        // parity for them.
+        let group = quality::parity_group(self.worst_loss(now));
+        let group = if key { group.div_ceil(2) } else { group };
+        self.figures.parity_group = group;
+        let parity = wire::parity_for(bitstream.len().div_ceil(wire::CHUNK).max(1), group);
+        let datagrams = wire::fragments(self.frame, key, picture, wire::wall_ms(), &bitstream, parity);
+        for datagram in &datagrams {
+            self.broadcast(datagram);
+        }
+        self.sent.push_back((self.frame, datagrams));
+        while self.sent.len() > KEEP_FRAMES {
+            self.sent.pop_front();
         }
         Ok(())
     }
@@ -394,6 +519,7 @@ impl ShareHost {
 
     /// The host and every viewer.
     pub(crate) fn players(&self) -> Vec<PlayerView> {
+        let now = Instant::now();
         let mut players = vec![PlayerView {
             number: 1,
             name: self.name.clone(),
@@ -406,7 +532,11 @@ impl ShareHost {
             number: usize::from(v.player),
             name: v.name.clone(),
             me: false,
-            signal: Signal::Good { ping_ms: v.ping_ms },
+            signal: if now.duration_since(v.seen) >= VIEWER_UNSTABLE {
+                Signal::Unstable
+            } else {
+                Signal::Good { ping_ms: v.ping_ms }
+            },
         }));
         players
     }

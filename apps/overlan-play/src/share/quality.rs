@@ -40,6 +40,25 @@ const LOSS_GAP: Duration = Duration::from_secs(2);
 /// No loss for this long: try a higher bitrate.
 const CALM: Duration = Duration::from_secs(10);
 
+/// Loss (per thousand) a viewer reports when the connection is full rather
+/// than merely lossy: back off.
+const CONGESTED_LOSS: f64 = 80.0;
+/// Pictures arriving this much later than the quickest ones: a queue is
+/// building up on the way.
+const CONGESTED_QUEUE_MS: u16 = 40;
+
+/// About how many data fragments share one parity fragment, for the loss a
+/// viewer reports (per thousand): more loss, more parity.
+pub(crate) fn parity_group(loss_permille: u16) -> usize {
+    match loss_permille {
+        0..=2 => 10,
+        3..=10 => 6,
+        11..=30 => 4,
+        31..=80 => 3,
+        _ => 2,
+    }
+}
+
 /// The bitrate scale in effect.
 #[derive(Debug)]
 pub(crate) struct Rate {
@@ -48,6 +67,10 @@ pub(crate) struct Rate {
     auto: f64,
     last_loss: Option<Instant>,
     last_change: Instant,
+    /// Loss the viewers report, smoothed (per thousand).
+    loss_average: f64,
+    /// Reports in a row that saw pictures queue up.
+    queued_reports: u32,
 }
 
 impl Rate {
@@ -57,6 +80,8 @@ impl Rate {
             auto: 1.0,
             last_loss: None,
             last_change: Instant::now(),
+            loss_average: 0.0,
+            queued_reports: 0,
         }
     }
 
@@ -72,6 +97,33 @@ impl Rate {
         self.last_loss = Some(now);
         self.last_change = now;
         self.auto = (self.auto * 0.75).max(AUTO_RANGE.0);
+    }
+
+    /// A viewer's report: fragments lost per thousand and how much the
+    /// pictures queue up on the way (see [`super::wire::Packet::Report`]).
+    /// Heavy loss or a growing queue means the connection carries less than
+    /// is sent: back off before pictures start to go missing.
+    pub(crate) fn report(&mut self, loss_permille: u16, queued_ms: u16, now: Instant) {
+        // One report covers half a second: a few pictures. Random loss is
+        // for parity and repairs to deal with; only lasting heavy loss or a
+        // queue that stays means the connection is full.
+        self.loss_average += (f64::from(loss_permille) - self.loss_average) * 0.25;
+        self.queued_reports = if queued_ms >= CONGESTED_QUEUE_MS {
+            self.queued_reports + 1
+        } else {
+            0
+        };
+        if self.loss_average >= CONGESTED_LOSS || self.queued_reports >= 2 {
+            self.loss(now);
+        } else if self.loss_average >= 10.0 || queued_ms >= 15 {
+            // Not calm: no climbing for now.
+            self.last_change = now;
+        }
+    }
+
+    /// The automatic scale now (for the log).
+    pub(crate) fn current(&self) -> f64 {
+        self.auto
     }
 
     /// The scale of the base bitrate to use now.
@@ -115,6 +167,27 @@ mod tests {
             rate.loss(start + LOSS_GAP * (step + 2));
         }
         assert!(rate.scale(start) >= AUTO_RANGE.0 - 0.03);
+    }
+
+    #[test]
+    fn reports_of_a_full_connection_back_off_and_mere_loss_does_not() {
+        let start = Instant::now();
+        let mut rate = Rate::new(Quality::Auto);
+        rate.report(10, 5, start);
+        assert!((rate.scale(start) - 1.0).abs() < f64::EPSILON);
+        rate.report(10, 60, start);
+        assert!(
+            (rate.scale(start) - 1.0).abs() < f64::EPSILON,
+            "one report is not enough"
+        );
+        rate.report(10, 60, start);
+        assert!(rate.scale(start) < 0.8);
+        // Some loss keeps it from climbing back.
+        let later = start + CALM + Duration::from_secs(1);
+        rate.report(60, 0, later);
+        assert!(rate.scale(later) < 0.8);
+        assert!(parity_group(0) > parity_group(20));
+        assert!(parity_group(20) > parity_group(200));
     }
 
     #[test]

@@ -25,6 +25,13 @@ pub(crate) fn bitrate(width: u32, height: u32) -> u32 {
     }
 }
 
+/// [`bitrate`] scaled.
+fn bits_per_second(size: (u32, u32), scale: f64) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few Mbit/s
+    let bps = (f64::from(bitrate(size.0, size.1)) * scale).round() as u32;
+    bps
+}
+
 /// Encodes the host's pictures.
 pub(crate) struct VideoEncoder {
     encoder: Encoder,
@@ -45,8 +52,7 @@ impl std::fmt::Debug for VideoEncoder {
 
 impl VideoEncoder {
     fn new(width: u32, height: u32, scale: f64) -> Result<Self> {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few Mbit/s
-        let bps = (f64::from(bitrate(width, height)) * scale).round() as u32;
+        let bps = bits_per_second((width, height), scale);
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bps))
             .max_frame_rate(FrameRate::from_hz(60.0))
@@ -77,7 +83,35 @@ impl VideoEncoder {
             Some(encoder) if encoder.size == size && (encoder.scale - scale).abs() < 0.01 => {
                 Ok(Some(encoder))
             }
+            Some(mut encoder) if encoder.size == size => {
+                encoder.set_scale(scale);
+                Ok(Some(encoder))
+            }
             _ => Self::new(size.0, size.1, scale).map(Some),
+        }
+    }
+
+    /// Changes the bitrate to `scale` times the usual one, keeping the
+    /// encoder: a new encoder would start with a (large) key frame.
+    #[allow(unsafe_code)] // the crate has no safe way to change the bitrate
+    fn set_scale(&mut self, scale: f64) {
+        let bps = bits_per_second(self.size, scale);
+        let mut info = openh264_sys2::SBitrateInfo {
+            iLayer: openh264_sys2::SPATIAL_LAYER_ALL,
+            iBitrate: i32::try_from(bps).unwrap_or(i32::MAX),
+        };
+        // SAFETY: the option takes a pointer to an `SBitrateInfo` that
+        // lives through the call.
+        let result = unsafe {
+            self.encoder
+                .raw_api()
+                .set_option(openh264_sys2::ENCODER_OPTION_BITRATE, (&raw mut info).cast())
+        };
+        if result == 0 {
+            tracing::debug!(bps, "video bitrate changed");
+            self.scale = scale;
+        } else {
+            tracing::warn!(result, "cannot change the video bitrate");
         }
     }
 

@@ -5,8 +5,9 @@
 
 pub(crate) mod adpcm;
 mod host;
-mod stats;
 pub(crate) mod quality;
+mod repair;
+mod stats;
 pub(crate) mod video;
 mod viewer;
 pub(crate) mod wire;

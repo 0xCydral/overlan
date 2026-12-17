@@ -20,6 +20,7 @@ use ggrs::{
 
 use overlan_lobby::{Heard, Listener, Notice, Room};
 
+use super::timing::{self, Ahead, DelayControl};
 use super::{News, PlayerView, Signal, Status};
 use crate::libretro::{Core, host};
 use crate::pad::Pad;
@@ -32,6 +33,9 @@ const NOTIFY_AFTER: Duration = Duration::from_secs(1);
 /// Quitting is noticed at once through the room, so this only covers a
 /// network that broke.
 const DROP_AFTER: Duration = Duration::from_secs(8);
+/// Every this many frames the games compare fingerprints of their state
+/// (desync detection).
+const CHECK_EVERY: i32 = 60;
 /// Players still not reached after this long are dropped so the others
 /// can play.
 const CONNECT_PATIENCE: Duration = Duration::from_secs(25);
@@ -84,6 +88,13 @@ pub(crate) struct Rollback {
     news: Vec<News>,
     /// The host keeps its room open so others see the game is on.
     room: Option<Room>,
+    /// How far ahead of each player this game runs (by handle).
+    ahead: Vec<Ahead>,
+    /// This player's input delay, following the connection.
+    delay: DelayControl,
+    /// The console's input delay: never less.
+    base_delay: usize,
+    frame_ms: f64,
 }
 
 /// Rewind figures, logged every [`STATS_EVERY`] frames.
@@ -103,6 +114,8 @@ struct Stats {
     /// States saved and the time it took.
     saves: u32,
     saving: Duration,
+    /// The lowest and highest ping seen, their sum and count.
+    pings: Option<(u128, u128, u128, u32)>,
 }
 
 const STATS_EVERY: u32 = 300;
@@ -143,7 +156,9 @@ impl Rollback {
             .with_input_delay(delay)
             .with_disconnect_notify_delay(NOTIFY_AFTER)
             .with_disconnect_timeout(DROP_AFTER)
-            .with_desync_detection_mode(DesyncDetection::On { interval: 60 });
+            .with_desync_detection_mode(DesyncDetection::On {
+                interval: CHECK_EVERY.unsigned_abs(),
+            });
         for (handle, player) in players.iter().enumerate() {
             let kind = player.address.map_or(PlayerType::Local, PlayerType::Remote);
             builder = builder.add_player(kind, handle)?;
@@ -165,6 +180,9 @@ impl Rollback {
                 }
             })
             .collect();
+        let count = players.len();
+        #[allow(clippy::cast_precision_loss)] // fps is ~50-60
+        let frame_ms = 1000.0 / fps as f64;
         Ok(Self {
             session,
             local,
@@ -178,6 +196,10 @@ impl Rollback {
             stats: Stats::default(),
             news: Vec::new(),
             room: None,
+            ahead: vec![Ahead::default(); count],
+            delay: DelayControl::new(delay),
+            base_delay: delay,
+            frame_ms,
         })
     }
 
@@ -200,6 +222,7 @@ impl Rollback {
         self.session.poll_remote_clients();
         self.handle_events();
         self.check_patience();
+        self.measure();
         if self.session.current_state() != SessionState::Running || self.desynced {
             return Ok(());
         }
@@ -216,20 +239,26 @@ impl Rollback {
                     .iter()
                     .filter(|r| matches!(r, GgrsRequest::AdvanceFrame { .. }))
                     .count();
+                if advances == 0 {
+                    // Too far ahead of the others: GGRS holds this frame.
+                    self.stats.stalled += 1;
+                }
                 let replayed = u32::try_from(advances.saturating_sub(1)).unwrap_or(u32::MAX);
                 for request in requests {
                     let saving = matches!(request, GgrsRequest::SaveGameState { .. });
                     let begun = Instant::now();
-                    run(core, request);
+                    run(core, request, CHECK_EVERY);
                     if saving {
                         self.stats.saves += 1;
                         self.stats.saving += begun.elapsed();
                     }
                 }
-                self.record(replayed, started.elapsed());
+                if advances > 0 {
+                    self.record(replayed, started.elapsed());
+                }
                 Ok(())
             }
-            // Too far ahead of the others: skip this frame.
+            // Older GGRS versions say "too far ahead" this way.
             Err(GgrsError::PredictionThreshold) => {
                 self.stats.stalled += 1;
                 Ok(())
@@ -427,16 +456,73 @@ impl Rollback {
                 avg_ms = ms(stats.busy / stats.frames.max(1)),
                 worst_ms = ms(stats.worst),
                 save_ms = ms(stats.saving / stats.saves.max(1)),
-                frames_ahead = self.session.frames_ahead(),
+                frames_ahead = format!("{:.2}", self.most_ahead()),
+                delay = self.delay.delay,
                 "netplay: last {STATS_EVERY} frames"
             );
+            self.adapt_delay();
             self.stats = Stats::default();
         }
     }
 
+    /// Follows how far ahead of the others this game runs and what the
+    /// connection is like (every frame).
+    fn measure(&mut self) {
+        for handle in 0..self.players.len() {
+            if handle == self.local || self.reach[handle] != Reach::Playing {
+                continue;
+            }
+            if let Ok(stats) = self.session.network_stats(handle) {
+                self.ahead[handle].measure(stats.local_frames_behind, stats.remote_frames_behind);
+                let pings = self.stats.pings.get_or_insert((stats.ping, stats.ping, 0, 0));
+                *pings = (
+                    pings.0.min(stats.ping),
+                    pings.1.max(stats.ping),
+                    pings.2 + stats.ping,
+                    pings.3 + 1,
+                );
+            }
+        }
+    }
+
+    /// The most frames this game runs ahead of a player still playing.
+    fn most_ahead(&self) -> f64 {
+        (0..self.players.len())
+            .filter(|&h| h != self.local && self.reach[h] == Reach::Playing)
+            .map(|h| self.ahead[h].frames())
+            .fold(0.0, f64::max)
+    }
+
+    /// Picks the input delay for what the last stats window saw (see
+    /// [`timing::wanted_delay`]).
+    fn adapt_delay(&mut self) {
+        let stats = &self.stats;
+        let Some((low, high, sum, count)) = stats.pings else {
+            return;
+        };
+        let run = stats.frames + stats.replayed;
+        if run == 0 {
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)] // pings are small
+        let (ping, jitter) = (sum as f64 / f64::from(count.max(1)), (high - low) as f64 / 2.0);
+        let cost = stats.busy.as_secs_f64() * 1000.0 / f64::from(run);
+        let wanted = timing::wanted_delay(self.base_delay, ping, jitter, self.frame_ms, cost);
+        if let Some(delay) = self.delay.check(wanted) {
+            match self.session.set_input_delay(self.local, delay) {
+                Ok(()) => tracing::info!(delay, ping, jitter, cost, "input delay changed"),
+                Err(error) => tracing::warn!(%error, "cannot change the input delay"),
+            }
+        }
+    }
+
+    /// How much longer than usual the next frame should take: this game
+    /// slows down while it runs ahead of the others (see [`timing::Ahead`]).
     pub(crate) fn pace(&self) -> f64 {
-        // Running a frame or more ahead: slow down 10% until back in step.
-        if self.session.frames_ahead() > 0 { 1.1 } else { 1.0 }
+        (0..self.players.len())
+            .filter(|&h| h != self.local && self.reach[h] == Reach::Playing)
+            .map(|h| self.ahead[h].pace())
+            .fold(1.0, f64::max)
     }
 }
 
@@ -528,7 +614,7 @@ impl SyncTest {
         match self.session.advance_frame() {
             Ok(requests) => {
                 for request in requests {
-                    run(core, request);
+                    run(core, request, 1);
                 }
                 if self.session.current_frame() % 600 == 0 {
                     tracing::info!(
@@ -579,22 +665,35 @@ impl SyncTest {
 }
 
 /// Carries out one request of the session.
-fn run(core: &mut Core, request: GgrsRequest<Netplay>) {
+fn run(core: &mut Core, request: GgrsRequest<Netplay>, check_every: i32) {
     match request {
         GgrsRequest::SaveGameState { cell, frame } => {
-            let state = core.save_state();
-            // The console's memory tells whether two games still match; a
-            // save state can also hold bookkeeping that differs harmlessly.
-            let checksum = core
-                .system_ram()
-                .map(checksum)
-                .or_else(|| state.as_deref().map(checksum));
+            // The cell holds an old state GGRS no longer needs: its buffer
+            // is reused (states of big consoles take megabytes).
+            let mut state = cell
+                .data()
+                .map(|mut old| std::mem::take(old.as_mut_dangerous()))
+                .unwrap_or_default();
+            let state = core.save_state_into(&mut state).then_some(state);
+            // Only the frames the games compare need a fingerprint (see
+            // `CHECK_EVERY`): it reads the whole memory. The console's
+            // memory tells whether two games still match; a save state can
+            // also hold bookkeeping that differs harmlessly.
+            let checksum = (frame.rem_euclid(check_every.max(1)) == 0)
+                .then(|| {
+                    core.system_ram()
+                        .map(checksum)
+                        .or_else(|| state.as_deref().map(checksum))
+                })
+                .flatten();
             cell.save(frame, state, checksum);
         }
-        GgrsRequest::LoadGameState { cell, frame } => match cell.load() {
-            Some(state) if core.load_state(&state) => {}
-            _ => tracing::warn!(frame, "could not rewind"),
-        },
+        GgrsRequest::LoadGameState { cell, frame } => {
+            let loaded = cell.data().is_some_and(|state| core.load_state(&state));
+            if !loaded {
+                tracing::warn!(frame, "could not rewind");
+            }
+        }
         GgrsRequest::AdvanceFrame { inputs } => {
             host::with(|h| {
                 h.inputs = [Pad::default(); host::MAX_PORTS];

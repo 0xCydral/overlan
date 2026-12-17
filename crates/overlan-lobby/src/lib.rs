@@ -41,7 +41,8 @@ pub const ROOM_PORT: u16 = 7312;
 /// Version of the room protocol.
 ///
 /// 2: rooms for more than two players, with a waiting room ([`Notice`]).
-pub const VERSION: u32 = 2;
+/// 3: the shared screen repairs lost pictures (its packets changed).
+pub const VERSION: u32 = 3;
 
 /// Longest request or answer line.
 const MAX_LINE: usize = 16 * 1024;
@@ -271,8 +272,10 @@ pub fn join(room: SocketAddr, joiner: Joiner<'_>, patience: Duration) -> Result<
             name: joiner.name.to_owned(),
         },
     )?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    match receive(&mut reader)? {
+    // Read the answer without a buffer: the host may send more right after
+    // it (a notice, the link cable's first bytes), and those bytes belong to
+    // the connection handed back.
+    match read_json_unbuffered(&mut stream)? {
         Answer::Seat(seat) => {
             stream.set_read_timeout(None)?;
             Ok((seat, stream))
@@ -705,6 +708,25 @@ fn read_json<T: for<'de> Deserialize<'de>>(reader: &mut impl BufRead) -> Result<
     serde_json::from_slice(&line).map_err(|_| Error::Protocol)
 }
 
+/// Reads one JSON line a byte at a time, so nothing after it is consumed.
+fn read_json_unbuffered<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T, Error> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if stream.read(&mut byte)? == 0 {
+            return Err(Error::Protocol);
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > MAX_LINE {
+            return Err(Error::Protocol);
+        }
+    }
+    serde_json::from_slice(&line).map_err(|_| Error::Protocol)
+}
+
 /// The address of a room on the member at `ip`.
 pub fn room_address(ip: IpAddr) -> SocketAddr {
     SocketAddr::new(ip, ROOM_PORT)
@@ -886,6 +908,39 @@ mod tests {
         let mut buffer = [0u8; 5];
         guest.stream.read_exact(&mut buffer)?;
         assert_eq!(&buffer, b"cable");
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_right_after_the_seat_stay_on_the_connection() -> Result<(), Error> {
+        // A host that answers and sends the cable's first bytes in one go.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let host = thread::spawn(move || -> io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut request = String::new();
+            reader.read_line(&mut request)?;
+            let seat = Answer::Seat(Seat {
+                mode: Mode::Link,
+                player: 2,
+                udp_port: 1,
+                delay: 2,
+                options: BTreeMap::new(),
+                host_name: String::new(),
+            });
+            let mut bytes = serde_json::to_vec(&seat).map_err(io::Error::other)?;
+            bytes.extend_from_slice(b"\ncable");
+            stream.write_all(&bytes)?;
+            thread::sleep(Duration::from_millis(200));
+            Ok(())
+        });
+        let (seat, mut stream) = join(address, who("aa", "cc", 1), Duration::ZERO)?;
+        assert_eq!(seat.player, 2);
+        let mut buffer = [0u8; 5];
+        stream.read_exact(&mut buffer)?;
+        assert_eq!(&buffer, b"cable");
+        host.join().map_err(|_| Error::Protocol)??;
         Ok(())
     }
 

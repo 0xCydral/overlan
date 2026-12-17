@@ -350,7 +350,9 @@ impl App {
                 // A pause is not slowness.
                 self.speed = Speed::new();
             }
-            self.next_frame += self.frame_time.mul_f64(self.session.pace());
+            let pace = self.session.pace();
+            self.audio.set_pace(pace);
+            self.next_frame += self.frame_time.mul_f64(pace);
             frames += 1;
         }
         if now >= self.next_frame {
@@ -719,6 +721,16 @@ impl ApplicationHandler for App {
             } => self.mouse.button(state == ElementState::Pressed),
             WindowEvent::KeyboardInput { event, .. } => self.key(&event, event_loop),
             _ => {}
+        }
+    }
+
+    /// A shared screen's picture is ready: show it now, not at the next
+    /// frame of this window's clock.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+        if self.session.collect_picture()
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
         }
     }
 

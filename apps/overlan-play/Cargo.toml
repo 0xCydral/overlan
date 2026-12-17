@@ -41,6 +41,8 @@ sdl3-sys = { version = "0.7", default-features = false, features = [
 ] }
 ggrs = "0.13"
 openh264 = "0.9"
+# Raw encoder options (the bitrate changes without restarting the encoder).
+openh264-sys2 = "0.9"
 glutin = "0.32"
 glutin-winit = "0.5"
 glow = "0.16"
