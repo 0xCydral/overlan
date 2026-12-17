@@ -417,13 +417,8 @@ fn way_row<'a>(lang: Lang, option: &Option_, index: usize, enabled: bool) -> Ele
     if option.recommended {
         title = title.push(pill(Tone::Accent, lang.t(Key::Recommended), false));
     }
-    let action = button(lang.t(option.button))
-        .variant(if option.recommended {
-            Variant::Primary
-        } else {
-            Variant::Secondary
-        })
-        .on_press_maybe(enabled.then_some(Msg::Start(index, option.way)));
+    let action =
+        button(lang.t(option.button)).on_press_maybe(enabled.then_some(Msg::Start(index, option.way)));
     container(
         row![
             icon_box(option.icon, 44.0),
