@@ -112,6 +112,8 @@ struct Lockstep {
     delay: usize,
     /// Checks in a row that found a shorter delay would do.
     calmer: u32,
+    /// The frame the delay was last checked at (see `adapt_lockstep_delay`).
+    checked_at: i32,
     /// Frames the game waited for someone's buttons (stats).
     stalls: u32,
     /// Ticks lost to waiting that are not made up yet: when the buttons
@@ -215,13 +217,10 @@ impl Rollback {
             .with_input_delay(delay)
             .with_disconnect_notify_delay(NOTIFY_AFTER)
             .with_disconnect_timeout(DROP_AFTER)
-            .with_desync_detection_mode(if lockstep {
-                // Checksums come with saved states, which lockstep never takes.
-                DesyncDetection::Off
-            } else {
-                DesyncDetection::On {
-                    interval: CHECK_EVERY.unsigned_abs(),
-                }
+            // Lockstep saves no states, but fingerprints all the same (see
+            // `run_in_lockstep`).
+            .with_desync_detection_mode(DesyncDetection::On {
+                interval: CHECK_EVERY.unsigned_abs(),
             });
         // Lockstep keeps GGRS's prediction window and simply never runs a
         // frame early (see `advance`): GGRS's own lockstep (a window of 0)
@@ -273,6 +272,7 @@ impl Rollback {
             lockstep: lockstep.then_some(Lockstep {
                 delay,
                 calmer: 0,
+                checked_at: -1,
                 stalls: 0,
                 owed: 0,
             }),
@@ -378,11 +378,20 @@ impl Rollback {
     }
 
     /// Lockstep runs only frames everyone's buttons are in for, so it
-    /// never rewinds: a save is just bookkeeping, and a rewind would mean
-    /// a bug.
+    /// never rewinds: a save only carries the fingerprint, and a rewind
+    /// would mean a bug.
     fn run_in_lockstep(&mut self, core: &mut Core, request: GgrsRequest<Netplay>) {
         match request {
-            GgrsRequest::SaveGameState { cell, frame } => cell.save(frame, None, None),
+            GgrsRequest::SaveGameState { cell, frame } => {
+                // No state to keep, but a fingerprint of the consoles'
+                // memory now and then, which GGRS compares with the other
+                // PCs': a game that stopped matching theirs is told
+                // instead of going on as a different game.
+                let checksum = (frame.rem_euclid(CHECK_EVERY) == 0)
+                    .then(|| core.system_ram().map(checksum))
+                    .flatten();
+                cell.save(frame, None, checksum);
+            }
             GgrsRequest::LoadGameState { frame, .. } => {
                 tracing::error!(frame, "lockstep asked to rewind");
                 self.desynced = true;
@@ -396,9 +405,16 @@ impl Rollback {
         let Some(mut lockstep) = self.lockstep else {
             return;
         };
-        if self.session.current_frame() % i32::try_from(LOCKSTEP_CHECK_EVERY).unwrap_or(60) != 0 {
+        let frame = self.session.current_frame();
+        // Once per frame, even while the game waits on it: GGRS sends
+        // the frames a longer delay adds from the last input added, so a
+        // second change before the next input leaves a frame the other
+        // PCs never get, and the game waits for it forever.
+        if frame == lockstep.checked_at || frame % i32::try_from(LOCKSTEP_CHECK_EVERY).unwrap_or(60) != 0 {
             return;
         }
+        lockstep.checked_at = frame;
+        self.lockstep = Some(lockstep);
         let ping = (0..self.players.len())
             .filter(|&h| h != self.local)
             .filter_map(|h| self.ping(h))

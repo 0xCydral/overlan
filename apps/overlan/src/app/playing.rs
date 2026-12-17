@@ -139,9 +139,12 @@ impl App {
             if let Some(data) = self.play_data.clone() {
                 let updates = found.outdated.into_iter().map(|console| {
                     let data = data.clone();
-                    Task::perform(blocking(move || components::install(&data, console)), move |result| {
-                        Message::PlayUpdated(console, result.unwrap_or(Err(InstallError::Disk)))
-                    })
+                    Task::perform(
+                        blocking(move || components::install(&data, console)),
+                        move |result| {
+                            Message::PlayUpdated(console, result.unwrap_or(Err(InstallError::Disk)))
+                        },
+                    )
                 });
                 return Task::batch(updates.chain([self.scan_games()]));
             }
