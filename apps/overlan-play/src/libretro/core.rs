@@ -310,7 +310,6 @@ impl Core {
             core: self.library.clone(),
             game: self.game.clone(),
             system_dir: host::with(|h| h.system_dir()),
-            save_dir: host::with(|h| h.save_dir()),
             options: host::with(|h| h.option_overrides()),
             plugs: self.plugs.clone(),
         })

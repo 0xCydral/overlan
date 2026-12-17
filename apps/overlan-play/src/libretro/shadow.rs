@@ -40,7 +40,6 @@ pub(crate) struct Config {
     pub(crate) core: PathBuf,
     pub(crate) game: PathBuf,
     pub(crate) system_dir: PathBuf,
-    pub(crate) save_dir: PathBuf,
     pub(crate) options: BTreeMap<String, String>,
     /// The devices plugged into the ports of the real core.
     pub(crate) plugs: Vec<(usize, c_uint)>,
@@ -113,6 +112,7 @@ impl Shadow {
     /// one once the first state is loaded into it. [`ready`](Self::ready) tells
     /// when it can be used.
     pub(crate) fn start(config: &Config) -> Result<Self> {
+        sweep_leftovers();
         let dir = std::env::temp_dir().join(format!("overlan-play-{}-shadow", std::process::id()));
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (done_tx, done) = mpsc::channel::<Done>();
@@ -122,7 +122,6 @@ impl Shadow {
             core: config.core.clone(),
             game: config.game.clone(),
             system_dir: config.system_dir.clone(),
-            save_dir: config.save_dir.clone(),
             options: config.options.clone(),
             plugs: config.plugs.clone(),
         };
@@ -297,12 +296,35 @@ impl Drop for Shadow {
     }
 }
 
+/// Removes the second-core folders of earlier runs that did not end cleanly.
+/// The folder of a run still going is kept: Windows refuses to delete a
+/// loaded library, so its removal fails harmlessly.
+fn sweep_leftovers() {
+    let own = format!("overlan-play-{}-shadow", std::process::id());
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // Not one another run is creating right now.
+        let settled = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > Duration::from_secs(60)));
+        if settled && name != own && name.starts_with("overlan-play-") && name.ends_with("-shadow") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 struct Worker {
     dir: PathBuf,
     core: PathBuf,
     game: PathBuf,
     system_dir: PathBuf,
-    save_dir: PathBuf,
     options: BTreeMap<String, String>,
     plugs: Vec<(usize, c_uint)>,
 }
@@ -325,7 +347,9 @@ impl Worker {
     }
 
     fn run(self, jobs: &Receiver<Job>, done: &Sender<Done>, ready: &Sender<Result<()>>) {
-        host::reset(&self.system_dir, &self.save_dir, "Shadow", self.options.clone());
+        // Its own save folder: a speculative copy must never write the
+        // player's saves (some cores write their own files there).
+        host::reset(&self.system_dir, &self.dir, "Shadow", self.options.clone());
         let mut core = match self.open() {
             Ok(core) => {
                 let _ = ready.send(Ok(()));
