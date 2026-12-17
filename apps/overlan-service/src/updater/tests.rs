@@ -64,7 +64,7 @@ impl FakeSource {
 }
 
 impl Source for FakeSource {
-    fn manifest(&self) -> Result<SignedManifest, Error> {
+    fn manifest(&self, _channel: UpdateChannel) -> Result<SignedManifest, Error> {
         match &*self.published.lock().unwrap_or_else(|e| panic!("{e}")) {
             Published::Manifest(signed) => Ok(signed.clone()),
             Published::Nothing => Err(Error::NotFound),
@@ -194,7 +194,7 @@ impl Harness {
                     return result;
                 }
                 Event::Status(_) => {}
-                other @ Event::Applied { .. } => panic!("unexpected {other:?}"),
+                other @ (Event::Applied { .. } | Event::Selected { .. }) => panic!("unexpected {other:?}"),
             }
         }
     }
@@ -231,7 +231,7 @@ async fn a_new_release_is_downloaded_then_installed() {
     assert_eq!(status.attempts, 0);
     assert_eq!(h.source.downloads.load(Ordering::SeqCst), 1);
 
-    assert!(h.handle.apply(Some((1, 8)), true));
+    assert!(h.handle.apply(Some((1, 8)), true, "0.2.0"));
     // The attempt is counted before the answer.
     let status = h.next_status().await;
     assert_eq!(status.attempts, 1);
@@ -257,11 +257,60 @@ async fn a_new_release_is_downloaded_then_installed() {
 }
 
 #[tokio::test]
+async fn switching_during_a_download_discards_the_old_offer_and_queued_apply() {
+    let mut h = Harness::manual("switch", Published::Manifest(release(NEXT, BODY, &key())), BODY);
+    assert_eq!(h.check().await, Ok(Some(offered("0.2.0", false))));
+    assert!(h.handle.select(UpdateChannel::Nightly, (1, 10)));
+    assert!(h.handle.apply(None, false, "0.2.0"));
+    // The prior check may complete, but no ready state crosses the switch.
+    h.until_ready().await;
+    assert!(matches!(
+        h.next().await,
+        Event::Selected {
+            result: Ok(UpdateChannel::Nightly),
+            ..
+        }
+    ));
+    assert!(h.next_status().await.update.is_none());
+    assert!(matches!(
+        h.next().await,
+        Event::Applied {
+            result: Err(ApplyFailure::NothingReady),
+            ..
+        }
+    ));
+    assert!(h.check().await.is_err(), "Stable signature in the Nightly feed");
+    assert!(!h.dir.join("Overlan-Setup-0.2.0.exe").exists());
+    assert!(
+        h.launcher
+            .launched
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn failed_selection_keeps_the_previous_feed_and_offer() {
+    let mut h = Harness::manual(
+        "switch-failure",
+        Published::Manifest(release(NEXT, BODY, &key())),
+        BODY,
+    );
+    h.check().await.unwrap_or_else(|e| panic!("{e}"));
+    h.until_ready().await;
+    std::fs::create_dir(h.dir.join("channel.tmp")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(h.handle.select(UpdateChannel::Nightly, (1, 11)));
+    assert!(matches!(h.next().await, Event::Selected { result: Err(_), .. }));
+    assert_eq!(h.check().await, Ok(Some(offered("0.2.0", true))));
+}
+
+#[tokio::test]
 async fn the_app_is_only_reopened_when_it_was_open() {
     let mut h = Harness::manual("no-gui", Published::Manifest(release(NEXT, BODY, &key())), BODY);
     h.check().await.unwrap_or_else(|e| panic!("{e}"));
     h.until_ready().await;
-    assert!(h.handle.apply(None, false));
+    assert!(h.handle.apply(None, false, "0.2.0"));
     let _ = h.next_status().await;
     assert!(matches!(h.next().await, Event::Applied { result: Ok(()), .. }));
     assert!(!h.dir.join("relaunch-gui").exists());
@@ -303,7 +352,7 @@ async fn a_manifest_signed_with_another_key_is_refused_and_nothing_is_downloaded
     assert!(h.check().await.is_err());
     assert_eq!(h.source.downloads.load(Ordering::SeqCst), 0);
     // And nothing can be applied.
-    assert!(h.handle.apply(Some((1, 9)), false));
+    assert!(h.handle.apply(Some((1, 9)), false, "0.2.0"));
     assert!(matches!(
         h.next().await,
         Event::Status(Status { update: None, .. })
@@ -337,7 +386,7 @@ async fn a_download_that_is_not_the_signed_installer_is_discarded() {
         .map(|d| d.flatten().map(|e| e.file_name()).collect())
         .unwrap_or_default();
     assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
-    assert!(h.handle.apply(None, false));
+    assert!(h.handle.apply(None, false, "0.2.0"));
     loop {
         match h.next().await {
             Event::Applied { result, .. } => {
@@ -345,7 +394,7 @@ async fn a_download_that_is_not_the_signed_installer_is_discarded() {
                 break;
             }
             Event::Status(status) => assert!(status.update.is_none_or(|u| !u.ready)),
-            other @ Event::Checked { .. } => panic!("unexpected {other:?}"),
+            other @ (Event::Checked { .. } | Event::Selected { .. }) => panic!("unexpected {other:?}"),
         }
     }
 }
@@ -398,7 +447,7 @@ async fn an_installer_downloaded_before_a_restart_is_ready_at_once() {
     };
     assert_eq!(status.update, Some(offered("0.2.0", true)));
     assert!(status.found_at_startup);
-    assert!(handle.apply(None, false));
+    assert!(handle.apply(None, false, "0.2.0"));
 }
 
 #[tokio::test]
@@ -408,7 +457,7 @@ async fn a_tampered_installer_is_not_started() {
     h.until_ready().await;
     std::fs::write(h.dir.join("Overlan-Setup-0.2.0.exe"), b"something else")
         .unwrap_or_else(|e| panic!("{e}"));
-    assert!(h.handle.apply(Some((1, 8)), true));
+    assert!(h.handle.apply(Some((1, 8)), true, "0.2.0"));
     let _ = h.next_status().await;
     match h.next().await {
         Event::Applied { result, .. } => {
@@ -440,7 +489,7 @@ async fn a_failed_start_counts_and_does_not_leave_the_marker() {
     );
     h.check().await.unwrap_or_else(|e| panic!("{e}"));
     h.until_ready().await;
-    assert!(h.handle.apply(None, true));
+    assert!(h.handle.apply(None, true, "0.2.0"));
     let status = h.next_status().await;
     assert_eq!(status.attempts, 1);
     assert!(matches!(

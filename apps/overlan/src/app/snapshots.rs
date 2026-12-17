@@ -83,6 +83,7 @@ fn snapshot(status: Status) -> Snapshot {
         chat: Vec::new(),
         problem: None,
         update: None,
+        update_channel: Some(overlan_ipc::UpdateChannel::Stable),
         connection: Some(ConnectionPrefs::default()),
         udp_retry_in_secs: None,
     }
@@ -810,6 +811,27 @@ fn scenes() -> Vec<Scene> {
                     ready: false,
                 });
             }
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Updates);
+            app
+        }),
+        scene("settings-updates-nightly", || {
+            let mut app = main_app(Lang::En, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.update_channel = Some(overlan_ipc::UpdateChannel::Nightly);
+            }
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Updates);
+            app
+        }),
+        scene("settings-updates-switching", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.pending.issue(
+                overlan_ipc::RequestKind::SetUpdateChannel {
+                    channel: overlan_ipc::UpdateChannel::Nightly,
+                },
+                Purpose::SetUpdateChannel,
+            );
             app.tab = Tab::Settings;
             app.settings.open(settings::Page::Updates);
             app

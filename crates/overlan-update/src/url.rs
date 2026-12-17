@@ -3,7 +3,7 @@
 //! The updater runs as `LocalSystem`, so it contacts nothing but the
 //! Overlan release repository and the GitHub hosts that serve its assets.
 
-use crate::{Error, Version};
+use crate::{Error, UpdateChannel, Version};
 
 /// Prefix of every installer URL a manifest may name.
 const DOWNLOAD_PREFIX: &str = "https://github.com/Jchnc/overlan-releases/releases/download/";
@@ -11,24 +11,36 @@ const DOWNLOAD_PREFIX: &str = "https://github.com/Jchnc/overlan-releases/release
 /// The installer URL of release `version` with file name `file`.
 #[must_use]
 pub fn installer_url(version: Version, file: &str) -> String {
-    format!("{DOWNLOAD_PREFIX}v{version}/{file}")
+    UpdateChannel::Stable.installer_url(version, file)
+}
+
+impl UpdateChannel {
+    /// The versioned release asset, never the rolling feed pointer.
+    #[must_use]
+    pub fn installer_url(self, version: Version, file: &str) -> String {
+        let suffix = match self {
+            Self::Stable => "",
+            Self::Nightly => "-nightly",
+        };
+        format!("{DOWNLOAD_PREFIX}v{version}{suffix}/{file}")
+    }
 }
 
 /// Checks that `url` is `https://github.com/Jchnc/overlan-releases/releases/
 /// download/v<version>/<file>.exe` with a plain file name: no query,
 /// fragment, extra segments or escapes. Binding the tag to the manifest
 /// version stops a manifest for one release from pointing at another's file.
-pub(crate) fn check_installer_url(url: &str, version: Version) -> Result<(), Error> {
+pub(crate) fn check_installer_url(url: &str, version: Version, channel: UpdateChannel) -> Result<(), Error> {
     let refuse = || Error::Url(url.chars().take(120).collect());
     let rest = url.strip_prefix(DOWNLOAD_PREFIX).ok_or_else(refuse)?;
-    let (tag, file) = rest.split_once('/').ok_or_else(refuse)?;
+    let (_, file) = rest.split_once('/').ok_or_else(refuse)?;
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     let file_ok = !file.is_empty()
         && file.len() <= 64
         && !file.starts_with('.')
         && file.chars().all(plain)
         && file.to_ascii_lowercase().ends_with(".exe");
-    if tag == format!("v{version}") && file_ok {
+    if file_ok && url == channel.installer_url(version, file) {
         Ok(())
     } else {
         Err(refuse())
@@ -71,7 +83,31 @@ mod tests {
     #[test]
     fn accepts_the_release_asset_of_the_same_version() {
         let url = installer_url(V, "Overlan-Setup.exe");
-        assert!(check_installer_url(&url, V).is_ok(), "{url}");
+        assert!(
+            check_installer_url(&url, V, UpdateChannel::Stable).is_ok(),
+            "{url}"
+        );
+    }
+
+    #[test]
+    fn nightly_uses_a_fixed_pointer_and_only_a_versioned_installer() {
+        let channel = UpdateChannel::Nightly;
+        assert_eq!(
+            channel.manifest_url(),
+            "https://github.com/Jchnc/overlan-releases/releases/download/nightly/latest.json"
+        );
+        assert_eq!(UpdateChannel::default().manifest_url(), crate::MANIFEST_URL);
+        let url = channel.installer_url(V, "Overlan-Setup.exe");
+        assert!(check_installer_url(&url, V, channel).is_ok());
+        assert!(check_installer_url(&url, V, UpdateChannel::Stable).is_err());
+        for bad in [
+            url.replace("v0.2.0-nightly", "nightly"),
+            url.replace("v0.2.0", "v0.3.0"),
+            url.replace("github.com", "example.org"),
+            format!("{url}?x=1"),
+        ] {
+            assert!(check_installer_url(&bad, V, channel).is_err());
+        }
     }
 
     #[test]
@@ -99,7 +135,12 @@ mod tests {
             String::new(),
         ];
         for url in bad {
-            assert!(check_installer_url(&url, V).is_err(), "{url} was accepted");
+            for channel in [UpdateChannel::Stable, UpdateChannel::Nightly] {
+                assert!(
+                    check_installer_url(&url, V, channel).is_err(),
+                    "{url} was accepted"
+                );
+            }
         }
     }
 

@@ -21,12 +21,15 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey as _;
-use overlan_update::{INSTALLER_NAME, PUBLIC_KEY, SignedManifest, Version, encode_hex, installer_url};
+use overlan_update::{INSTALLER_NAME, PUBLIC_KEY, SignedManifest, UpdateChannel, Version, encode_hex};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Parser)]
 #[command(name = "overlan-sign", version, about = "Signs Overlan update manifests")]
 struct Cli {
+    /// Sign or verify the Nightly domain and release tag instead of Stable.
+    #[arg(long, global = true)]
+    nightly: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -64,15 +67,21 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let channel = if cli.nightly {
+        UpdateChannel::Nightly
+    } else {
+        UpdateChannel::Stable
+    };
+    match cli.command {
         Command::Manifest {
             version,
             installer,
             notes_file,
             out,
             key,
-        } => manifest(&version, &installer, notes_file.as_deref(), &out, key),
-        Command::Verify { manifest, installer } => verify(&manifest, installer.as_deref()),
+        } => manifest(&version, &installer, notes_file.as_deref(), &out, key, channel),
+        Command::Verify { manifest, installer } => verify(&manifest, installer.as_deref(), channel),
         Command::PublicKey => say(&encode_hex(&PUBLIC_KEY)),
     }
 }
@@ -87,6 +96,7 @@ fn manifest(
     notes_file: Option<&Path>,
     out: &Path,
     key: Option<PathBuf>,
+    channel: UpdateChannel,
 ) -> Result<()> {
     let version = Version::parse(version)?;
     let bytes = fs::read(installer).with_context(|| format!("reading {}", installer.display()))?;
@@ -98,10 +108,10 @@ fn manifest(
     if key.verifying_key().to_bytes() != PUBLIC_KEY {
         bail!("the signing key does not match the public key embedded in the clients; refusing to sign");
     }
-    let signed = build(version, &bytes, notes.trim(), &key);
+    let signed = build(version, &bytes, notes.trim(), &key, channel);
     // What the clients will do: this must pass before anything is published.
     signed
-        .verify(&PUBLIC_KEY)
+        .verify_for(&PUBLIC_KEY, channel)
         .context("the signed manifest does not verify")?;
     fs::write(out, signed.to_json()?).with_context(|| format!("writing {}", out.display()))?;
     say(&format!(
@@ -111,22 +121,28 @@ fn manifest(
 }
 
 /// The signed manifest of `installer` as release `version`.
-fn build(version: Version, installer: &[u8], notes: &str, key: &SigningKey) -> SignedManifest {
+fn build(
+    version: Version,
+    installer: &[u8],
+    notes: &str,
+    key: &SigningKey,
+    channel: UpdateChannel,
+) -> SignedManifest {
     let mut manifest = SignedManifest {
         version: version.to_string(),
-        url: installer_url(version, INSTALLER_NAME),
+        url: channel.installer_url(version, INSTALLER_NAME),
         sha256: encode_hex(&Sha256::digest(installer)),
         size: installer.len() as u64,
         notes: notes.to_owned(),
         signature: String::new(),
     };
-    manifest.sign(key);
+    manifest.sign_for(key, channel);
     manifest
 }
 
-fn verify(path: &Path, installer: Option<&Path>) -> Result<()> {
+fn verify(path: &Path, installer: Option<&Path>, channel: UpdateChannel) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let verified = SignedManifest::from_json(&bytes)?.verify(&PUBLIC_KEY)?;
+    let verified = SignedManifest::from_json(&bytes)?.verify_for(&PUBLIC_KEY, channel)?;
     if let Some(installer) = installer {
         let data = fs::read(installer).with_context(|| format!("reading {}", installer.display()))?;
         if data.len() as u64 != verified.size() || Sha256::digest(&data).as_slice() != verified.sha256() {
@@ -164,10 +180,32 @@ mod tests {
     #[test]
     fn a_built_manifest_verifies_with_the_matching_public_key_only() {
         let key = SigningKey::from_bytes(&[5; 32]);
-        let manifest = build(Version::new(1, 2, 3), b"installer bytes", "notes", &key);
+        let manifest = build(
+            Version::new(1, 2, 3),
+            b"installer bytes",
+            "notes",
+            &key,
+            UpdateChannel::Stable,
+        );
         assert_eq!(manifest.size, 15);
         assert!(manifest.url.ends_with("/v1.2.3/Overlan-Setup.exe"));
         assert!(manifest.verify(&key.verifying_key().to_bytes()).is_ok());
         assert!(manifest.verify(&PUBLIC_KEY).is_err());
+    }
+
+    #[test]
+    fn nightly_requires_explicit_opt_in_to_verify() {
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let public = key.verifying_key().to_bytes();
+        let m = build(
+            Version::new(1, 2, 3),
+            b"installer",
+            "",
+            &key,
+            UpdateChannel::Nightly,
+        );
+        assert!(m.url.ends_with("/v1.2.3-nightly/Overlan-Setup.exe"));
+        assert!(m.verify(&public).is_err());
+        assert!(m.verify_for(&public, UpdateChannel::Nightly).is_ok());
     }
 }

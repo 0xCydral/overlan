@@ -15,6 +15,8 @@ repository.workspace = true
 workspace = true
 
 [features]
+# Experimental shared-screen congestion policy. Never enabled by default.
+nightly-streaming = []
 # Keep the console window (test builds with the guided start).
 console = []
 

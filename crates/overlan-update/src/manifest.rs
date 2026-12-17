@@ -4,7 +4,7 @@
 //! key order and escaping cannot change what was signed:
 //!
 //! ```text
-//! "overlan/update/1\0"
+//! "overlan/update/1\0" (Stable) or "overlan/update/nightly/1\0" (Nightly)
 //! then, each as u32 big-endian length followed by the bytes:
 //!   version, url, sha256 (lowercase hex), size (u64 big-endian), notes
 //! ```
@@ -17,7 +17,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::url::check_installer_url;
-use crate::{Error, Version, decode_hex};
+use crate::{Error, UpdateChannel, Version, decode_hex};
 
 /// Domain separation prefix of the signed bytes.
 const DOMAIN: &[u8] = b"overlan/update/1\0";
@@ -71,11 +71,18 @@ impl SignedManifest {
         serde_json::to_string_pretty(self).map_err(|e| Error::Malformed(e.to_string()))
     }
 
-    /// The bytes the signature covers.
+    /// The canonical bytes a Stable signature covers.
     #[must_use]
     pub fn signing_bytes(&self) -> Vec<u8> {
+        self.bytes_for(UpdateChannel::Stable)
+    }
+
+    fn bytes_for(&self, channel: UpdateChannel) -> Vec<u8> {
         let mut out = Vec::with_capacity(DOMAIN.len() + 64 + self.url.len() + self.notes.len() + 40);
-        out.extend_from_slice(DOMAIN);
+        out.extend_from_slice(match channel {
+            UpdateChannel::Stable => DOMAIN,
+            UpdateChannel::Nightly => b"overlan/update/nightly/1\0",
+        });
         let mut field = |bytes: &[u8]| {
             // Fields are validated to be far below 4 GiB before use; the
             // clamp only keeps this total for arbitrary input.
@@ -94,8 +101,14 @@ impl SignedManifest {
     /// Signs the manifest, replacing any signature it carried.
     #[cfg(feature = "sign")]
     pub fn sign(&mut self, key: &ed25519_dalek::SigningKey) {
+        self.sign_for(key, UpdateChannel::Stable);
+    }
+
+    /// Signs only for the chosen feed.
+    #[cfg(feature = "sign")]
+    pub fn sign_for(&mut self, key: &ed25519_dalek::SigningKey, channel: UpdateChannel) {
         use ed25519_dalek::Signer as _;
-        let signature = key.sign(&self.signing_bytes());
+        let signature = key.sign(&self.bytes_for(channel));
         self.signature = crate::encode_hex(&signature.to_bytes());
     }
 
@@ -109,13 +122,26 @@ impl SignedManifest {
     ///
     /// The signature does not match, or a field breaks its rules.
     pub fn verify(&self, public_key: &[u8; 32]) -> Result<VerifiedManifest, Error> {
+        self.verify_for(public_key, UpdateChannel::Stable)
+    }
+
+    /// Verifies a manifest against the locally selected feed.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a mismatched signature, release tag or invalid field.
+    pub fn verify_for(
+        &self,
+        public_key: &[u8; 32],
+        channel: UpdateChannel,
+    ) -> Result<VerifiedManifest, Error> {
         let key = VerifyingKey::from_bytes(public_key).map_err(|_| Error::Signature)?;
         let signature: [u8; 64] = decode_hex(&self.signature).ok_or(Error::Signature)?;
-        key.verify_strict(&self.signing_bytes(), &Signature::from_bytes(&signature))
+        key.verify_strict(&self.bytes_for(channel), &Signature::from_bytes(&signature))
             .map_err(|_| Error::Signature)?;
 
         let version = Version::parse(&self.version)?;
-        check_installer_url(&self.url, version)?;
+        check_installer_url(&self.url, version, channel)?;
         let sha256 = decode_hex::<32>(&self.sha256).ok_or(Error::HashFormat)?;
         if self.size == 0 || self.size > MAX_INSTALLER_BYTES {
             return Err(Error::Size(self.size));
@@ -219,6 +245,38 @@ mod tests {
         };
         manifest.sign(&key());
         manifest
+    }
+
+    #[test]
+    fn stable_signing_bytes_match_the_original_layout() {
+        let m = manifest("0.2.0");
+        let expected = [
+            b"overlan/update/1\0".as_slice(),
+            b"\x00\x00\x00\x050.2.0",
+            b"\x00\x00\x00\x54https://github.com/Jchnc/overlan-releases/releases/download/v0.2.0/Overlan-Setup.exe",
+            b"\x00\x00\x00\x40abababababababababababababababababababababababababababababababab",
+            b"\x00\x00\x00\x08\x00\x00\x00\x00\x00\x0f\x42\x40",
+            b"\x00\x00\x00\x0eFixes\nand more",
+        ].concat();
+        assert_eq!(m.signing_bytes(), expected);
+    }
+
+    #[test]
+    fn channel_binds_both_signature_and_immutable_tag() {
+        use crate::UpdateChannel::{Nightly, Stable};
+        let mut m = manifest("0.2.0");
+        assert!(m.signing_bytes().starts_with(b"overlan/update/1\0"));
+        assert!(m.verify_for(&public(), Nightly).is_err());
+        m.sign_for(&key(), Nightly);
+        assert!(matches!(m.verify_for(&public(), Nightly), Err(Error::Url(_))));
+        m.url = Nightly.installer_url(Version::new(0, 2, 0), INSTALLER_NAME);
+        m.sign_for(&key(), Nightly);
+        assert!(m.verify(&public()).is_err());
+        let release = m.verify_for(&public(), Nightly).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!release.is_update_for(Version::new(0, 2, 0)));
+        assert!(release.is_update_for(Version::new(0, 1, 9)));
+        m.sign_for(&key(), Stable);
+        assert!(matches!(m.verify(&public()), Err(Error::Url(_))));
     }
 
     #[test]

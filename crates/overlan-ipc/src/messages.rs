@@ -6,6 +6,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
+pub use overlan_update::UpdateChannel;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version; bumped on incompatible changes.
@@ -69,6 +70,18 @@ pub enum RequestKind {
     /// Install the downloaded update now. The service restarts and the app
     /// is reopened.
     ApplyUpdate,
+    /// Change future checks. Available only with a channel-aware snapshot.
+    SetUpdateChannel {
+        /// The selected release feed.
+        channel: UpdateChannel,
+    },
+    /// Install only the offer the user approved.
+    ApplyRelease {
+        /// Feed the offer came from.
+        channel: UpdateChannel,
+        /// Exact numeric release shown.
+        version: String,
+    },
     /// Change how this device connects (kept across restarts). Applied at
     /// once, without dropping the connection where possible.
     SetConnection {
@@ -273,7 +286,7 @@ pub struct UpdateInfo {
     pub version: String,
     /// Release notes (plain text, may be empty).
     pub notes: String,
-    /// Downloaded and verified: [`RequestKind::ApplyUpdate`] can start it.
+    /// Downloaded and verified: [`Snapshot::install_request`] can start it.
     pub ready: bool,
 }
 
@@ -562,6 +575,9 @@ pub struct Snapshot {
     /// A newer release, once found.
     #[serde(default)]
     pub update: Option<UpdateInfo>,
+    /// Selected feed, or None for old services and unsupported platforms.
+    #[serde(default)]
+    pub update_channel: Option<UpdateChannel>,
     /// The user's connection choices (`None` from services too old to
     /// have them).
     #[serde(default)]
@@ -570,6 +586,21 @@ pub struct Snapshot {
     /// when UDP is not being tried).
     #[serde(default)]
     pub udp_retry_in_secs: Option<u32>,
+}
+
+impl Snapshot {
+    /// Bind installation to the displayed offer, except on legacy services.
+    #[must_use]
+    pub fn install_request(&self) -> Option<RequestKind> {
+        let offer = self.update.as_ref().filter(|update| update.ready)?;
+        Some(match self.update_channel {
+            Some(channel) => RequestKind::ApplyRelease {
+                channel,
+                version: offer.version.clone(),
+            },
+            None => RequestKind::ApplyUpdate,
+        })
+    }
 }
 
 /// Something the service pushes to the GUI.
@@ -623,6 +654,13 @@ mod tests {
             },
             RequestKind::CheckForUpdates,
             RequestKind::ApplyUpdate,
+            RequestKind::SetUpdateChannel {
+                channel: UpdateChannel::Nightly,
+            },
+            RequestKind::ApplyRelease {
+                channel: UpdateChannel::Stable,
+                version: "0.2.0".into(),
+            },
             RequestKind::SetConnection {
                 connection: ConnectionPrefs {
                     transport: TransportChoice::Tcp,
@@ -720,6 +758,7 @@ mod tests {
             hosting: None,
             chat: Vec::new(),
             problem: None,
+            update_channel: Some(UpdateChannel::Nightly),
             update: Some(UpdateInfo {
                 version: "0.2.0".into(),
                 notes: "Fixes".into(),
@@ -822,6 +861,7 @@ mod tests {
             "members":[],"hosting":null,"chat":[],"problem":null}"#;
         let snapshot: Snapshot = serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(snapshot.update, None);
+        assert_eq!(snapshot.update_channel, None);
         assert_eq!(snapshot.connection, None);
         assert_eq!(snapshot.udp_retry_in_secs, None);
     }

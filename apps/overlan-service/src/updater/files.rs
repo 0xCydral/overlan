@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use overlan_update::policy::Attempt;
-use overlan_update::{MAX_MANIFEST_BYTES, SignedManifest, VerifiedManifest, Version};
+use overlan_update::{MAX_MANIFEST_BYTES, SignedManifest, UpdateChannel, VerifiedManifest, Version};
 use sha2::{Digest, Sha256};
 
 const PREFIX: &str = "Overlan-Setup-";
@@ -40,6 +40,24 @@ impl Files {
 
     pub(super) fn create(&self) -> io::Result<()> {
         fs::create_dir_all(&self.dir)
+    }
+
+    pub(super) fn channel(&self) -> UpdateChannel {
+        match fs::read(self.dir.join("channel")).as_deref() {
+            Ok(b"nightly") => UpdateChannel::Nightly,
+            _ => UpdateChannel::Stable,
+        }
+    }
+
+    pub(super) fn select(&self, channel: UpdateChannel) -> io::Result<()> {
+        let value: &[u8] = match channel {
+            UpdateChannel::Stable => b"stable",
+            UpdateChannel::Nightly => b"nightly",
+        };
+        self.create()?;
+        write_atomic(&self.dir.join("channel"), value)?;
+        self.prune(None);
+        Ok(())
     }
 
     pub(super) fn installer(&self, version: Version) -> PathBuf {
@@ -102,6 +120,7 @@ impl Files {
         &self,
         public_key: &[u8; 32],
         current: Version,
+        channel: UpdateChannel,
     ) -> Option<(SignedManifest, VerifiedManifest)> {
         let mut best: Option<(SignedManifest, VerifiedManifest)> = None;
         for entry in fs::read_dir(&self.dir).ok()?.flatten().take(MAX_CANDIDATES * 4) {
@@ -113,7 +132,7 @@ impl Files {
             let Some(signed) = read_manifest(&entry.path()) else {
                 continue;
             };
-            let Ok(verified) = signed.verify(public_key) else {
+            let Ok(verified) = signed.verify_for(public_key, channel) else {
                 continue;
             };
             // The file name must say what the signed manifest says.
@@ -263,7 +282,7 @@ mod tests {
         let files = temp("find");
         store(&files, V2, b"installer two");
         let (signed, verified) = files
-            .find_ready(&public(), V1)
+            .find_ready(&public(), V1, UpdateChannel::Stable)
             .unwrap_or_else(|| panic!("not found"));
         assert_eq!(verified.version(), V2);
         assert_eq!(signed.version, "0.2.0");
@@ -271,11 +290,42 @@ mod tests {
     }
 
     #[test]
+    fn restart_only_accepts_cached_installers_from_the_persisted_channel() {
+        let files = temp("channel");
+        assert_eq!(files.channel(), UpdateChannel::Stable);
+        store(&files, V2, b"stable");
+        files
+            .select(UpdateChannel::Nightly)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(!files.installer(V2).exists());
+        // Even when stale files survive cleanup, their signatures fail.
+        store(&files, V2, b"stable");
+        let restarted = Files::new(files.dir.clone());
+        assert_eq!(restarted.channel(), UpdateChannel::Nightly);
+        assert!(restarted.find_ready(&public(), V1, restarted.channel()).is_none());
+        let mut nightly = release(V2, b"nightly");
+        nightly.url = UpdateChannel::Nightly.installer_url(V2, INSTALLER_NAME);
+        nightly.sign_for(&key(), UpdateChannel::Nightly);
+        fs::write(files.part(V2), b"nightly").unwrap_or_else(|e| panic!("{e}"));
+        files.commit(&nightly, V2).unwrap_or_else(|e| panic!("{e}"));
+        assert!(restarted.find_ready(&public(), V1, restarted.channel()).is_some());
+        assert!(
+            restarted
+                .find_ready(&public(), V1, UpdateChannel::Stable)
+                .is_none()
+        );
+        restarted
+            .select(UpdateChannel::Stable)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(files.channel(), UpdateChannel::Stable);
+    }
+
+    #[test]
     fn nothing_is_ready_when_the_release_is_not_newer() {
         let files = temp("old");
         store(&files, V2, b"installer two");
-        assert!(files.find_ready(&public(), V2).is_none());
-        assert!(files.find_ready(&public(), V3).is_none());
+        assert!(files.find_ready(&public(), V2, UpdateChannel::Stable).is_none());
+        assert!(files.find_ready(&public(), V3, UpdateChannel::Stable).is_none());
     }
 
     #[test]
@@ -283,9 +333,9 @@ mod tests {
         let files = temp("tamper");
         store(&files, V2, b"installer two");
         fs::write(files.installer(V2), b"installer twO").unwrap_or_else(|e| panic!("{e}"));
-        assert!(files.find_ready(&public(), V1).is_none());
+        assert!(files.find_ready(&public(), V1, UpdateChannel::Stable).is_none());
         fs::write(files.installer(V2), b"short").unwrap_or_else(|e| panic!("{e}"));
-        assert!(files.find_ready(&public(), V1).is_none());
+        assert!(files.find_ready(&public(), V1, UpdateChannel::Stable).is_none());
     }
 
     #[test]
@@ -295,7 +345,7 @@ mod tests {
         signed.sign(&SigningKey::from_bytes(&[12; 32]));
         let json = signed.to_json().unwrap_or_else(|e| panic!("{e}"));
         fs::write(files.manifest(V2), json).unwrap_or_else(|e| panic!("{e}"));
-        assert!(files.find_ready(&public(), V1).is_none());
+        assert!(files.find_ready(&public(), V1, UpdateChannel::Stable).is_none());
     }
 
     #[test]
@@ -305,7 +355,7 @@ mod tests {
         // Pretend the 0.2.0 files are 0.3.0: names and contents disagree.
         fs::rename(files.manifest(V2), files.manifest(V3)).unwrap_or_else(|e| panic!("{e}"));
         fs::rename(files.installer(V2), files.installer(V3)).unwrap_or_else(|e| panic!("{e}"));
-        assert!(files.find_ready(&public(), V1).is_none());
+        assert!(files.find_ready(&public(), V1, UpdateChannel::Stable).is_none());
     }
 
     #[test]

@@ -3763,6 +3763,7 @@ dependencies = [
 name = "overlan-ipc"
 version = "0.14.1"
 dependencies = [
+ "overlan-update",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

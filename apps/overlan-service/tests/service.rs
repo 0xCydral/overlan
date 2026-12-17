@@ -19,7 +19,7 @@ use overlan_server::{ServerCore, State, StateStore};
 use overlan_service::updater::{Launcher, Source};
 use overlan_service::{Config, Interface, Options, Platform, Protection, UpdateSetup};
 use overlan_tun::{MemoryTun, MemoryTunHandle, TunConfig, TunError};
-use overlan_update::{INSTALLER_NAME, SignedManifest, VerifiedManifest, Version, encode_hex, installer_url};
+use overlan_update::{INSTALLER_NAME, SignedManifest, VerifiedManifest, Version, encode_hex};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -291,7 +291,10 @@ const INSTALLER: &[u8] = b"pretend this is Overlan-Setup.exe";
 struct Release(SignedManifest);
 
 impl Source for Release {
-    fn manifest(&self) -> Result<SignedManifest, overlan_update::Error> {
+    fn manifest(
+        &self,
+        _channel: overlan_update::UpdateChannel,
+    ) -> Result<SignedManifest, overlan_update::Error> {
         Ok(self.0.clone())
     }
 
@@ -322,21 +325,20 @@ impl Launcher for Installers {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_update_is_found_downloaded_and_installed_on_request() {
+fn update_setup(channel: overlan_ipc::UpdateChannel) -> (UpdateSetup, Arc<Installers>) {
     use sha2::Digest as _;
 
     let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
     let version = Version::new(9, 0, 0);
     let mut manifest = SignedManifest {
         version: version.to_string(),
-        url: installer_url(version, INSTALLER_NAME),
+        url: channel.installer_url(version, INSTALLER_NAME),
         sha256: encode_hex(&sha2::Sha256::digest(INSTALLER)),
         size: INSTALLER.len() as u64,
         notes: "A new release".into(),
         signature: String::new(),
     };
-    manifest.sign(&key);
+    manifest.sign_for(&key, channel);
     let installers = Arc::new(Installers::default());
     let setup = UpdateSetup {
         current: Version::new(0, 1, 0),
@@ -348,6 +350,58 @@ async fn an_update_is_found_downloaded_and_installed_on_request() {
         retry_after: Duration::from_secs(3600),
         reopen_delay: Duration::from_secs(1),
     };
+    (setup, installers)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_channel_switch_rejects_legacy_and_stale_requests() {
+    use overlan_ipc::UpdateChannel::{Nightly, Stable};
+
+    let (setup, installers) = update_setup(Nightly);
+    let mut device = start_device_with(Some(setup)).await;
+    assert_eq!(device.state().await.update_channel, Some(Stable));
+    let response = device
+        .request(RequestKind::SetUpdateChannel { channel: Nightly })
+        .await;
+    assert!(
+        matches!(response, Response::State(s) if s.update_channel == Some(Nightly) && s.update.is_none())
+    );
+    device
+        .wait_for("nightly ready", |s| s.update.as_ref().is_some_and(|u| u.ready))
+        .await;
+    for stale in [
+        RequestKind::ApplyUpdate,
+        RequestKind::ApplyRelease {
+            channel: Stable,
+            version: "9.0.0".into(),
+        },
+        RequestKind::ApplyRelease {
+            channel: Nightly,
+            version: "8.0.0".into(),
+        },
+    ] {
+        assert!(matches!(device.request(stale).await, Response::Error(f) if f.code == FailureCode::NoUpdate));
+    }
+    assert!(installers.0.lock().unwrap_or_else(|e| panic!("{e}")).is_empty());
+    assert_eq!(
+        device
+            .request(RequestKind::ApplyRelease {
+                channel: Nightly,
+                version: "9.0.0".into()
+            })
+            .await,
+        Response::Ok
+    );
+    assert!(
+        matches!(device.request(RequestKind::SetUpdateChannel { channel: Stable }).await,
+        Response::Error(f) if f.code == FailureCode::Busy)
+    );
+    device.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_is_found_downloaded_and_installed_on_request() {
+    let (setup, installers) = update_setup(overlan_ipc::UpdateChannel::Stable);
     let mut device = start_device_with(Some(setup)).await;
 
     // Nothing is offered, so nothing can be installed yet.

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use overlan_ipc::UpdateInfo;
 use overlan_update::policy::Attempt;
-use overlan_update::{Error, MANIFEST_URL, SignedManifest, VerifiedManifest, Version};
+use overlan_update::{Error, SignedManifest, UpdateChannel, VerifiedManifest, Version};
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 use tracing::{debug, info, warn};
@@ -44,7 +44,7 @@ pub trait Source: fmt::Debug + Send + Sync + 'static {
     /// # Errors
     ///
     /// The manifest could not be fetched or parsed.
-    fn manifest(&self) -> Result<SignedManifest, Error>;
+    fn manifest(&self, channel: UpdateChannel) -> Result<SignedManifest, Error>;
 
     /// Streams the installer into `out`, checking it against `manifest`.
     ///
@@ -55,8 +55,8 @@ pub trait Source: fmt::Debug + Send + Sync + 'static {
 }
 
 impl Source for overlan_update::Client {
-    fn manifest(&self) -> Result<SignedManifest, Error> {
-        self.fetch_manifest(MANIFEST_URL)
+    fn manifest(&self, channel: UpdateChannel) -> Result<SignedManifest, Error> {
+        self.fetch_manifest(channel.manifest_url())
     }
 
     fn download(&self, manifest: &VerifiedManifest, mut out: &mut dyn Write) -> Result<(), Error> {
@@ -119,6 +119,11 @@ impl UpdateSetup {
 pub(crate) enum Event {
     /// What is on offer changed.
     Status(Status),
+    /// Selection is durable; no previous offer survives a successful switch.
+    Selected {
+        reply_to: Reply,
+        result: Result<UpdateChannel, String>,
+    },
     /// A check asked for by a GUI finished (its manifest was read; the
     /// download may still run).
     Checked {
@@ -154,10 +159,15 @@ pub(crate) enum ApplyFailure {
 
 #[derive(Debug)]
 enum Command {
+    Select {
+        channel: UpdateChannel,
+        reply_to: Reply,
+    },
     Check {
         reply_to: Option<Reply>,
     },
     Apply {
+        expected: (UpdateChannel, String),
         reply_to: Option<Reply>,
         reopen_app: bool,
     },
@@ -167,9 +177,16 @@ enum Command {
 #[derive(Debug, Clone)]
 pub(crate) struct Handle {
     commands: mpsc::Sender<Command>,
+    pub(crate) channel: UpdateChannel,
 }
 
 impl Handle {
+    pub(crate) fn select(&self, channel: UpdateChannel, reply_to: Reply) -> bool {
+        self.commands
+            .try_send(Command::Select { channel, reply_to })
+            .is_ok()
+    }
+
     /// Asks for a check now. `false` when the task is not running.
     pub(crate) fn check(&self, reply_to: Option<Reply>) -> bool {
         self.commands.try_send(Command::Check { reply_to }).is_ok()
@@ -177,9 +194,13 @@ impl Handle {
 
     /// Asks to start the installer. `reopen_app`: a GUI is open, so the
     /// new service should open it again once it is up.
-    pub(crate) fn apply(&self, reply_to: Option<Reply>, reopen_app: bool) -> bool {
+    pub(crate) fn apply(&self, reply_to: Option<Reply>, reopen_app: bool, version: &str) -> bool {
         self.commands
-            .try_send(Command::Apply { reply_to, reopen_app })
+            .try_send(Command::Apply {
+                reply_to,
+                reopen_app,
+                expected: (self.channel, version.to_owned()),
+            })
             .is_ok()
     }
 }
@@ -191,8 +212,10 @@ pub(crate) fn spawn(setup: UpdateSetup, dir: PathBuf, events: mpsc::Sender<Event
     if let Err(e) = files.create() {
         warn!("could not create the updates folder: {e}");
     }
-    tokio::spawn(Updater::new(setup, files, events).run(rx));
-    Handle { commands }
+    let updater = Updater::new(setup, files, events);
+    let channel = updater.channel;
+    tokio::spawn(updater.run(rx));
+    Handle { commands, channel }
 }
 
 /// A release the service holds and may install.
@@ -202,6 +225,7 @@ struct Ready {
 }
 
 struct Updater {
+    channel: UpdateChannel,
     setup: UpdateSetup,
     files: Files,
     events: mpsc::Sender<Event>,
@@ -214,6 +238,7 @@ impl Updater {
     fn new(setup: UpdateSetup, files: Files, events: mpsc::Sender<Event>) -> Self {
         Self {
             setup,
+            channel: files.channel(),
             files,
             events,
             ready: None,
@@ -240,8 +265,31 @@ impl Updater {
                         let wait = if ok { self.setup.check_every } else { self.setup.retry_after };
                         sleep.as_mut().reset(tokio::time::Instant::now() + wait);
                     }
-                    Some(Command::Apply { reply_to, reopen_app }) => {
-                        let result = self.apply(reopen_app).await;
+                    Some(Command::Select { channel, reply_to }) => {
+                        let files = self.files.clone();
+                        let result = spawn_blocking(move || files.select(channel))
+                            .await.map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| e.to_string()));
+                        if result.is_ok() {
+                            self.channel = channel;
+                            self.offer = None;
+                            self.ready = None;
+                            self.found_at_startup = false;
+                            sleep.as_mut().reset(tokio::time::Instant::now());
+                        }
+                        self.send(Event::Selected { reply_to, result: result.map(|()| channel) }).await;
+                    }
+                    Some(Command::Apply { reply_to, reopen_app, expected }) => {
+                        // A check may have finished between the actor seeing an
+                        // offer and this task processing the install command.
+                        let (channel, version) = expected;
+                        let matches = channel == self.channel
+                            && self.ready.as_ref().is_some_and(|r| r.verified.version().to_string() == version);
+                        let result = if matches {
+                            self.apply(reopen_app).await
+                        } else {
+                            Err(ApplyFailure::NothingReady)
+                        };
                         if result.is_err() {
                             // A failed start is not retried at once: the
                             // service waits for a quiet moment again.
@@ -260,11 +308,11 @@ impl Updater {
     async fn start(&mut self) {
         let files = self.files.clone();
         let launcher = Arc::clone(&self.setup.launcher);
-        let (key, current) = (self.setup.public_key, self.setup.current);
+        let (key, current, channel) = (self.setup.public_key, self.setup.current, self.channel);
         let reopen_delay = self.setup.reopen_delay;
         let found = spawn_blocking(move || {
             let reopen = files.take_relaunch_mark();
-            let found = files.find_ready(&key, current);
+            let found = files.find_ready(&key, current, channel);
             // Anything else in the folder is stale: older, unverifiable or
             // left over from an interrupted download.
             files.prune(found.as_ref().map(|(_, v)| v.version()));
@@ -294,14 +342,14 @@ impl Updater {
     /// One look at the published manifest. `true` unless the look failed.
     async fn check(&mut self, reply_to: Option<Reply>) -> bool {
         let source = Arc::clone(&self.setup.source);
-        let (key, current) = (self.setup.public_key, self.setup.current);
+        let (key, current, channel) = (self.setup.public_key, self.setup.current, self.channel);
         let fetched = spawn_blocking(move || {
-            let signed = match source.manifest() {
+            let signed = match source.manifest(channel) {
                 Ok(signed) => signed,
                 Err(Error::NotFound) => return Ok(None),
                 Err(e) => return Err(e),
             };
-            let verified = signed.verify(&key)?;
+            let verified = signed.verify_for(&key, channel)?;
             Ok(Some((signed, verified)))
         })
         .await
@@ -335,8 +383,9 @@ impl Updater {
                 .await
                 .unwrap_or(false)
         };
-        if self.ready.as_ref().map(|r| r.verified.version()) != Some(verified.version()) {
+        if !already || self.ready.as_ref().is_none_or(|r| r.verified != verified) {
             self.ready = None;
+            self.found_at_startup = false;
         }
         if already {
             self.ready = Some(Ready {
@@ -394,6 +443,7 @@ impl Updater {
         }
         self.offer = None;
         self.ready = None;
+        self.found_at_startup = false;
         let files = self.files.clone();
         let _ = spawn_blocking(move || files.prune(None)).await;
         self.send_status().await;

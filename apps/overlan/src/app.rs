@@ -538,7 +538,9 @@ impl App {
                 self.dismissed_problem = self.snapshot.as_ref().and_then(|snapshot| snapshot.problem);
                 Task::none()
             }
-            Message::InstallUpdate => self.send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate),
+            // The banner binds this event to the rendered offer before
+            // dispatch. An unbound event must never authorize a new offer.
+            Message::InstallUpdate => Task::none(),
             Message::DismissUpdate => {
                 self.dismissed_update = self
                     .snapshot
@@ -825,6 +827,9 @@ impl App {
     // ----- requests and responses --------------------------------------
 
     fn send(&mut self, command: RequestKind, purpose: Purpose) -> Task<Message> {
+        if purpose.is_update() && self.pending.any(Purpose::is_update) {
+            return Task::none();
+        }
         let Some(handle) = &self.handle else {
             return self.show_toast(toast::Kind::Err, Key::ServiceLost);
         };
@@ -953,6 +958,9 @@ impl App {
 
     fn on_failure(&mut self, purpose: Option<&Purpose>, failure: &Failure) -> Task<Message> {
         tracing::warn!(code = ?failure.code, detail = %failure.detail, ?purpose, "request failed");
+        if purpose == Some(&Purpose::SetUpdateChannel) {
+            return self.show_toast(toast::Kind::Err, Key::ChannelFailed);
+        }
         if purpose == Some(&Purpose::Join) {
             self.onboarding.join_failed(failure.code);
             return Task::none();
@@ -966,6 +974,12 @@ impl App {
     fn apply_snapshot(&mut self, snapshot: Snapshot) -> Task<Message> {
         let previous = self.snapshot.take();
         let first = previous.is_none();
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.update_channel != snapshot.update_channel)
+        {
+            self.dismissed_update = None;
+        }
         if previous.as_ref().map(|old| old.problem) != Some(snapshot.problem) {
             self.dismissed_problem = None;
         }
@@ -1154,9 +1168,23 @@ impl App {
             .update
             .as_ref()
             .filter(|update| update.ready && self.dismissed_update.as_ref() != Some(&update.version))
+            .filter(|_| {
+                !self
+                    .pending
+                    .any(|p| matches!(p, Purpose::SetUpdateChannel | Purpose::CheckUpdate))
+            })
         {
             let installing = self.pending.any(|p| *p == Purpose::ApplyUpdate);
-            banners.push(screen::shell::update_ready(ctx, update, installing));
+            if let Some(request) = snapshot.install_request() {
+                banners.push(
+                    screen::shell::update_ready(ctx, update, installing).map(move |message| match message {
+                        Message::InstallUpdate => {
+                            Message::Settings(settings::Msg::InstallUpdate(request.clone()))
+                        }
+                        other => other,
+                    }),
+                );
+            }
         }
         let header = screen::shell::header(
             ctx,

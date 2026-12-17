@@ -33,6 +33,9 @@ impl Quality {
     }
 }
 
+/// A viewer's report older than this no longer counts.
+pub(crate) const REPORT_FRESH: Duration = Duration::from_secs(3);
+
 /// The lowest and highest automatic scale of the base bitrate.
 const AUTO_RANGE: (f64, f64) = (0.4, MAX_SCALE);
 
@@ -88,11 +91,15 @@ pub(crate) struct Rate {
 
 impl Rate {
     pub(crate) fn new(quality: Quality) -> Self {
+        Self::at(quality, Instant::now())
+    }
+
+    fn at(quality: Quality, now: Instant) -> Self {
         Self {
             quality,
             auto: 1.0,
             last_loss: None,
-            last_change: Instant::now(),
+            last_change: now,
             loss_average: 0.0,
             queued_reports: 0,
             congested_until: None,
@@ -175,9 +182,130 @@ impl Rate {
     }
 }
 
+/// Feedback belongs to a seat, not to the shared encoder. A returning
+/// viewer starts fresh rather than inheriting a stale queue or loss burst.
+#[cfg(feature = "nightly-streaming")]
+#[derive(Debug, Default)]
+pub(crate) struct ViewerRate {
+    sample: Option<(Instant, Rate)>,
+}
+
+#[cfg(feature = "nightly-streaming")]
+impl ViewerRate {
+    fn observe(&mut self, now: Instant) -> &mut Rate {
+        let (last, rate) = self
+            .sample
+            .get_or_insert_with(|| (now, Rate::at(Quality::Auto, now)));
+        if now.duration_since(*last) >= REPORT_FRESH {
+            *rate = Rate::at(Quality::Auto, now);
+        }
+        *last = now;
+        rate
+    }
+
+    pub(crate) fn report(&mut self, loss: u16, queue: u16, now: Instant) {
+        self.observe(now).report(loss, queue, now);
+    }
+
+    pub(crate) fn loss(&mut self, now: Instant) {
+        self.observe(now).loss(now);
+    }
+
+    pub(crate) fn congested(&self, now: Instant) -> bool {
+        self.sample.as_ref().is_some_and(|(_, rate)| rate.congested(now))
+    }
+}
+
+#[cfg(feature = "nightly-streaming")]
+impl Rate {
+    /// One encode for everyone: use the tightest recent limit. With no
+    /// feedback use the base bitrate, not the last departed viewer's cap.
+    pub(crate) fn shared_scale<'a>(
+        &mut self,
+        viewers: impl IntoIterator<Item = &'a mut ViewerRate>,
+        now: Instant,
+    ) -> f64 {
+        if self.quality != Quality::Auto {
+            return self.scale(now);
+        }
+        self.auto = viewers
+            .into_iter()
+            .filter_map(|viewer| viewer.sample.as_mut())
+            .filter(|(last, _)| now.duration_since(*last) < REPORT_FRESH)
+            .map(|(_, rate)| rate.scale(now))
+            .reduce(f64::min)
+            .unwrap_or(1.0);
+        self.auto
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "nightly-streaming")]
+    fn interleaving_does_not_hide_a_queue_or_block_healthy_repairs() {
+        let now = Instant::now();
+        let mut shared = Rate::new(Quality::Auto);
+        let mut slow = ViewerRate::default();
+        let mut fast = ViewerRate::default();
+        for _ in 0..2 {
+            slow.report(0, 60, now);
+            fast.report(0, 0, now);
+        }
+        assert!(slow.congested(now));
+        assert!(!fast.congested(now));
+        assert!(shared.shared_scale([&mut slow, &mut fast], now) < 0.8);
+        for second in 1..=11 {
+            let later = now + Duration::from_secs(second);
+            slow.report(0, 0, later);
+            fast.report(0, 0, later);
+        }
+        let later = now + Duration::from_secs(11);
+        assert!(!slow.congested(later));
+        assert!(shared.shared_scale([&mut slow, &mut fast], later) > 0.8);
+    }
+
+    #[test]
+    #[cfg(feature = "nightly-streaming")]
+    fn a_returning_viewer_starts_at_base_even_after_a_long_pause() {
+        let now = Instant::now();
+        let mut shared = Rate::new(Quality::Auto);
+        let mut viewer = ViewerRate::default();
+        viewer.loss(now);
+        let later = now + CALM + REPORT_FRESH;
+        assert!((shared.shared_scale([&mut viewer], later) - 1.0).abs() < f64::EPSILON);
+        viewer.report(0, 0, later);
+        assert!((shared.shared_scale([&mut viewer], later) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    #[cfg(feature = "nightly-streaming")]
+    fn expired_feedback_neither_caps_the_encoder_nor_carries_into_new_reports() {
+        let now = Instant::now();
+        let mut shared = Rate::new(Quality::Auto);
+        let mut slow = ViewerRate::default();
+        let mut fast = ViewerRate::default();
+        slow.report(80, 50, now);
+        assert!(shared.shared_scale([&mut slow], now) < 0.8);
+        let later = now + REPORT_FRESH;
+        fast.report(0, 0, later);
+        assert!(shared.shared_scale([&mut slow, &mut fast], later) >= 1.0);
+        assert!(!slow.congested(later));
+        slow.report(0, 50, later);
+        assert!(shared.shared_scale([&mut slow], later) >= 1.0);
+        slow.loss(later);
+        assert!(shared.shared_scale([&mut slow], later) < 0.8);
+        for (quality, expected) in [
+            (Quality::Low, 0.5),
+            (Quality::Medium, 1.0),
+            (Quality::High, MAX_SCALE),
+        ] {
+            let mut fixed = Rate::new(quality);
+            assert!((fixed.shared_scale([&mut slow], later) - expected).abs() < f64::EPSILON);
+        }
+    }
 
     #[test]
     fn automatic_backs_off_on_loss_and_recovers_when_calm() {

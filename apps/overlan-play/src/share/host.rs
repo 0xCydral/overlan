@@ -15,7 +15,7 @@ use overlan_lobby::{FrameRate, Heard, Listener, Room};
 
 use super::adpcm;
 use super::encoder::VideoEncoder;
-use super::quality::{self, Quality, Rate};
+use super::quality::{self, Quality, REPORT_FRESH, Rate};
 use super::stats::{self, Spread, Timing};
 use super::wire::{self, Packet, Picture};
 use crate::libretro::host::Frame;
@@ -38,8 +38,6 @@ const ALIVE_EVERY: Duration = Duration::from_secs(1);
 const PING_EVERY: Duration = Duration::from_secs(1);
 /// Frames kept to send again when a viewer asks (about two seconds).
 const KEEP_FRAMES: usize = 120;
-/// A viewer's report older than this no longer counts.
-const REPORT_FRESH: Duration = Duration::from_secs(3);
 /// Key requests this soon after a viewer's first key frame went out may
 /// have crossed it on the way: not counted as loss.
 const KEY_SETTLE: Duration = Duration::from_secs(1);
@@ -59,6 +57,8 @@ struct Viewer {
     ping_ms: Option<u32>,
     /// Their last report: fragments lost per thousand, and when.
     loss: Option<(u16, Instant)>,
+    #[cfg(feature = "nightly-streaming")]
+    feedback: quality::ViewerRate,
     /// When the first key frame since they sat down went out: before it
     /// they cannot show anything, and asking for it is no sign of loss.
     keyed: Option<Instant>,
@@ -176,6 +176,11 @@ impl ShareHost {
         if quality != self.rate.quality() {
             tracing::info!(?quality, "shared picture quality changed");
             self.rate = Rate::new(quality);
+            #[cfg(feature = "nightly-streaming")]
+            for viewer in &mut self.viewers {
+                viewer.feedback = quality::ViewerRate::default();
+                viewer.loss = None;
+            }
         }
     }
 
@@ -256,6 +261,8 @@ impl ShareHost {
                 seen: now,
                 ping_ms: None,
                 loss: None,
+                #[cfg(feature = "nightly-streaming")]
+                feedback: quality::ViewerRate::default(),
                 keyed: None,
                 seat,
             });
@@ -468,6 +475,9 @@ impl ShareHost {
                             .keyed
                             .is_some_and(|sent| now.duration_since(sent) > KEY_SETTLE)
                         {
+                            #[cfg(feature = "nightly-streaming")]
+                            viewer.feedback.loss(now);
+                            #[cfg(not(feature = "nightly-streaming"))]
                             self.rate.loss(now);
                         }
                     }
@@ -476,7 +486,11 @@ impl ShareHost {
                     self.figures.nacks += 1;
                     // On a full connection copies only add to the queue;
                     // the viewer skips to a key frame instead.
-                    if !self.rate.congested(now) {
+                    #[cfg(feature = "nightly-streaming")]
+                    let congested = viewer.feedback.congested(now);
+                    #[cfg(not(feature = "nightly-streaming"))]
+                    let congested = self.rate.congested(now);
+                    if !congested {
                         self.resend(frame, &missing, from);
                     }
                 }
@@ -485,6 +499,9 @@ impl ShareHost {
                     queued_ms,
                 }) => {
                     viewer.loss = Some((loss_permille, now));
+                    #[cfg(feature = "nightly-streaming")]
+                    viewer.feedback.report(loss_permille, queued_ms, now);
+                    #[cfg(not(feature = "nightly-streaming"))]
                     self.rate.report(loss_permille, queued_ms, now);
                 }
                 Some(Packet::Ping { stamp }) => {
@@ -538,6 +555,11 @@ impl ShareHost {
 
     fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
         let now = Instant::now();
+        #[cfg(feature = "nightly-streaming")]
+        let scale = self
+            .rate
+            .shared_scale(self.viewers.iter_mut().map(|v| &mut v.feedback), now);
+        #[cfg(not(feature = "nightly-streaming"))]
         let scale = self.rate.scale(now);
         self.encoder = VideoEncoder::for_frame(self.encoder.take(), frame, scale)?;
         let Some(encoder) = &mut self.encoder else {
@@ -576,11 +598,11 @@ impl ShareHost {
         // Key frames are big and everything after them needs them: more
         // parity for them.
         // On a full connection more parity only adds to what is dropped.
-        let loss = if self.rate.congested(now) {
-            0
-        } else {
-            self.worst_loss(now)
-        };
+        #[cfg(feature = "nightly-streaming")]
+        let congested = self.viewers.iter().any(|v| v.feedback.congested(now));
+        #[cfg(not(feature = "nightly-streaming"))]
+        let congested = self.rate.congested(now);
+        let loss = if congested { 0 } else { self.worst_loss(now) };
         let group = quality::parity_group(loss);
         let group = if key { group.div_ceil(2) } else { group };
         self.figures.parity_group = group;

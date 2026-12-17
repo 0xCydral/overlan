@@ -4,7 +4,7 @@
     and the GitHub release in the public releases repository.
 
 .DESCRIPTION
-    1. Checks that the working tree is clean and on an up-to-date main.
+    1. Checks that the working tree is clean and on an up-to-date release branch.
     2. Raises [workspace.package] version in Cargo.toml (and Cargo.lock),
        commits "chore: release vX.Y.Z", tags vX.Y.Z and pushes both.
     3. Waits for the Build workflow of the tag and downloads its artifacts
@@ -23,6 +23,10 @@
     -ArtifactsDir supplies real ones. The signed manifest is written to the
     output folder and verified like a client would.
 
+.PARAMETER Nightly
+    Use the nightly branch, vX.Y.Z-nightly tag and signed prerelease feed.
+    Never publish a Nightly build as Latest.
+
 .PARAMETER Version
     The new version, MAJOR.MINOR.PATCH, greater than the current one.
 
@@ -39,9 +43,8 @@
 
 .PARAMETER ArtifactsDir
     A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz
-    and overlan-linux-x86_64.tar.gz
-    to use instead of waiting for CI (dry runs and recovery after a CI
-    failure; a real release then still needs the tag to exist).
+    and overlan-linux-x86_64.tar.gz for a dry run. Publication requires CI
+    artifacts from the exact pushed tag and commit.
 
 .PARAMETER OutDir
     Where the release files are gathered. Default: dist\release-X.Y.Z.
@@ -61,6 +64,7 @@ param(
     [string]$ArtifactsDir = '',
     [string]$OutDir = '',
     [string]$ReleasesRepo = 'Jchnc/overlan-releases',
+    [switch]$Nightly,
     [switch]$DryRun
 )
 
@@ -68,7 +72,8 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Tag = "v$Version"
+$ReleaseBranch = if ($Nightly) { 'nightly' } else { 'main' }
+$Tag = if ($Nightly) { "v$Version-nightly" } else { "v$Version" }
 $SetupName = 'Overlan-Setup.exe'
 $ServerName = 'overlan-server-linux-x86_64.tar.gz'
 $LinuxName = 'overlan-linux-x86_64.tar.gz'
@@ -89,9 +94,11 @@ function Invoke-Git { Run git -C $Root @args }
 
 # ---------------------------------------------------------------- checks
 
-if ($Version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+if ($Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
     throw "Version must be MAJOR.MINOR.PATCH (for example 0.2.0), not '$Version'."
 }
+if ($ReleasesRepo -cne 'Jchnc/overlan-releases') { throw 'The release repository must match the compiled update feed.' }
+if ($ArtifactsDir -and -not $DryRun) { throw 'Only tag workflow artifacts can be published. Use -ArtifactsDir with -DryRun.' }
 if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
     throw "The signing key was not found at $KeyPath (pass -KeyPath)."
 }
@@ -120,20 +127,31 @@ $status = (Invoke-Git status --porcelain)
 if (-not $DryRun) {
     if ($status) { throw "The working tree is not clean:`n$($status -join "`n")" }
     $branch = (Invoke-Git rev-parse --abbrev-ref HEAD) | Select-Object -First 1
-    if ($branch -ne 'main') { throw "Releases are made from main, but this is $branch." }
+    if ($branch -cne $ReleaseBranch) { throw "Expected branch $ReleaseBranch, got $branch." }
     Say 'Fetching origin'
-    Invoke-Git fetch --quiet origin
-    $behind = [int]((Invoke-Git rev-list --count 'HEAD..origin/main') | Select-Object -First 1)
-    $ahead = [int]((Invoke-Git rev-list --count 'origin/main..HEAD') | Select-Object -First 1)
-    if ($behind -ne 0) { throw "main is $behind commit(s) behind origin/main; pull first." }
-    if ($ahead -ne 0) { throw "main has $ahead commit(s) that are not pushed; push or review them first." }
+    Invoke-Git fetch --quiet --tags origin
+    $behind = [int]((Invoke-Git rev-list --count "HEAD..origin/$ReleaseBranch") | Select-Object -First 1)
+    $ahead = [int]((Invoke-Git rev-list --count "origin/$ReleaseBranch..HEAD") | Select-Object -First 1)
+    if ($behind -ne 0) { throw "$ReleaseBranch is $behind commit(s) behind origin/$ReleaseBranch; pull first." }
+    if ($ahead -ne 0) { throw "$ReleaseBranch has $ahead commit(s) that are not pushed; push or review them first." }
+    # Both channels share one numeric ordering. A Stable promotion must
+    # also reach testers already running the previous Nightly.
+    foreach ($publishedTag in (Invoke-Git tag --list 'v*')) {
+        if ($publishedTag -cmatch '^v([0-9]+\.[0-9]+\.[0-9]+)(-nightly)?$' -and
+            (ConvertTo-VersionKey $Version) -le (ConvertTo-VersionKey $Matches[1])) {
+            throw "Version $Version must be newer than $publishedTag."
+        }
+    }
     if (Invoke-Git tag --list $Tag) { throw "The tag $Tag already exists." }
     if (Invoke-Git ls-remote --tags origin "refs/tags/$Tag") { throw "The tag $Tag already exists on origin." }
 } elseif ($status) {
     Write-Warning 'Dry run on a working tree with changes; Cargo.toml and Cargo.lock are restored afterwards.'
 }
 
-if (-not $OutDir) { $OutDir = Join-Path $Root "dist\release-$Version" }
+if (-not $OutDir) {
+    $folder = if ($Nightly) { "dist\release-$Version-nightly" } else { "dist\release-$Version" }
+    $OutDir = Join-Path $Root $folder
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 
@@ -145,7 +163,8 @@ if ($NotesFile) {
 } elseif ($Notes) {
     $text = $Notes
 } else {
-    $previous = (Invoke-Git tag --list 'v*' --sort=-v:refname) | Select-Object -First 1
+    $pattern = if ($Nightly) { '^v[0-9]+\.[0-9]+\.[0-9]+-nightly$' } else { '^v[0-9]+\.[0-9]+\.[0-9]+$' }
+    $previous = (Invoke-Git tag --merged HEAD --list 'v*' --sort=-v:refname) | Where-Object { $_ -cmatch $pattern } | Select-Object -First 1
     $range = if ($previous) { "$previous..HEAD" } else { 'HEAD' }
     $subjects = (Invoke-Git log $range --no-merges '--pretty=format:%s') | Where-Object { $_ -match '^(feat|fix)(\([^)]*\))?!?: ' }
     $text = ($subjects | ForEach-Object { '- ' + ($_ -replace '^[a-z]+(\([^)]*\))?!?: ', '') }) -join "`n"
@@ -184,9 +203,8 @@ try {
         Invoke-Git add Cargo.toml Cargo.lock
         Invoke-Git commit --quiet -m "chore: release $Tag"
         Invoke-Git tag $Tag
-        Say "Pushing main and $Tag"
-        Invoke-Git push origin main
-        Invoke-Git push origin $Tag
+        Say "Pushing $ReleaseBranch and $Tag"
+        Invoke-Git push --atomic origin "refs/heads/$ReleaseBranch" "refs/tags/$Tag"
     }
 } finally {
     if ($DryRun) {
@@ -231,17 +249,18 @@ if ($ArtifactsDir) {
     Remove-Item -Recurse -Force $stage
 } else {
     Say 'Waiting for the Build workflow of the tag'
+    $commit = Invoke-Git rev-parse HEAD
     $runId = $null
     for ($i = 0; $i -lt 30 -and -not $runId; $i++) {
-        $runs = Run gh run list --workflow build.yml --event push --limit 20 --json 'databaseId,headBranch' | ConvertFrom-Json
-        $match = @($runs | Where-Object { $_.headBranch -eq $Tag }) | Select-Object -First 1
+        $runs = Run gh run list --workflow build.yml --event push --limit 20 --json 'databaseId,headBranch,headSha' | ConvertFrom-Json
+        $match = @($runs | Where-Object { $_.headBranch -ceq $Tag -and $_.headSha -ceq $commit }) | Select-Object -First 1
         if ($match) { $runId = $match.databaseId } else { Start-Sleep -Seconds 4 }
     }
     if (-not $runId) { throw "No Build run appeared for $Tag. Look at the Actions tab; the tag is already pushed." }
     try {
         Run gh run watch $runId --exit-status | Out-Host
     } catch {
-        throw "The Build workflow failed. Fix the problem on main, then remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
+        throw "The Build workflow failed. Inspect $ReleaseBranch at $Tag before retrying."
     }
     Say 'Downloading the build artifacts'
     $download = Join-Path $OutDir 'artifacts'
@@ -256,7 +275,7 @@ if ($ArtifactsDir) {
 
 # A wrong build here would be signed and shipped to every PC.
 $fileVersion = (Get-Item -LiteralPath $SetupPath).VersionInfo.FileVersion
-if ($fileVersion -and -not $DryRun -and -not $fileVersion.StartsWith($Version)) {
+if (-not $DryRun -and $fileVersion -cne $Version) {
     throw "$SetupName reports version $fileVersion, expected $Version."
 }
 
@@ -265,6 +284,7 @@ if ($fileVersion -and -not $DryRun -and -not $fileVersion.StartsWith($Version)) 
 Say 'Signing latest.json'
 $ManifestPath = Join-Path $OutDir 'latest.json'
 $sign = @('run', '--quiet', '--manifest-path', $cargoToml, '-p', 'overlan-sign', '--')
+if ($Nightly) { $sign += '--nightly' }
 Run cargo @sign manifest --version $Version --installer $SetupPath --notes-file $NotesPath --out $ManifestPath --key $KeyPath
 Run cargo @sign verify $ManifestPath --installer $SetupPath
 
@@ -284,29 +304,60 @@ $assets | ForEach-Object { '    {0}  ({1:N0} bytes)' -f $_, (Get-Item -LiteralPa
 
 # ---------------------------------------------------------------- release
 
-$title = "Overlan $Version"
+$title = if ($Nightly) { "Overlan $Version Nightly" } else { "Overlan $Version" }
 if ($DryRun) {
-    Say 'Dry run: nothing was committed, tagged, pushed or released. The release would be created with:'
-    Write-Host "    gh release create $Tag --repo $ReleasesRepo --draft --title `"$title`" --notes-file `"$NotesPath`" <6 files>"
-    Write-Host "    gh release edit $Tag --repo $ReleasesRepo --draft=false --latest"
-    Write-Host "Files are in $OutDir"
+    Say "Dry run: local files for $Tag in $OutDir. Nothing pushed or released."
     return
 }
 
-Say "Creating the draft release in $ReleasesRepo"
-Run gh release create $Tag --repo $ReleasesRepo --draft --title $title --notes-file $NotesPath @assets
-Say 'Publishing it'
-Run gh release edit $Tag --repo $ReleasesRepo --draft=false --latest
+function Assert-Prerelease([string]$Name) {
+    $release = Run gh release view $Name --repo $ReleasesRepo --json 'tagName,isDraft,isPrerelease' | ConvertFrom-Json
+    if ($release.tagName -cne $Name -or $release.isDraft -or -not $release.isPrerelease) {
+        throw "Expected a published prerelease named $Name."
+    }
+}
 
-# ---------------------------------------------------------------- check
+Say "Publishing $Tag in $ReleasesRepo"
+if ($Nightly) {
+    Run gh release create $Tag --repo $ReleasesRepo --draft --prerelease --latest=false --title $title --notes-file $NotesPath @assets
+    Run gh release edit $Tag --repo $ReleasesRepo --draft=false --prerelease --latest=false
+    Assert-Prerelease $Tag
+} else {
+    Run gh release create $Tag --repo $ReleasesRepo --draft --title $title --notes-file $NotesPath @assets
+    Run gh release edit $Tag --repo $ReleasesRepo --draft=false --latest
+}
 
-Say 'Checking what the apps will download'
+# Check the immutable assets before touching the rolling Nightly pointer.
 $check = Join-Path $OutDir 'published'
 New-Item -ItemType Directory -Force -Path $check | Out-Null
 $publicManifest = Join-Path $check 'latest.json'
 $publicInstaller = Join-Path $check $SetupName
-Invoke-WebRequest -UseBasicParsing "https://github.com/$ReleasesRepo/releases/latest/download/latest.json" -OutFile $publicManifest
-Invoke-WebRequest -UseBasicParsing "https://github.com/$ReleasesRepo/releases/download/$Tag/$SetupName" -OutFile $publicInstaller
-Run cargo @sign verify $publicManifest --installer $publicInstaller
-Say "Overlan $Version is published. Installed apps update themselves within hours."
-Say "To update the VPS: curl -fsSL https://github.com/$ReleasesRepo/releases/latest/download/$ServerName | tar xz  (then ./overlan-server.sh install)"
+$base = "https://github.com/$ReleasesRepo/releases"
+Invoke-WebRequest -UseBasicParsing "$base/download/$Tag/$SetupName" -OutFile $publicInstaller
+function Test-PublishedManifest([string]$Url) {
+    Invoke-WebRequest -UseBasicParsing $Url -OutFile $publicManifest
+    if ((Get-FileHash $publicManifest).Hash -cne (Get-FileHash $ManifestPath).Hash) {
+        throw "The public manifest at $Url does not match the signed $Tag manifest."
+    }
+    Run cargo @sign verify $publicManifest --installer $publicInstaller
+}
+
+if ($Nightly) {
+    Test-PublishedManifest "$base/download/$Tag/latest.json"
+    # Listing must succeed: a permission or network error is not evidence
+    # that this is the first publication.
+    $tags = Run gh api --paginate "repos/$ReleasesRepo/releases" --jq '.[].tag_name'
+    if ($tags -ccontains 'nightly') {
+        Assert-Prerelease 'nightly'
+        Run gh release upload nightly --repo $ReleasesRepo $ManifestPath --clobber
+    } else {
+        Run gh release create nightly --repo $ReleasesRepo --prerelease --latest=false --title 'Overlan Nightly feed' --notes 'Signed manifest for opt-in Nightly clients.' $ManifestPath
+    }
+    Assert-Prerelease 'nightly'
+    Test-PublishedManifest "$base/download/nightly/latest.json"
+    Say "Published $Tag to the Nightly feed."
+} else {
+    Test-PublishedManifest "$base/latest/download/latest.json"
+    Say "Overlan $Version is published. Installed apps update themselves within hours."
+    Say "To update the VPS: curl -fsSL $base/latest/download/$ServerName | tar xz  (then ./overlan-server.sh install)"
+}
