@@ -134,6 +134,8 @@ pub(crate) enum Message {
     InstallUpdate,
     DismissUpdate,
     ToastExpired(u64),
+    /// A request got no answer in time.
+    RequestTimedOut(u64),
 }
 
 /// State of the connection to the service.
@@ -360,6 +362,7 @@ impl App {
                 | Message::Ipc(_)
                 | Message::PlayTick
                 | Message::ToastExpired(_)
+                | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
                 | Message::LibraryScanned(_)
                 | Message::OpenMenu(..)
@@ -466,6 +469,7 @@ impl App {
                     .map(|update| update.version.clone());
                 Task::none()
             }
+            Message::RequestTimedOut(id) => self.request_timed_out(id),
             Message::ToastExpired(id) => {
                 if self.toast.as_ref().is_some_and(|toast| toast.id == id) {
                     self.toast = None;
@@ -697,14 +701,32 @@ impl App {
         let Some(handle) = &self.handle else {
             return self.show_toast(toast::Kind::Err, Key::ServiceLost);
         };
+        let timeout = purpose.timeout();
         let request = self.pending.issue(command, purpose);
+        let id = request.id;
         if handle.send(request) {
-            Task::none()
+            Task::perform(tokio::time::sleep(timeout), move |()| {
+                Message::RequestTimedOut(id)
+            })
         } else {
             self.handle = None;
             self.pending.drain();
             self.show_toast(toast::Kind::Err, Key::ServiceLost)
         }
+    }
+
+    /// Gives up on a request the service never answered: its spinner stops
+    /// and the user is told. A late answer is then ignored.
+    fn request_timed_out(&mut self, id: u64) -> Task<Message> {
+        let Some(purpose) = self.pending.resolve(id) else {
+            return Task::none();
+        };
+        tracing::warn!(?purpose, "request timed out");
+        if purpose == Purpose::Join {
+            self.onboarding.join_failed(FailureCode::Unreachable);
+            return Task::none();
+        }
+        self.show_toast(toast::Kind::Err, Key::RequestTimedOut)
     }
 
     fn on_ipc(&mut self, event: ipc::Event) -> Task<Message> {

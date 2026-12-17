@@ -156,6 +156,10 @@ catalog! {
         "Lost contact with the Overlan service.",
         "Se perdi\u{f3} el contacto con el servicio de Overlan."
     ),
+    RequestTimedOut => (
+        "The Overlan service did not answer in time. Try again.",
+        "El servicio de Overlan no respondi\u{f3} a tiempo. Int\u{e9}ntalo de nuevo."
+    ),
 
     // Service unavailable
     UnavailableTitle => (

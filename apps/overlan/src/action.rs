@@ -32,6 +32,20 @@ pub(crate) enum Purpose {
     PublishMove,
 }
 
+impl Purpose {
+    /// How long the service may take to answer before the request counts as
+    /// lost, so no button keeps spinning forever. Joining and the slow
+    /// maintenance tasks get longer.
+    pub(crate) const fn timeout(&self) -> std::time::Duration {
+        let seconds = match self {
+            Self::Join => 120,
+            Self::Repair | Self::CheckUpdate | Self::ApplyUpdate | Self::PublishMove => 90,
+            _ => 30,
+        };
+        std::time::Duration::from_secs(seconds)
+    }
+}
+
 /// A confirmation the user must give before something destructive happens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Dialog {
