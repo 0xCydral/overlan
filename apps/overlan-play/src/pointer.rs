@@ -28,12 +28,18 @@ impl Mouse {
         self.cursor = Some((x, y));
     }
 
+    /// The cursor left the window. A finger dragged off the edge keeps
+    /// touching until the button is let go (the window still gets it).
     pub(crate) fn left(&mut self) {
-        self.cursor = None;
-        self.held = false;
+        if !self.held {
+            self.cursor = None;
+        }
     }
 
     pub(crate) fn button(&mut self, pressed: bool) {
+        if pressed != self.held {
+            tracing::debug!(pressed, cursor = ?self.cursor, "touch");
+        }
         self.held = pressed;
     }
 
@@ -106,6 +112,9 @@ mod tests {
         assert!(!mouse.touch(200, 200, 1.0).pressed);
         mouse.button(true);
         assert!(mouse.touch(200, 200, 1.0).pressed);
+        mouse.left();
+        assert!(mouse.touch(200, 200, 1.0).pressed, "dragging off the edge keeps touching");
+        mouse.button(false);
         mouse.left();
         assert_eq!(mouse.touch(200, 200, 1.0), Touch::default());
     }

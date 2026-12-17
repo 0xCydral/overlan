@@ -546,6 +546,9 @@ unsafe extern "C" fn hw_proc_address(symbol: *const c_char) -> *const c_void {
 
 pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
     let device = device & input::DEVICE_MASK;
+    if device != input::DEVICE_JOYPAD {
+        log_device_once(device);
+    }
     if device == input::DEVICE_POINTER {
         return try_with(0, |host| pointer_state(host.touch, port, index, id));
     }
@@ -570,6 +573,17 @@ pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index:
     })
 }
 
+/// Logs, once per device kind, that the core reads it (which controls a
+/// core really uses is otherwise invisible).
+fn log_device_once(device: c_uint) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    let bit = 1u32 << device.min(31);
+    if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(device, "the core reads an input device");
+    }
+}
+
 /// The touch, for the first player only (each PC touches its own screen).
 fn pointer_state(touch: Touch, port: c_uint, index: c_uint, id: c_uint) -> i16 {
     if port != 0 || index != 0 {
@@ -579,7 +593,12 @@ fn pointer_state(touch: Touch, port: c_uint, index: c_uint, id: c_uint) -> i16 {
         input::POINTER_X => touch.x,
         input::POINTER_Y => touch.y,
         // One finger at most: the count is 1 while it touches.
-        input::POINTER_PRESSED | input::POINTER_COUNT => i16::from(touch.pressed),
+        input::POINTER_PRESSED | input::POINTER_COUNT => {
+            if touch.pressed {
+                tracing::trace!(?touch, "the core reads a touch");
+            }
+            i16::from(touch.pressed)
+        }
         _ => 0,
     }
 }
