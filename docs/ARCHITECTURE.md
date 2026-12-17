@@ -244,6 +244,7 @@ and steadily faster:
 | Each further switch within 5 minutes | doubles that hold, up to 5 minutes |
 | After a switch the old path carries copies for | 10 s (the move costs nothing) |
 | A path whose last three probes went unanswered | is left at once, hold or not |
+| A path left because it stopped working | is taken back after one evaluation once it works (unless the route keeps switching) |
 
 A new direct path replaces the relay at once only while the relay has no
 numbers yet; afterwards it has to win like any other path. The app shows,
@@ -256,8 +257,9 @@ text report.
 When the second-best path is within 30 ms of the best (or within 150 ms while
 the best loses packets), each game packet also travels the second path. The
 receiver keeps whichever copy arrives first and drops the other as a replay,
-so latency spikes and loss on one path are hidden. Copies are limited to
-256 KB/s per peer, so bulk transfers are not doubled. A member forwards
+so latency spikes and loss on one path are hidden. While a probe of the path in use goes unanswered, each packet also travels
+the next best path. Copies are limited to 64 KB/s per peer (bursts up to
+64 KB), so bulk transfers are not doubled. A member forwards
 shortcut traffic only between authenticated members, one hop, end-to-end
 encrypted, and at most 2 MB/s per member.
 

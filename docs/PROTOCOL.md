@@ -31,9 +31,12 @@ Unknown types and malformed datagrams are dropped silently.
 - Replay protection: a 2048-entry sliding window per session. Packets older
   than the window or already seen are dropped.
 - Rekeying: the initiator starts a new handshake when a session is older
-  than 120 s or has sent 2^60 messages. A session is rejected after 180 s.
+  than 120 s or has sent 2^60 messages; between peers the responder steps in
+  at 150 s if that did not happen. A session is rejected after 180 s.
   The previous session stays valid for 10 s after a new one is established so
-  in-flight packets are not lost.
+  in-flight packets are not lost. A responder that holds a live session keeps
+  sending on it until the first packet arrives on the new one, so a lost
+  `HandshakeResponse` loses nothing.
 
 ## Session indices
 
@@ -199,6 +202,11 @@ first authenticated transport message arrives. This guarantees the client
 already holds the session keys, so the initial state is never lost to UDP
 reordering.
 
+Likewise, after a rekey the server keeps sending on the previous session,
+and keeps the client's endpoint, until the first transport message arrives
+on the new one. A client that does not receive the initial state within 3 s
+of a `fresh` handshake handshakes again.
+
 ## Control messages
 
 Postcard-encoded enums. Receivers ignore variants they do not understand so
@@ -254,11 +262,23 @@ Peer ↔ peer:
   relay, shortcut). These tiny probes keep NAT mappings open and measure each
   path; traffic follows the fastest (see ARCHITECTURE.md).
 - The server marks a member offline after 45 s without traffic.
-- A client that hears nothing from the server for 10 s (it pings every 2 s)
-  considers the session lost and handshakes again, so a server restart is
-  recovered within seconds.
+- A client that hears nothing from the server for 4.5 s handshakes again
+  while keeping its session (a restarted server answers at once; one that
+  was only quiet just rekeys). After 10 s it considers the session lost.
+- Peer sessions are end to end: they survive server restarts and outages,
+  and a peer the server reports offline keeps its session while it still
+  answers (20 s).
+- While game traffic flows, the path it takes is probed every 300 ms (every
+  150 ms after a lost probe). A lost probe makes each packet also travel the
+  next best path; three in a row leave the path at once. A probe counts as
+  lost after round trip + max(round trip, 4 x jitter) + 100 ms, between
+  300 ms and 2 s.
 - A direct path silent for 7 s is abandoned; traffic falls back to the relay
-  immediately (the session is kept) and punching is retried every 30 s.
+  immediately (the session is kept) and punching is retried every 30 s, or
+  every 10 s while game traffic flows to a peer whose direct path worked.
+- After sleep (noticed from a jump of the wall clock or a pause of the
+  timers) a client handshakes with the server at once and probes every
+  path; after more than 20 s it also sets up new peer sessions.
 
 ## Hole punching
 
