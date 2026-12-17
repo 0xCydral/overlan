@@ -165,6 +165,7 @@ mod tests {
     /// `cargo test --release -p overlan-play encode_speed -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement, not a check"]
+    #[allow(clippy::print_stdout)] // the measurement is the output
     fn encode_speed() -> Result<()> {
         let (width, height) = (1280u32, 720u32);
         let mut seed = 0x2545_f491_u32;

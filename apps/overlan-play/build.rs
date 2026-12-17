@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-/// OpenH264 quietly falls back to plain C when `nasm` is missing, which makes
+/// `OpenH264` quietly falls back to plain C when `nasm` is missing, which makes
 /// the shared screen's encoder about twice as slow. Release builds set
 /// `OVERLAN_REQUIRE_NASM` so that never ships unnoticed.
 fn require_nasm() {
