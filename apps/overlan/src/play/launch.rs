@@ -195,6 +195,9 @@ fn spawn(player: &Path, data: &Path, args: Vec<OsString>) -> io::Result<Child> {
     let log = File::create(logs.join("overlan-play.log"))?;
     Command::new(player)
         .args(args)
+        // A folder of the user's, never Overlan's own under Program Files:
+        // cores that write next to the working directory would fail there.
+        .current_dir(data)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)

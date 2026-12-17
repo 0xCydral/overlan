@@ -84,6 +84,7 @@ pub(crate) fn prepare(program: &Path, root: &Path, settings: Prepare<'_>) -> io:
 pub(crate) fn command(program: &Path, root: &Path, game: &Path) -> Command {
     let mut command = Command::new(program);
     command.args(arguments(root, game));
+    in_own_folder(&mut command, program);
     if cfg!(not(windows)) {
         // What Ryubing's own Linux launcher sets.
         command
@@ -91,6 +92,15 @@ pub(crate) fn command(program: &Path, root: &Path, game: &Path) -> Command {
             .env("DOTNET_EnableAlternateStackCheck", "1");
     }
     command
+}
+
+/// Runs Ryubing from its own folder. Otherwise it inherits Overlan's working
+/// directory, which is `C:\Program Files\Overlan` after a fresh install, and
+/// Ryubing refuses to start from anywhere under Program Files.
+fn in_own_folder(command: &mut Command, program: &Path) {
+    if let Some(folder) = program.parent().filter(|f| !f.as_os_str().is_empty()) {
+        command.current_dir(folder);
+    }
 }
 
 fn arguments(root: &Path, game: &Path) -> Vec<OsString> {
@@ -224,6 +234,7 @@ fn controllers(program: &Path, root: &Path) -> io::Result<Vec<String>> {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no data folder"));
     }
     let mut command = Command::new(program);
+    in_own_folder(&mut command, program);
     command
         .args(["--no-gui", "--list-input-ids", "--root-data-dir"])
         .arg(root)
@@ -431,6 +442,13 @@ mod tests {
                 .map(|t| t.len())
         );
         fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn ryubing_runs_from_its_own_folder() {
+        let program = Path::new("components").join("ryujinx").join("Ryujinx.exe");
+        let command = command(&program, Path::new("root"), Path::new("Kart.nsp"));
+        assert_eq!(command.get_current_dir(), program.parent());
     }
 
     #[test]
