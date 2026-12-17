@@ -69,6 +69,69 @@ pub enum RequestKind {
     /// Install the downloaded update now. The service restarts and the app
     /// is reopened.
     ApplyUpdate,
+    /// Change how this device connects (kept across restarts). Applied at
+    /// once, without dropping the connection where possible.
+    SetConnection {
+        /// The new choices.
+        connection: ConnectionPrefs,
+    },
+}
+
+/// How the user wants this device to reach the server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportChoice {
+    /// UDP, with TCP while UDP is blocked.
+    #[default]
+    Auto,
+    /// UDP whenever it works at all.
+    Udp,
+    /// TCP whenever it works at all.
+    Tcp,
+}
+
+/// Which path the user wants traffic to other members to take.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathChoice {
+    /// The fastest path.
+    #[default]
+    Auto,
+    /// Direct peer-to-peer.
+    Direct,
+    /// Through another member.
+    Shortcut,
+    /// Through the server.
+    Relay,
+}
+
+/// The user's connection choices.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionPrefs {
+    /// How to reach the server.
+    #[serde(default)]
+    pub transport: TransportChoice,
+    /// How to reach other members.
+    #[serde(default)]
+    pub path: PathChoice,
+}
+
+/// Why traffic to a member does not take the path the user chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathNote {
+    /// Direct chosen, but both routers are strict.
+    DirectBothStrict,
+    /// Direct chosen, but this device reaches the server over TCP.
+    DirectServerTcp,
+    /// Direct chosen, but the direct path is not open (yet).
+    DirectNotOpen,
+    /// Shortcut chosen, but the member's version cannot use shortcuts.
+    ShortcutUnsupported,
+    /// Shortcut chosen, but no member has direct paths to both ends.
+    ShortcutNoMember,
+    /// Relay chosen, but the server cannot be reached right now.
+    RelayServerDown,
 }
 
 /// A hosted game.
@@ -441,6 +504,9 @@ pub struct Member {
     /// service is too old to tell).
     #[serde(default)]
     pub up_to_date: Option<bool>,
+    /// Why the path the user chose is not the one in use, if so.
+    #[serde(default)]
+    pub note: Option<PathNote>,
 }
 
 /// One chat message.
@@ -493,6 +559,14 @@ pub struct Snapshot {
     /// A newer release, once found.
     #[serde(default)]
     pub update: Option<UpdateInfo>,
+    /// The user's connection choices (`None` from services too old to
+    /// have them).
+    #[serde(default)]
+    pub connection: Option<ConnectionPrefs>,
+    /// While connected over TCP: seconds until UDP is tried again (`None`
+    /// when UDP is not being tried).
+    #[serde(default)]
+    pub udp_retry_in_secs: Option<u32>,
 }
 
 /// Something the service pushes to the GUI.
@@ -546,6 +620,12 @@ mod tests {
             },
             RequestKind::CheckForUpdates,
             RequestKind::ApplyUpdate,
+            RequestKind::SetConnection {
+                connection: ConnectionPrefs {
+                    transport: TransportChoice::Tcp,
+                    path: PathChoice::Shortcut,
+                },
+            },
             RequestKind::Admin {
                 request: AdminCommand::CreateInvite { label: "luis".into() },
             },
@@ -603,6 +683,7 @@ mod tests {
             nat_strict: Some(true),
             racing: true,
             up_to_date: Some(true),
+            note: Some(PathNote::DirectBothStrict),
         }
     }
 
@@ -615,6 +696,7 @@ mod tests {
         assert_eq!(member.paths, Vec::new());
         assert_eq!(member.direct, DirectState::Unavailable);
         assert_eq!(member.up_to_date, None);
+        assert_eq!(member.note, None);
     }
 
     #[test]
@@ -638,6 +720,8 @@ mod tests {
                 notes: "Fixes".into(),
                 ready: true,
             }),
+            connection: Some(ConnectionPrefs::default()),
+            udp_retry_in_secs: Some(40),
         };
         let responses = [
             Response::Ok,
@@ -733,5 +817,25 @@ mod tests {
             "members":[],"hosting":null,"chat":[],"problem":null}"#;
         let snapshot: Snapshot = serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(snapshot.update, None);
+        assert_eq!(snapshot.connection, None);
+        assert_eq!(snapshot.udp_retry_in_secs, None);
+    }
+
+    #[test]
+    fn connection_choices_have_a_stable_shape() {
+        let request = RequestKind::SetConnection {
+            connection: ConnectionPrefs {
+                transport: TransportChoice::Udp,
+                path: PathChoice::Relay,
+            },
+        };
+        let json = serde_json::to_string(&request).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            json,
+            r#"{"type":"set_connection","connection":{"transport":"udp","path":"relay"}}"#
+        );
+        // Missing fields mean automatic.
+        let prefs: ConnectionPrefs = serde_json::from_str("{}").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(prefs, ConnectionPrefs::default());
     }
 }

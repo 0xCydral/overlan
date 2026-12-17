@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use overlan_crypto::session::random_index;
 use overlan_crypto::token::Token;
 use overlan_ipc::{
-    AdminCommand, Endpoint, Event, FailureCode, Reader, Request, RequestKind, Response, ServiceMessage,
-    Snapshot, Status, Writer,
+    AdminCommand, ConnectionPrefs, Endpoint, Event, FailureCode, PathChoice, Reader, Request, RequestKind,
+    Response, ServiceMessage, Snapshot, Status, Transport, TransportChoice, Writer,
 };
 use overlan_proto::invite::Invite;
 use overlan_proto::ipv4::Ipv4Net;
@@ -594,12 +594,50 @@ async fn owner_invites_a_friend_and_traffic_flows() {
         "{second_use:?}"
     );
 
-    // Going offline and back online keeps the membership.
+    // The owner chooses TCP: the live link moves there without going
+    // offline.
+    assert_eq!(owner.state().await.connection, Some(ConnectionPrefs::default()));
+    let tcp = ConnectionPrefs {
+        transport: TransportChoice::Tcp,
+        path: PathChoice::Auto,
+    };
+    assert_eq!(
+        owner
+            .request(RequestKind::SetConnection { connection: tcp })
+            .await,
+        Response::Ok
+    );
+    owner
+        .wait_for("owner on TCP", |s| {
+            s.status == Status::Connected && s.transport == Some(Transport::Tcp)
+        })
+        .await;
+
+    // Going offline and back online keeps the membership and the choice.
     assert_eq!(owner.request(RequestKind::Disconnect).await, Response::Ok);
     assert_eq!(owner.state().await.status, Status::Disconnected);
     assert_eq!(owner.request(RequestKind::Connect).await, Response::Ok);
-    owner
+    let state = owner
         .wait_for("owner reconnected", |s| s.status == Status::Connected)
+        .await;
+    assert_eq!(state.connection, Some(tcp));
+    owner
+        .wait_for("owner back on TCP", |s| s.transport == Some(Transport::Tcp))
+        .await;
+
+    // Back to automatic: UDP answers, so the link moves back to it.
+    assert_eq!(
+        owner
+            .request(RequestKind::SetConnection {
+                connection: ConnectionPrefs::default()
+            })
+            .await,
+        Response::Ok
+    );
+    owner
+        .wait_for("owner back on UDP", |s| {
+            s.status == Status::Connected && s.transport == Some(Transport::Udp)
+        })
         .await;
 
     owner.stop().await;

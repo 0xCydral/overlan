@@ -348,6 +348,10 @@ impl<P: Platform> Service<P> {
             },
             now,
         );
+        engine.command(
+            Command::SetPreferences(convert::preferences(profile.connection)),
+            now,
+        );
         if profile.hosting.is_some() {
             engine.command(Command::SetHosting(profile.hosting.clone()), now);
         }
@@ -795,6 +799,7 @@ impl<P: Platform> Service<P> {
             RequestKind::Admin { request } => self.admin(client, id, request, now),
             RequestKind::CheckForUpdates => self.check_for_updates(client, id),
             RequestKind::ApplyUpdate => self.apply_update(client, id),
+            RequestKind::SetConnection { connection } => Some(self.set_connection(connection, now)),
         }
     }
 
@@ -834,6 +839,7 @@ impl<P: Platform> Service<P> {
             move_sequence: 0,
             hosting: None,
             online: true,
+            connection: ipc::ConnectionPrefs::default(),
         };
         let credentials = JoinCredentials {
             token: invite.token,
@@ -965,6 +971,23 @@ impl<P: Platform> Service<P> {
         self.save_profile(&profile);
         if let Some(link) = self.link.as_mut() {
             link.engine.command(Command::SetHosting(hosting), now);
+        }
+        Response::Ok
+    }
+
+    fn set_connection(&mut self, connection: ipc::ConnectionPrefs, now: Instant) -> Response {
+        let Some(profile) = self.profile.as_mut() else {
+            return failure(FailureCode::NotJoined, "not in a network");
+        };
+        if profile.connection != connection {
+            info!(transport = ?connection.transport, path = ?connection.path, "connection choices changed");
+            profile.connection = connection;
+            let profile = profile.clone();
+            self.save_profile(&profile);
+        }
+        if let Some(link) = self.link.as_mut() {
+            link.engine
+                .command(Command::SetPreferences(convert::preferences(connection)), now);
         }
         Response::Ok
     }
@@ -1284,6 +1307,11 @@ impl<P: Platform> Service<P> {
                 .collect(),
             problem: self.problem,
             update: self.update.clone(),
+            connection: profile.map(|p| p.connection),
+            udp_retry_in_secs: server
+                .as_ref()
+                .and_then(|s| s.udp_retry_in)
+                .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX)),
         }
     }
 }

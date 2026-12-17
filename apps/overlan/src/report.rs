@@ -251,6 +251,7 @@ mod tests {
             nat_strict: Some(true),
             racing: false,
             up_to_date: Some(true),
+            note: None,
         };
         let snapshot = Snapshot {
             service_version: "0.3.2".into(),
@@ -272,6 +273,8 @@ mod tests {
             chat: Vec::new(),
             problem: None,
             update: None,
+            connection: Some(overlan_ipc::ConnectionPrefs::default()),
+            udp_retry_in_secs: None,
         };
         let report = build(&snapshot, "0.3.2");
         assert!(report.contains("server: 130.94.105.228:443 over UDP"), "{report}");

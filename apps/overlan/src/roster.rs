@@ -45,6 +45,7 @@ mod tests {
             nat_strict: None,
             racing: false,
             up_to_date: None,
+            note: None,
         }
     }
 

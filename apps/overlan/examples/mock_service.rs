@@ -228,6 +228,10 @@ impl Mock {
                     update: self.snapshot().update,
                 }
             }
+            RequestKind::SetConnection { connection } => {
+                self.mutate(|model| model.snapshot.connection = Some(connection));
+                Response::Ok
+            }
             RequestKind::ApplyUpdate => {
                 if self.snapshot().update.is_some_and(|update| update.ready) {
                     Response::Ok
@@ -420,6 +424,8 @@ fn empty_snapshot() -> Snapshot {
         chat: Vec::new(),
         problem: None,
         update: None,
+        connection: Some(overlan_ipc::ConnectionPrefs::default()),
+        udp_retry_in_secs: None,
     }
 }
 
@@ -504,6 +510,7 @@ fn member(node_id: u32, name: &str, last: u8, online: bool) -> Member {
         nat_strict: None,
         racing: false,
         up_to_date: Some(true),
+        note: None,
     }
 }
 
@@ -577,6 +584,7 @@ fn sample_members(now: u64) -> Vec<Member> {
             direct: DirectState::ManyDoors { attempt: 2 },
             nat_strict: Some(true),
             up_to_date: Some(false),
+            note: None,
             ..online(3, "Luis", 4, PathKind::Relay, 96)
         },
         // The relay is clearly faster than the direct route.
