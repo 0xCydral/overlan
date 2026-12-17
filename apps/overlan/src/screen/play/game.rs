@@ -208,7 +208,7 @@ pub(super) fn view<'a>(
         Stat {
             label: stat_label(lang.t(Key::PropPlayers)),
             value: row![
-                player_dots(max, max.max(4)),
+                player_dots(max, max),
                 text(if max == 1 {
                     lang.t(Key::PlayersOne).to_owned()
                 } else {
