@@ -113,6 +113,17 @@ pub(crate) fn import(root: &Path, prod: &Path) -> Result<Keys, KeysError> {
     Ok(keys)
 }
 
+/// Copies a `title.keys` on its own (next to the `prod.keys` in place).
+pub(crate) fn import_titles(root: &Path, titles: &Path) -> Result<(), KeysError> {
+    let text = read_limited(titles).ok_or(KeysError::NotKeys)?;
+    if Keys::parse(&text).keys.is_empty() {
+        return Err(KeysError::NotKeys);
+    }
+    let target = dir(root);
+    fs::create_dir_all(&target).map_err(|_| KeysError::Disk)?;
+    write_atomic(&target.join("title.keys"), text.as_bytes())
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), KeysError> {
     let partial = path.with_extension("part");
     fs::write(&partial, bytes)

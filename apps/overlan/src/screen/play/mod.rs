@@ -8,31 +8,34 @@
 
 mod game;
 mod library;
+pub(crate) mod problem;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use iced::widget::{container, row, space, text};
+use iced::widget::{column, container, progress_bar, row, space, text};
 use iced::{Alignment, Element, Length, Rectangle};
 use overlan_ipc::{Member, Snapshot};
 use overlan_ui::icon::Icon;
+use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
 use overlan_ui::theme::font;
-use overlan_ui::theme::metrics::{TEXT_BASE, TEXT_SMALL};
+use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_LARGE, TEXT_SMALL};
 use overlan_ui::widget::button::{Variant, button};
-use overlan_ui::widget::kit::{Tone, bordered, page_header};
+use overlan_ui::widget::kit::{Tone, bordered, page_header, pill};
 use overlan_ui::widget::property::{setting, settings_group};
 use overlan_ui::widget::toggle::toggle;
 use overlan_ui::widget::tooltip::{Position, explain_with};
 
+use super::Ctx;
 use super::shell::centered_page;
-use super::{Ctx, empty_state};
 use crate::action::{Action, MenuTarget};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::components::InstallError;
 use crate::play::covers::Cover;
+use crate::play::import::Progress;
 use crate::play::launch::Way;
 use crate::play::library::Game;
 use crate::play::switch::{self, Missing};
@@ -42,6 +45,10 @@ use crate::play::switch::{self, Missing};
 pub(crate) enum Request {
     /// Open the folder dialog.
     PickFolder,
+    /// Choose games to copy into the library.
+    PickGames,
+    /// Stop copying games into the library.
+    CancelImport,
     /// Scan the games folder again.
     Rescan,
     Install(Console),
@@ -67,6 +74,8 @@ pub(crate) enum Request {
 #[derive(Debug, Clone)]
 pub(crate) enum Event {
     Scanning,
+    /// Games are being copied into the library (how far), or no longer.
+    Importing(Option<Progress>),
     Scanned(Vec<Game>),
     Installing(Console),
     Installed(Console, Result<(), InstallError>),
@@ -106,6 +115,8 @@ pub(crate) enum Sort {
 #[derive(Debug, Clone)]
 pub(crate) enum Msg {
     PickFolder,
+    PickGames,
+    CancelImport,
     Rescan,
     Search(String),
     Filter(Option<Console>),
@@ -130,6 +141,7 @@ pub(crate) enum Msg {
 
 /// What the application knows that the screen shows.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Setup<'a> {
     pub(crate) folder: Option<&'a Path>,
     /// The first-run console picker was answered.
@@ -140,6 +152,8 @@ pub(crate) struct Setup<'a> {
     pub(crate) unpacking: bool,
     /// A game is being made ready to start (the Switch's).
     pub(crate) preparing: bool,
+    /// Files are being dragged over the window.
+    pub(crate) hovering: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,6 +167,8 @@ pub(crate) struct State {
     pub(crate) switch: switch::Status,
     /// They are being set up.
     pub(crate) setting_up_switch: bool,
+    /// Games being copied into the library: how far.
+    pub(crate) importing: Option<Progress>,
     /// Fetched covers, by game file.
     pub(crate) covers: BTreeMap<PathBuf, Cover>,
     scanning: bool,
@@ -171,6 +187,8 @@ impl State {
     pub(crate) fn update(&mut self, msg: Msg) -> Option<Action> {
         let request = match msg {
             Msg::PickFolder => Request::PickFolder,
+            Msg::PickGames => Request::PickGames,
+            Msg::CancelImport => Request::CancelImport,
             Msg::Rescan => Request::Rescan,
             Msg::Search(query) => {
                 self.query = query.chars().take(60).collect();
@@ -238,6 +256,7 @@ impl State {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Scanning => self.scanning = true,
+            Event::Importing(progress) => self.importing = progress,
             Event::Scanned(games) => {
                 self.scanning = false;
                 // Keep the open page on the same game when it is still there.
@@ -295,11 +314,6 @@ impl State {
             .flatten()
     }
 
-    /// The console needs files from the user before a game can start.
-    pub(crate) fn needs_files(&self, console: Console) -> bool {
-        self.needs_bios(console) || self.switch_missing(console).is_some()
-    }
-
     /// Something is downloading or a game room is being looked into (the
     /// buttons show a spinner).
     pub(crate) fn busy(&self) -> bool {
@@ -354,25 +368,183 @@ pub(crate) fn view<'a>(
         return game::view(state, ctx, index, game, setup, data);
     }
     match setup.folder {
-        None => centered_page(vec![
-            page_header(lang.t(Key::NavLibrary), "", Vec::new()),
-            bordered(empty_state(
-                Icon::Gamepad,
+        None => {
+            let mut blocks = vec![page_header(
+                lang.t(Key::NavLibrary),
                 lang.t(Key::PlayIntroTitle),
-                lang.t(Key::PlayIntroText),
-                Some(
-                    button(lang.t(Key::PlayChooseFolder))
-                        .variant(Variant::Primary)
-                        .icon(Icon::Folder)
-                        .on_press(Msg::PickFolder)
-                        .into(),
-                ),
-            ))
-            .into(),
-        ]),
-        Some(_) if !setup.picked && !state.games.is_empty() => picker(state, lang),
+                Vec::new(),
+            )];
+            blocks.extend(import_card(state, ctx));
+            blocks.push(drop_zone(lang, setup));
+            centered_page(blocks)
+        }
+        Some(_) if !setup.picked && !state.games.is_empty() && state.importing.is_none() => {
+            picker(state, lang)
+        }
         Some(_) => library::view(state, ctx, snapshot, setup),
     }
+}
+
+/// The empty library: a large place to drop games, the buttons that do the
+/// same without dragging, and the consoles Overlan plays.
+pub(crate) fn drop_zone<'a>(lang: Lang, setup: Setup<'_>) -> Element<'a, Msg> {
+    let hovering = setup.hovering;
+    let mut consoles = row![].spacing(6);
+    for console in Console::ALL {
+        consoles = consoles.push(pill(Tone::Neutral, console.name(), false));
+    }
+    let buttons = row![
+        button(lang.t(Key::ChooseFiles))
+            .variant(Variant::Primary)
+            .icon(Icon::Plus)
+            .on_press(Msg::PickGames),
+        button(lang.t(if setup.folder.is_some() {
+            Key::PlayChangeFolder
+        } else {
+            Key::PlayChooseFolder
+        }))
+        .icon(Icon::Folder)
+        .on_press(Msg::PickFolder),
+    ]
+    .spacing(8);
+    let content = column![
+        container(Icon::Download.view(26.0, if hovering { color::ACCENT } else { color::TEXT_2 }))
+            .width(56)
+            .height(56)
+            .center(56)
+            .style(|_theme| shapes::filled(color::RAISED, 28.0)),
+        text(lang.t(Key::EmptyDropTitle))
+            .size(TEXT_LARGE + 4.0)
+            .font(font::SEMIBOLD)
+            .color(color::TEXT),
+        text(lang.t(Key::EmptyDropText))
+            .size(TEXT_BASE)
+            .color(color::TEXT_2)
+            .align_x(Alignment::Center)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill),
+        container(buttons).padding([SPACE_SM, 0.0]),
+        text(lang.t(Key::EmptyFolderHint))
+            .size(TEXT_SMALL)
+            .color(color::MUTED)
+            .align_x(Alignment::Center)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill),
+    ]
+    .spacing(SPACE_MD)
+    .max_width(460)
+    .align_x(Alignment::Center);
+    let zone = container(content)
+        .padding([56.0, 24.0])
+        .width(Length::Fill)
+        .center_x(Length::Fill)
+        .style(move |_theme| iced::widget::container::Style {
+            background: Some(
+                if hovering {
+                    color::with_alpha(color::ACCENT, 0.06)
+                } else {
+                    color::SURFACE
+                }
+                .into(),
+            ),
+            border: iced::Border {
+                color: if hovering {
+                    color::ACCENT
+                } else {
+                    color::BORDER_STRONG
+                },
+                width: if hovering { 2.0 } else { 1.0 },
+                radius: 12.0.into(),
+            },
+            ..iced::widget::container::Style::default()
+        });
+    column![
+        zone,
+        column![
+            text(lang.t(Key::EmptyConsoles))
+                .size(TEXT_SMALL)
+                .font(font::SEMIBOLD)
+                .color(color::TEXT_2),
+            consoles.wrap().vertical_spacing(6),
+        ]
+        .spacing(8),
+    ]
+    .spacing(SPACE_LG)
+    .into()
+}
+
+/// How far copying dropped games is, with a button to stop it.
+pub(crate) fn import_card<'a>(state: &State, ctx: &Ctx<'_>) -> Option<Element<'a, Msg>> {
+    let lang = ctx.lang;
+    let progress = state.importing.as_ref()?;
+    let copying = progress.games > 0;
+    let title = if copying {
+        lang.tf(Key::ImportCopying, &[("game", &progress.current)])
+    } else {
+        lang.t(Key::ImportChecking).to_owned()
+    };
+    let mut facts = row![].spacing(SPACE_MD).align_y(Alignment::Center);
+    if copying {
+        facts = facts.push(
+            text(lang.tf(
+                Key::ImportCount,
+                &[
+                    ("i", &progress.game.to_string()),
+                    ("n", &progress.games.to_string()),
+                ],
+            ))
+            .size(TEXT_SMALL)
+            .color(color::TEXT_2),
+        );
+        facts = facts.push(
+            text(lang.tf(
+                Key::ImportBytes,
+                &[
+                    ("done", &crate::format::bytes(lang, progress.copied)),
+                    ("total", &crate::format::bytes(lang, progress.total)),
+                ],
+            ))
+            .size(TEXT_SMALL)
+            .color(color::TEXT_2),
+        );
+    }
+    let bar = progress_bar(0.0..=1.0, if copying { progress.fraction() } else { 0.0 })
+        .girth(6)
+        .style(|_theme| iced::widget::progress_bar::Style {
+            background: color::RAISED.into(),
+            bar: color::PRIMARY.into(),
+            border: iced::Border {
+                radius: 3.0.into(),
+                ..iced::Border::default()
+            },
+        });
+    let card = container(
+        row![
+            container(Icon::Download.view(18.0, color::ACCENT))
+                .width(36)
+                .height(36)
+                .center(36)
+                .style(|_theme| shapes::filled(color::RAISED, 8.0)),
+            column![
+                text(title)
+                    .size(TEXT_BASE)
+                    .font(font::SEMIBOLD)
+                    .color(color::TEXT)
+                    .wrapping(text::Wrapping::None),
+                bar,
+                facts,
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+            button(lang.t(Key::Cancel)).on_press(Msg::CancelImport),
+        ]
+        .spacing(SPACE_MD)
+        .align_y(Alignment::Center),
+    )
+    .padding([14.0, 18.0])
+    .width(Length::Fill)
+    .clip(true);
+    Some(bordered(card).into())
 }
 
 /// Whether a game can start, and if not, what is missing.
@@ -633,8 +805,8 @@ mod tests {
     #[test]
     fn the_switch_needs_its_files_until_they_are_set_up() {
         let mut state = State::default();
-        assert!(state.needs_files(Console::Switch));
-        assert!(!state.needs_files(Console::Snes));
+        assert!(state.switch_missing(Console::Switch).is_some());
+        assert!(state.switch_missing(Console::Snes).is_none());
         state.installed.insert(Console::Switch);
         assert_eq!(readiness(&state, Console::Switch).1, Key::StatusNeedsSwitchFiles);
         state.update(Msg::Event(Event::SwitchStatus(switch::Status {

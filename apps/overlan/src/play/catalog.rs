@@ -169,6 +169,22 @@ impl Console {
         }
     }
 
+    /// The folder its games are copied into, inside the games folder.
+    pub(crate) const fn folder(self) -> &'static str {
+        match self {
+            Self::Nes => "NES",
+            Self::Snes => "SNES",
+            Self::Genesis => "Genesis",
+            Self::GameBoy => "Game Boy",
+            Self::Gba => "GBA",
+            Self::Ps1 => "PlayStation",
+            Self::N64 => "Nintendo 64",
+            Self::GameCube => "GameCube",
+            Self::Ps2 => "PlayStation 2",
+            Self::Switch => "Switch",
+        }
+    }
+
     /// A two-to-four letter badge.
     pub(crate) const fn badge(self) -> &'static str {
         match self {

@@ -16,10 +16,12 @@ use super::{App, Message};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::components;
+use crate::play::launch::Way;
 use crate::play::library::Game;
 use crate::play::switch::firmware::FirmwareError;
 use crate::play::switch::keys::KeysError;
-use crate::play::switch::{self, GameError, Setup, SetupError, ryubing};
+use crate::play::switch::{self, GameError, Missing, Setup, SetupError, ryubing};
+use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event};
 
 /// A file the Switch set-up asked the user for.
@@ -139,10 +141,20 @@ impl App {
             return self.show_toast(toast::Kind::Err, Key::PlayInstallFailedDisk);
         };
         let Some(program) = components::program(&data, Console::Switch) else {
-            return self.show_toast(toast::Kind::Err, Key::StatusNotInstalled);
+            let title = self
+                .lang
+                .tf(Key::ProblemInstallTitle, &[("console", Console::Switch.name())]);
+            let problem =
+                Problem::new(title, self.lang.t(Key::PlayInstallNote)).fix(Fix::Install(Console::Switch));
+            return self.show_problem(problem);
         };
-        if self.play.switch_missing(Console::Switch).is_some() {
-            return self.show_toast(toast::Kind::Err, Key::SwitchSetUpFirst);
+        if let Some(missing) = self.play.switch_missing(Console::Switch) {
+            let problem = switch_problem(
+                self.lang,
+                &SwitchStartError::Game(GameError::Missing(missing)),
+                game,
+            );
+            return self.show_problem(problem);
         }
         if self.preparing {
             return Task::none();
@@ -184,16 +196,11 @@ impl App {
     ) -> Task<Message> {
         self.preparing = false;
         if let Err(error) = result {
-            let key = match error {
-                SwitchStartError::Game(GameError::Missing(_)) => Key::SwitchSetUpFirst,
-                SwitchStartError::Game(GameError::KeysTooOld) => Key::SwitchGameKeysTooOld,
-                SwitchStartError::Game(GameError::Unreadable) => Key::SwitchGameUnreadable,
-                SwitchStartError::Disk(error) => {
-                    tracing::warn!(%error, "cannot prepare the Switch emulator");
-                    Key::PlayStartFailed
-                }
-            };
-            return self.show_toast(toast::Kind::Err, key);
+            if let SwitchStartError::Disk(error) = &error {
+                tracing::warn!(%error, "cannot prepare the Switch emulator");
+            }
+            let problem = switch_problem(self.lang, &error, &game);
+            return self.show_problem(problem);
         }
         if self.running.is_some() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
@@ -204,7 +211,7 @@ impl App {
                 .as_deref()
                 .and_then(|data| components::program(data, Console::Switch)),
         ) else {
-            return self.show_toast(toast::Kind::Err, Key::PlayStartFailed);
+            return self.start_problem(Some((&game, Way::Host)), &game.title.clone(), "");
         };
         tracing::info!(game = %game.title, "starting Ryubing");
         match ryubing::start(&program, &switch::root(&data), &game.path) {
@@ -214,14 +221,39 @@ impl App {
             }
             Err(error) => {
                 tracing::warn!(%error, "cannot start Ryubing");
-                self.show_toast(toast::Kind::Err, Key::PlayStartFailed)
+                self.start_problem(Some((&game, Way::Host)), &game.title.clone(), &error.to_string())
             }
         }
     }
 }
 
+/// Why a Switch game did not start, with what fixes it.
+pub(crate) fn switch_problem(lang: Lang, error: &SwitchStartError, game: &Game) -> Problem {
+    let unreadable = lang.t(Key::ProblemSwitchGameTitle);
+    match error {
+        SwitchStartError::Game(GameError::Missing(Missing::NewerKeys)) => {
+            Problem::new(lang.t(Key::SwitchNewerTitle), lang.t(Key::SwitchNewerText)).fix(Fix::SetUpSwitch)
+        }
+        SwitchStartError::Game(GameError::Missing(Missing::Keys | Missing::Firmware)) => {
+            Problem::new(lang.t(Key::SwitchNeededTitle), lang.t(Key::SwitchNeededText)).fix(Fix::SetUpSwitch)
+        }
+        SwitchStartError::Game(GameError::KeysTooOld) => {
+            Problem::new(unreadable, lang.t(Key::SwitchGameKeysTooOld)).fix(Fix::SetUpSwitch)
+        }
+        SwitchStartError::Game(GameError::Unreadable) => {
+            Problem::new(unreadable, lang.t(Key::SwitchGameUnreadable)).fix(Fix::SetUpSwitch)
+        }
+        SwitchStartError::Disk(error) => Problem::new(
+            lang.tf(Key::ProblemStartTitle, &[("game", &game.title)]),
+            lang.t(Key::ProblemStartText),
+        )
+        .details(error.as_str())
+        .fix(Fix::Retry(Box::new(game.clone()), Way::Host)),
+    }
+}
+
 /// What to tell the user when setting the Switch up failed.
-fn setup_error(lang: Lang, error: SetupError) -> String {
+pub(super) fn setup_error(lang: Lang, error: SetupError) -> String {
     match error {
         SetupError::Keys(KeysError::NotKeys) => lang.t(Key::SwitchNotKeys).to_owned(),
         SetupError::Firmware(FirmwareError::NotFirmware) => lang.t(Key::SwitchNotFirmware).to_owned(),

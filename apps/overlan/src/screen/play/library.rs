@@ -13,7 +13,6 @@ use overlan_ui::theme::metrics::{
     CONTENT_WIDTH, GUTTER, SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL,
 };
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::{Variant, button as ui_button, icon_button};
 use overlan_ui::widget::field::{filter, search_box};
 use overlan_ui::widget::kit::{
@@ -25,7 +24,9 @@ use overlan_ui::widget::menu::right_click;
 use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::tooltip::{Position, tip};
 
-use super::{Msg, Setup, Sort, State, View, badge, has_room, megabytes, mode_mark, readiness};
+use super::{
+    Msg, Setup, Sort, State, View, badge, drop_zone, has_room, import_card, megabytes, mode_mark, readiness,
+};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::library::Game;
@@ -106,6 +107,14 @@ pub(super) fn view<'a>(
         setup.folder.map_or_else(String::new, |f| f.display().to_string()),
         Position::Bottom,
     );
+    let add = tip(
+        ui_button(lang.t(Key::AddGames))
+            .variant(Variant::Primary)
+            .icon(Icon::Plus)
+            .on_press(Msg::PickGames),
+        lang.t(Key::AddGamesTip),
+        Position::Bottom,
+    );
     let header = page_header(
         lang.t(Key::NavLibrary),
         lang.tf(
@@ -115,7 +124,7 @@ pub(super) fn view<'a>(
                 ("ready", &ready.to_string()),
             ],
         ),
-        vec![refresh, folder],
+        vec![refresh, folder, add],
     );
 
     let consoles = console_choices(state, lang);
@@ -164,6 +173,7 @@ pub(super) fn view<'a>(
     .align_y(Alignment::Center);
 
     let mut blocks = vec![header];
+    blocks.extend(import_card(state, ctx));
     if let Some(rooms) = rooms(state, ctx, snapshot, setup) {
         blocks.push(rooms);
     }
@@ -171,18 +181,10 @@ pub(super) fn view<'a>(
     let body: Element<'a, Msg> = if state.scanning && state.games.is_empty() {
         rows_skeleton(ctx)
     } else if state.games.is_empty() {
-        bordered(empty_state(
-            Icon::Folder,
-            lang.t(Key::PlayNoGamesTitle),
-            lang.t(Key::PlayNoGamesText),
-            Some(
-                ui_button(lang.t(Key::PlayChangeFolder))
-                    .icon(Icon::Folder)
-                    .on_press(Msg::PickFolder)
-                    .into(),
-            ),
-        ))
-        .into()
+        return centered_page({
+            blocks.push(drop_zone(lang, setup));
+            blocks
+        });
     } else if shown.is_empty() {
         bordered(empty_state(
             Icon::Search,
@@ -274,7 +276,7 @@ fn rooms<'a>(
                     .font(font::SEMIBOLD)
                     .color(color::TEXT),
                 row![
-                    avatar(&member.name, 18.0, None, color::SURFACE),
+                    initial(&member.name),
                     text(lang.tf(Key::PlayRoomBy, &[("name", &member.name)]))
                         .size(TEXT_SMALL)
                         .color(color::TEXT_2),
@@ -303,6 +305,21 @@ fn rooms<'a>(
             .spacing(12)
             .into(),
     )
+}
+
+/// A friend's initial in a small circle. Not `overlan_ui::widget::avatar`: its
+/// stack, inside this list, left the window's dialogs clipped to the list.
+fn initial<'a>(name: &str) -> Element<'a, Msg> {
+    let letter: String = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+    container(text(letter).size(8).font(font::MEDIUM).color(color::TEXT_2))
+        .width(18)
+        .height(18)
+        .center(18)
+        .style(|_theme| shapes::filled(color::ACTIVE, 9.0))
+        .into()
 }
 
 /// The compact view: one row per game, the key facts at the right.
