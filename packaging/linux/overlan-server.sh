@@ -224,4 +224,4 @@ case "$command" in
     update) cmd_update ;;
     uninstall) cmd_uninstall "$@" ;;
     *) die "unknown command: $command" ;;
-esac
+esac; exit  # same line: `update` replaces this file while sh still reads it
