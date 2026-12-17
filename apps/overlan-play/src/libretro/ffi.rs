@@ -32,6 +32,7 @@ pub(crate) mod env {
     pub(crate) const GET_VARIABLE_UPDATE: c_uint = 17;
     pub(crate) const SET_SUPPORT_NO_GAME: c_uint = 18;
     pub(crate) const GET_INPUT_DEVICE_CAPABILITIES: c_uint = 24;
+    pub(crate) const GET_USERNAME: c_uint = 38;
     pub(crate) const GET_SAVE_DIRECTORY: c_uint = 31;
     pub(crate) const SET_SYSTEM_AV_INFO: c_uint = 32;
     pub(crate) const SET_SUBSYSTEM_INFO: c_uint = 34;

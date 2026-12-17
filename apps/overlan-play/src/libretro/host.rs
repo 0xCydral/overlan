@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
 use crate::pad::Pad;
 use crate::pointer::Touch;
@@ -64,6 +64,9 @@ pub(crate) struct Host {
     pub(crate) controllers: Vec<Vec<(String, c_uint)>>,
     system_dir: CString,
     save_dir: CString,
+    /// The player's name (cores show it, and the DS derives its wireless
+    /// address from it, so every player's console is told apart).
+    username: CString,
     /// New timing or geometry announced by the core.
     pub(crate) av_info: Option<SystemAvInfo>,
     pub(crate) geometry: Option<GameGeometry>,
@@ -72,6 +75,8 @@ pub(crate) struct Host {
     /// Packets the core wants to send.
     pub(crate) outbox: Vec<Packet>,
     inbox: Option<Receiver<Packet>>,
+    /// Where packets the core sends go at once (the cable's writer).
+    outbound: Option<Sender<Packet>>,
     /// The core asked to quit.
     pub(crate) shutdown: bool,
     /// The core draws with OpenGL.
@@ -95,11 +100,13 @@ impl Default for Host {
             controllers: Vec::new(),
             system_dir: CString::default(),
             save_dir: CString::default(),
+            username: CString::default(),
             av_info: None,
             geometry: None,
             netpacket: None,
             outbox: Vec::new(),
             inbox: None,
+            outbound: None,
             shutdown: false,
             hw: None,
             hw_framebuffer: 0,
@@ -116,12 +123,13 @@ struct Options {
 }
 
 /// Resets the state for a new core.
-pub(crate) fn reset(system_dir: &Path, save_dir: &Path, overrides: BTreeMap<String, String>) {
+pub(crate) fn reset(system_dir: &Path, save_dir: &Path, username: &str, overrides: BTreeMap<String, String>) {
     let path = |p: &Path| CString::new(p.to_string_lossy().into_owned()).unwrap_or_default();
     HOST.with_borrow_mut(|host| {
         *host = Host {
             system_dir: path(system_dir),
             save_dir: path(save_dir),
+            username: CString::new(username.replace(char::from(0), "")).unwrap_or_default(),
             options: Options {
                 overrides,
                 ..Options::default()
@@ -135,6 +143,13 @@ pub(crate) fn reset(system_dir: &Path, save_dir: &Path, overrides: BTreeMap<Stri
 /// callback chain (the callbacks themselves use the state).
 pub(crate) fn with<R>(f: impl FnOnce(&mut Host) -> R) -> R {
     HOST.with_borrow_mut(f)
+}
+
+/// Where the core's link-cable packets go the moment it sends them. A
+/// wireless DS waits for the answer within the same frame, so holding
+/// packets until the frame ends makes every exchange time out.
+pub(crate) fn set_outbound(outbound: Option<Sender<Packet>>) {
+    with(|host| host.outbound = outbound);
 }
 
 /// Where incoming link-cable packets come from.
@@ -201,6 +216,7 @@ impl Host {
                 env::SHUTDOWN => self.shutdown = true,
                 env::GET_SYSTEM_DIRECTORY => put(data, self.system_dir.as_ptr()),
                 env::GET_SAVE_DIRECTORY => put(data, self.save_dir.as_ptr()),
+                env::GET_USERNAME if !self.username.is_empty() => put(data, self.username.as_ptr()),
                 env::SET_PIXEL_FORMAT => {
                     let Some(&format) = data.cast::<i32>().as_ref() else {
                         return false;
@@ -609,7 +625,15 @@ pub(crate) unsafe extern "C" fn netpacket_send(_flags: i32, buf: *const c_void, 
     }
     // SAFETY: the core passes `len` readable bytes.
     let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }.to_vec();
-    try_with((), |host| host.outbox.push((client_id, data)));
+    try_with((), |host| match &host.outbound {
+        Some(outbound) => {
+            if let Err(error) = outbound.send((client_id, data)) {
+                host.outbound = None;
+                host.outbox.push(error.0);
+            }
+        }
+        None => host.outbox.push((client_id, data)),
+    });
 }
 
 pub(crate) unsafe extern "C" fn netpacket_poll_receive() {

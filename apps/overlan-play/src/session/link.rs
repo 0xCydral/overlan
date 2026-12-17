@@ -9,7 +9,7 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -49,6 +49,13 @@ pub(crate) struct Link {
 struct Connection {
     stream: TcpStream,
     alive: Arc<AtomicBool>,
+    /// Packets for the writer thread (the core also sends through it
+    /// directly, see [`host::set_outbound`]).
+    outbound: Sender<Packet>,
+    /// Packets received and sent, counted by the reader and writer threads.
+    received: Arc<AtomicU64>,
+    sent: Arc<AtomicU64>,
+    frames: u32,
 }
 
 impl Link {
@@ -95,6 +102,7 @@ impl Link {
             self.connection = None;
             self.left = true;
             host::set_inbox(None);
+            host::set_outbound(None);
             match self.end {
                 End::Host(_) => netpacket::disconnected(GUEST_ID),
                 End::Guest(_) => netpacket::stop(),
@@ -114,9 +122,14 @@ impl Link {
                 None => return,
             },
         };
-        match Connection::open(stream) {
+        let from = match self.end {
+            End::Host(_) => HOST_ID,
+            End::Guest(_) => GUEST_ID,
+        };
+        match Connection::open(stream, from) {
             Ok((connection, inbox)) => {
                 host::set_inbox(Some(inbox));
+                host::set_outbound(Some(connection.outbound.clone()));
                 if matches!(self.end, End::Guest(_)) {
                     netpacket::start(GUEST_ID);
                 }
@@ -128,20 +141,23 @@ impl Link {
         }
     }
 
-    /// Sends what the core wrote to the cable.
+    /// Sends what the core wrote to the cable before it was plugged in;
+    /// once plugged in, packets leave as the core sends them.
     fn flush(&mut self) {
         let packets = host::with(|h| std::mem::take(&mut h.outbox));
         let Some(connection) = &mut self.connection else {
             return;
         };
-        let from = match self.end {
-            End::Host(_) => HOST_ID,
-            End::Guest(_) => GUEST_ID,
-        };
-        for (_, data) in packets {
-            if let Err(error) = write_packet(&mut connection.stream, from, &data) {
-                tracing::warn!(%error, "the cable connection broke");
-                connection.alive.store(false, Ordering::Relaxed);
+        connection.frames = connection.frames.wrapping_add(1);
+        if connection.frames % 600 == 0 {
+            tracing::debug!(
+                sent = connection.sent.load(Ordering::Relaxed),
+                received = connection.received.load(Ordering::Relaxed),
+                "cable traffic"
+            );
+        }
+        for packet in packets {
+            if connection.outbound.send(packet).is_err() {
                 break;
             }
         }
@@ -165,19 +181,47 @@ fn ensure_supported() -> Result<()> {
 }
 
 impl Connection {
-    fn open(stream: TcpStream) -> io::Result<(Self, Receiver<Packet>)> {
+    /// Starts the reader and writer threads; this PC sends as `from`.
+    fn open(stream: TcpStream, from: u16) -> io::Result<(Self, Receiver<Packet>)> {
         stream.set_nodelay(true)?;
         let reader = stream.try_clone()?;
+        let mut writer = stream.try_clone()?;
         let alive = Arc::new(AtomicBool::new(true));
+        let received = Arc::new(AtomicU64::new(0));
+        let sent = Arc::new(AtomicU64::new(0));
         let (inbox_tx, inbox) = mpsc::channel();
+        let (outbound, outbox) = mpsc::channel::<Packet>();
         let flag = alive.clone();
+        let count = received.clone();
         thread::spawn(move || {
-            if let Err(error) = read_packets(reader, &inbox_tx) {
+            if let Err(error) = read_packets(reader, &inbox_tx, &count) {
                 tracing::debug!(%error, "cable reader stopped");
             }
             flag.store(false, Ordering::Relaxed);
         });
-        Ok((Self { stream, alive }, inbox))
+        let flag = alive.clone();
+        let count = sent.clone();
+        thread::spawn(move || {
+            for (_, data) in outbox {
+                if let Err(error) = write_packet(&mut writer, from, &data) {
+                    tracing::warn!(%error, "the cable connection broke");
+                    flag.store(false, Ordering::Relaxed);
+                    return;
+                }
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        Ok((
+            Self {
+                stream,
+                alive,
+                outbound,
+                received,
+                sent,
+                frames: 0,
+            },
+            inbox,
+        ))
     }
 }
 
@@ -188,10 +232,11 @@ impl Drop for Link {
         }
         netpacket::stop();
         host::set_inbox(None);
+        host::set_outbound(None);
     }
 }
 
-fn read_packets(mut stream: impl Read, inbox: &Sender<Packet>) -> io::Result<()> {
+fn read_packets(mut stream: impl Read, inbox: &Sender<Packet>, count: &AtomicU64) -> io::Result<()> {
     let mut header = [0u8; 6];
     loop {
         stream.read_exact(&mut header)?;
@@ -202,6 +247,7 @@ fn read_packets(mut stream: impl Read, inbox: &Sender<Packet>) -> io::Result<()>
         }
         let mut data = vec![0u8; len];
         stream.read_exact(&mut data)?;
+        count.fetch_add(1, Ordering::Relaxed);
         if inbox.send((from, data)).is_err() {
             return Ok(());
         }
@@ -230,7 +276,7 @@ mod tests {
         write_packet(&mut wire, 1, b"trade").unwrap_or_else(|e| panic!("{e}"));
         write_packet(&mut wire, 0, b"").unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = mpsc::channel();
-        let end = read_packets(wire.as_slice(), &tx);
+        let end = read_packets(wire.as_slice(), &tx, &AtomicU64::new(0));
         assert_eq!(end.map_err(|e| e.kind()), Err(io::ErrorKind::UnexpectedEof));
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
@@ -245,7 +291,7 @@ mod tests {
         wire.extend_from_slice(&0u16.to_le_bytes());
         let (tx, _rx) = mpsc::channel();
         assert_eq!(
-            read_packets(wire.as_slice(), &tx).map_err(|e| e.kind()),
+            read_packets(wire.as_slice(), &tx, &AtomicU64::new(0)).map_err(|e| e.kind()),
             Err(io::ErrorKind::InvalidData)
         );
         assert!(write_packet(&mut Vec::new(), 0, &vec![0; MAX_PACKET + 1]).is_err());

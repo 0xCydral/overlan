@@ -204,7 +204,7 @@ fn run(args: &Args) -> Result<()> {
     if let Some((_, (seat, _))) = &joined {
         options.extend(seat.options.clone());
     }
-    host::reset(&system_dir, &save_dir, options);
+    host::reset(&system_dir, &save_dir, &player_name(args), options);
     let mut core = Core::load(core_path, game, args.console.as_deref())?;
     let save_path = args
         .save
