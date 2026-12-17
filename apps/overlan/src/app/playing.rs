@@ -346,9 +346,6 @@ impl App {
     }
 
     fn join(&mut self, address: IpAddr) -> Task<Message> {
-        if self.prefs.games_dir.is_none() {
-            return self.show_toast(toast::Kind::Err, Key::PlayJoinNoFolder);
-        }
         self.play
             .update(screen::Msg::Event(Event::Joining(Some(address))));
         let games = self.play.games.clone();

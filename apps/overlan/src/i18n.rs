@@ -352,7 +352,6 @@ catalog! {
     PlayUnpackingGame => ("Unpacking {game}\u{2026} Only the first time; it opens by itself.", "Descomprimiendo {game}\u{2026} Solo la primera vez; se abre solo al terminar."),
     PlayUnpackFailed => ("The game could not be unpacked. Check there is free space on the disk.", "No se pudo descomprimir el juego. Revisa que haya espacio libre en el disco."),
     PlayJoinStarted => ("That game has already started. Ask your friend to create a new one.", "Esa partida ya empez\u{f3}. P\u{ed}dele a tu amigo que cree una nueva."),
-    PlayJoinNoFolder => ("Choose your games folder in Play first.", "Primero elige tu carpeta de juegos en Jugar."),
     PlayJoinVersion => ("Your friend has another version of Overlan. Update both and try again.", "Tu amigo tiene otra versi\u{f3}n de Overlan. Actualicen los dos y prueben de nuevo."),
     PlayInstallFailedNetwork => ("The download failed. Check your connection and try again.", "La descarga fall\u{f3}. Revisa tu conexi\u{f3}n y prueba de nuevo."),
     PlayInstallFailedDamaged => ("The download arrived damaged. Try again.", "La descarga lleg\u{f3} da\u{f1}ada. Prueba de nuevo."),
