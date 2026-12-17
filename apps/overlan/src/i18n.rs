@@ -863,7 +863,7 @@ catalog! {
     PathNowAll => ("Now: every online member uses it.", "Ahora: todos los miembros conectados lo usan."),
     PathNowSome => ("Now: not possible with {names}. Open a member to see why.", "Ahora: no es posible con {names}. Abre un miembro para ver por qu\u{e9}."),
     PathChosenByYou => ("You chose this path in Settings.", "Elegiste este camino en Ajustes."),
-    NoteDirectBothStrict => ("Can't connect directly with {name}: both networks are strict.", "No se puede conectar directo con {name}: las dos redes son estrictas."),
+    NoteDirectBothStrict => ("Can't connect directly with {name}: both routers are strict.", "No se puede conectar directo con {name}: ambos routers son estrictos."),
     NoteDirectServerTcp => ("Can't connect directly with {name}: this PC reaches the server over TCP.", "No se puede conectar directo con {name}: este equipo llega al servidor por TCP."),
     NoteDirectNotOpen => ("The direct connection with {name} is not open yet; Overlan keeps trying.", "La conexi\u{f3}n directa con {name} a\u{fa}n no est\u{e1} abierta; Overlan sigue intent\u{e1}ndolo."),
     NoteShortcutUnsupported => ("No shortcut to {name}: their Overlan is too old for shortcuts.", "Sin atajo hacia {name}: su Overlan es demasiado antiguo para atajos."),
