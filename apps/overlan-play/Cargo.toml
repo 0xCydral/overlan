@@ -30,7 +30,15 @@ libloading = "0.9"
 winit = "0.30"
 softbuffer = "0.4"
 cpal = "0.18"
-gilrs = "0.11"
+# Gamepads through SDL3 (HIDAPI drivers for Xbox, PlayStation, Switch and
+# Steam controllers), built from source and linked statically with only the
+# joystick subsystems.
+sdl3-sys = { version = "0.7", default-features = false, features = [
+    "build-from-source-static",
+    "no-default-subsystems",
+    "sdl-joystick",
+    "sdl-hidapi",
+] }
 ggrs = "0.13"
 openh264 = "0.9"
 glutin = "0.32"

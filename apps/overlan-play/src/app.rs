@@ -18,6 +18,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 
 use crate::audio::Audio;
+use crate::gamepad::Controller;
 use crate::gl::GlPresenter;
 use crate::input::Input;
 use crate::libretro::{Core, SystemAvInfo, button, host, hw};
@@ -368,6 +369,10 @@ impl App {
             fullscreen: window.fullscreen().is_some(),
             paused: self.menu.is_some() && self.session.can_pause(),
             fresh: now.duration_since(self.status_since) < STATUS_FRESH,
+            controllers: self
+                .input
+                .controllers()
+                .map(|pads| pads.iter().map(Controller::label).collect()),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)

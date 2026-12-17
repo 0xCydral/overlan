@@ -19,6 +19,7 @@
 mod app;
 mod audio;
 mod cli;
+mod gamepad;
 mod gba;
 mod gl;
 mod guide;
