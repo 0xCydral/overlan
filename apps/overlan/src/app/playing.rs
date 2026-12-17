@@ -97,7 +97,11 @@ pub(crate) enum JoinError {
     Full,
     /// The game has started: nobody can join it any more.
     Started,
-    Version,
+    /// The room speaks another version; `friend_newer` says whose Overlan
+    /// is behind, when the room told.
+    Version {
+        friend_newer: Option<bool>,
+    },
     NoCopy(String),
 }
 
@@ -397,7 +401,7 @@ impl App {
                 let key = match error {
                     JoinError::Full => Key::PlayJoinFull,
                     JoinError::Started => Key::PlayJoinStarted,
-                    JoinError::Version | JoinError::Gone | JoinError::NoCopy(_) => Key::PlayJoinGone,
+                    JoinError::Version { .. } | JoinError::Gone | JoinError::NoCopy(_) => Key::PlayJoinGone,
                 };
                 return self.show_toast(toast::Kind::Err, key);
             }
@@ -674,13 +678,15 @@ fn reveal(path: &Path) {
 /// Looks into the member's room and finds the local copy of its game.
 fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Joinable, JoinError> {
     let offer = overlan_lobby::query(overlan_lobby::room_address(address)).map_err(|error| match error {
-        overlan_lobby::Error::Refused(Refusal::Version) => JoinError::Version,
+        overlan_lobby::Error::Refused(Refusal::Version) => JoinError::Version { friend_newer: None },
         overlan_lobby::Error::Refused(Refusal::Full) => JoinError::Full,
         overlan_lobby::Error::Refused(Refusal::Started) => JoinError::Started,
         _ => JoinError::Gone,
     })?;
     if offer.version != overlan_lobby::VERSION {
-        return Err(JoinError::Version);
+        return Err(JoinError::Version {
+            friend_newer: Some(offer.version > overlan_lobby::VERSION),
+        });
     }
     if offer.started {
         return Err(JoinError::Started);
@@ -705,7 +711,17 @@ pub(crate) fn join_problem(lang: Lang, error: &JoinError) -> Option<Problem> {
         JoinError::NoCopy(game) => {
             Some(Problem::new(title, lang.tf(Key::ProblemNoCopyText, &[("game", game)])).fix(Fix::AddGames))
         }
-        JoinError::Version => Some(Problem::new(title, lang.t(Key::PlayJoinVersion)).fix(Fix::CheckUpdates)),
+        JoinError::Version {
+            friend_newer: Some(false),
+        } => Some(Problem::new(title, lang.t(Key::PlayJoinFriendOlder))),
+        JoinError::Version { friend_newer } => {
+            let text = if friend_newer.is_some() {
+                Key::PlayJoinFriendNewer
+            } else {
+                Key::PlayJoinVersion
+            };
+            Some(Problem::new(title, lang.t(text)).fix(Fix::CheckUpdates))
+        }
         JoinError::Full | JoinError::Started | JoinError::Gone => None,
     }
 }
@@ -822,6 +838,30 @@ mod tests {
     use overlan_lobby::{Mode, Room, Table};
 
     use super::*;
+
+    #[test]
+    fn a_version_mismatch_says_whose_overlan_is_behind() {
+        let older = join_problem(
+            Lang::En,
+            &JoinError::Version {
+                friend_newer: Some(false),
+            },
+        );
+        let older = older.unwrap_or_else(|| panic!("a problem"));
+        assert!(older.body.contains("older"), "{}", older.body);
+        assert_eq!(older.fix, None, "only the friend can fix it");
+        let newer = join_problem(
+            Lang::En,
+            &JoinError::Version {
+                friend_newer: Some(true),
+            },
+        );
+        let newer = newer.unwrap_or_else(|| panic!("a problem"));
+        assert!(newer.body.contains("newer"), "{}", newer.body);
+        assert_eq!(newer.fix, Some(Fix::CheckUpdates));
+        let unknown = join_problem(Lang::En, &JoinError::Version { friend_newer: None });
+        assert_eq!(unknown.map(|p| p.fix), Some(Some(Fix::CheckUpdates)));
+    }
 
     fn game() -> Game {
         Game {

@@ -359,6 +359,8 @@ catalog! {
     PlayUnpackFailed => ("The game could not be unpacked. Check there is free space on the disk.", "No se pudo descomprimir el juego. Revisa que haya espacio libre en el disco."),
     PlayJoinStarted => ("That game has already started. Ask your friend to create a new one.", "Esa partida ya empez\u{f3}. P\u{ed}dele a tu amigo que cree una nueva."),
     PlayJoinVersion => ("Your friend has another version of Overlan. Update both and try again.", "Tu amigo tiene otra versi\u{f3}n de Overlan. Actualicen los dos y prueben de nuevo."),
+    PlayJoinFriendNewer => ("Your friend has a newer Overlan. Update yours and try again.", "Tu amigo tiene un Overlan m\u{e1}s nuevo. Actualiza el tuyo y prueben de nuevo."),
+    PlayJoinFriendOlder => ("Your friend has an older Overlan. Ask them to update it (Settings, Updates) and try again.", "Tu amigo tiene un Overlan m\u{e1}s viejo. P\u{ed}dele que lo actualice (Ajustes, Actualizaciones) y prueben de nuevo."),
     PlayInstallFailedNetwork => ("The download failed. Check your connection and try again.", "La descarga fall\u{f3}. Revisa tu conexi\u{f3}n y prueba de nuevo."),
     PlayInstallFailedDamaged => ("The download arrived damaged. Try again.", "La descarga lleg\u{f3} da\u{f1}ada. Prueba de nuevo."),
     PlayInstallFailedDisk => ("It could not be saved on this PC.", "No se pudo guardar en esta PC."),
