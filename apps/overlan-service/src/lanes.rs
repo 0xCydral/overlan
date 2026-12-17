@@ -115,3 +115,63 @@ mod tests {
         assert_eq!(lanes.recv().await, None);
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// How long a small packet waits behind a backlog of bulk packets when the
+    /// consumer does one UDP send per event (what the actor does for every
+    /// packet): one FIFO against two lanes.
+    ///
+    /// ```text
+    /// cargo test --release -p overlan-service --lib lanes::bench -- --ignored --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "benchmark: run with --release --ignored --nocapture"]
+    async fn small_packet_wait_behind_a_bulk_backlog() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("sink: {e}"));
+        let target = sink.local_addr().unwrap_or_else(|e| panic!("addr: {e}"));
+        let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("out: {e}"));
+        let payload = [0u8; 1200];
+        let work = |_: &()| {
+            // One datagram out, as the actor's `pump` does per packet.
+            let _ = out.send_to(&payload, target);
+        };
+        for backlog in [64usize, 256, 1000] {
+            let mut waits = [Duration::ZERO; 2];
+            for (i, two_lanes) in [false, true].into_iter().enumerate() {
+                let (fast_tx, bulk_tx, mut lanes) = channel::<((), Instant)>(16, 1024);
+                for _ in 0..backlog {
+                    bulk_tx
+                        .send(((), Instant::now()))
+                        .await
+                        .unwrap_or_else(|_| panic!("send"));
+                }
+                // The small packet arrives last.
+                let lane = if two_lanes { &fast_tx } else { &bulk_tx };
+                lane.send(((), Instant::now()))
+                    .await
+                    .unwrap_or_else(|_| panic!("send"));
+                let mut handled = 0;
+                while handled <= backlog {
+                    let Some((event, queued)) = lanes.recv().await else {
+                        break;
+                    };
+                    handled += 1;
+                    work(&event);
+                    // The small one is the last bulk event, or the first fast one.
+                    if (!two_lanes && handled == backlog + 1) || (two_lanes && handled == 1) {
+                        waits[i] = queued.elapsed();
+                    }
+                }
+            }
+            eprintln!(
+                "backlog {backlog:>4}: one FIFO {:>9.1?}, two lanes {:>9.1?}",
+                waits[0], waits[1]
+            );
+        }
+    }
+}
