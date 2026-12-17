@@ -6,6 +6,8 @@
 //! something on it changes; the presenters then copy just the panels over
 //! the game picture (see [`Layer::rects`]).
 
+#[cfg(test)]
+mod snapshots;
 mod text;
 
 use std::collections::VecDeque;
@@ -266,7 +268,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
 }
 
 /// The keyboard layout, for the controls page.
-const CONTROLS: [(&str, &str); 9] = [
+const CONTROLS: [(&str, &str); 10] = [
     ("Flechas", "Cruceta / stick izquierdo"),
     ("X  ·  Z", "A  ·  B"),
     ("S  ·  A", "X  ·  Y"),
@@ -275,7 +277,8 @@ const CONTROLS: [(&str, &str); 9] = [
     ("Enter  ·  Retroceso", "Start  ·  Select"),
     ("I  J  K  L", "Stick derecho"),
     ("F11", "Pantalla completa"),
-    ("Esc", "Menú (en el mando: Guide o Select + Start)"),
+    ("Esc", "Menú"),
+    ("Mando", "Guide, o Select + Start: menú"),
 ];
 
 /// The controllers lines of the controls page (at most four pads).
@@ -652,7 +655,13 @@ impl Painter<'_> {
             let pads = controller_lines(facts.controllers.as_deref());
             let lines = i32::try_from(CONTROLS.len()).unwrap_or(0);
             let pad_lines = i32::try_from(pads.len()).unwrap_or(0);
-            let height = self.px(104.0) + self.px(28.0) * lines + self.px(22.0) * pad_lines;
+            // On a small window the rows close up so the page still fits.
+            let fixed = self.px(104.0) + self.px(22.0) * pad_lines;
+            let step = self
+                .px(28.0)
+                .min((h - self.px(16.0) - fixed) / lines.max(1))
+                .max(self.px(18.0));
+            let height = fixed + step * lines;
             let rect = Rect {
                 x: (w - width) / 2,
                 y: (h - height) / 2,
@@ -680,7 +689,7 @@ impl Painter<'_> {
                     Weight::Regular,
                     color::TEXT_2,
                 );
-                baseline += self.px(28.0);
+                baseline += step;
             }
             baseline += self.px(8.0);
             for line in &pads {

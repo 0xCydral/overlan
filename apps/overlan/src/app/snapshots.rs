@@ -18,6 +18,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use iced::advanced::renderer::Headless;
 use iced::advanced::{clipboard, mouse};
@@ -281,10 +282,17 @@ fn chat(n: usize) -> Vec<ChatMessage> {
 
 // ----- scenes ------------------------------------------------------------
 
-type Scene = (&'static str, Box<dyn Fn() -> App>);
+/// A scene: its name, where the mouse rests (for tooltips) and how to
+/// build it.
+type Scene = (&'static str, Option<Point>, Box<dyn Fn() -> App>);
 
 fn scene(name: &'static str, build: impl Fn() -> App + 'static) -> Scene {
-    (name, Box::new(build))
+    (name, None, Box::new(build))
+}
+
+/// A scene with the mouse resting at `at` (in the smallest window).
+fn hover(name: &'static str, at: Point, build: impl Fn() -> App + 'static) -> Scene {
+    (name, Some(at), Box::new(build))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -833,13 +841,34 @@ fn scenes() -> Vec<Scene> {
             app
         }),
     ]);
+    // Tooltips, placed for the smallest window (900 x 620).
+    list.extend([
+        hover("tip-router-edge", Point::new(783.0, 217.0), || {
+            main_app(Lang::Es, 7)
+        }),
+        hover("tip-host-cta", Point::new(718.0, 131.0), || main_app(Lang::Es, 7)),
+        hover("tip-mode", Point::new(608.0, 246.0), || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app
+        }),
+        hover("tip-create-offline", Point::new(234.0, 284.0), || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            if let Some(s) = &mut app.snapshot {
+                s.status = Status::Disconnected;
+            }
+            open_game(&mut app, Console::N64);
+            app
+        }),
+    ]);
     list
 }
 
 // ----- drawing -----------------------------------------------------------
 
 /// Lays out and draws `app` at `size`; with `png`, rasterizes it there.
-fn draw(app: &mut App, size: Size, png: Option<&Path>) {
+fn draw(app: &mut App, size: Size, cursor: Option<Point>, png: Option<&Path>) {
     app.window = size;
     let theme: Theme = theme::overlan();
     let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
@@ -849,17 +878,35 @@ fn draw(app: &mut App, size: Size, png: Option<&Path>) {
     ))
     .expect("the software renderer is always available");
     let mut ui = UserInterface::build(app.view(), size, Cache::default(), &mut renderer);
-    let cursor = mouse::Cursor::Unavailable;
+    let mut events = vec![Event::Window(window::Event::RedrawRequested(
+        std::time::Instant::now(),
+    ))];
+    if let Some(position) = cursor {
+        events.push(Event::Mouse(mouse::Event::CursorMoved { position }));
+    }
+    let cursor = cursor.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
     let mut messages: Vec<Message> = Vec::new();
     let _ = ui.update(
-        &[Event::Window(window::Event::RedrawRequested(
-            std::time::Instant::now(),
-        ))],
+        &events,
         cursor,
         &mut renderer,
         &mut clipboard::Null,
         &mut messages,
     );
+    if cursor.position().is_some() {
+        // Tooltips open after a real-time delay: wait it out, then let the
+        // widgets see a new frame.
+        std::thread::sleep(overlan_ui::widget::tooltip::DELAY + Duration::from_millis(20));
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ))],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+    }
     let base = iced::theme::Base::base(&theme);
     ui.draw(
         &mut renderer,
@@ -910,18 +957,18 @@ fn every_scene_renders() {
     if wanted.is_some() {
         std::fs::create_dir_all(&dir).expect("the snapshot folder is created");
     }
-    for (name, build) in scenes() {
+    for (name, cursor, build) in scenes() {
         let write = wanted
             .as_deref()
             .is_some_and(|filter| filter == "1" || name.contains(filter));
         if write {
             for (width, height) in SIZES {
                 let file = dir.join(format!("{name}-{width}x{height}.png"));
-                draw(&mut build(), Size::new(width, height), Some(&file));
+                draw(&mut build(), Size::new(width, height), cursor, Some(&file));
             }
         } else {
             let (width, height) = SIZES[0];
-            draw(&mut build(), Size::new(width, height), None);
+            draw(&mut build(), Size::new(width, height), cursor, None);
         }
     }
 }

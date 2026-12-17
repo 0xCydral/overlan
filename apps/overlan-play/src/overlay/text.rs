@@ -21,7 +21,7 @@ type Glyph = (Metrics, Vec<u8>);
 pub(crate) struct Fonts {
     regular: Option<Font>,
     bold: Option<Font>,
-    cache: HashMap<(char, u32, Weight), Glyph>,
+    cache: HashMap<(char, u32, Weight), Option<Glyph>>,
 }
 
 impl std::fmt::Debug for Fonts {
@@ -56,14 +56,19 @@ impl Fonts {
     fn glyph(&mut self, c: char, px: u32, weight: Weight) -> Option<&Glyph> {
         if !self.cache.contains_key(&(c, px, weight)) {
             #[allow(clippy::cast_precision_loss)] // pixel sizes are small
-            let glyph = self.font(weight)?.rasterize(c, px as f32);
+            let glyph = {
+                let font = self.font(weight)?;
+                // A character the font lacks (an emoji in a name) is left
+                // out rather than drawn as a box.
+                (c.is_whitespace() || font.lookup_glyph_index(c) != 0).then(|| font.rasterize(c, px as f32))
+            };
             // Keep the cache bounded (sizes change with the window scale).
             if self.cache.len() > 4096 {
                 self.cache.clear();
             }
             self.cache.insert((c, px, weight), glyph);
         }
-        self.cache.get(&(c, px, weight))
+        self.cache.get(&(c, px, weight))?.as_ref()
     }
 
     /// The width of `text` in pixels.

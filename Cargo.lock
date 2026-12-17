@@ -3753,6 +3753,7 @@ dependencies = [
  "libloading 0.9.1",
  "openh264",
  "overlan-lobby",
+ "png 0.18.1",
  "raw-window-handle",
  "sdl3-sys",
  "serde",
