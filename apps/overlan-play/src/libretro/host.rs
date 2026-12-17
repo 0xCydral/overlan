@@ -10,10 +10,11 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender};
 
 use crate::pad::Pad;
@@ -28,7 +29,16 @@ pub(crate) const MAX_PORTS: usize = 5;
 
 thread_local! {
     static HOST: RefCell<Host> = RefCell::new(Host::default());
+    /// Whether a core runs on this thread (see [`reset`]).
+    static CORE_THREAD: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Sound a core hands over from a thread of its own (Dolphin mixes on its
+/// emulation thread), kept until the thread that runs the core takes it
+/// with the frame (see [`take_audio`]).
+static FOREIGN_AUDIO: Mutex<Vec<i16>> = Mutex::new(Vec::new());
+/// At most a second of stereo sound waits there (if nothing takes it).
+const FOREIGN_AUDIO_MAX: usize = 2 * 48_000;
 
 /// The last picture of the core, as `0x00RRGGBB` pixels.
 #[derive(Debug, Default, Clone)]
@@ -128,6 +138,7 @@ struct Options {
 
 /// Resets the state for a new core.
 pub(crate) fn reset(system_dir: &Path, save_dir: &Path, username: &str, overrides: BTreeMap<String, String>) {
+    CORE_THREAD.set(true);
     let path = |p: &Path| CString::new(p.to_string_lossy().into_owned()).unwrap_or_default();
     HOST.with_borrow_mut(|host| {
         *host = Host {
@@ -503,19 +514,17 @@ fn convert(bytes: &[u8], width: usize, height: usize, pitch: usize, format: i32,
 }
 
 pub(crate) unsafe extern "C" fn audio_sample(left: i16, right: i16) {
-    try_with((), |host| host.audio.extend_from_slice(&[left, right]));
+    push_audio(&[left, right]);
 }
 
 pub(crate) unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usize) -> usize {
     if data.is_null() {
         return 0;
     }
-    try_with(0, |host| {
-        // SAFETY: the core passes `frames` stereo frames.
-        let samples = unsafe { std::slice::from_raw_parts(data, frames * 2) };
-        host.audio.extend_from_slice(samples);
-        frames
-    })
+    // SAFETY: the core passes `frames` stereo frames.
+    let samples = unsafe { std::slice::from_raw_parts(data, frames * 2) };
+    push_audio(samples);
+    frames
 }
 
 pub(crate) unsafe extern "C" fn input_poll() {}
@@ -704,4 +713,28 @@ mod tests {
         convert(&[0x11, 0x22, 0x33, 0xFF], 1, 1, 4, pixel::XRGB8888, &mut out);
         assert_eq!(out, vec![u32::from_ne_bytes([0x11, 0x22, 0x33, 0])]);
     }
+}
+
+/// Keeps sound from the core: on the thread that runs it, with the frame;
+/// from any other thread, aside until [`take_audio`].
+fn push_audio(samples: &[i16]) {
+    if CORE_THREAD.get() {
+        try_with((), |host| host.audio.extend_from_slice(samples));
+    } else if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
+        && waiting.len() + samples.len() <= FOREIGN_AUDIO_MAX
+    {
+        waiting.extend_from_slice(samples);
+    }
+}
+
+/// The sound of the last frame (see [`push_audio`]), including what the
+/// core's own threads handed over meanwhile.
+pub(crate) fn take_audio(host: &mut Host) -> Vec<i16> {
+    let mut audio = std::mem::take(&mut host.audio);
+    if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
+        && !waiting.is_empty()
+    {
+        audio.append(&mut waiting);
+    }
+    audio
 }

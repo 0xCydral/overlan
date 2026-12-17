@@ -726,7 +726,7 @@ impl App {
     /// returns that sound, which a shared game also sends to its viewers.
     fn after_frame(&mut self) -> Vec<i16> {
         let (audio, av_info, geometry) =
-            host::with(|h| (std::mem::take(&mut h.audio), h.av_info.take(), h.geometry.take()));
+            host::with(|h| (host::take_audio(h), h.av_info.take(), h.geometry.take()));
         if let Some(info) = av_info {
             tracing::debug!(?info, "the core changed its timing or picture");
             self.av = info;
