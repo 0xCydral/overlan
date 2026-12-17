@@ -102,7 +102,7 @@ Only the host runs the game (`--host --mode share`); up to the console's
 players minus one join without a copy of the game or an emulator
 (`--join <ip>` alone). Each
 frame the host encodes the picture with OpenH264 (BSD, built from source:
-baseline profile, no frame skipping, key frames every 300 frames and on
+baseline profile, no frame skipping, key frames every 1800 frames and on
 request; a bit rate change keeps the encoder) and the sound with Opus (libopus, BSD, built
 from source: 48 kHz stereo, restricted low-delay mode, 5 ms frames at 112 kbit/s, each datagram
 repeating the frame before it, Opus loss concealment for longer bursts), and sends both over UDP to every
@@ -130,16 +130,53 @@ loses a picture (repairs not counted), when its smoothed packet loss
 passes 8% or when its packets queue up more than 40 ms twice in a row, and
 climbs 15% after 10 s without loss (0.4x to 1.8x). Viewers report loss and
 queueing (from the host's send stamps) every 500 ms.
+**Repairing a loss without a key frame.** Hosts and viewers that announce the
+recover capability (hello caps bit 2; v0.14.x ones ignore it, and a host
+that does not announce it is answered with key requests as before) repair
+a picture that never came with a *recovery frame*: a small predicted
+frame that refers to a long-term reference every viewer already holds instead of
+to the missing pictures, so no key frame is needed and the picture is whole again about one round
+trip after the loss. How big the recovery frame is depends on how much
+changed since the reference (on synthetic video it is a third of a key
+frame; on busy game scenes it is of the same order, and a key frame under a
+constant bit rate comes out blurrier). The encoder marks a
+long-term reference every 30 frames (OpenH264: `iLTRRefNum`/marking; Media
+Foundation: `CODECAPI_AVEncVideoLTRBufferControl`, `MarkLTRFrame`,
+`UseLTRFrame` on two slots, one holding the confirmed reference while the
+other takes the next mark; the sequence set is patched to allow `frame_num`
+gaps). Each viewer’s decoder reports which picture it marked and the viewer
+tells the host (`LtrMark`, three copies); the host only refers to a mark that
+every recover-capable viewer of the stream confirmed (an unconfirmed one is
+given up after 1.5 s). A viewer that gave up a frame asks `Recover` (up to 3
+times, then a key request); decoder errors and drivers without long-term
+references (a hardware encoder that refuses the control, or
+`OVERLAN_PLAY_HW_LTR=0`) still use key frames. `OVERLAN_PLAY_SHARE_KEYS_ONLY=1` turns the
+whole thing off (for A/B tests).
+
+**One struggling viewer.** The host normally encodes once for everybody and
+its bit rate follows the worst viewer. When one viewer keeps losing
+pictures (smoothed loss over 8%, or repeated queueing, or repeated
+troubles) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
+frame; it is measured, never assumed), the host starts a second, lighter
+OpenH264 stream (every picture, at most 0.5x the bit rate, with a rate of its
+own that follows only the viewers on it) for the struggling viewer and the
+others keep their quality. The viewer follows without being told (both
+streams share the picture numbers), returns to
+the main stream after 20 s without trouble (the hold doubles after each
+return, up to 4 minutes) and the lighter stream stops 5 s after nobody uses
+it. A PC that cannot keep up is never asked to: the lower stream is banned
+for 60 s. Viewers that did not announce the capability (v0.14.x) never move.
+
 Controller ports follow the highest seat taken (multitaps plug in when a
 third player joins). Viewers leave as soon as their seat connection
 closes.
 
 Packets (version 3): `"OS" | version | kind`, then per kind: video (frame,
-index, count, parity group, flags: key and resent, width, height, aspect
+index, count, parity group, flags: key, resent, recovery and lower stream, width, height, aspect
 x1000, send stamp, frame size, data; indexes past `count` are parity),
 audio (seq, sample rate, ADPCM block), Opus audio (seq, send stamp, the newest
 Opus frame and the one before it), input (seq, buttons, send stamp),
-key request, hello (every second; the viewer's capabilities, one byte), bye, ping and pong (a stamp echoed back:
+key request, recover (the newest frame seen), long-term reference mark (frame, key period, frame_num), hello (every second; capabilities, one byte: Opus 1, recover 2, lower stream 4), bye, ping and pong (a stamp echoed back:
 both sides show their ping), NACK (frame, missing indexes) and report
 (loss per mille, queueing in ms). The
 host only listens to the addresses that took a seat in its room.

@@ -42,7 +42,7 @@ const PING_EVERY: Duration = Duration::from_secs(1);
 /// A viewer's report older than this no longer counts.
 const REPORT_FRESH: Duration = Duration::from_secs(3);
 /// The lighter stream's bitrate scale at most.
-const LOW_SCALE: f64 = 0.6;
+const LOW_SCALE: f64 = 0.5;
 /// A frame of the game, in milliseconds (the budget of both encoders).
 const FRAME_MS: f64 = 1000.0 / 60.0;
 /// How often viewers are reassigned to streams.
@@ -518,6 +518,7 @@ impl ShareHost {
             input_ms = figures.input.show(),
             parity_group = figures.parity_group,
             scale = format!("{:.2}", self.streams[0].rate.current()),
+            low_scale = format!("{:.2}", self.streams[1].rate.current()),
             ?pings,
             ?losses,
             "share host figures"
@@ -733,8 +734,9 @@ impl ShareHost {
         self.frame = number;
         self.figures.pictures += 1;
         self.stream.0 += 1;
-        // The lighter stream gets the even pictures, from the same source.
-        if self.viewers.iter().any(|v| v.stream == Which::Low) && number.is_multiple_of(2) {
+        // The lighter stream gets every picture too (a viewer on a poor link
+        // keeps its rate; what drops is the bit rate), from the same source.
+        if self.viewers.iter().any(|v| v.stream == Which::Low) {
             self.send_stream(Which::Low, frame, aspect, number, now)?;
         }
         Ok(())
@@ -832,7 +834,7 @@ impl ShareHost {
         let kind = Kind {
             key: output.key,
             recovery: output.recovery,
-            half: low,
+            half: false,
         };
         let datagrams = wire::fragments(number, kind, picture, wire::wall_ms(), &output.bitstream, parity);
         for datagram in &datagrams {

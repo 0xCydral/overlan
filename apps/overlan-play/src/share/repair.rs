@@ -20,6 +20,8 @@ const FORGET: u32 = 300;
 /// loss: repairing it would show old pictures, so a key frame is asked for
 /// at once.
 const MAX_REPAIR_SPAN: u32 = 30;
+/// Frames behind that mean the connection was down, not that a picture got lost.
+const LONG_BREAK: u32 = 150;
 
 /// A complete frame, ready for the decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,9 +332,16 @@ impl Repair {
                 "pictures stopped for a while: asking for a key frame"
             );
             self.counts.given_up += 1;
-            // Old pictures are not worth showing: a key frame, not a repair.
-            self.give_up(false);
-            requests.key = true;
+            // A long break: old pictures are not worth showing, a key frame.
+            // A shorter one (at 120 pictures a second a couple of round trips
+            // are 30 frames) is a loss like any other: a recovery will do.
+            let recover = self.recoverable && span <= LONG_BREAK;
+            self.give_up(recover);
+            if self.resume == Resume::Recovery {
+                requests.recover = Some(newest);
+            } else {
+                requests.key = true;
+            }
             return requests;
         }
         if self
@@ -567,6 +576,99 @@ mod tests {
             repair.push(f, d, later);
         }
         assert_eq!(repair.pop(later).map(|a| a.frame), Some(6));
+    }
+
+    fn frame_of(number: u32, kind: Kind) -> Vec<(Fragment, Vec<u8>)> {
+        let bitstream = vec![u8::try_from(number).unwrap_or(0); 100];
+        split(&fragments(number, kind, PICTURE, number * 16, &bitstream, 1))
+    }
+
+    fn feed(repair: &mut Repair, pieces: &[(Fragment, Vec<u8>)], now: Instant) {
+        for (f, d) in pieces {
+            repair.push(f, d, now);
+        }
+    }
+
+    #[test]
+    fn a_recoverable_stream_asks_for_a_recovery_and_resumes_on_one() {
+        let start = Instant::now();
+        let retry = Duration::from_millis(40);
+        let patience = Duration::from_millis(100);
+        let mut repair = Repair::default();
+        repair.set_recoverable(true);
+        feed(&mut repair, &frame_of(1, Kind::key(true)), start);
+        assert!(repair.pop(start).is_some());
+        // Frame 2 never comes; 3 and 4 do.
+        feed(&mut repair, &frame_of(3, Kind::key(false)), start);
+        feed(&mut repair, &frame_of(4, Kind::key(false)), start);
+        assert!(repair.pop(start).is_none());
+        let _ = repair.requests(start + Duration::from_millis(5), retry, patience);
+        let late = start + patience + Duration::from_millis(50);
+        let asked = repair.requests(late, retry, patience);
+        assert_eq!(asked.recover, Some(4));
+        assert!(!asked.key, "a recovery is asked for, not a key frame");
+        assert!(repair.waiting_for_recovery());
+        // Ordinary pictures are not for the decoder yet; the recovery is.
+        feed(&mut repair, &frame_of(5, Kind::key(false)), late);
+        assert!(repair.pop(late).is_none());
+        let recovery = Kind {
+            recovery: true,
+            ..Kind::key(false)
+        };
+        feed(&mut repair, &frame_of(6, recovery), late);
+        assert_eq!(repair.pop(late).map(|a| (a.frame, a.recovery)), Some((6, true)));
+        assert!(!repair.waiting_for_recovery());
+        feed(&mut repair, &frame_of(7, Kind::key(false)), late);
+        assert_eq!(repair.pop(late).map(|a| a.frame), Some(7));
+    }
+
+    #[test]
+    fn a_stream_that_cannot_recover_asks_for_a_key_frame_as_before() {
+        let start = Instant::now();
+        let retry = Duration::from_millis(40);
+        let patience = Duration::from_millis(100);
+        let mut repair = Repair::default();
+        feed(&mut repair, &frame_of(1, Kind::key(true)), start);
+        assert!(repair.pop(start).is_some());
+        feed(&mut repair, &frame_of(3, Kind::key(false)), start);
+        assert!(repair.pop(start).is_none());
+        let _ = repair.requests(start + Duration::from_millis(5), retry, patience);
+        let asked = repair.requests(start + patience + Duration::from_millis(50), retry, patience);
+        assert!(asked.key);
+        assert_eq!(asked.recover, None);
+    }
+
+    #[test]
+    fn a_lower_stream_skips_the_numbers_it_does_not_carry() {
+        let now = Instant::now();
+        let mut repair = Repair::default();
+        let half = |key| Kind {
+            half: true,
+            ..Kind::key(key)
+        };
+        feed(&mut repair, &frame_of(2, half(true)), now);
+        feed(&mut repair, &frame_of(4, half(false)), now);
+        feed(&mut repair, &frame_of(6, half(false)), now);
+        let shown: Vec<u32> = std::iter::from_fn(|| repair.pop(now).map(|a| a.frame)).collect();
+        assert_eq!(shown, vec![2, 4, 6], "no waiting for 3 and 5");
+        // Nothing is missing, so nothing is asked for.
+        let asked = repair.requests(
+            now + Duration::from_millis(500),
+            Duration::from_millis(40),
+            Duration::from_millis(100),
+        );
+        assert_eq!(asked, Requests::default());
+    }
+
+    #[test]
+    fn a_key_frame_that_is_whole_makes_up_for_a_missing_one() {
+        let now = Instant::now();
+        let mut repair = Repair::default();
+        feed(&mut repair, &frame_of(1, Kind::key(true)), now);
+        assert!(repair.pop(now).is_some());
+        // Frame 2 is missing, a key frame 9 is whole.
+        feed(&mut repair, &frame_of(9, Kind::key(true)), now);
+        assert_eq!(repair.pop(now).map(|a| a.frame), Some(9));
     }
 
     #[test]

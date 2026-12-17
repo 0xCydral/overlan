@@ -187,12 +187,13 @@ impl Hardware {
 
             // Before the types: it cannot be changed once streaming. Not every
             // driver has it.
-            let ltr = codec
-                .SetValue(
-                    &CODECAPI_AVEncVideoLTRBufferControl,
-                    &VARIANT::from(LTR_FRAMES | (LTR_TRUST_UNTIL_REVOKED << 16)),
-                )
-                .is_ok();
+            let ltr = std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
+                && codec
+                    .SetValue(
+                        &CODECAPI_AVEncVideoLTRBufferControl,
+                        &VARIANT::from(LTR_FRAMES | (LTR_TRUST_UNTIL_REVOKED << 16)),
+                    )
+                    .is_ok();
             // Output first: encoders only list their inputs once it is set.
             let output = media_type(&MFVideoFormat_H264, size)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bps)?;

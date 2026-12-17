@@ -183,9 +183,9 @@ pub(crate) fn hold_for(strikes: u32) -> Duration {
 /// Whether encoding a second stream fits: `main_ms` is the time the main
 /// encoder takes for a picture, `low_ms` the lighter one's (when it runs, else
 /// a guess), and a frame lasts `frame_ms`. The lighter stream encodes every
-/// other picture.
+/// picture too.
 pub(crate) fn affordable(main_ms: f64, low_ms: f64, frame_ms: f64) -> bool {
-    main_ms + low_ms * 0.5 <= frame_ms * BUDGET
+    main_ms + low_ms <= frame_ms * BUDGET
 }
 
 /// A guess of what encoding a picture of `pixels` takes the CPU (ms), until

@@ -134,7 +134,7 @@ impl VideoEncoder {
     fn new(size: (u32, u32), scale: f64, low: bool) -> Result<Self> {
         let bps = bits_per_second(size, scale);
         // The lighter stream is always on the CPU: the hardware encoder is
-        // the main stream's, and this one costs little at half the pictures.
+        // the main stream's, and this one costs little at a low bit rate.
         let choice = if low { Choice::Cpu } else { Choice::get() };
         let backend = match choice {
             Choice::Cpu => {
@@ -159,7 +159,7 @@ impl VideoEncoder {
         };
         let backend = match backend {
             Some(backend) => backend,
-            None => Backend::Cpu(Box::new(Cpu::at(size, bps, if low { 30.0 } else { 60.0 })?)),
+            None => Backend::Cpu(Box::new(Cpu::at(size, bps, 60.0)?)),
         };
         Ok(Self {
             backend,
@@ -180,8 +180,8 @@ impl VideoEncoder {
         Self::for_stream(current, frame, scale, false)
     }
 
-    /// As [`Self::for_frame`], for the lighter stream (`low`): on the CPU, for
-    /// half the pictures.
+    /// As [`Self::for_frame`], for the lighter stream (`low`): always on the
+    /// CPU.
     pub(crate) fn for_stream(
         current: Option<Self>,
         frame: &Frame,

@@ -92,18 +92,20 @@ impl VideoDecoder {
             return Ok(false);
         };
         let (width, height) = yuv.dimensions();
-        self.rgb.resize(width * height * 3, 0);
-        yuv.write_rgb8(&mut self.rgb);
+        // Four bytes a pixel: the repack below is then a plain shuffle the
+        // compiler vectorises.
+        self.rgb.resize(width * height * 4, 0);
+        yuv.write_rgba8(&mut self.rgb);
         frame.width = u32::try_from(width).unwrap_or_default();
         frame.height = u32::try_from(height).unwrap_or_default();
         frame.pixels.clear();
-        frame.pixels.extend(
-            self.rgb
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|&[r, g, b]| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)),
-        );
+        frame
+            .pixels
+            .extend(self.rgb.as_chunks::<4>().0.iter().map(|&pixel| {
+                // Bytes r, g, b, a to 0x00RRGGBB.
+                let p = u32::from_le_bytes(pixel);
+                (p & 0xff00) | ((p & 0xff) << 16) | ((p >> 16) & 0xff)
+            }));
         Ok(true)
     }
 }
