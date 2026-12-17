@@ -1021,11 +1021,11 @@ mod tests {
                 .with_input_delay(2)
                 .with_disconnect_notify_delay(Duration::from_millis(100))
                 .with_disconnect_timeout(Duration::from_millis(400));
-            for handle in 0..2 {
+            for (handle, port) in ports.iter().enumerate() {
                 let kind = if handle == me {
                     PlayerType::Local
                 } else {
-                    PlayerType::Remote(SocketAddr::from(([127, 0, 0, 1], ports[handle])))
+                    PlayerType::Remote(SocketAddr::from(([127, 0, 0, 1], *port)))
                 };
                 builder = builder.add_player(kind, handle)?;
             }
