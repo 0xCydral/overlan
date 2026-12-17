@@ -154,6 +154,8 @@ pub(crate) struct Setup<'a> {
     pub(crate) preparing: bool,
     /// Files are being dragged over the window.
     pub(crate) hovering: bool,
+    /// This device is connected: friends can join a room it opens.
+    pub(crate) online: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -549,7 +551,9 @@ pub(crate) fn import_card<'a>(state: &State, ctx: &Ctx<'_>) -> Option<Element<'a
 
 /// Whether a game can start, and if not, what is missing.
 pub(crate) fn readiness(state: &State, console: Console) -> (Tone, Key) {
-    if !state.installed.contains(&console) {
+    if state.installing.contains(&console) {
+        (Tone::Neutral, Key::StatusInstalling)
+    } else if !state.installed.contains(&console) {
         (Tone::Warn, Key::StatusNotInstalled)
     } else if state.needs_bios(console) {
         (Tone::Warn, Key::StatusNeedsBios)
@@ -670,15 +674,18 @@ fn busy_note<'a>(lang: Lang, setup: Setup<'_>) -> Option<Element<'a, Msg>> {
     } else {
         return None;
     };
-    Some(
-        row![
-            Icon::Info.view(13.0, color::MUTED),
-            text(lang.t(key)).size(TEXT_SMALL).color(color::MUTED)
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into(),
-    )
+    Some(note_line(lang.t(key)))
+}
+
+/// A short muted line with an info mark, under the ways to play.
+fn note_line<'a>(body: &str) -> Element<'a, Msg> {
+    row![
+        Icon::Info.view(13.0, color::MUTED),
+        text(body.to_owned()).size(TEXT_SMALL).color(color::MUTED)
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// A console badge drawn in place of a missing cover.

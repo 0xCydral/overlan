@@ -104,3 +104,29 @@ pub(crate) fn centered<'a, Message: 'a>(content: impl Into<Element<'a, Message>>
     .center(Length::Fill)
     .into()
 }
+
+/// Like [`centered`], for content taller than a small window (the join
+/// form): in a window too short for it, it scrolls from the top instead of
+/// being cut off at both ends.
+pub(crate) fn centered_or_scroll<'a, Message: 'a>(
+    ctx: &Ctx<'_>,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    /// The least window height that shows the whole form centered.
+    const TALL: f32 = 760.0;
+    if ctx.window.height >= TALL {
+        return centered(content);
+    }
+    overlan_ui::widget::scroll::scroll(
+        container(
+            container(content)
+                .max_width(PAGE_WIDTH)
+                .width(Length::Fill)
+                .padding(SPACE_LG),
+        )
+        .width(Length::Fill)
+        .center_x(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
+}

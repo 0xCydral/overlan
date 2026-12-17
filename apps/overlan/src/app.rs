@@ -3,6 +3,8 @@
 mod importing;
 mod menus;
 mod playing;
+#[cfg(test)]
+mod snapshots;
 mod switching;
 
 use std::net::IpAddr;
@@ -39,7 +41,7 @@ use crate::prefs::{self, Prefs};
 use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, settings};
 
 use self::importing::ImportUpdate;
-use self::playing::{JoinError, Joinable, Running};
+use self::playing::{JoinError, Joinable, PlayFound, Running};
 use self::switching::{SwitchFile, SwitchStartError};
 
 /// How long a short toast stays visible.
@@ -95,6 +97,8 @@ pub(crate) enum Message {
     Palette(palette::Msg),
     /// The folder dialog closed.
     FolderPicked(Option<PathBuf>),
+    /// What of Overlan Play is in place was read (at start-up).
+    PlayFound(Option<Box<PlayFound>>),
     PlayInstalled(Console, Result<(), InstallError>),
     /// The BIOS dialog closed (`None`) or the picked file was added.
     BiosAdded(Console, Option<Result<String, BiosError>>),
@@ -258,7 +262,20 @@ impl App {
         let prefs = prefs_path.as_deref().map(Prefs::load_from).unwrap_or_default();
         let play_data = crate::play::data_dir();
         let play_settings = play_data.as_deref().map(PlaySettings::load).unwrap_or_default();
-        let mut app = Self {
+        let mut app = Self::with(prefs, prefs_path, play_data, play_settings);
+        let task = app.start_play();
+        (app, task)
+    }
+
+    /// The state before anything is known, with the given preferences and
+    /// Overlan Play folder (no file is read).
+    fn with(
+        prefs: Prefs,
+        prefs_path: Option<PathBuf>,
+        play_data: Option<PathBuf>,
+        play_settings: PlaySettings,
+    ) -> Self {
+        Self {
             lang: prefs.language.unwrap_or_else(Lang::detect),
             prefs,
             prefs_path,
@@ -297,9 +314,7 @@ impl App {
             unread_chat: 0,
             dismissed_problem: None,
             dismissed_update: None,
-        };
-        let task = app.start_play();
-        (app, task)
+        }
     }
 
     fn title(&self) -> String {
@@ -442,6 +457,7 @@ impl App {
             }
             Message::Palette(msg) => self.palette_message(msg),
             Message::FolderPicked(folder) => self.folder_picked(folder),
+            Message::PlayFound(found) => self.play_found(found.map(|found| *found)),
             Message::PlayInstalled(console, result) => self.installed(console, result),
             Message::BiosAdded(console, result) => self.bios_added(console, result),
             Message::JoinResolved(address, result) => self.join_resolved(address, result),
@@ -551,7 +567,8 @@ impl App {
     }
 
     /// Keyboard shortcuts: Ctrl+K opens the command menu, Escape closes
-    /// whatever is on top, the arrows move in the command menu.
+    /// whatever is on top, Enter confirms it, the arrows move in the command
+    /// menu.
     fn on_key(&mut self, key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Task<Message> {
         if self.route() != Route::Main {
             return Task::none();
@@ -573,6 +590,22 @@ impl App {
                     return Task::none();
                 }
                 self.go_back()
+            }
+            // Enter presses the main button of the dialog or problem box on
+            // top (the command menu handles its own).
+            keyboard::Key::Named(Named::Enter) if self.palette.is_none() => {
+                if self.dialog.is_some() {
+                    self.confirm_dialog()
+                } else if let Some(problem) = &self.problem {
+                    let msg = if problem.fix.is_some() {
+                        play::problem::Msg::Fix
+                    } else {
+                        play::problem::Msg::Close
+                    };
+                    self.problem_message(msg)
+                } else {
+                    Task::none()
+                }
             }
             keyboard::Key::Named(Named::ArrowDown) if self.palette.is_some() => {
                 self.palette_message(palette::Msg::Move(1))
@@ -1190,11 +1223,13 @@ fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option
     let wanted = match &key {
         keyboard::Key::Character(c) => modifiers.command() && c.as_str().eq_ignore_ascii_case("k"),
         keyboard::Key::Named(Named::Escape | Named::ArrowDown | Named::ArrowUp) => true,
+        // An Enter a field took (its own submit) is not for the dialogs:
+        // a submit that opens one must not confirm it at once.
+        keyboard::Key::Named(Named::Enter) => status == event::Status::Ignored,
         _ => false,
     };
     // Arrows that moved a cursor in a field were for the field, except in
     // the command menu, whose field takes no arrows of its own.
-    let _ = status;
     wanted.then_some(Message::Key(key, modifiers))
 }
 

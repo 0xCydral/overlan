@@ -572,14 +572,17 @@ fn path_now(lang: Lang, snapshot: &Snapshot, prefs: ConnectionPrefs) -> Option<(
     if prefs.path == PathChoice::Auto || snapshot.status != Status::Connected {
         return None;
     }
-    let names: Vec<&str> = snapshot
+    let apart: Vec<_> = snapshot
         .members
         .iter()
-        .filter(|m| m.online && m.note.is_some())
-        .map(|m| m.name.as_str())
+        .filter_map(|m| m.note.filter(|_| m.online).map(|note| (m, note)))
         .collect();
+    let names: Vec<&str> = apart.iter().map(|(m, _)| m.name.as_str()).collect();
     Some(if names.is_empty() {
         (lang.t(Key::PathNowAll).to_owned(), color::SUCCESS)
+    } else if let [(member, note)] = apart.as_slice() {
+        // One member: the reason itself, not a pointer to it.
+        (super::members::note_text(lang, member, *note), color::WARN)
     } else {
         (
             lang.tf(Key::PathNowSome, &[("names", &names.join(", "))]),
@@ -832,13 +835,18 @@ fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, M
             Some(update) => lang.tf(Key::UpdatesDownloading, &[("version", &update.version)]),
             None => lang.t(Key::UpdatesAutomatic).to_owned(),
         };
-        let mut buttons = row![
-            ui_button(lang.t(Key::UpdatesCheck))
-                .icon(Icon::Refresh)
-                .loading_maybe(checking)
-                .on_press_maybe((checking.is_none() && installing.is_none()).then_some(Msg::CheckUpdates)),
-        ]
-        .spacing(SPACE_SM);
+        let mut buttons = row![].spacing(SPACE_SM);
+        // While a newer version downloads, looking for one makes no sense.
+        if update.is_none_or(|update| update.ready) {
+            buttons = buttons.push(
+                ui_button(lang.t(Key::UpdatesCheck))
+                    .icon(Icon::Refresh)
+                    .loading_maybe(checking)
+                    .on_press_maybe(
+                        (checking.is_none() && installing.is_none()).then_some(Msg::CheckUpdates),
+                    ),
+            );
+        }
         if update.is_some_and(|update| update.ready) {
             buttons = buttons.push(
                 ui_button(lang.t(Key::UpdateNow))
@@ -848,6 +856,13 @@ fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, M
             );
         }
         rows.push(setting(lang.t(Key::UpdatesStatus), state, buttons));
+        if let Some(update) = update.filter(|update| !update.notes.trim().is_empty()) {
+            rows.push(setting(
+                lang.tf(Key::UpdatesNotes, &[("version", &update.version)]),
+                update.notes.trim().to_owned(),
+                space(),
+            ));
+        }
     } else {
         rows.push(setting(
             lang.t(Key::UpdatesStatus),

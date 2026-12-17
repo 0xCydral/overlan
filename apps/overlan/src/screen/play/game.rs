@@ -16,8 +16,9 @@ use overlan_ui::widget::kit::{
 use overlan_ui::widget::menu::more_button;
 use overlan_ui::widget::property::{help, label, property, value};
 use overlan_ui::widget::section::divider;
+use overlan_ui::widget::tooltip::{Position, tip};
 
-use super::{Msg, Setup, State, badge, busy_note, megabytes, mode_look, readiness};
+use super::{Msg, Setup, State, badge, busy_note, megabytes, mode_look, note_line, readiness};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::launch::Way;
@@ -114,7 +115,8 @@ fn options(lang: Lang, console: Console) -> Vec<Option_> {
         body: lang.t(Key::PlayChoiceSoloText).to_owned(),
         way: Way::Alone,
         button: Key::WaySoloButton,
-        recommended: console.together() == Together::Alone,
+        // Alone it is the only way: nothing to recommend it over.
+        recommended: false,
         flow: Flow::Alone,
     });
     list
@@ -151,18 +153,24 @@ pub(super) fn view<'a>(
     let console = game.console;
     let installed = state.installed.contains(&console);
     let free = setup.running.is_none() && !setup.unpacking;
+    // A room needs the network: friends could not join it offline.
+    let together_free = free && setup.online;
     let wide = ctx.window.width >= 1000.0;
 
     // One main button, "Play": it also installs what is missing first (or
     // says what is). Opening a room for friends is the second one.
     let mut actions = row![].spacing(8).align_y(Alignment::Center);
     if let Some(together) = together_way(console) {
-        actions = actions.push(
-            button(lang.t(Key::PlayCreate))
-                .size(Size::Large)
-                .icon(Icon::Users)
-                .on_press_maybe(free.then_some(Msg::Start(index, together))),
-        );
+        let create = button(lang.t(Key::PlayCreate))
+            .size(Size::Large)
+            .icon(Icon::Users)
+            .on_press_maybe(together_free.then_some(Msg::Start(index, together)));
+        // Off because of the network: say so where the button is.
+        actions = actions.push(if free && !setup.online {
+            tip(create, lang.t(Key::PlayNeedsConnection), Position::Bottom)
+        } else {
+            create.into()
+        });
     }
     actions = actions.push(
         button(lang.t(Key::WaySoloButton))
@@ -201,10 +209,14 @@ pub(super) fn view<'a>(
             label: stat_label(lang.t(Key::PropPlayers)),
             value: row![
                 player_dots(max, max.max(4)),
-                text(lang.tf(Key::PlayersUpTo, &[("n", &max.to_string())]))
-                    .size(TEXT_BASE + 2.0)
-                    .font(font::SEMIBOLD)
-                    .color(color::TEXT)
+                text(if max == 1 {
+                    lang.t(Key::PlayersOne).to_owned()
+                } else {
+                    lang.tf(Key::PlayersUpTo, &[("n", &max.to_string())])
+                })
+                .size(TEXT_BASE + 2.0)
+                .font(font::SEMIBOLD)
+                .color(color::TEXT)
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -297,7 +309,9 @@ pub(super) fn view<'a>(
     let all = options(lang, console);
     let count = all.len();
     for (position, option) in all.into_iter().enumerate() {
-        ways = ways.push(way_row(lang, &option, index, free));
+        let needs_network = option.way != Way::Alone && console.together() != Together::Lan;
+        let enabled = if needs_network { together_free } else { free };
+        ways = ways.push(way_row(lang, &option, index, enabled));
         if position + 1 < count {
             ways = ways.push(divider());
         }
@@ -310,6 +324,8 @@ pub(super) fn view<'a>(
     let mut how = column![section_title(lang.t(Key::GameHowToPlay)), bordered(ways)].spacing(12);
     if let Some(note) = busy_note(lang, setup) {
         how = how.push(note);
+    } else if !setup.online && together_way(console).is_some() {
+        how = how.push(note_line(lang.t(Key::PlayNeedsConnection)));
     }
     right = right.push(how);
     right = right.push(
@@ -396,7 +412,7 @@ fn flow_view<'a>(flow: Flow) -> Element<'a, Msg> {
     let screen = || -> Element<'a, Msg> { Icon::Monitor.view(18.0, tone).into() };
     let pad = || -> Element<'a, Msg> { Icon::Gamepad.view(16.0, tone).into() };
     let items: Vec<Element<'a, Msg>> = match flow {
-        Flow::EachOwn => vec![screen(), link(), screen(), link(), screen()],
+        Flow::EachOwn => vec![screen(), link(), screen()],
         Flow::Shared => vec![screen(), link(), pad(), pad(), pad()],
         Flow::Alone => vec![screen(), pad()],
     };

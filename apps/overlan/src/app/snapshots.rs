@@ -1,0 +1,965 @@
+//! Headless snapshots of every screen and state.
+//!
+//! Each scene builds an [`App`] from fake service snapshots and library
+//! fixtures, then lays out and draws its view with the software renderer
+//! (no window, no GPU, no service). By default every scene is drawn once at
+//! the smallest window size, which catches panics and layout bugs. With
+//! `OVERLAN_SNAPSHOTS=1` every scene is also rasterized at several window
+//! sizes into `target/ui-snapshots/<scene>-<width>x<height>.png` for review:
+//!
+//! ```text
+//! OVERLAN_SNAPSHOTS=1 cargo test -p overlan snapshots -- --nocapture
+//! ```
+//!
+//! `OVERLAN_SNAPSHOTS=<filter>` limits the PNGs to the scenes whose name
+//! contains the filter.
+// Panicking is how tests fail.
+#![allow(clippy::expect_used)]
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use iced::advanced::renderer::Headless;
+use iced::advanced::{clipboard, mouse};
+use iced::{Event, Point, Size, Theme, window};
+use iced_runtime::user_interface::{Cache, UserInterface};
+use overlan_ipc::{
+    ChatMessage, ConnectionPrefs, DirectState, FailureCode, Hosting, InviteInfo, Member, PathChoice,
+    PathInfo, PathKind, PathNote, PathRole, Quality, Role, RouteInfo, RouteReason, SelfInfo, ServerStats,
+    Snapshot, Status, Transport, TransportChoice, UpdateInfo,
+};
+use overlan_ui::theme;
+use overlan_ui::widget::toast;
+
+use super::{App, ImportUpdate, Link, Message, Toast};
+use crate::action::{Dialog, MenuTarget, Purpose, Tab};
+use crate::i18n::Lang;
+use crate::ipc::LinkIssue;
+use crate::play::catalog::Console;
+use crate::play::import::{Progress, Reason, Report};
+use crate::play::library::Game;
+use crate::play::settings::PlaySettings;
+use crate::play::switch;
+use crate::prefs::Prefs;
+use crate::screen::play::problem::{Fix, Problem};
+use crate::screen::{play, settings};
+
+/// The window sizes the PNGs are drawn at: the smallest the window allows,
+/// a common laptop size and full HD.
+const SIZES: [(f32, f32); 3] = [(900.0, 620.0), (1296.0, 859.0), (1920.0, 1080.0)];
+
+/// Unix seconds of the fixtures' "now" (2026-12-17).
+const NOW: u64 = 1_797_465_600;
+
+// ----- fixtures ----------------------------------------------------------
+
+fn me() -> SelfInfo {
+    SelfInfo {
+        node_id: 1,
+        name: "Jean".into(),
+        address: Ipv4Addr::new(10, 77, 0, 2),
+        role: Role::Owner,
+    }
+}
+
+fn snapshot(status: Status) -> Snapshot {
+    Snapshot {
+        service_version: "0.13.0".into(),
+        status,
+        network_name: Some("Viernes de juegos".into()),
+        me: Some(me()),
+        transport: (status == Status::Connected).then_some(Transport::Udp),
+        server_quality: Quality {
+            rtt_ms: Some(38),
+            loss_pct: Some(0),
+            jitter_ms: Some(2),
+        },
+        server_address: Some(SocketAddr::from(([203, 0, 113, 10], 5443))),
+        public_address: Some(SocketAddr::from(([198, 51, 100, 7], 51_820))),
+        nat_strict: Some(false),
+        members: Vec::new(),
+        hosting: None,
+        chat: Vec::new(),
+        problem: None,
+        update: None,
+        connection: Some(ConnectionPrefs::default()),
+        udp_retry_in_secs: None,
+    }
+}
+
+fn path(kind: PathKind, role: PathRole, rtt: u32) -> PathInfo {
+    PathInfo {
+        kind,
+        detail: (kind == PathKind::Direct).then(|| "198.51.100.20:41000".into()),
+        role,
+        score_ms: Some(rtt + 2),
+        quality: Quality {
+            rtt_ms: Some(rtt),
+            loss_pct: Some(0),
+            jitter_ms: Some(1),
+        },
+        dead: false,
+    }
+}
+
+fn member(index: u32, name: &str, online: bool) -> Member {
+    let direct = index % 3 != 2;
+    let kind = if direct { PathKind::Direct } else { PathKind::Relay };
+    let rtt = 12 + index * 7 % 90;
+    Member {
+        node_id: 10 + index,
+        name: name.into(),
+        address: Ipv4Addr::new(10, 77, 0, u8::try_from(10 + index).unwrap_or(250)),
+        role: Role::Member,
+        online,
+        last_seen: NOW - u64::from(index) * 3_700,
+        hosting: None,
+        path: online.then_some(kind),
+        quality: if online {
+            Quality {
+                rtt_ms: Some(rtt),
+                loss_pct: Some(0),
+                jitter_ms: Some(2),
+            }
+        } else {
+            Quality::default()
+        },
+        server_rtt_ms: online.then_some(40),
+        paths: if online {
+            vec![
+                path(kind, PathRole::Main, rtt),
+                path(PathKind::Relay, PathRole::Standby, rtt + 30),
+            ]
+        } else {
+            Vec::new()
+        },
+        route: online.then_some(RouteInfo {
+            reason: RouteReason::Fastest,
+            hold_left_secs: 0,
+            recent_switches: 0,
+            since_switch_secs: Some(600),
+        }),
+        direct: if direct {
+            DirectState::Open
+        } else {
+            DirectState::BothStrict
+        },
+        nat_strict: Some(!direct),
+        racing: false,
+        up_to_date: Some(true),
+        note: None,
+    }
+}
+
+const NAMES: [&str; 40] = [
+    "Ana", "Bruno", "Carla", "Diego", "Elena", "Fede", "Gabi", "Hugo", "Inés", "Javi", "Karla", "Luis",
+    "Marta", "Nico", "Olga", "Pablo", "Quique", "Rosa", "Sergio", "Tere", "Ulises", "Vero", "Walter",
+    "Ximena", "Yago", "Zoe", "Alba", "Beto", "Cami", "Dani", "Eva", "Fito", "Gala", "Héctor", "Iker",
+    "Juana", "Kike", "Lola", "Mateo", "Nora",
+];
+
+fn members(n: usize) -> Vec<Member> {
+    NAMES
+        .iter()
+        .take(n)
+        .enumerate()
+        .map(|(i, name)| {
+            let i = u32::try_from(i).unwrap_or(0);
+            member(i, name, i % 4 != 3)
+        })
+        .collect()
+}
+
+fn game(title: &str, console: Console) -> Game {
+    Game {
+        path: PathBuf::from(format!("D:/Juegos/{title}.{}", console.badge().to_lowercase())),
+        title: title.into(),
+        console,
+        size: 64 * 1024 * 1024,
+        together: console.together(),
+        archive: None,
+    }
+}
+
+fn library() -> Vec<Game> {
+    vec![
+        game("Contra", Console::Nes),
+        game("Super Mario Bros. 3", Console::Nes),
+        game("Super Mario Kart", Console::Snes),
+        game("Street Fighter II Turbo", Console::Snes),
+        game("Sonic the Hedgehog 2", Console::Genesis),
+        game("Pokémon Edición Roja", Console::GameBoy),
+        game("Pokémon Esmeralda", Console::Gba),
+        game("Mario Kart DS", Console::Ds),
+        game("New Super Mario Bros.", Console::Ds),
+        game("Crash Team Racing", Console::Ps1),
+        game("Mario Kart 64", Console::N64),
+        game("Super Smash Bros. Melee", Console::GameCube),
+        game(
+            "Tekken Tag Tournament: Edición Especial Extendida para Coleccionistas",
+            Console::Ps2,
+        ),
+        game("Mario Kart 8 Deluxe", Console::Switch),
+    ]
+}
+
+/// An app connected to the service, on the main screen.
+fn main_app(lang: Lang, members_count: usize) -> App {
+    let mut snapshot = snapshot(Status::Connected);
+    snapshot.members = members(members_count);
+    app_with(lang, Some(snapshot))
+}
+
+fn app_with(lang: Lang, snapshot: Option<Snapshot>) -> App {
+    let prefs = Prefs {
+        language: Some(lang),
+        ..Prefs::default()
+    };
+    let mut app = App::with(prefs, None, None, PlaySettings::default());
+    app.link = Link::Up;
+    app.snapshot = snapshot;
+    app.settings.sync(app.snapshot.as_ref());
+    app
+}
+
+/// A library with games, every console installed.
+fn with_library(app: &mut App) {
+    app.prefs.games_dir = Some(PathBuf::from("D:/Juegos"));
+    app.prefs.play_picked = true;
+    app.play.games = library();
+    app.play.installed = Console::ALL.into_iter().collect();
+    app.play
+        .bios
+        .insert(Console::Ps2, "SCPH-70012 (USA) v2.00".into());
+    app.play.switch = switch::Status {
+        keys: Some(0x13),
+        firmware: None,
+    };
+    app.tab = Tab::Library;
+}
+
+fn open_game(app: &mut App, console: Console) {
+    let index = app.play.games.iter().position(|g| g.console == console);
+    if let Some(index) = index {
+        app.play.update(play::Msg::Open(index));
+    }
+}
+
+fn toast_on(app: &mut App, kind: toast::Kind, text: &str) {
+    app.toast = Some(Toast {
+        id: 1,
+        kind,
+        text: text.into(),
+    });
+}
+
+fn chat(n: usize) -> Vec<ChatMessage> {
+    let lines = [
+        "¿Quién se conecta hoy a las nueve?",
+        "Yo! abro sala de Mario Kart 64 en cuanto llegue",
+        "Me tiene que actualizar el emulador, un momento",
+        "Este mensaje es bastante más largo de lo normal para ver cómo se reparte el texto en varias líneas sin cortarse ni salirse de la burbuja del chat 🎮🎮",
+        "listo 👍",
+    ];
+    (0..n)
+        .map(|i| {
+            let author = u32::try_from(i % 3).unwrap_or(0);
+            ChatMessage {
+                id: i as u64,
+                from: if author == 0 { 1 } else { 10 + author },
+                from_name: if author == 0 {
+                    "Jean".into()
+                } else {
+                    NAMES[author as usize].into()
+                },
+                text: lines[i % lines.len()].into(),
+                at: (NOW - 3_600 + i as u64 * 60) * 1000,
+            }
+        })
+        .collect()
+}
+
+// ----- scenes ------------------------------------------------------------
+
+type Scene = (&'static str, Box<dyn Fn() -> App>);
+
+fn scene(name: &'static str, build: impl Fn() -> App + 'static) -> Scene {
+    (name, Box::new(build))
+}
+
+#[allow(clippy::too_many_lines)]
+fn scenes() -> Vec<Scene> {
+    let mut list = vec![
+        scene("loading", || {
+            let mut app = app_with(Lang::Es, None);
+            app.link = Link::Starting;
+            app
+        }),
+        scene("unavailable-not-running", || {
+            let mut app = app_with(Lang::Es, None);
+            app.link = Link::Down(LinkIssue::NotRunning);
+            app
+        }),
+        scene("onboarding", || {
+            app_with(Lang::Es, Some(snapshot(Status::NotJoined)))
+        }),
+        scene("onboarding-en", || {
+            app_with(Lang::En, Some(snapshot(Status::NotJoined)))
+        }),
+        scene("onboarding-joining", || {
+            app_with(Lang::Es, Some(snapshot(Status::Joining)))
+        }),
+        scene("onboarding-failed", || {
+            let mut app = app_with(Lang::Es, Some(snapshot(Status::NotJoined)));
+            app.onboarding.join_failed(FailureCode::CodeRejected);
+            app
+        }),
+        scene("removed", || app_with(Lang::Es, Some(snapshot(Status::Removed)))),
+        scene("members-0", || main_app(Lang::Es, 0)),
+        scene("members-1", || main_app(Lang::Es, 1)),
+        scene("members-7", || main_app(Lang::Es, 7)),
+        scene("members-7-en", || main_app(Lang::En, 7)),
+        scene("members-40", || main_app(Lang::Es, 40)),
+        scene("members-long-names", || {
+            let mut app = main_app(Lang::Es, 3);
+            if let Some(s) = &mut app.snapshot {
+                s.members[0].name = "Maximiliano Alejandro de la Fuente Rodríguez".into();
+                s.members[1].name = "🎮🔥 Dani 🔥🎮".into();
+                s.members[2].name = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW".into();
+                s.network_name = Some("La red de los viernes por la noche con los primos".into());
+            }
+            app
+        }),
+        scene("members-hosting", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.members[0].hosting = Some(Hosting {
+                    game: "Mario Kart 64".into(),
+                    port: Some(overlan_lobby::ROOM_PORT),
+                });
+                s.members[1].hosting = Some(Hosting {
+                    game: "Minecraft".into(),
+                    port: Some(25_565),
+                });
+                s.hosting = Some(Hosting {
+                    game: "Age of Empires II".into(),
+                    port: None,
+                });
+            }
+            app
+        }),
+        scene("members-detail", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.members.select(Some(10));
+            app
+        }),
+        scene("members-detail-advanced", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.prefs.advanced = true;
+            app.members.select(Some(10));
+            app
+        }),
+        scene("members-detail-forced-path", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.connection = Some(ConnectionPrefs {
+                    transport: TransportChoice::Auto,
+                    path: PathChoice::Direct,
+                });
+                s.members[2].note = Some(PathNote::DirectBothStrict);
+            }
+            app.members.select(Some(12));
+            app
+        }),
+        scene("members-detail-offline", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.members.select(Some(13));
+            app
+        }),
+        scene("members-host-form", || {
+            let mut app = main_app(Lang::Es, 7);
+            let _ = app.update(Message::Members(crate::screen::members::Msg::OpenForm));
+            app
+        }),
+        scene("connecting", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.status = Status::Connecting;
+                s.transport = None;
+                for m in &mut s.members {
+                    m.online = false;
+                    m.path = None;
+                }
+            }
+            app
+        }),
+        scene("offline", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.status = Status::Disconnected;
+                s.transport = None;
+            }
+            app
+        }),
+        scene("server-unreachable", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.status = Status::Connecting;
+                s.problem = Some(FailureCode::Unreachable);
+            }
+            app
+        }),
+        scene("tcp-fallback", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.transport = Some(Transport::Tcp);
+                s.udp_retry_in_secs = Some(45);
+            }
+            app
+        }),
+        scene("update-ready", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.update = Some(UpdateInfo {
+                    version: "0.14.0".into(),
+                    notes: "Mejoras de latencia".into(),
+                    ready: true,
+                });
+            }
+            app
+        }),
+        scene("update-installing", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.update = Some(UpdateInfo {
+                    version: "0.14.0".into(),
+                    notes: String::new(),
+                    ready: true,
+                });
+            }
+            app.pending
+                .issue(overlan_ipc::RequestKind::ApplyUpdate, Purpose::ApplyUpdate);
+            app
+        }),
+        scene("chat-empty", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.tab = Tab::Chat;
+            app
+        }),
+        scene("chat-long", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.chat = chat(40);
+            }
+            app.tab = Tab::Chat;
+            app
+        }),
+        scene("admin", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.tab = Tab::Manage;
+            app.admin.set_invites(vec![
+                InviteInfo {
+                    id: 1,
+                    label: "Primo Andrés".into(),
+                    expires_at: NOW + 86_400,
+                },
+                InviteInfo {
+                    id: 2,
+                    label: "Una etiqueta de invitación muy larga para ver si se corta bien".into(),
+                    expires_at: NOW + 600,
+                },
+            ]);
+            app.admin.set_stats(ServerStats {
+                uptime_secs: 3 * 86_400 + 7_200,
+                online: 5,
+                relayed_bytes: 3_400_000_000,
+            });
+            app
+        }),
+        scene("admin-invite-created", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.tab = Tab::Manage;
+            app.admin
+                .invite_created(3, "Tío Pepe".into(), "OVL-7K2P-9QXA-M4TD".into(), NOW + 86_400);
+            app
+        }),
+        scene("dialog-leave", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.dialog = Some(Dialog::LeaveNetwork);
+            app
+        }),
+        scene("dialog-remove", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.tab = Tab::Manage;
+            app.dialog = Some(Dialog::RemoveMember {
+                node_id: 10,
+                name: "Maximiliano Alejandro de la Fuente".into(),
+            });
+            app
+        }),
+        scene("palette", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.tab = Tab::Members;
+            app.palette = Some(crate::screen::palette::State::default());
+            app
+        }),
+        scene("menu-member", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.menu = Some(super::OpenMenu {
+                at: iced::Rectangle::new(Point::new(860.0, 560.0), Size::new(30.0, 30.0)),
+                target: MenuTarget::Member(10),
+            });
+            app
+        }),
+        scene("menu-network", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.menu = Some(super::OpenMenu {
+                at: iced::Rectangle::new(Point::new(10.0, 40.0), Size::new(200.0, 40.0)),
+                target: MenuTarget::Network,
+            });
+            app
+        }),
+        scene("toast-ok", || {
+            let mut app = main_app(Lang::Es, 7);
+            toast_on(&mut app, toast::Kind::Ok, "Copiado");
+            app
+        }),
+        scene("toast-error-long", || {
+            let mut app = main_app(Lang::Es, 7);
+            toast_on(
+                &mut app,
+                toast::Kind::Err,
+                "El servicio no respondió a tiempo. Revisa que Overlan siga abierto e inténtalo de nuevo en unos segundos.",
+            );
+            app
+        }),
+        scene("library-no-folder", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.tab = Tab::Library;
+            app
+        }),
+        scene("library-empty-folder", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.games.clear();
+            app
+        }),
+        scene("library-scanning", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.games.clear();
+            app.play.update(play::Msg::Event(play::Event::Scanning));
+            app
+        }),
+        scene("library-picker", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.prefs.play_picked = false;
+            app.play.installed.clear();
+            app
+        }),
+        scene("library", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app
+        }),
+        scene("library-en", || {
+            let mut app = main_app(Lang::En, 7);
+            with_library(&mut app);
+            app
+        }),
+        scene("library-list", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.update(play::Msg::View(play::View::List));
+            app
+        }),
+        scene("library-cards", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.update(play::Msg::View(play::View::Cards));
+            app
+        }),
+        scene("library-search-none", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.update(play::Msg::Search("zzzz".into()));
+            app
+        }),
+        scene("library-friends-rooms", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            if let Some(s) = &mut app.snapshot {
+                s.members[0].hosting = Some(Hosting {
+                    game: "Mario Kart 64".into(),
+                    port: Some(overlan_lobby::ROOM_PORT),
+                });
+            }
+            app
+        }),
+        scene("library-not-installed", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.installed.clear();
+            app.play.installing.insert(Console::N64);
+            app.play.bios.clear();
+            app.play.switch = switch::Status::default();
+            app
+        }),
+        scene("library-importing", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.importing = Some(Progress {
+                copied: 300 * 1024 * 1024,
+                total: 1_200 * 1024 * 1024,
+                game: 2,
+                games: 5,
+                added: 1,
+                current: "The Legend of Zelda: Ocarina of Time (USA) (Rev 1)".into(),
+            });
+            app
+        }),
+        scene("library-importing-checking", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.importing = Some(Progress {
+                current: String::new(),
+                ..Progress::default()
+            });
+            app
+        }),
+        scene("library-drop-hover", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.hovering = true;
+            app
+        }),
+        scene("library-drop-hover-empty", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.tab = Tab::Library;
+            app.hovering = true;
+            app
+        }),
+        scene("import-summary-problems", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.import_cancel = Some(std::sync::Arc::default());
+            let report = Report {
+                added: vec![("Contra".into(), Console::Nes)],
+                duplicates: vec!["Super Mario Kart".into(), "Mario Kart 64".into()],
+                skipped: vec![
+                    ("notas.txt".into(), Reason::NotAGame),
+                    ("Crash (Track 2).bin".into(), Reason::LooseTrack),
+                    ("fotos.zip".into(), Reason::ArchiveNoGame),
+                ],
+                failed: vec![("Gran Turismo 4".into(), "No queda espacio en el disco".into())],
+                ..Report::default()
+            };
+            let _ = app.import_update(ImportUpdate::Done(Box::new(report)));
+            app
+        }),
+        scene("import-summary-duplicates", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.import_cancel = Some(std::sync::Arc::default());
+            let report = Report {
+                duplicates: vec!["Super Mario Kart".into()],
+                ..Report::default()
+            };
+            let _ = app.import_update(ImportUpdate::Done(Box::new(report)));
+            app
+        }),
+        scene("problem-bios", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            let mut problem = Problem::new(
+                "Falta la BIOS de PlayStation 2",
+                "Para jugar a PlayStation 2 hace falta la BIOS de tu consola. Elige el archivo y Overlan lo guarda.",
+            );
+            problem.fix = Some(Fix::PickBios(Console::Ps2));
+            problem.details =
+                Some("bios dir: C:/Users/x/AppData/Local/Overlan/Overlan/data/play/bios/ps2 (empty)".into());
+            problem.open = true;
+            app.problem = Some(problem);
+            app
+        }),
+    ];
+    for console in Console::ALL {
+        let name: &'static str =
+            Box::leak(format!("game-{}", console.badge().to_lowercase()).into_boxed_str());
+        list.push(scene(name, move || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            open_game(&mut app, console);
+            app
+        }));
+    }
+    list.extend([
+        scene("game-ps2-no-bios", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.bios.clear();
+            open_game(&mut app, Console::Ps2);
+            app
+        }),
+        scene("game-switch-no-keys", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.switch = switch::Status::default();
+            open_game(&mut app, Console::Switch);
+            app
+        }),
+        scene("game-n64-not-installed", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.installed.remove(&Console::N64);
+            open_game(&mut app, Console::N64);
+            app
+        }),
+        scene("game-n64-installing", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.installed.remove(&Console::N64);
+            app.play.installing.insert(Console::N64);
+            open_game(&mut app, Console::N64);
+            app
+        }),
+        scene("game-n64-offline", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            if let Some(s) = &mut app.snapshot {
+                s.status = Status::Disconnected;
+            }
+            open_game(&mut app, Console::N64);
+            app
+        }),
+        scene("game-unpacking", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.unpacking = true;
+            open_game(&mut app, Console::Snes);
+            app
+        }),
+        scene("game-ds-en", || {
+            let mut app = main_app(Lang::En, 7);
+            with_library(&mut app);
+            open_game(&mut app, Console::Ds);
+            app
+        }),
+    ]);
+    for page in [
+        settings::Page::Profile,
+        settings::Page::Network,
+        settings::Page::General,
+        settings::Page::Games,
+        settings::Page::Consoles,
+        settings::Page::Updates,
+        settings::Page::Diagnostics,
+        settings::Page::About,
+    ] {
+        let name: &'static str = Box::leak(format!("settings-{page:?}").to_lowercase().into_boxed_str());
+        list.push(scene(name, move || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.tab = Tab::Settings;
+            app.settings.open(page);
+            app
+        }));
+    }
+    list.extend([
+        scene("settings-network-forced", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.connection = Some(ConnectionPrefs {
+                    transport: TransportChoice::Tcp,
+                    path: PathChoice::Relay,
+                });
+                s.transport = Some(Transport::Tcp);
+                s.problem = None;
+                s.members[1].note = Some(PathNote::RelayServerDown);
+            }
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Network);
+            app
+        }),
+        scene("settings-network-old-service", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.connection = None;
+            }
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Network);
+            app
+        }),
+        scene("settings-updates-available", || {
+            let mut app = main_app(Lang::Es, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.update = Some(UpdateInfo {
+                    version: "0.14.0".into(),
+                    notes: "Mejor latencia en partidas de DS.\nCorrecciones varias.".into(),
+                    ready: false,
+                });
+            }
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Updates);
+            app
+        }),
+        scene("settings-updates-checking", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.pending
+                .issue(overlan_ipc::RequestKind::CheckForUpdates, Purpose::CheckUpdate);
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Updates);
+            app
+        }),
+        scene("settings-consoles-missing", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.installed.remove(&Console::GameCube);
+            app.play.installing.insert(Console::GameCube);
+            app.play.bios.clear();
+            app.play.switch = switch::Status::default();
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Consoles);
+            app
+        }),
+        scene("settings-consoles-switch-setting-up", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            app.play.setting_up_switch = true;
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Consoles);
+            app
+        }),
+    ]);
+    list
+}
+
+// ----- drawing -----------------------------------------------------------
+
+/// Lays out and draws `app` at `size`; with `png`, rasterizes it there.
+fn draw(app: &mut App, size: Size, png: Option<&Path>) {
+    app.window = size;
+    let theme: Theme = theme::overlan();
+    let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
+        theme::font::REGULAR,
+        iced::Pixels(16.0),
+        Some("tiny-skia"),
+    ))
+    .expect("the software renderer is always available");
+    let mut ui = UserInterface::build(app.view(), size, Cache::default(), &mut renderer);
+    let cursor = mouse::Cursor::Unavailable;
+    let mut messages: Vec<Message> = Vec::new();
+    let _ = ui.update(
+        &[Event::Window(window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ))],
+        cursor,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    let base = iced::theme::Base::base(&theme);
+    ui.draw(
+        &mut renderer,
+        &theme,
+        &iced::advanced::renderer::Style {
+            text_color: base.text_color,
+        },
+        cursor,
+    );
+    let Some(file) = png else { return };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let physical = Size::new(size.width as u32, size.height as u32);
+    let rgba = renderer.screenshot(physical, 1.0, base.background_color);
+    let image = image::RgbaImage::from_raw(physical.width, physical.height, rgba)
+        .expect("the screenshot fills the image");
+    image.save(file).expect("the snapshot is written");
+}
+
+fn load_fonts() {
+    let mut fonts = iced::advanced::graphics::text::font_system()
+        .write()
+        .expect("the font system is not poisoned");
+    for file in theme::font::FILES {
+        fonts.load_font(std::borrow::Cow::Borrowed(file));
+    }
+}
+
+/// Where the PNGs go: `target/ui-snapshots` of the workspace.
+fn out_dir() -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+        PathBuf::from,
+    );
+    target.join("ui-snapshots")
+}
+
+#[test]
+fn every_scene_renders() {
+    // Tasks the updates return are dropped, but some start timers.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    let _guard = runtime.enter();
+    load_fonts();
+    let wanted = std::env::var("OVERLAN_SNAPSHOTS").ok();
+    let dir = out_dir();
+    if wanted.is_some() {
+        std::fs::create_dir_all(&dir).expect("the snapshot folder is created");
+    }
+    for (name, build) in scenes() {
+        let write = wanted
+            .as_deref()
+            .is_some_and(|filter| filter == "1" || name.contains(filter));
+        if write {
+            for (width, height) in SIZES {
+                let file = dir.join(format!("{name}-{width}x{height}.png"));
+                draw(&mut build(), Size::new(width, height), Some(&file));
+            }
+        } else {
+            let (width, height) = SIZES[0];
+            draw(&mut build(), Size::new(width, height), None);
+        }
+    }
+}
+
+// ----- keyboard ----------------------------------------------------------
+
+fn press(app: &mut App, key: iced::keyboard::key::Named) {
+    let _ = app.update(Message::Key(
+        iced::keyboard::Key::Named(key),
+        iced::keyboard::Modifiers::default(),
+    ));
+}
+
+#[test]
+fn enter_confirms_the_dialog_and_escape_closes_what_is_on_top() {
+    use iced::keyboard::key::Named;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    let _guard = runtime.enter();
+
+    let mut app = main_app(Lang::En, 3);
+    app.dialog = Some(Dialog::LeaveNetwork);
+    press(&mut app, Named::Enter);
+    assert_eq!(app.dialog, None, "Enter confirms the dialog");
+
+    let mut app = main_app(Lang::En, 3);
+    app.problem = Some(Problem::new("Title", "Body"));
+    press(&mut app, Named::Enter);
+    assert!(app.problem.is_none(), "Enter closes a problem without a fix");
+
+    let mut app = main_app(Lang::En, 3);
+    app.palette = Some(crate::screen::palette::State::default());
+    app.dialog = Some(Dialog::LeaveNetwork);
+    press(&mut app, Named::Escape);
+    assert!(app.palette.is_none(), "Escape closes the command menu first");
+    assert!(app.dialog.is_some());
+    press(&mut app, Named::Escape);
+    assert_eq!(app.dialog, None);
+}

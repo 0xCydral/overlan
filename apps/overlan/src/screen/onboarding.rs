@@ -1,6 +1,6 @@
 //! First-run screen: join a network with an invite code.
 
-use iced::widget::{column, container, row, space, text};
+use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Length};
 use overlan_ipc::{FailureCode, RequestKind};
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_SM, SPACE_XS};
@@ -12,7 +12,7 @@ use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::text::{body, caption, muted, secondary};
 use overlan_ui::widget::toggle::toggle;
 
-use super::{Ctx, centered};
+use super::{Ctx, centered_or_scroll};
 use crate::action::{Action, Purpose};
 use crate::i18n::{Key, Lang};
 use crate::validate;
@@ -173,12 +173,9 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, joining: bool) -> Elemen
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
-    let mark = container(text("O").size(15).font(font::SEMIBOLD).color(color::TEXT))
-        .width(32)
-        .height(32)
-        .center(32)
-        .style(|_theme| overlan_ui::style::container::filled(color::ACTIVE, 8.0));
-    centered(
+    let mark = overlan_ui::brand::logo(32.0);
+    centered_or_scroll(
+        ctx,
         column![
             mark,
             container(form)

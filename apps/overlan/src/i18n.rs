@@ -303,7 +303,7 @@ catalog! {
 
     // Hosting
     HostCta => ("Announce a game", "Anunciar partida"),
-    HostCtaTip => ("Tell the network you are hosting a game played over LAN.\n- For games outside the library: **Minecraft, Age of Empires**\u{2026}\n- Friends see the game and the **IP:port** to connect.\n> Library games announce themselves when you create a game.", "Avisa a la red de que hosteas un juego en red local.\n- Para juegos fuera de la biblioteca: **Minecraft, Age of Empires**\u{2026}\n- Tus amigos ven el juego y la **IP:puerto** para conectarse.\n> Los juegos de la biblioteca se anuncian solos al crear partida."),
+    HostCtaTip => ("Tell the network you are hosting a game played over LAN.\n- For games outside the library: **Minecraft, Age of Empires**\u{2026}\n- Friends see the game and the **IP:port** to connect.\n> Library games announce themselves when you create a game.", "Avisa a la red de que abriste una partida en red local.\n- Para juegos fuera de la biblioteca: **Minecraft, Age of Empires**\u{2026}\n- Tus amigos ven el juego y la **IP:puerto** para conectarse.\n> Los juegos de la biblioteca se anuncian solos al crear partida."),
     HostNeedsConnection => (
         "Connect to announce a game",
         "Con\u{e9}ctate para anunciar una partida"
@@ -316,7 +316,7 @@ catalog! {
     ),
     HostAnnounce => ("Announce", "Anunciar"),
     HostStop => ("Stop", "Terminar"),
-    HostingNow => ("Hosting {game}", "Hosteando {game}"),
+    HostingNow => ("Hosting {game}", "Tu partida: {game}"),
     ErrGameEmpty => ("Enter the name of the game.", "Escribe el nombre del juego."),
     ErrGameTooLong => ("Use 40 characters at most.", "Usa 40 caracteres como m\u{e1}ximo."),
     ErrPortInvalid => (
@@ -576,7 +576,7 @@ catalog! {
         "Overlan {version} found. It downloads in the background.",
         "Overlan {version} encontrado. Se descarga en segundo plano."
     ),
-    UpdateReadyTitle => ("Overlan {version} is ready", "Overlan {version} est\u{e1} listo"),
+    UpdateReadyTitle => ("Overlan {version} is ready.", "Overlan {version} est\u{e1} listo."),
     UpdateReadyText => (
         "Updating restarts the app. Your connection drops for a few seconds.",
         "Actualizar reinicia la app. Tu conexi\u{f3}n se corta unos segundos."
@@ -872,6 +872,13 @@ catalog! {
     UsingRelay => ("Using the server.", "Usando el servidor."),
     UsingDirect => ("Using the direct connection.", "Usando la conexi\u{f3}n directa."),
     UsingShortcut => ("Using a shortcut.", "Usando un atajo."),
+    // States the UI audit found unclear
+    MembersSummaryAlone => ("Only you for now", "Por ahora solo est\u{e1}s t\u{fa}"),
+    PlayersOne => ("1 player", "1 jugador"),
+    StatusInstalling => ("Installing\u{2026}", "Instalando\u{2026}"),
+    LibraryScanning => ("Looking for games\u{2026}", "Buscando juegos\u{2026}"),
+    PlayNeedsConnection => ("Connect to play with friends.", "Con\u{e9}ctate para jugar con amigos."),
+    UpdatesNotes => ("What's new in {version}", "Novedades de {version}"),
 }
 
 #[cfg(test)]

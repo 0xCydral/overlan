@@ -115,17 +115,19 @@ pub(super) fn view<'a>(
         lang.t(Key::AddGamesTip),
         Position::Bottom,
     );
-    let header = page_header(
-        lang.t(Key::NavLibrary),
+    // Until the first scan ends, "0 games" would be wrong.
+    let summary = if state.scanning && state.games.is_empty() {
+        lang.t(Key::LibraryScanning).to_owned()
+    } else {
         lang.tf(
             Key::LibrarySummary,
             &[
                 ("n", &state.games.len().to_string()),
                 ("ready", &ready.to_string()),
             ],
-        ),
-        vec![refresh, folder, add],
-    );
+        )
+    };
+    let header = page_header(lang.t(Key::NavLibrary), summary, vec![refresh, folder, add]);
 
     let consoles = console_choices(state, lang);
     let current = consoles.iter().find(|c| c.value == state.filter).cloned();
@@ -378,7 +380,7 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
     let lang = ctx.lang;
     let wide = ctx.window.width >= 1100.0;
     let mut head = row![
-        space().width(36),
+        space().width(30),
         container(column_name(lang.t(Key::ColumnGame))).width(Length::FillPortion(3)),
         container(column_name(lang.t(Key::PropConsole))).width(Length::FillPortion(2)),
         container(column_name(lang.t(Key::PropPlayers))).width(110),
@@ -418,7 +420,7 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
                 .align_y(Alignment::Center)
             )
             .width(110),
-            container(mode_mark(lang, game.console, true))
+            container(mode_mark(lang, game.console, wide))
                 .width(Length::FillPortion(2))
                 .clip(true),
             container(status_pill(state, lang, game)).width(150),
@@ -502,21 +504,25 @@ fn card_view<'a>(state: &'a State, lang: Lang, index: usize, game: &'a Game, wid
         .align_y(Alignment::Center),
     ]
     .spacing(6);
-    let mut cover = column![
-        container(art)
-            .width(Length::Fill)
-            .height(art_height)
-            .padding(14)
-            .style(|_theme| shapes::filled(color::RAISED, 0.0)),
-    ];
-    if tone != overlan_ui::widget::kit::Tone::Success {
-        cover = cover.push(
+    let art = container(art)
+        .width(Length::Fill)
+        .height(art_height)
+        .padding(14)
+        .style(|_theme| shapes::filled(color::RAISED, 0.0));
+    // What is missing sits on the cover, so every card has the same height.
+    let cover: Element<'a, Msg> = if tone == overlan_ui::widget::kit::Tone::Success {
+        art.into()
+    } else {
+        iced::widget::stack![
+            art,
             container(pill(tone, lang.t(key), true))
-                .padding([8.0, 14.0])
+                .padding(10)
                 .width(Length::Fill)
-                .style(|_theme| shapes::filled(color::RAISED, 0.0)),
-        );
-    }
+                .height(art_height)
+                .align_y(Alignment::End),
+        ]
+        .into()
+    };
     let card =
         button(column![cover, container(body).padding([12.0, 14.0]).width(Length::Fill)].width(Length::Fill))
             .width(width)

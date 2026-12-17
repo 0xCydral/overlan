@@ -30,6 +30,7 @@ use overlan_ui::widget::property::{help, label, property, value};
 use overlan_ui::widget::section::divider;
 use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::status::{Quality, signal_bars};
+use overlan_ui::widget::text::ellipsize;
 use overlan_ui::widget::tooltip::{Position, explain_with};
 
 use super::shell::{centered_page, status_key, status_tone};
@@ -198,17 +199,18 @@ fn list_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Ele
         );
     }
 
-    let mut blocks = vec![page_header(
-        lang.t(Key::NavMembers),
+    let summary = if snapshot.members.is_empty() {
+        lang.t(Key::MembersSummaryAlone).to_owned()
+    } else {
         lang.tf(
             Key::MembersSummary,
             &[
                 ("online", &online.to_string()),
                 ("total", &snapshot.members.len().to_string()),
             ],
-        ),
-        actions,
-    )];
+        )
+    };
+    let mut blocks = vec![page_header(lang.t(Key::NavMembers), summary, actions)];
     if let Some(hosting) = &snapshot.hosting {
         blocks.push(hosting_card(lang, hosting, snapshot));
     } else if state.form_open {
@@ -262,9 +264,16 @@ fn self_strip<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
         },
     ];
     if matches!(snapshot.status, Status::Connected | Status::Connecting) {
+        // While reconnecting the last ping is stale: the server is not
+        // answering, so no number is shown.
+        let ping = if snapshot.status == Status::Connected {
+            ping_big(lang, quality.rtt_ms)
+        } else {
+            stat_value("\u{2014}", color::MUTED)
+        };
         stats.push(Stat {
             label: stat_help(lang.t(Key::ServerLabel), lang.t(Key::QualityTip)),
-            value: ping_big(lang, quality.rtt_ms),
+            value: ping,
         });
         if let Some(transport) = snapshot.transport {
             let tcp_chosen = snapshot
@@ -314,26 +323,32 @@ fn hosting_card<'a>(lang: Lang, hosting: &Hosting, snapshot: &Snapshot) -> Eleme
         Some(port) => format!("{}:{port}", me.address),
         None => me.address.to_string(),
     });
-    let mut line = row![
+    // The address right after "friends connect to", as one sentence.
+    let mut share = row![
+        text(lang.t(Key::HostingShareShort))
+            .size(TEXT_SMALL)
+            .color(color::TEXT_2)
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    if let Some(address) = address {
+        share = share.push(selectable(&address, TEXT_SMALL, true, Msg::Noop));
+    }
+    let line = row![
         overlan_ui::widget::kit::icon_box(Icon::Play, 40.0),
         column![
             text(lang.tf(Key::HostingNow, &[("game", &hosting.game)]))
                 .size(TEXT_BASE)
                 .font(font::SEMIBOLD)
                 .color(color::TEXT),
-            text(lang.t(Key::HostingShareShort))
-                .size(TEXT_SMALL)
-                .color(color::TEXT_2),
+            share,
         ]
         .spacing(4)
         .width(Length::Fill),
     ]
     .spacing(SPACE_MD)
-    .align_y(Alignment::Center);
-    if let Some(address) = address {
-        line = line.push(selectable(&address, TEXT_BASE, true, Msg::Noop));
-    }
-    line = line.push(ui_button(lang.t(Key::HostStop)).on_press(Msg::StopHosting));
+    .align_y(Alignment::Center)
+    .push(ui_button(lang.t(Key::HostStop)).on_press(Msg::StopHosting));
     bordered(container(line).padding([14.0, 16.0])).into()
 }
 
@@ -386,18 +401,22 @@ const PING_WIDTH: f32 = 110.0;
 const ROUTE_WIDTH: f32 = 130.0;
 const ADDRESS_WIDTH: f32 = 120.0;
 const END_WIDTH: f32 = 20.0;
+/// The most characters of a name or game shown in a cell of the table:
+/// wide enough for most, cut with an ellipsis rather than clipped.
+const CELL_CHARS: usize = 22;
 
-/// Which optional columns fit the window.
+/// Which optional columns fit the window. What friends play stays at every
+/// size; the technical route goes first.
 #[derive(Debug, Clone, Copy)]
 struct Columns {
-    activity: bool,
+    route: bool,
     address: bool,
 }
 
 impl Columns {
     fn for_width(width: f32) -> Self {
         Self {
-            activity: width >= 1000.0,
+            route: width >= 1000.0,
             address: width >= 1150.0,
         }
     }
@@ -442,9 +461,7 @@ fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     ]
     .spacing(SPACE_LG)
     .align_y(Alignment::Center);
-    if cols.activity {
-        head = head.push(container(column_name(lang.t(Key::ColumnActivity))).width(Length::FillPortion(2)));
-    }
+    head = head.push(container(column_name(lang.t(Key::ColumnActivity))).width(Length::FillPortion(2)));
     let route_head: Element<'a, Msg> = explain_with(
         row![
             column_name(lang.t(Key::ColumnRoute)),
@@ -457,9 +474,10 @@ fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
         lang.t(Key::RouteHelp),
         Position::Bottom,
     );
-    head = head
-        .push(container(column_name(lang.t(Key::ColumnPing))).width(PING_WIDTH))
-        .push(container(route_head).width(ROUTE_WIDTH));
+    head = head.push(container(column_name(lang.t(Key::ColumnPing))).width(PING_WIDTH));
+    if cols.route {
+        head = head.push(container(route_head).width(ROUTE_WIDTH));
+    }
     if cols.address {
         head = head.push(container(column_name(lang.t(Key::PropAddress))).width(ADDRESS_WIDTH));
     }
@@ -479,7 +497,7 @@ fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64, last:
     let node = member.node_id;
     let mut name = row![
         avatar(&member.name, 24.0, Some(member.online), color::SURFACE),
-        text(member.name.as_str())
+        text(ellipsize(&member.name, CELL_CHARS))
             .size(TEXT_BASE)
             .font(font::SEMIBOLD)
             .color(if member.online { color::TEXT } else { color::TEXT_2 })
@@ -530,31 +548,31 @@ fn member_row<'a>(lang: Lang, cols: Columns, member: &'a Member, now: u64, last:
         _ => dash(),
     };
 
+    let activity: Element<'a, Msg> = match (&member.hosting, member.online) {
+        (Some(hosting), true) => row![
+            Icon::Gamepad.view(15.0, color::SUCCESS),
+            text(ellipsize(&hosting.game, CELL_CHARS))
+                .size(TEXT_BASE)
+                .color(color::TEXT)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        _ => dash(),
+    };
+
     let mut line = row![
         container(name).width(Length::FillPortion(3)).clip(true),
         container(status).width(STATUS_WIDTH),
+        container(activity).width(Length::FillPortion(2)).clip(true),
+        container(ping).width(PING_WIDTH),
     ]
     .spacing(SPACE_LG)
     .align_y(Alignment::Center);
-    if cols.activity {
-        let activity: Element<'a, Msg> = match (&member.hosting, member.online) {
-            (Some(hosting), true) => row![
-                Icon::Gamepad.view(15.0, color::SUCCESS),
-                text(hosting.game.as_str())
-                    .size(TEXT_BASE)
-                    .color(color::TEXT)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            _ => dash(),
-        };
-        line = line.push(container(activity).width(Length::FillPortion(2)).clip(true));
+    if cols.route {
+        line = line.push(container(route).width(ROUTE_WIDTH));
     }
-    line = line
-        .push(container(ping).width(PING_WIDTH))
-        .push(container(route).width(ROUTE_WIDTH));
     if cols.address {
         line = line.push(
             container(

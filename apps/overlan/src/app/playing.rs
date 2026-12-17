@@ -4,6 +4,7 @@
 //! Slow work (dialogs, scans, downloads, looking into a game room) runs off
 //! the UI thread and comes back as a [`Message`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -22,6 +23,7 @@ use crate::play::components::{self, InstallError};
 use crate::play::covers;
 use crate::play::launch::{self, Stopped, Way};
 use crate::play::library::{self, Game};
+use crate::play::switch;
 use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event, Request};
 use crate::validate::MAX_GAME_CHARS;
@@ -52,6 +54,33 @@ impl Running {
     }
 }
 
+/// What of Overlan Play is in place on this PC, read at start-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlayFound {
+    installed: BTreeSet<Console>,
+    /// Consoles with their BIOS in place, with a description of it.
+    bios: BTreeMap<Console, String>,
+    switch: switch::Status,
+}
+
+impl PlayFound {
+    /// Reads it (blocking).
+    fn read(data: &Path) -> Self {
+        Self {
+            installed: Console::ALL
+                .into_iter()
+                .filter(|&c| components::is_installed(data, c))
+                .collect(),
+            bios: Console::ALL
+                .into_iter()
+                .filter(|&c| c.bios_dir().is_some() && bios::is_ready(data, c))
+                .map(|c| (c, bios::describe(data, c).unwrap_or_default()))
+                .collect(),
+            switch: switch::status(data),
+        }
+    }
+}
+
 /// What joining a friend's room leads to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Joinable {
@@ -74,19 +103,25 @@ pub(crate) enum JoinError {
 
 impl App {
     /// Scans the games folder at start-up and notes the installed consoles.
+    /// The files are read off the UI thread (a BIOS is checked whole), so
+    /// the window opens at once; the scan follows.
     pub(super) fn start_play(&mut self) -> Task<Message> {
-        if let Some(data) = &self.play_data {
-            self.play.installed = Console::ALL
-                .into_iter()
-                .filter(|&c| components::is_installed(data, c))
-                .collect();
-            self.play.bios = Console::ALL
-                .into_iter()
-                .filter(|&c| c.bios_dir().is_some() && bios::is_ready(data, c))
-                .map(|c| (c, bios::describe(data, c).unwrap_or_default()))
-                .collect();
+        let Some(data) = self.play_data.clone() else {
+            return self.scan_games();
+        };
+        Task::perform(blocking(move || PlayFound::read(&data)), |found| {
+            Message::PlayFound(found.map(Box::new))
+        })
+    }
+
+    /// What is in place was read: shown, then the games folder is scanned.
+    pub(super) fn play_found(&mut self, found: Option<PlayFound>) -> Task<Message> {
+        if let Some(found) = found {
+            self.play.installed = found.installed;
+            self.play.bios = found.bios;
+            self.play
+                .update(screen::Msg::Event(Event::SwitchStatus(found.switch)));
         }
-        self.load_switch();
         self.scan_games()
     }
 
@@ -107,14 +142,19 @@ impl App {
             Request::Install(console) => self.install(console),
             Request::PickBios(console) => self.pick_bios(console),
             Request::SetUpSwitch => self.set_up_switch(None, None),
+            // A console's emulator can be a large folder: removed off the UI
+            // thread.
             Request::Remove(console) => {
-                if let Some(data) = &self.play_data
-                    && let Err(error) = components::remove(data, console)
-                {
-                    tracing::warn!(%error, "cannot remove the component");
-                }
                 self.play.update(screen::Msg::Event(Event::Removed(console)));
-                Task::none()
+                let Some(data) = self.play_data.clone() else {
+                    return Task::none();
+                };
+                Task::future(blocking(move || {
+                    if let Err(error) = components::remove(&data, console) {
+                        tracing::warn!(%error, "cannot remove the component");
+                    }
+                }))
+                .discard()
             }
             Request::Start(game, way) => self.start_game(&game, way),
             Request::Join { address } => self.join(address),
@@ -172,34 +212,19 @@ impl App {
             self.play.covers.clear();
             return Task::none();
         }
-        let mut tasks = Vec::new();
-        for game in &self.play.games {
-            if self.play.covers.contains_key(&game.path) {
-                continue;
-            }
-            if let Some(cover) = covers::cached(&data, game) {
-                self.play.covers.insert(game.path.clone(), cover);
-            } else if covers::wanted(&data, game) {
-                let data = data.clone();
-                let game = game.clone();
-                let path = game.path.clone();
-                tasks.push(Task::perform(
-                    blocking(move || covers::fetch(&data, &game)),
-                    move |result| {
-                        let cover = match result {
-                            Some(Ok(cover)) => Some(cover),
-                            Some(Err(covers::CoverError::Failed(error))) => {
-                                tracing::debug!(%error, "cannot fetch a cover");
-                                None
-                            }
-                            Some(Err(covers::CoverError::Missing)) | None => None,
-                        };
-                        Message::CoverFetched(path.clone(), cover)
-                    },
-                ));
-            }
+        let games: Vec<Game> = self
+            .play
+            .games
+            .iter()
+            .filter(|game| !self.play.covers.contains_key(&game.path))
+            .cloned()
+            .collect();
+        if games.is_empty() {
+            return Task::none();
         }
-        Task::batch(tasks)
+        Task::run(cover_lookups(&data, games), |(path, cover)| {
+            Message::CoverFetched(path, Some(cover))
+        })
     }
 
     fn install(&mut self, console: Console) -> Task<Message> {
@@ -395,9 +420,8 @@ impl App {
             let note = self.show_text_toast(toast::Kind::Info, text);
             return Task::batch([note, self.install(console)]);
         }
-        if let Some(data) = &self.play_data
-            && !bios::is_ready(data, game.console)
-        {
+        // Known since start-up (and kept up to date): no file is read here.
+        if self.play.needs_bios(game.console) {
             return self.bios_problem(game.console);
         }
         self.last_start = Some((game.clone(), way));
@@ -619,6 +643,7 @@ impl App {
             unpacking: self.unpacking,
             preparing: self.preparing,
             hovering: self.hovering,
+            online: self.status() == Some(overlan_ipc::Status::Connected),
         }
     }
 }
@@ -731,6 +756,51 @@ fn log_tail(data: &Path) -> Option<String> {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = lines.len().saturating_sub(LINES);
     Some(lines[start..].join("\n"))
+}
+
+/// How many covers are looked up at the same time.
+const COVER_WORKERS: usize = 4;
+
+/// The covers of `games`, as they are found: those already on disk, then
+/// those fetched. The disk checks and downloads run on a few threads of
+/// their own, so neither a large library nor a slow network holds up the
+/// window, and the collection gets a handful of requests at a time.
+fn cover_lookups(
+    data: &Path,
+    games: Vec<Game>,
+) -> iced::futures::channel::mpsc::UnboundedReceiver<(PathBuf, covers::Cover)> {
+    let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(games.into_iter()));
+    for _ in 0..COVER_WORKERS {
+        let (queue, sender, data) = (queue.clone(), sender.clone(), data.to_path_buf());
+        std::thread::spawn(move || {
+            loop {
+                let next = queue.lock().ok().and_then(|mut games| games.next());
+                let Some(game) = next else { break };
+                let cover = if let Some(cover) = covers::cached(&data, &game) {
+                    Some(cover)
+                } else if covers::wanted(&data, &game) {
+                    match covers::fetch(&data, &game) {
+                        Ok(cover) => Some(cover),
+                        Err(covers::CoverError::Failed(error)) => {
+                            tracing::debug!(%error, "cannot fetch a cover");
+                            None
+                        }
+                        Err(covers::CoverError::Missing) => None,
+                    }
+                } else {
+                    None
+                };
+                // Nobody listens any more (the window closed): stop.
+                if let Some(cover) = cover
+                    && sender.unbounded_send((game.path, cover)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    receiver
 }
 
 /// Runs `work` on the blocking thread pool.

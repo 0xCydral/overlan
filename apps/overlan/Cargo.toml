@@ -44,6 +44,10 @@ xts-mode = "0.5"
 tar = "0.4"
 flate2 = "1"
 
+[dev-dependencies]
+# The snapshot tests lay out and draw the views without a window.
+iced_runtime = "0.14"
+
 [build-dependencies]
 # Embeds the icon and the version information (Windows).
 embed-resource.workspace = true
