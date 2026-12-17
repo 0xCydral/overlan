@@ -55,3 +55,24 @@ pub(crate) fn poll() {
         unsafe { poll() };
     }
 }
+
+/// Starts the session with the frontend's own `send` and `poll` functions
+/// (the DS pair links consoles inside this process).
+pub(crate) fn start_with(
+    client_id: u16,
+    send: super::ffi::NetpacketSendFn,
+    poll: super::ffi::NetpacketPollReceiveFn,
+) {
+    if let Some(start) = callbacks().and_then(|c| c.start) {
+        // SAFETY: the core's callback, given functions with libretro's signatures.
+        unsafe { start(client_id, send, poll) };
+    }
+}
+
+/// Hands the core one packet from player `from`.
+pub(crate) fn receive(data: &[u8], from: u16) {
+    if let Some(receive) = callbacks().and_then(|c| c.receive) {
+        // SAFETY: the core's callback; the buffer outlives the call.
+        unsafe { receive(data.as_ptr().cast(), data.len(), from) };
+    }
+}

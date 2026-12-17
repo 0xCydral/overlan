@@ -104,6 +104,11 @@ pub(crate) struct Args {
     /// The external program's arguments (after `--`).
     #[arg(last = true, requires = "external")]
     pub(crate) external_arguments: Vec<std::ffi::OsString>,
+
+    /// Runs the linked DS consoles without a window, driven by this script
+    /// (a test of the DS link; see `pairtest.rs`).
+    #[arg(long, hide = true)]
+    pub(crate) pair_test: Option<PathBuf>,
 }
 
 /// `--mode` values.
@@ -148,6 +153,7 @@ impl Args {
             synctest: false,
             external: None,
             external_arguments: Vec::new(),
+            pair_test: None,
         }
     }
 

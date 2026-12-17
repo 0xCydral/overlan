@@ -28,6 +28,7 @@ mod input;
 mod libretro;
 mod overlay;
 mod pad;
+mod pairtest;
 mod pointer;
 mod save;
 mod session;
@@ -49,7 +50,7 @@ use std::time::Duration;
 use overlan_lobby::{Joiner, Listener, Mode, Refusal, Room, Seat, Table};
 
 use crate::cli::Args;
-use crate::libretro::{Core, SystemAvInfo, host, netpacket};
+use crate::libretro::{Core, SystemAvInfo, host, netpacket, pair};
 use crate::session::{Link, Lobby, Rollback, Session, SyncTest};
 use crate::settings::Settings;
 use crate::share::{ShareHost, ShareViewer};
@@ -219,7 +220,15 @@ fn run(args: &Args) -> Result<()> {
 
     let mut options = args.option_map();
     if let Some((_, (seat, _))) = &joined {
-        options.extend(seat.options.clone());
+        if pair::supported(core_path) {
+            // Every PC runs every player's DS: exactly the host's options.
+            options.clone_from(&seat.options);
+        } else {
+            options.extend(seat.options.clone());
+        }
+    }
+    if let Some(script) = &args.pair_test {
+        return pairtest::run(core_path, game, &system_dir, &save_dir, options, script);
     }
     host::reset(&system_dir, &save_dir, &player_name(args), options);
     let mut core = Core::load(core_path, game, args.console.as_deref())?;
@@ -227,8 +236,8 @@ fn run(args: &Args) -> Result<()> {
         .save
         .clone()
         .unwrap_or_else(|| save::default_path(&save_dir, game));
-    // Linked GBAs start with every player's own save: this one travels.
-    let own_save = if core.is_linked_gba() {
+    // Linked consoles start with every player's own save: this one travels.
+    let own_save = if core.links_consoles() {
         save::read(&save_path)
     } else {
         None
@@ -246,7 +255,7 @@ fn run(args: &Args) -> Result<()> {
         Session::Solo
     };
 
-    let save = (session.keeps_saves() || core.is_linked_gba()).then_some(save_path);
+    let save = (session.keeps_saves() || core.links_consoles()).then_some(save_path);
     let av = core.av;
     play(session, Some(core), av, window, save)
 }
@@ -315,14 +324,10 @@ fn guest_session(
             let socket = Rollback::bind(args.udp_port)?;
             let host = SocketAddr::new(room.ip(), seat.udp_port);
             let listener = Listener::new(stream).context("cannot keep the seat")?;
-            Session::Lobby(Box::new(Lobby::guest(
-                listener,
-                host,
-                seat.player,
-                socket,
-                seat.delay,
-                own_save,
-            )))
+            Session::Lobby(Box::new(
+                Lobby::guest(listener, host, seat.player, socket, seat.delay, own_save)
+                    .with_lockstep(args.core.as_deref().is_some_and(pair::supported)),
+            ))
         }
         Mode::Link if args.core.as_deref().is_some_and(gba::is_builtin) => {
             bail!(overlan_lobby::Error::Refused(Refusal::Version))
@@ -338,7 +343,14 @@ fn core_identity(core: &Path) -> Result<String> {
     if gba::is_builtin(core) {
         return Ok(gba::IDENTITY.to_owned());
     }
-    overlan_lobby::fingerprint(core).context("cannot read the core")
+    let fingerprint = overlan_lobby::fingerprint(core).context("cannot read the core")?;
+    Ok(if pair::supported(core) {
+        // Older players link their DS over the network instead: they
+        // cannot join (and are told their emulator differs).
+        format!("{fingerprint}{}", pair::IDENTITY_SUFFIX)
+    } else {
+        fingerprint
+    })
 }
 
 fn host_session(
@@ -359,6 +371,10 @@ fn host_session(
         },
         Mode::from,
     );
+    // A DS linked in this process plays like rollback (every PC runs every
+    // console, only buttons travel), in lockstep.
+    let paired = pair::supported(core) && mode != Mode::Share;
+    let mode = if paired { Mode::Rollback } else { mode };
     let seats = match mode {
         Mode::Link => 1,
         Mode::Rollback | Mode::Share => args.players.saturating_sub(1).max(1),
@@ -385,13 +401,9 @@ fn host_session(
         Mode::Rollback => {
             // Take the UDP port first: the room promises it to the guests.
             let socket = Rollback::bind(args.udp_port)?;
-            Session::Lobby(Box::new(Lobby::host(
-                open(table)?,
-                socket,
-                args.delay,
-                &name,
-                own_save,
-            )))
+            Session::Lobby(Box::new(
+                Lobby::host(open(table)?, socket, args.delay, &name, own_save).with_lockstep(paired),
+            ))
         }
         Mode::Link => Session::Link(Link::host(open(table)?)?),
         Mode::Share => Session::Share(Box::new(ShareHost::start(

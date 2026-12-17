@@ -72,6 +72,8 @@ pub(crate) struct Lobby {
     closed: bool,
     /// This player's game save, for games that start with everyone's.
     save: Option<Vec<u8>>,
+    /// The game runs in lockstep (it cannot rewind).
+    lockstep: bool,
     news: Vec<News>,
 }
 
@@ -90,6 +92,8 @@ pub(crate) struct Started {
     pub(crate) rollback: Rollback,
     pub(crate) players: usize,
     pub(crate) local: usize,
+    /// Every player's name, by player.
+    pub(crate) names: Vec<String>,
     pub(crate) saves: Vec<Option<Vec<u8>>>,
     pub(crate) clock_ms: i64,
 }
@@ -120,6 +124,7 @@ impl Lobby {
             start_held: true,
             closed: false,
             save,
+            lockstep: false,
             news: Vec::new(),
         }
     }
@@ -148,8 +153,16 @@ impl Lobby {
             start_held: true,
             closed: false,
             save: None,
+            lockstep: false,
             news: Vec::new(),
         }
+    }
+
+    /// Plays the game in lockstep: for games that cannot rewind, such as
+    /// every player's DS running on every PC. Every PC must agree.
+    pub(crate) fn with_lockstep(mut self, lockstep: bool) -> Self {
+        self.lockstep = lockstep;
+        self
     }
 
     /// Follows the room; returns the session once the game starts.
@@ -290,19 +303,21 @@ impl Lobby {
                 address: Some(guest.address),
             });
         }
+        let names = players.iter().map(|p| p.name.clone()).collect();
         let count = players.len();
         tracing::info!(players = count, "the game starts");
         let socket = self
             .socket
             .take()
             .ok_or_else(|| anyhow::anyhow!("the game already started"))?;
-        let rollback = Rollback::start(players, socket, self.delay, fps)?
+        let rollback = Rollback::start(players, socket, self.delay, fps, self.lockstep)?
             .with_seats(seats, true)
             .with_room(room);
         Ok(Started {
             rollback,
             players: count,
             local: 0,
+            names,
             saves,
             clock_ms,
         })
@@ -388,6 +403,7 @@ impl Lobby {
                 address,
             });
         }
+        let names = players.iter().map(|p| p.name.clone()).collect();
         let count = players.len();
         tracing::info!(players = count, player = local + 1, "the game starts");
         let socket = self
@@ -395,7 +411,8 @@ impl Lobby {
             .take()
             .ok_or_else(|| anyhow::anyhow!("the game already started"))?;
         // The host is always the first player.
-        let rollback = Rollback::start(players, socket, self.delay, fps)?.with_seats(vec![(0, seat)], false);
+        let rollback = Rollback::start(players, socket, self.delay, fps, self.lockstep)?
+            .with_seats(vec![(0, seat)], false);
         let saves = data
             .saves
             .iter()
@@ -405,6 +422,7 @@ impl Lobby {
             rollback,
             players: count,
             local,
+            names,
             saves,
             clock_ms: data.clock_ms,
         })

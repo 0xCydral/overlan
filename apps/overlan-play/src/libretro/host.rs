@@ -365,6 +365,21 @@ impl Host {
         tracing::debug!(controllers = ?self.controllers, "the core's controllers");
     }
 
+    /// Where the core finds its system files.
+    pub(crate) fn system_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(self.system_dir.to_string_lossy().into_owned())
+    }
+
+    /// Where the core keeps its saves.
+    pub(crate) fn save_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(self.save_dir.to_string_lossy().into_owned())
+    }
+
+    /// The core options set by the frontend (not the core's defaults).
+    pub(crate) fn option_overrides(&self) -> BTreeMap<String, String> {
+        self.options.overrides.clone()
+    }
+
     /// Changes a core option while the game runs (the core picks it up on
     /// its next frame).
     pub(crate) fn set_option(&mut self, key: &str, value: &str) {

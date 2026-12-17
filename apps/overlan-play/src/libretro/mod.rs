@@ -3,10 +3,13 @@
 //! apart from the calls into the built-in linked GBAs (`crate::gba`).
 
 mod core;
+mod faults;
 mod ffi;
 pub(crate) mod host;
 pub(crate) mod hw;
+mod imports;
 pub(crate) mod netpacket;
+pub(crate) mod pair;
 mod printf;
 
 pub(crate) use self::core::Core;

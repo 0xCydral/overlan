@@ -355,7 +355,7 @@ mod tests {
         assert!(host.windows(2).any(|w| w == ["--mode", "link"]));
         assert!(
             host.windows(2)
-                .any(|w| w == ["--option", "melonds_mac_address_mode=username"])
+                .any(|w| w == ["--option", "melonds_mac_address_mode=from-username"])
         );
         assert!(host.iter().any(|a| a == "--save-dir"));
         let players = host

@@ -463,7 +463,7 @@ impl Console {
                 options: &[
                     // Every player's console needs its own wireless address:
                     // derived from their name instead of the shared firmware.
-                    ("melonds_mac_address_mode", "username"),
+                    ("melonds_mac_address_mode", "from-username"),
                     // Only homebrew reads a virtual SD card; with it on, some
                     // freeze on a white screen and flood the log.
                     ("melonds_homebrew_sdcard", "disabled"),

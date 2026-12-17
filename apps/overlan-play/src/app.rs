@@ -247,9 +247,10 @@ impl App {
         let Some(core) = &mut self.core else {
             return;
         };
-        let written = if core.is_linked_gba() {
-            // Linked GBAs: only this player's own GBA, and only once the
-            // game started (it began from this player's save).
+        let written = if core.runs_every_console() {
+            // Every player's console ran here (linked GBAs, the DS link):
+            // only this player's own, and only once the game started (it
+            // began from this player's save).
             match self
                 .session
                 .local_player()
