@@ -111,6 +111,8 @@ pub(crate) struct App {
     status_since: Instant,
     /// How fast the game really runs (debug log).
     speed: Speed,
+    /// When the player was last told the game runs slowly.
+    slow_warned: Option<Instant>,
     error: Option<anyhow::Error>,
 }
 
@@ -133,7 +135,9 @@ impl Speed {
         }
     }
 
-    fn frame(&mut self, took: Duration) {
+    /// Counts a frame; every few seconds, returns how many frames a second
+    /// really ran.
+    fn frame(&mut self, took: Duration) -> Option<f64> {
         self.frames += 1;
         self.busy += took;
         let elapsed = self.since.elapsed();
@@ -149,7 +153,9 @@ impl Speed {
                 "speed"
             );
             *self = Self::new();
+            return Some(fps);
         }
+        None
     }
 }
 
@@ -207,6 +213,7 @@ impl App {
             last_status: None,
             status_since: Instant::now(),
             speed: Speed::new(),
+            slow_warned: None,
             error: None,
         }
     }
@@ -308,12 +315,18 @@ impl App {
                     event_loop.exit();
                     return;
                 }
-                self.speed.frame(started.elapsed());
+                if let Some(fps) = self.speed.frame(started.elapsed()) {
+                    self.warn_if_slow(fps, now);
+                }
                 let sound = self.after_frame();
                 if let Err(error) = self.share_frame(&sound) {
                     tracing::warn!(%error, "sharing the picture failed");
                 }
                 ran = true;
+            }
+            if paused {
+                // A pause is not slowness.
+                self.speed = Speed::new();
             }
             self.next_frame += self.frame_time.mul_f64(self.session.pace());
             frames += 1;
@@ -338,6 +351,32 @@ impl App {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+    }
+
+    /// Tells the player, at most once a minute, when the game runs well below
+    /// its speed: on a link that is the connection, otherwise this PC.
+    fn warn_if_slow(&mut self, fps: f64, now: Instant) {
+        const QUIET: Duration = Duration::from_secs(60);
+        const SETTLE: Duration = Duration::from_secs(10);
+        let target = 1.0 / self.frame_time.as_secs_f64();
+        let playing = matches!(
+            self.last_status,
+            Some(Status::Solo | Status::Playing { .. } | Status::Sharing { .. })
+        ) && !matches!(self.session, Session::View(_));
+        let settled = now.duration_since(self.status_since) >= SETTLE;
+        let quiet = self.slow_warned.is_none_or(|t| now.duration_since(t) >= QUIET);
+        if !(is_slow(fps, target) && playing && settled && quiet) {
+            return;
+        }
+        self.slow_warned = Some(now);
+        let fps = fps.round();
+        let text = if matches!(self.session, Session::Link(_)) {
+            format!("El juego va a {fps} fps: la conexi\u{f3}n es lenta para jugar enlazados")
+        } else {
+            format!("El juego va a {fps} fps: esta PC no alcanza la velocidad normal")
+        };
+        tracing::warn!(fps, target, "the game runs slowly");
+        self.overlay.toast(text);
     }
 
     /// Turns what happened in the session into notices.
@@ -670,6 +709,11 @@ impl ApplicationHandler for App {
 
 /// The shape the picture is shown at: the core's aspect ratio, or the
 /// frame's own when the core gives none.
+/// Whether `fps` is clearly below the `target` speed (a quarter or more).
+fn is_slow(fps: f64, target: f64) -> bool {
+    fps < target * 0.75
+}
+
 fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
     if geometry.aspect_ratio > 0.0 {
         geometry.aspect_ratio
@@ -711,6 +755,14 @@ fn title(game: &str, status: &Status) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clear_drop_counts_as_slow() {
+        assert!(!is_slow(59.0, 60.0));
+        assert!(!is_slow(46.0, 60.0));
+        assert!(is_slow(44.0, 60.0));
+        assert!(is_slow(3.5, 60.0));
+    }
 
     #[test]
     fn the_title_says_what_is_happening() {
