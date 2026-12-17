@@ -351,7 +351,11 @@ rollback. `--room-port` and `--udp-port` change the ports (two players on one
 PC need different UDP ports). `--option key=value` sets a core option, `--save`
 picks a save file, `--system-dir` the BIOS folder, `--settings` the file
 for the player's own settings. Keys: arrows, Z/X/A/S, Q/W, Enter (Start),
-Backspace (Select); any gamepad works too. F11 toggles full screen; Esc (or
+Backspace (Select); any gamepad works too (read through SDL3: Xbox,
+PlayStation, Switch Pro and Joy-Cons, the Steam Controller and the pads in
+SDL's controller database; with Steam running, Steam may keep the Steam
+Controller to itself). The menu's controls page names the connected
+controllers. F11 toggles full screen; Esc (or
 a gamepad's Guide button, or Select and Start together) opens the menu.
 
 ## In the game
@@ -401,7 +405,8 @@ Overlan itself will start the player with full arguments.
 | `gba` + `native/ol_link.c` | The linked GBAs (mGBA) |
 | `video` | Software scaling into the window (softbuffer), aspect-correct, sharp pixels |
 | `audio` | cpal output with linear resampling and dynamic rate control |
-| `input` | Keyboard and gamepads (gilrs) as a libretro joypad mask |
+| `input` | Keyboard and gamepads as a libretro joypad mask |
+| `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings |
 | `save` | Cartridge saves with a one-time backup |
 | `guide` | The guided console start for testers |
 
