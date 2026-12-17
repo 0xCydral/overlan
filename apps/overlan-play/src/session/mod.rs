@@ -11,6 +11,7 @@ mod timing;
 use anyhow::{Result, bail};
 
 use crate::libretro::{Core, host};
+use crate::nerd::Insight;
 use crate::pad::Pad;
 use crate::share::{ShareHost, ShareViewer};
 
@@ -188,6 +189,17 @@ impl Session {
             Self::Share(share) => share.speeds(),
             Self::View(viewer) => viewer.speeds(),
             Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Vec::new(),
+        }
+    }
+
+    /// What the advanced panel shows about the way of playing.
+    pub(crate) fn insight(&self) -> Insight {
+        match self {
+            Self::Rollback(rollback) => rollback.insight(),
+            Self::Link(link) => link.insight(),
+            Self::Share(share) => share.insight(),
+            Self::View(viewer) => viewer.insight(),
+            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Insight::default(),
         }
     }
 

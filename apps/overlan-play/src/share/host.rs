@@ -21,6 +21,7 @@ use super::stats::{self, Spread, Timing};
 use super::wire::{self, Packet, Picture};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
+use crate::nerd::{Hosting, Insight, Kind, Peer};
 use crate::pad::Pad;
 use crate::session::speed::{self, Rates, SpeedView};
 use crate::session::{News, PlayerView, Signal, Status};
@@ -98,6 +99,8 @@ pub(crate) struct ShareHost {
     name: String,
     news: Vec<News>,
     figures: Figures,
+    /// The same counts since the start (the advanced panel).
+    totals: Hosting,
     /// How fast the host's game runs.
     own_rate: Option<FrameRate>,
     /// How many pictures a second each viewer shows (by player number).
@@ -208,6 +211,7 @@ impl ShareHost {
             name: name.to_owned(),
             news: Vec::new(),
             figures: Figures::new(Instant::now()),
+            totals: Hosting::default(),
             own_rate: None,
             rates: Rates::default(),
             stream: (0, Instant::now(), None),
@@ -505,6 +509,7 @@ impl ShareHost {
                 }
                 Some(Packet::KeyRequest) => {
                     self.figures.key_requests += 1;
+                    self.totals.key_requests += 1;
                     if self
                         .last_key
                         .is_none_or(|t| now.duration_since(t) > KEY_REQUEST_GAP)
@@ -522,6 +527,7 @@ impl ShareHost {
                 }
                 Some(Packet::Nack { frame, missing }) => {
                     self.figures.nacks += 1;
+                    self.totals.nacks += 1;
                     // On a full connection copies only add to the queue;
                     // the viewer skips to a key frame instead.
                     if !self.rate.congested(now) {
@@ -573,7 +579,9 @@ impl ShareHost {
             }
         }
         self.figures.resent += resent;
+        self.totals.resent += u64::from(resent);
         self.figures.bytes += bytes;
+        self.totals.bytes += bytes;
     }
 
     /// The worst loss viewers reported lately, per thousand.
@@ -597,6 +605,8 @@ impl ShareHost {
         let begun = Instant::now();
         let (bitstream, key) = encoder.encode(frame, self.key)?;
         self.figures.encode.add(begun.elapsed());
+        self.totals.encode_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(0);
+        self.totals.encodes += 1;
         if bitstream.is_empty() {
             return Ok(());
         }
@@ -620,8 +630,10 @@ impl ShareHost {
                 viewer.keyed.get_or_insert(now);
             }
             self.figures.keys += 1;
+            self.totals.keys += 1;
         }
         self.figures.pictures += 1;
+        self.totals.pictures += 1;
         self.stream.0 += 1;
         self.frame = self.frame.wrapping_add(1);
         // Key frames are big and everything after them needs them: more
@@ -702,6 +714,7 @@ impl ShareHost {
 
     fn broadcast(&mut self, datagram: &[u8]) {
         self.figures.bytes += (datagram.len() * self.viewers.len()) as u64;
+        self.totals.bytes += (datagram.len() * self.viewers.len()) as u64;
         for viewer in &self.viewers {
             let _ = self.socket.send_to(datagram, viewer.addr);
         }
@@ -743,6 +756,30 @@ impl ShareHost {
 
     pub(crate) fn take_news(&mut self) -> Vec<News> {
         std::mem::take(&mut self.news)
+    }
+
+    /// What the advanced panel shows about the shared screen.
+    pub(crate) fn insight(&self) -> Insight {
+        let mut hosting = self.totals.clone();
+        hosting.encoder = self.encoder.as_ref().map(|e| e.label().to_owned());
+        hosting.scale = self.rate.current();
+        let mut viewers: Vec<&Viewer> = self.viewers.iter().collect();
+        viewers.sort_by_key(|v| v.player);
+        Insight {
+            kind: Kind::ShareHost,
+            peers: viewers
+                .into_iter()
+                .map(|v| Peer {
+                    number: usize::from(v.player),
+                    name: v.name.clone(),
+                    ping_ms: v.ping_ms,
+                    loss_permille: v.loss.map(|l| l.0),
+                    ..Peer::default()
+                })
+                .collect(),
+            hosting: Some(hosting),
+            ..Insight::default()
+        }
     }
 }
 

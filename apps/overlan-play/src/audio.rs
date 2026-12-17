@@ -19,6 +19,8 @@ mod wasapi;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use crate::nerd::AudioStats;
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
@@ -86,6 +88,12 @@ struct Feed {
     last_glitch: Option<Instant>,
     /// When the sound last started (or resumed after a pause).
     started: Option<Instant>,
+    /// Short callbacks and breaks already taken by [`Audio::take_stats`]
+    /// (the advanced panel shows totals since the start).
+    taken_underruns: u64,
+    taken_breaks: u64,
+    /// How much the last push bent the resampling (1.0: not at all).
+    last_bend: f64,
 }
 
 /// The one [`Audio`] of this process, for [`push_live`].
@@ -144,6 +152,9 @@ impl Audio {
             seen_breaks: 0,
             last_glitch: None,
             started: None,
+            taken_underruns: 0,
+            taken_breaks: 0,
+            last_bend: 1.0,
         }));
         *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&feed);
         Self {
@@ -173,7 +184,7 @@ impl Audio {
     /// Device callbacks that came up short and breaks in the sound since the
     /// last call, and the sound queued now in milliseconds.
     pub(crate) fn take_stats(&self) -> (u64, u64, f64) {
-        let feed = locked(&self.feed);
+        let mut feed = locked(&self.feed);
         let queue_ms = feed.frames_to_ms(feed.ring.queued_frames());
         let callback_ms = feed.callback_ms();
         tracing::debug!(
@@ -185,7 +196,28 @@ impl Audio {
             "sound latency"
         );
         let (underruns, breaks) = feed.ring.take_trouble();
+        feed.taken_underruns += underruns;
+        feed.taken_breaks += breaks;
         (underruns, breaks, queue_ms)
+    }
+
+    /// The figures of the advanced panel (see [`AudioStats`]).
+    pub(crate) fn stats(&self) -> AudioStats {
+        let feed = locked(&self.feed);
+        if !feed.ready {
+            return AudioStats::default();
+        }
+        let (underruns, breaks) = feed.ring.pending_trouble();
+        let bend = feed.last_bend / feed.pace;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // rates and milliseconds
+        AudioStats {
+            rate_hz: feed.out_rate as u32,
+            queue_ms: feed.frames_to_ms(feed.ring.queued_frames()) as f32,
+            target_ms: feed.control.target_ms(feed.callback_ms()) as f32,
+            underruns: feed.taken_underruns + underruns,
+            breaks: feed.taken_breaks + breaks,
+            bend_ppm: ((bend - 1.0).abs() > 1e-7).then(|| ((bend - 1.0) * 1e6).round() as i32),
+        }
     }
 
     /// Queues interleaved stereo samples from the core.
@@ -299,6 +331,7 @@ impl Feed {
             self.control.set_floor(LIVE_FLOOR_MS);
         }
         let steer = self.control.steer(queue_ms, callback_ms, block_ms);
+        self.last_bend = steer.bend;
         if steer.cut_ms > 0.0 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few thousand samples
             self.ring

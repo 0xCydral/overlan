@@ -106,6 +106,14 @@ impl Ring {
         self.refill.store(frames, Ordering::Relaxed);
     }
 
+    /// Callbacks short and breaks not yet taken (see [`take_trouble`](Self::take_trouble)).
+    pub(crate) fn pending_trouble(&self) -> (u64, u64) {
+        (
+            self.underruns.load(Ordering::Relaxed),
+            self.breaks.load(Ordering::Relaxed),
+        )
+    }
+
     /// Callbacks short and breaks since the last call.
     pub(crate) fn take_trouble(&self) -> (u64, u64) {
         (
