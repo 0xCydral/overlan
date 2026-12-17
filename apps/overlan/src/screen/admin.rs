@@ -1,7 +1,7 @@
 //! Owner tools, in three views: invites, members and the server.
 
 use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Element, Length, Point};
+use iced::{Alignment, Element, Length, Rectangle};
 use overlan_ipc::{AdminCommand, InviteInfo, Member, RequestKind, Role, ServerStats, Snapshot};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
@@ -60,7 +60,7 @@ pub(crate) enum Msg {
     CopyCode,
     CopyMessage,
     Revoke(u32),
-    InviteMenu(Point, u32),
+    InviteMenu(Rectangle, u32),
     Remove { node_id: u32, name: String },
     RefreshStats,
     MoveTo(String),

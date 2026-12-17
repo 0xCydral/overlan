@@ -4,7 +4,7 @@
 //! `update` returns an [`Action`] and the application carries it out, which
 //! keeps every screen a plain state machine.
 
-use iced::Point;
+use iced::Rectangle;
 use overlan_ipc::RequestKind;
 
 use crate::i18n::Lang;
@@ -31,6 +31,20 @@ pub(crate) enum Purpose {
     Stats,
     PublishMove,
     SetConnection,
+}
+
+impl Purpose {
+    /// How long the service may take to answer before the request counts as
+    /// lost, so no button keeps spinning forever. Joining and the slow
+    /// maintenance tasks get longer.
+    pub(crate) const fn timeout(&self) -> std::time::Duration {
+        let seconds = match self {
+            Self::Join => 120,
+            Self::Repair | Self::CheckUpdate | Self::ApplyUpdate | Self::PublishMove => 90,
+            _ => 30,
+        };
+        std::time::Duration::from_secs(seconds)
+    }
 }
 
 /// A confirmation the user must give before something destructive happens.
@@ -80,8 +94,9 @@ pub(crate) enum Action {
     SetAdvanced(bool),
     /// Overlan Play work, in order.
     Play(Vec<crate::screen::play::Request>),
-    /// Open the context menu of `MenuTarget` at a window position.
-    OpenMenu(Point, MenuTarget),
+    /// Open the context menu of `MenuTarget` next to a window rectangle (a
+    /// button, or the pointer as an empty rectangle).
+    OpenMenu(Rectangle, MenuTarget),
     /// Go to another section.
     Navigate(Tab),
     /// Fetch cover art for the library, or stop.

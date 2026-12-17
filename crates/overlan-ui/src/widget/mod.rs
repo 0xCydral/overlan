@@ -4,6 +4,7 @@
 //! one) generic over the application's `Message` type. Animated components
 //! take a time value in seconds, see [`crate::anim`].
 
+pub mod anchor;
 pub mod avatar;
 pub mod badge;
 pub mod button;

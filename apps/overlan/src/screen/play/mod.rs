@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{container, row, space, text};
-use iced::{Alignment, Element, Length, Point};
+use iced::{Alignment, Element, Length, Rectangle};
 use overlan_ipc::{Member, Snapshot};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::color;
@@ -115,7 +115,7 @@ pub(crate) enum Msg {
     Open(usize),
     /// Back to the library from a game's page.
     Back,
-    Menu(Point, usize),
+    Menu(Rectangle, usize),
     Pick(Console, bool),
     ConfirmPicker,
     SkipPicker,

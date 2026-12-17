@@ -166,7 +166,7 @@ pub(super) fn view<'a>(
             })
             .on_press_maybe((ready && free).then_some(Msg::Start(index, main))),
     );
-    actions = actions.push(more_button(move |at| Msg::Menu(at, index)));
+    actions = actions.push(more_button(lang.t(Key::MenuMore), move |at| Msg::Menu(at, index)));
 
     let title = column![
         text(console.name().to_uppercase())
