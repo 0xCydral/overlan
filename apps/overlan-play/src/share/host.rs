@@ -20,9 +20,10 @@ use super::profile::{self, Candidate, Health, Move};
 use super::quality::{self, Quality, Rate};
 use super::stats::{self, Spread, Timing};
 use super::stream::{Stream, Which};
-use super::wire::{self, Kind, Packet, Picture};
+use super::wire::{self, Kind as PictureKind, Packet, Picture};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
+use crate::nerd::{Hosting, Insight, Kind, Peer};
 use crate::pad::Pad;
 use crate::session::speed::{self, Rates, SpeedView};
 use crate::session::{News, PlayerView, Signal, Status};
@@ -45,6 +46,11 @@ const REPORT_FRESH: Duration = Duration::from_secs(3);
 const LOW_SCALE: f64 = 0.5;
 /// A frame of the game, in milliseconds (the budget of both encoders).
 const FRAME_MS: f64 = 1000.0 / 60.0;
+/// Screens show at most this many pictures a second; a game running faster
+/// (GameCube at 119.88) gets one picture out of every few sent.
+const SCREEN_HZ: f64 = 60.0;
+/// A game this much over the screen rate still counts as the screen rate.
+const SCREEN_SLACK: f64 = 0.25;
 /// How often viewers are reassigned to streams.
 const BALANCE_EVERY: Duration = Duration::from_millis(500);
 /// After the PC proved unable to encode two streams, the lighter one is not
@@ -110,6 +116,9 @@ pub(crate) struct ShareHost {
     frame: u32,
     /// Frames run, to send every other one at low quality.
     shown: u32,
+    /// The speed of the game the pictures come from (pictures a second; 0:
+    /// not known), to send no more than a screen can show.
+    source_fps: f64,
     audio: adpcm::Encoder,
     audio_seq: u32,
     /// Opus sound, for the viewers that can play it (none: it was not
@@ -123,6 +132,8 @@ pub(crate) struct ShareHost {
     name: String,
     news: Vec<News>,
     figures: Figures,
+    /// The same counts since the start (the advanced panel).
+    totals: Hosting,
     /// How fast the host's game runs.
     own_rate: Option<FrameRate>,
     /// How many pictures a second each viewer shows (by player number).
@@ -188,6 +199,19 @@ impl Figures {
 
 /// Whether a viewer that announced `caps` gets Opus: it must say it can play it
 /// (a v0.14.x viewer says nothing) and this host must have an Opus encoder.
+/// Send one picture out of this many for a game running at `fps` (0: not
+/// known): screens show 60 a second, so a game at 120 sends every other one
+/// and the encoder, the link and the viewers do half the work for the same
+/// picture on screen.
+fn thin_by(fps: f64) -> u32 {
+    if !fps.is_finite() || fps <= SCREEN_HZ {
+        return 1;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
+    let every = (fps / SCREEN_HZ - SCREEN_SLACK).ceil().max(1.0) as u32;
+    every.min(4)
+}
+
 fn plays_opus(caps: u8, host_has_opus: bool) -> bool {
     caps & wire::CAP_OPUS != 0 && host_has_opus
 }
@@ -237,6 +261,7 @@ impl ShareHost {
             pixels: 0,
             frame: 0,
             shown: 0,
+            source_fps: 0.0,
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
             opus: new_opus(),
@@ -247,6 +272,7 @@ impl ShareHost {
             name: name.to_owned(),
             news: Vec::new(),
             figures: Figures::new(Instant::now()),
+            totals: Hosting::default(),
             own_rate: None,
             rates: Rates::default(),
             stream: (0, Instant::now(), None),
@@ -449,6 +475,7 @@ impl ShareHost {
     pub(crate) fn send(&mut self, core: &Core, sound: &[i16]) -> Result<()> {
         let aspect = core.av.geometry.aspect_ratio;
         let sample_rate = core.av.timing.sample_rate;
+        self.source_fps = core.av.timing.fps;
         host::with(|h| self.send_media(Some((&h.frame, aspect)), sample_rate, sound))
     }
 
@@ -468,7 +495,8 @@ impl ShareHost {
         self.send_sound(sample_rate, sound);
         if let Some((frame, aspect)) = picture {
             self.shown = self.shown.wrapping_add(1);
-            if self.shown.is_multiple_of(self.streams[0].rate.send_every()) || self.streams[0].key {
+            let every = self.streams[0].rate.send_every() * thin_by(self.source_fps);
+            if self.shown.is_multiple_of(every) || self.streams[0].key {
                 self.send_picture(frame, aspect)?;
             }
         }
@@ -567,6 +595,7 @@ impl ShareHost {
                 }
                 Some(Packet::KeyRequest) => {
                     self.figures.key_requests += 1;
+                    self.totals.key_requests += 1;
                     let which = viewer.stream;
                     let stream = &mut self.streams[which.index()];
                     if stream
@@ -617,6 +646,7 @@ impl ShareHost {
                 }
                 Some(Packet::Nack { frame, missing }) => {
                     self.figures.nacks += 1;
+                    self.totals.nacks += 1;
                     // On a full connection copies only add to the queue;
                     // the viewer skips to a key frame instead.
                     let which = viewer.stream;
@@ -677,7 +707,9 @@ impl ShareHost {
             }
         }
         self.figures.resent += resent;
+        self.totals.resent += u64::from(resent);
         self.figures.bytes += bytes;
+        self.totals.bytes += bytes;
     }
 
     /// The worst loss the viewers of stream `which` reported lately, per
@@ -733,6 +765,7 @@ impl ShareHost {
         }
         self.frame = number;
         self.figures.pictures += 1;
+        self.totals.pictures += 1;
         self.stream.0 += 1;
         // The lighter stream gets every picture too (a viewer on a poor link
         // keeps its rate; what drops is the bit rate), from the same source.
@@ -780,6 +813,8 @@ impl ShareHost {
         stream.note_encode_time(took);
         if !low {
             self.figures.encode.add(took);
+            self.totals.encode_us += u64::try_from(took.as_micros()).unwrap_or(0);
+            self.totals.encodes += 1;
         }
         if output.bitstream.is_empty() {
             return Ok(false);
@@ -808,6 +843,7 @@ impl ShareHost {
                 viewer.keyed.get_or_insert(now);
             }
             self.figures.keys += 1;
+            self.totals.keys += 1;
             self.figures.biggest_key = self.figures.biggest_key.max(size);
         }
         if output.recovery {
@@ -831,7 +867,7 @@ impl ShareHost {
             self.figures.parity_group = group;
         }
         let parity = wire::parity_for(output.bitstream.len().div_ceil(wire::CHUNK).max(1), group);
-        let kind = Kind {
+        let kind = PictureKind {
             key: output.key,
             recovery: output.recovery,
             half: false,
@@ -1058,6 +1094,7 @@ impl ShareHost {
 
     fn broadcast(&mut self, datagram: &[u8]) {
         self.figures.bytes += (datagram.len() * self.viewers.len()) as u64;
+        self.totals.bytes += (datagram.len() * self.viewers.len()) as u64;
         for viewer in &self.viewers {
             let _ = self.socket.send_to(datagram, viewer.addr);
         }
@@ -1100,11 +1137,46 @@ impl ShareHost {
     pub(crate) fn take_news(&mut self) -> Vec<News> {
         std::mem::take(&mut self.news)
     }
+
+    /// What the advanced panel shows about the shared screen.
+    pub(crate) fn insight(&self) -> Insight {
+        let mut hosting = self.totals.clone();
+        hosting.encoder = self.streams[0].encoder.as_ref().map(|e| e.label().to_owned());
+        hosting.scale = self.streams[0].rate.current();
+        let mut viewers: Vec<&Viewer> = self.viewers.iter().collect();
+        viewers.sort_by_key(|v| v.player);
+        Insight {
+            kind: Kind::ShareHost,
+            peers: viewers
+                .into_iter()
+                .map(|v| Peer {
+                    number: usize::from(v.player),
+                    name: v.name.clone(),
+                    ping_ms: v.ping_ms,
+                    loss_permille: v.loss.map(|l| l.0),
+                    ..Peer::default()
+                })
+                .collect(),
+            hosting: Some(hosting),
+            ..Insight::default()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fast_game_sends_only_what_a_screen_shows() {
+        assert_eq!(thin_by(0.0), 1);
+        assert_eq!(thin_by(50.0), 1);
+        assert_eq!(thin_by(59.94), 1);
+        assert_eq!(thin_by(75.0), 1);
+        assert_eq!(thin_by(119.88), 2);
+        assert_eq!(thin_by(144.0), 3);
+        assert_eq!(thin_by(f64::NAN), 1);
+    }
 
     #[test]
     fn only_viewers_that_announce_opus_get_it() {

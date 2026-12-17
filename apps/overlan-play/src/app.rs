@@ -25,9 +25,11 @@ use crate::gl::GlPresenter;
 use crate::input::Input;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
+use crate::nerd::{self, Nerd};
 use crate::overlay::{self, Facts, Item, Menu, Overlay};
 use crate::pad::Pad;
 use crate::pointer::{Mouse, Touch};
+use crate::route::Watcher;
 use crate::runahead::{Ran, RunAhead};
 use crate::save;
 use crate::session::speed::Meter;
@@ -126,6 +128,15 @@ pub(crate) struct App {
     ahead: RunAhead,
     /// Precise waits for the next frame.
     waiter: Waiter,
+    /// The advanced "stats for nerds" panel (see `nerd.rs`); idle unless on.
+    nerd: Nerd,
+    /// How Overlan carries the traffic to each player (see `route.rs`); it
+    /// only runs while the advanced panel is shown.
+    routes: Watcher,
+    /// The console's short id.
+    console: Option<String>,
+    /// Control is held (Ctrl+F3 is the advanced panel, F3 alone the speeds).
+    ctrl: bool,
     error: Option<anyhow::Error>,
 }
 
@@ -229,6 +240,15 @@ impl App {
         {
             tracing::warn!(%error, "playing without the save");
         }
+        let mut window = window;
+        if let Some(view) = std::env::var("OVERLAN_PLAY_NERD")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+        {
+            // For tests: the panel on from the start (not saved).
+            window.settings.nerd = true;
+            window.settings.nerd_compact = view == "compact";
+        }
         let fps = av.timing.fps;
         let mut audio = Audio::new(av.timing.sample_rate, fps);
         audio.set_gain(window.settings.gain());
@@ -270,6 +290,10 @@ impl App {
             bot: Bot::from_env(),
             ahead,
             waiter: Waiter::new(),
+            nerd: Nerd::new(),
+            routes: Watcher::new(),
+            console: window.console,
+            ctrl: false,
             error: None,
         }
     }
@@ -364,8 +388,13 @@ impl App {
         let mut ran = false;
         let mut frames = 0;
         while now >= self.next_frame && frames < MAX_BEHIND {
+            let late = if frames == 0 {
+                now - self.next_frame
+            } else {
+                Duration::ZERO
+            };
             if frames == 0 {
-                self.speed.late.add(now - self.next_frame);
+                self.speed.late.add(late);
             }
             let pad = self.input.poll();
             let mut polled = Instant::now();
@@ -420,6 +449,15 @@ impl App {
                 }
                 if let Err(error) = self.share_frame(&sound) {
                     tracing::warn!(%error, "sharing the picture failed");
+                }
+                if self.settings.nerd {
+                    self.nerd.frame(
+                        started,
+                        late,
+                        started - polled,
+                        started.elapsed(),
+                        self.frame_time,
+                    );
                 }
                 // A viewer runs no game: its frames are the pictures it shows.
                 counted = Some(frames_run + std::mem::take(&mut self.presented));
@@ -550,6 +588,40 @@ impl App {
     fn update_overlay(&mut self, window: &OsWindow, now: Instant) -> bool {
         let size = window.inner_size();
         let sharing = self.session.shares();
+        let nerd = if self.settings.nerd {
+            if self.nerd.due(now) {
+                let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
+                let speeds = self.session.speeds();
+                let insight = self.session.insight();
+                // Ask the service for routes only while the panel shows
+                // them and there is somebody to ask about.
+                let ask_routes =
+                    !self.settings.nerd_compact && insight.peers.iter().any(|p| p.addr.is_some());
+                if ask_routes {
+                    self.routes.want();
+                }
+                let routes = ask_routes.then(|| self.routes.current()).flatten();
+                let sources = nerd::Sources {
+                    console: self.console.as_deref(),
+                    core: self
+                        .core
+                        .as_ref()
+                        .map(|c| (c.info.name.as_str(), c.info.version.as_str())),
+                    game: &self.game,
+                    resolution: (width, height),
+                    target_fps: 1.0 / self.frame_time.as_secs_f64(),
+                    audio: self.audio.stats(),
+                    run_ahead: self.core.is_some().then(|| self.ahead.state()),
+                    insight,
+                    routes: routes.as_deref(),
+                    speeds: &speeds,
+                };
+                self.nerd.refresh(now, &sources, self.settings.nerd_compact);
+            }
+            self.nerd.view()
+        } else {
+            None
+        };
         let facts = Facts {
             title: self.game.clone(),
             status: self.session.status(),
@@ -565,6 +637,7 @@ impl App {
                 .input
                 .controllers()
                 .map(|pads| pads.iter().map(Controller::label).collect()),
+            nerd,
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -667,6 +740,10 @@ impl App {
                 self.settings.show_fps = !self.settings.show_fps;
                 self.settings_changed();
             }
+            Item::Nerd => {
+                self.cycle_nerd(forward);
+                self.settings_changed();
+            }
             Item::RunAhead => {
                 self.settings.run_ahead = !self.settings.run_ahead;
                 self.settings_changed();
@@ -680,6 +757,26 @@ impl App {
             Item::Quit if nav == Nav::Accept => event_loop.exit(),
             Item::Resume | Item::Controls | Item::Quit => {}
         }
+    }
+
+    /// Off, compact, full: the next one (or the one before).
+    fn cycle_nerd(&mut self, forward: bool) {
+        let state = match (self.settings.nerd, self.settings.nerd_compact) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        };
+        let next = if forward { (state + 1) % 3 } else { (state + 2) % 3 };
+        self.set_nerd(next != 0, next == 1);
+    }
+
+    /// Shows or hides the advanced panel.
+    fn set_nerd(&mut self, on: bool, compact: bool) {
+        if on && !self.settings.nerd {
+            self.nerd.reset();
+        }
+        self.settings.nerd = on;
+        self.settings.nerd_compact = compact;
     }
 
     /// Applies and keeps the settings.
@@ -726,7 +823,7 @@ impl App {
     /// returns that sound, which a shared game also sends to its viewers.
     fn after_frame(&mut self) -> Vec<i16> {
         let (audio, av_info, geometry) =
-            host::with(|h| (std::mem::take(&mut h.audio), h.av_info.take(), h.geometry.take()));
+            host::with(|h| (host::take_audio(h), h.av_info.take(), h.geometry.take()));
         if let Some(info) = av_info {
             tracing::debug!(?info, "the core changed its timing or picture");
             self.av = info;
@@ -794,8 +891,20 @@ impl App {
                     self.toggle_fullscreen();
                     return;
                 }
+                KeyCode::F3 if self.ctrl => {
+                    let (on, compact) = (!self.settings.nerd, self.settings.nerd_compact);
+                    self.set_nerd(on, compact);
+                    self.settings_changed();
+                    return;
+                }
                 KeyCode::F3 => {
                     self.settings.show_fps = !self.settings.show_fps;
+                    self.settings_changed();
+                    return;
+                }
+                KeyCode::F4 if self.settings.nerd => {
+                    let compact = !self.settings.nerd_compact;
+                    self.set_nerd(true, compact);
                     self.settings_changed();
                     return;
                 }
@@ -851,6 +960,7 @@ impl ApplicationHandler for App {
                     window.request_redraw();
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.ctrl = modifiers.state().control_key(),
             WindowEvent::Focused(false) => {
                 self.input.release_keys();
                 self.mouse.button(false);

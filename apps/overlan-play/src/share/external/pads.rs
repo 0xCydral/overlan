@@ -14,20 +14,31 @@
 //! | 2..6  | buttons, `u32` LE (Switch layout, see [`switch_buttons`]) |
 //! | 6..14 | left X, left Y, right X, right Y: `i16` LE, up positive |
 //! | 14..16| reserved                                         |
+//!
+//! A record whose player number is 0 is a command to the program instead
+//! (byte 1 says which, see [`super::frames`]). The program, in turn, may
+//! send messages on this connection when it said version 2 in its hello
+//! (it does when Overlan Play asked for its pictures with `--overlan-frames`).
+//! Version 1 programs never send anything after the hello.
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rand::RngCore as _;
 
+use super::frames::{Message, Messages};
 use crate::libretro::button;
 use crate::pad::Pad;
 
 /// What the program says first.
 const MAGIC: &[u8; 4] = b"OLRP";
 const VERSION: u8 = 1;
+/// Version 2 (asked for with `--overlan-frames`) lets the program also send
+/// messages, see [`super::frames`].
+const VERSION_WITH_FRAMES: u8 = 2;
 /// A connection that has not proven itself by then is dropped.
 const HELLO_PATIENCE: Duration = Duration::from_secs(2);
 /// Highest player number a record can carry (the Switch's eight).
@@ -134,6 +145,11 @@ pub(crate) struct PadBridge {
     token: String,
     pending: Vec<Pending>,
     program: Option<TcpStream>,
+    /// Which version the program said hello with.
+    version: u8,
+    /// What the program says (from a thread reading its connection).
+    inbox: mpsc::Receiver<Heard>,
+    heard: mpsc::Sender<Heard>,
     /// What the program was last told, per player number.
     told: [Option<[u8; RECORD]>; LAST_PLAYER as usize + 1],
 }
@@ -149,11 +165,15 @@ impl PadBridge {
             let _ = write!(hex, "{b:02x}");
             hex
         });
+        let (heard, inbox) = mpsc::channel();
         Ok(Self {
             listener,
             token,
             pending: Vec::new(),
             program: None,
+            version: VERSION,
+            inbox,
+            heard,
             told: [None; LAST_PLAYER as usize + 1],
         })
     }
@@ -170,6 +190,55 @@ impl PadBridge {
     /// Whether the program is connected.
     pub(crate) fn connected(&self) -> bool {
         self.program.is_some()
+    }
+
+    /// What the program said since the last call (only a program that
+    /// said version 2 says anything). Something that cannot be understood
+    /// counts as the program saying it stops handing over pictures.
+    pub(crate) fn messages(&mut self) -> Vec<Message> {
+        let mut said = Vec::new();
+        while let Ok(heard) = self.inbox.try_recv() {
+            match heard {
+                Heard::Message(message) => said.push(message),
+                Heard::Malformed(error) => {
+                    tracing::warn!(%error, "the shared program sent something that is not understood");
+                    said.push(Message::Stopped);
+                }
+            }
+        }
+        said
+    }
+
+    /// Whether the program can send messages and take commands.
+    pub(crate) fn talks(&self) -> bool {
+        self.program.is_some() && self.version >= VERSION_WITH_FRAMES
+    }
+
+    /// Sends a command (see [`super::frames::COMMAND_STOP`]) to a program that talks.
+    pub(crate) fn command(&mut self, command: u8) {
+        let mut record = [0u8; RECORD];
+        record[1] = command;
+        self.send_record(&record);
+    }
+
+    /// Sends a command record (player number 0) to a program that talks.
+    pub(crate) fn send_record(&mut self, record: &[u8; RECORD]) {
+        if !self.talks() {
+            return;
+        }
+        if let Some(program) = &mut self.program
+            && let Err(error) = program.write_all(record)
+        {
+            tracing::warn!(%error, "the shared program stopped taking commands");
+            self.drop_program();
+        }
+    }
+
+    fn drop_program(&mut self) {
+        if let Some(program) = self.program.take() {
+            // Ends the thread reading from it.
+            let _ = program.shutdown(Shutdown::Both);
+        }
     }
 
     /// Tells the program about players 2 to `last` (`held`: the player
@@ -193,7 +262,7 @@ impl PadBridge {
             && let Err(error) = program.write_all(&out)
         {
             tracing::warn!(%error, "the shared program stopped taking controls");
-            self.program = None;
+            self.drop_program();
         }
     }
 
@@ -227,15 +296,27 @@ impl PadBridge {
                     }
                 }
                 Hello::Wrong => tracing::warn!("a program without the token tried to take the controls"),
-                Hello::Proven => proven = Some(pending.stream),
+                Hello::Proven { version, used } => {
+                    proven = Some((pending.stream, version, pending.hello.split_off(used)));
+                }
             }
         }
-        if let Some(stream) = proven
+        if let Some((stream, version, rest)) = proven
             && stream.set_nonblocking(false).is_ok()
             && stream.set_nodelay(true).is_ok()
             && stream.set_write_timeout(Some(Duration::from_millis(200))).is_ok()
         {
-            tracing::info!("the shared program takes the friends' controls");
+            tracing::info!(version, "the shared program takes the friends' controls");
+            self.drop_program();
+            if version >= VERSION_WITH_FRAMES
+                && let Ok(reader) = stream.try_clone()
+            {
+                let heard = self.heard.clone();
+                let _ = std::thread::Builder::new()
+                    .name("program-messages".into())
+                    .spawn(move || listen(reader, &rest, &heard));
+            }
+            self.version = version;
             self.program = Some(stream);
             // A new connection starts from scratch.
             self.told = [None; LAST_PLAYER as usize + 1];
@@ -247,7 +328,46 @@ impl PadBridge {
 enum Hello {
     Incomplete,
     Wrong,
-    Proven,
+    /// `used` bytes were the hello; a program of version 2 may already
+    /// have sent more behind it.
+    Proven {
+        version: u8,
+        used: usize,
+    },
+}
+
+/// What a thread reading the program's connection found.
+#[derive(Debug)]
+enum Heard {
+    Message(Message),
+    Malformed(String),
+}
+
+/// Reads the program's messages until its connection ends.
+fn listen(mut stream: TcpStream, first: &[u8], heard: &mpsc::Sender<Heard>) {
+    let mut messages = Messages::default();
+    messages.push(first);
+    let mut buffer = [0u8; 1024];
+    loop {
+        loop {
+            match messages.next() {
+                Ok(Some(message)) => {
+                    if heard.send(Heard::Message(message)).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = heard.send(Heard::Malformed(error.to_string()));
+                    return;
+                }
+            }
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => messages.push(&buffer[..read]),
+        }
+    }
 }
 
 fn check_hello(hello: &[u8], token: &str) -> Hello {
@@ -259,7 +379,8 @@ fn check_hello(hello: &[u8], token: &str) -> Hello {
             Hello::Wrong
         };
     }
-    if &hello[..MAGIC.len()] != MAGIC || hello[MAGIC.len()] != VERSION {
+    let version = hello[MAGIC.len()];
+    if &hello[..MAGIC.len()] != MAGIC || !(VERSION..=VERSION_WITH_FRAMES).contains(&version) {
         return Hello::Wrong;
     }
     let len = usize::from(hello[MAGIC.len() + 1]);
@@ -273,8 +394,12 @@ fn check_hello(hello: &[u8], token: &str) -> Hello {
             .zip(token.as_bytes())
             .fold(0u8, |diff, (a, b)| diff | (a ^ b))
             == 0;
-    if same && hello.len() == header + len {
-        Hello::Proven
+    // Version 1 says nothing after its hello; version 2 may.
+    if same && (hello.len() == header + len || version >= VERSION_WITH_FRAMES) {
+        Hello::Proven {
+            version,
+            used: header + len,
+        }
     } else {
         Hello::Wrong
     }
@@ -328,7 +453,13 @@ mod tests {
     #[test]
     fn only_the_token_opens_the_door() {
         let token = "00ff11ee";
-        assert_eq!(check_hello(&hello(token), token), Hello::Proven);
+        assert_eq!(
+            check_hello(&hello(token), token),
+            Hello::Proven {
+                version: 1,
+                used: 6 + token.len()
+            }
+        );
         assert_eq!(check_hello(&hello("00ff11ef"), token), Hello::Wrong);
         assert_eq!(check_hello(&hello("00ff11"), token), Hello::Wrong);
         assert_eq!(check_hello(&hello(token)[..7], token), Hello::Incomplete);
@@ -337,6 +468,31 @@ mod tests {
         let mut longer = hello(token);
         longer.push(0);
         assert_eq!(check_hello(&longer, token), Hello::Wrong);
+    }
+
+    #[test]
+    fn version_two_may_say_more_after_its_hello() {
+        let token = "00ff11ee";
+        let mut hello = hello(token);
+        hello[MAGIC.len()] = VERSION_WITH_FRAMES;
+        let used = hello.len();
+        assert_eq!(
+            check_hello(&hello, token),
+            Hello::Proven {
+                version: VERSION_WITH_FRAMES,
+                used
+            }
+        );
+        hello.extend_from_slice(&[1, 0, 32, 0]);
+        assert_eq!(
+            check_hello(&hello, token),
+            Hello::Proven {
+                version: VERSION_WITH_FRAMES,
+                used
+            }
+        );
+        hello[MAGIC.len()] = VERSION_WITH_FRAMES + 1;
+        assert_eq!(check_hello(&hello, token), Hello::Wrong);
     }
 
     #[test]

@@ -507,12 +507,12 @@ impl Console {
                 packaging: Packaging::Program {
                     windows: "publish/Ryujinx.exe",
                     linux: "publish/Ryujinx",
-                    replaces: &["ryujinx-1.4.0-win_x64"],
+                    replaces: &["ryujinx-1.4.0-win_x64", "ryujinx-1.4.0-overlan1-win_x64"],
                 },
                 windows: Pinned {
-                    file: "ryujinx-1.4.0-overlan1-win_x64.zip",
-                    size: 38_947_994,
-                    sha256: "38e9505098894cea2a174484d81d0eab6dfb4d613962ba0b930f77c69758e35a",
+                    file: "ryujinx-1.4.0-overlan2-win_x64.zip",
+                    size: 37_863_874,
+                    sha256: "0cfa0877e756af7dc61d908e8006c496996d3e53d878a0a824cb47dae7c3bb75",
                 },
                 linux: Pinned {
                     file: "ryujinx-1.4.0-linux_x64.tar.gz",

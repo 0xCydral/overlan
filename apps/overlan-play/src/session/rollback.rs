@@ -24,6 +24,7 @@ use super::speed::{self, Rates, SpeedView};
 use super::timing::{self, Ahead, Debt, DelayControl};
 use super::{News, PlayerView, Signal, Status, netsim};
 use crate::libretro::{Core, host};
+use crate::nerd::{Insight, Kind, Peer, Rewinds};
 use crate::pad::Pad;
 
 /// Frames of input delay: a little delay means fewer, smaller rewinds.
@@ -87,6 +88,8 @@ pub(crate) struct Rollback {
     /// paid by running slower.
     debt: Debt,
     stats: Stats,
+    /// Counters since the start, for the advanced panel.
+    totals: Rewinds,
     /// The last step replayed old frames (a guess about another player was wrong).
     rewound: bool,
     news: Vec<News>,
@@ -273,6 +276,7 @@ impl Rollback {
             started: Instant::now(),
             debt: Debt::default(),
             stats: Stats::default(),
+            totals: Rewinds::default(),
             rewound: false,
             news: Vec::new(),
             room: None,
@@ -313,6 +317,45 @@ impl Rollback {
     /// forward, so a picture predicted before it cannot be trusted.
     pub(crate) fn rewound(&self) -> bool {
         self.rewound
+    }
+
+    /// What the advanced panel shows about this session.
+    pub(crate) fn insight(&self) -> Insight {
+        let mut peers = Vec::new();
+        for (handle, player) in self.players.iter().enumerate() {
+            if handle == self.local || self.reach[handle] == Reach::Left {
+                continue;
+            }
+            let stats = self.session.network_stats(handle).ok();
+            peers.push(Peer {
+                number: handle + 1,
+                name: player.name.clone(),
+                addr: player.address.map(|a| a.ip()),
+                ping_ms: stats.and_then(|s| u32::try_from(s.ping).ok()),
+                loss_permille: None,
+                send_queue: stats.map(|s| s.send_queue_len),
+                behind: stats.map(|s| (s.local_frames_behind, s.remote_frames_behind)),
+            });
+        }
+        let mut totals = self.totals.clone();
+        totals.input_delay = self.lockstep.map_or(self.delay.delay, |l| l.delay);
+        totals.jitter_ms = self
+            .stats
+            .pings
+            .filter(|p| p.3 > 1)
+            .map(|(low, high, _, _)| f64::from(u32::try_from(high - low).unwrap_or(u32::MAX)) / 2.0);
+        totals.checks = u64::try_from(self.session.confirmed_frame().max(0) / CHECK_EVERY).unwrap_or(0);
+        totals.desync = self.desynced;
+        Insight {
+            kind: if self.lockstep.is_some() {
+                Kind::Lockstep
+            } else {
+                Kind::Rollback
+            },
+            peers,
+            rewinds: Some(totals),
+            ..Insight::default()
+        }
     }
 
     pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<u32> {
@@ -387,6 +430,7 @@ impl Rollback {
                 if advances == 0 {
                     // Too far ahead of the others: GGRS holds this frame.
                     self.stats.stalled += 1;
+                    self.totals.stalled += 1;
                     return Ok(false);
                 }
                 let replayed = u32::try_from(advances - 1).unwrap_or(u32::MAX);
@@ -396,6 +440,7 @@ impl Rollback {
             // Older GGRS versions say "too far ahead" this way.
             Err(GgrsError::PredictionThreshold) => {
                 self.stats.stalled += 1;
+                self.totals.stalled += 1;
                 Ok(false)
             }
             Err(error) => Err(error.into()),
@@ -692,12 +737,16 @@ impl Rollback {
     fn record(&mut self, replayed: u32, took: Duration) {
         self.rewound |= replayed > 0;
         let stats = &mut self.stats;
+        self.totals.frames += 1;
         stats.frames += 1;
         stats.busy += took;
         stats.worst = stats.worst.max(took);
         if replayed > 0 {
             stats.rewinds += 1;
             stats.replayed += replayed;
+            self.totals.rewinds += 1;
+            self.totals.replayed += u64::from(replayed);
+            self.totals.deepest = self.totals.deepest.max(replayed);
             stats.deepest = stats.deepest.max(replayed);
         }
         if stats.frames >= STATS_EVERY {

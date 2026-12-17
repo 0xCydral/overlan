@@ -20,8 +20,6 @@ const FORGET: u32 = 300;
 /// loss: repairing it would show old pictures, so a key frame is asked for
 /// at once.
 const MAX_REPAIR_SPAN: u32 = 30;
-/// Frames behind that mean the connection was down, not that a picture got lost.
-const LONG_BREAK: u32 = 150;
 
 /// A complete frame, ready for the decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,15 +331,8 @@ impl Repair {
             );
             self.counts.given_up += 1;
             // A long break: old pictures are not worth showing, a key frame.
-            // A shorter one (at 120 pictures a second a couple of round trips
-            // are 30 frames) is a loss like any other: a recovery will do.
-            let recover = self.recoverable && span <= LONG_BREAK;
-            self.give_up(recover);
-            if self.resume == Resume::Recovery {
-                requests.recover = Some(newest);
-            } else {
-                requests.key = true;
-            }
+            self.give_up(false);
+            requests.key = true;
             return requests;
         }
         if self

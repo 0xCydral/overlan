@@ -19,6 +19,8 @@ const STRUGGLING_LOSS: f64 = 80.0;
 /// Pictures queuing up this much (ms) in this many reports in a row.
 const QUEUED_MS: u16 = 40;
 const QUEUED_REPORTS: u32 = 2;
+/// Queueing (ms) that is more than the network shuffling pictures about.
+const SIGN_OF_QUEUE_MS: u16 = 25;
 /// Loss (per thousand) and queueing that together mean a full connection.
 const FULL_LOSS: u16 = 20;
 const FULL_QUEUE_MS: u16 = 20;
@@ -45,6 +47,9 @@ pub(crate) struct Health {
     queued_reports: u32,
     /// The last time a report showed a full connection.
     last_full: Option<Instant>,
+    /// The last time a report showed pictures queuing up on the way (a link
+    /// filling up, not loss alone).
+    last_queued: Option<Instant>,
     /// The last time the connection was not calm (some loss, some queue).
     last_unsettled: Instant,
     /// When pictures were given up on lately.
@@ -57,6 +62,7 @@ impl Health {
             loss_average: 0.0,
             queued_reports: 0,
             last_full: None,
+            last_queued: None,
             last_unsettled: now,
             troubles: VecDeque::new(),
         }
@@ -73,6 +79,9 @@ impl Health {
         };
         if loss_permille >= FULL_LOSS && queued_ms >= FULL_QUEUE_MS {
             self.last_full = Some(now);
+        }
+        if queued_ms >= SIGN_OF_QUEUE_MS {
+            self.last_queued = Some(now);
         }
         if self.loss_average >= 10.0 || queued_ms >= 15 {
             self.last_unsettled = now;
@@ -99,9 +108,15 @@ impl Health {
     /// Whether this connection cannot take the stream it gets.
     pub(crate) fn struggling(&mut self, now: Instant) -> bool {
         self.forget(now);
-        self.loss_average >= STRUGGLING_LOSS
-            || self.queued_reports >= QUEUED_REPORTS
-            || self.troubles.len() >= TROUBLES
+        // Loss alone is not a reason: random loss does not get better on a
+        // lighter stream (it loses as many pictures, and halves the quality
+        // for nothing), parity and repairs are for it. A link that cannot take
+        // the stream shows it as pictures queuing up, with or without loss.
+        let queuing = self
+            .last_queued
+            .is_some_and(|t| now.duration_since(t) < STRUGGLE_MEMORY);
+        self.queued_reports >= QUEUED_REPORTS
+            || (queuing && (self.loss_average >= STRUGGLING_LOSS || self.troubles.len() >= TROUBLES))
             || self
                 .last_full
                 .is_some_and(|t| now.duration_since(t) < STRUGGLE_MEMORY)
@@ -218,9 +233,17 @@ mod tests {
             mild.report(30, 5, start + Duration::from_millis(500 * i));
         }
         assert!(!mild.struggling(start + Duration::from_secs(20)));
+        // Heavy random loss with flat delay: repairs are for it, not a lighter
+        // stream.
+        let mut random = Health::new(start);
+        for i in 0..20 {
+            random.report(150, 0, start + Duration::from_millis(500 * i));
+        }
+        assert!(!random.struggling(start + Duration::from_secs(10)));
+        // Heavy loss with the pictures queuing up: a link that is full.
         let mut heavy = Health::new(start);
         for i in 0..20 {
-            heavy.report(150, 0, start + Duration::from_millis(500 * i));
+            heavy.report(150, 30, start + Duration::from_millis(500 * i));
         }
         assert!(heavy.struggling(start + Duration::from_secs(10)));
         let mut queued = Health::new(start);
@@ -233,9 +256,10 @@ mod tests {
     }
 
     #[test]
-    fn pictures_given_up_on_again_and_again_are_a_struggling_viewer() {
+    fn pictures_given_up_on_again_and_again_with_a_queue_are_a_struggling_viewer() {
         let start = Instant::now();
         let mut health = Health::new(start);
+        health.report(0, 30, start);
         for i in 0..3 {
             health.trouble(start + Duration::from_secs(i));
         }

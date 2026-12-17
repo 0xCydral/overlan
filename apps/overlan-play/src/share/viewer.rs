@@ -24,6 +24,7 @@ use super::video::VideoDecoder;
 use super::wire::{self, Packet};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
+use crate::nerd::{Insight, Kind, Peer, Watching};
 use crate::pad::Pad;
 use crate::session::speed::{Rates, SpeedView};
 use crate::session::{PlayerView, Signal, Status};
@@ -51,7 +52,7 @@ const MARK_COPIES: u8 = 3;
 const MARK_GAP: Duration = Duration::from_millis(80);
 /// A request to go on from a long-term reference is asked for this many
 /// times before a key frame is asked for instead.
-const RECOVER_TRIES: u32 = 3;
+const RECOVER_TRIES: u32 = 1;
 
 /// Wakes the window when a picture is ready.
 pub(crate) type Waker = Box<dyn Fn() + Send>;
@@ -80,6 +81,8 @@ struct Inbox {
     waker: Option<Waker>,
     /// Pictures decoded but replaced by a newer one before being shown.
     skipped: u32,
+    /// Counters since the start, for the advanced panel.
+    totals: Watching,
 }
 
 /// Watching a shared game.
@@ -390,6 +393,27 @@ impl ShareViewer {
     pub(crate) fn status(&self) -> Status {
         self.status.clone()
     }
+
+    /// What the advanced panel shows about the shared screen being watched.
+    pub(crate) fn insight(&self) -> Insight {
+        let (host, _, _) = &self.names;
+        let (ping_ms, mut watching) = {
+            let inbox = lock(&self.inbox);
+            (inbox.ping_ms, inbox.totals.clone())
+        };
+        watching.latency_ms = self.latency.avg_max();
+        Insight {
+            kind: Kind::ShareView,
+            peers: vec![Peer {
+                number: 1,
+                name: host.clone(),
+                ping_ms,
+                ..Peer::default()
+            }],
+            watching: Some(watching),
+            ..Insight::default()
+        }
+    }
 }
 
 impl Drop for ShareViewer {
@@ -433,6 +457,10 @@ struct Receiver {
     last_report: Instant,
     reported: Counts,
     figures: Figures,
+    /// The counters the window can read (see `Inbox::totals`) and when
+    /// they were last handed over.
+    totals: Watching,
+    published: Instant,
 }
 
 /// What the viewer logs about the sound every [`stats::EVERY`].
@@ -607,6 +635,8 @@ impl Receiver {
             last_report: now,
             reported: Counts::default(),
             figures: Figures::new(now, Counts::default(), None),
+            totals: Watching::default(),
+            published: now,
         }
     }
 
@@ -626,6 +656,7 @@ impl Receiver {
     fn handle(&mut self, datagram: &[u8]) {
         let now = Instant::now();
         self.figures.bytes += datagram.len() as u64;
+        self.totals.bytes += datagram.len() as u64;
         lock(&self.inbox).last_packet = Some(now);
         match Packet::decode(datagram) {
             Some(Packet::Video { fragment, data }) => {
@@ -712,6 +743,8 @@ impl Receiver {
             let begun = Instant::now();
             let decoded = self.decoder.decode(&frame.bitstream, &mut target);
             self.figures.decode.add(begun.elapsed());
+            self.totals.decode_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(0);
+            self.totals.decodes += 1;
             match decoded {
                 Ok(true) => {
                     self.broken = false;
@@ -740,6 +773,7 @@ impl Receiver {
         }
         let Some(picture) = shown else { return };
         self.figures.shown += 1;
+        self.totals.shown += 1;
         if let Some(last) = self.figures.last_shown {
             self.figures
                 .gaps
@@ -766,6 +800,7 @@ impl Receiver {
         let requests = self.repair.requests(now, retry, patience);
         for (frame, missing) in requests.nacks {
             self.figures.nacks += 1;
+            self.totals.nacks += 1;
             self.send(&Packet::Nack { frame, missing });
         }
         if let Some(newest) = requests.recover {
@@ -785,6 +820,7 @@ impl Receiver {
             self.last_report = now;
             self.report();
         }
+        self.publish(now);
         self.log_figures(now);
     }
 
@@ -845,7 +881,10 @@ impl Receiver {
             return;
         }
         let ping = Duration::from_millis(u64::from(self.ping_ms.unwrap_or(DEFAULT_PING_MS)));
-        let wait = (ping.mul_f64(1.5) + Duration::from_millis(60)).max(Duration::from_millis(90));
+        // A round trip, the host's next picture and some jitter: after that
+        // the recovery is not coming (it or the request got lost) and waiting
+        // longer only adds to the freeze: the key frame, which always works.
+        let wait = (ping.mul_f64(1.1) + Duration::from_millis(40)).max(Duration::from_millis(70));
         if now.duration_since(asked) < wait {
             return;
         }
@@ -873,6 +912,7 @@ impl Receiver {
         }
         self.last_key_request = Some(now);
         self.figures.key_requests += 1;
+        self.totals.key_requests += 1;
         self.send(&Packet::KeyRequest);
     }
 
@@ -893,6 +933,20 @@ impl Receiver {
             loss_permille,
             queued_ms,
         });
+    }
+
+    /// Hands the counters to the window, a few times a second.
+    fn publish(&mut self, now: Instant) {
+        if now.duration_since(self.published) < stats::PUBLISH_EVERY {
+            return;
+        }
+        self.published = now;
+        let counts = self.repair.counts;
+        self.totals.missed = u64::from(counts.missed);
+        self.totals.rebuilt = u64::from(counts.rebuilt);
+        self.totals.repaired = u64::from(counts.resent);
+        self.totals.lost = u64::from(counts.given_up);
+        lock(&self.inbox).totals = self.totals.clone();
     }
 
     fn log_figures(&mut self, now: Instant) {
