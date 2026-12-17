@@ -29,4 +29,17 @@ Combined local slice M1 + M2: one worker and one shared test harness across the 
 - 640x480 synthetic fixtures: all 120 moving tile and 120 text frames round-tripped with zero RGB differences, max 649/1130 bytes respectively against a 2421-byte limit. All 120 high-color frames required fallback. Isolated probes exclude cooldown and network. FFmpeg libx264 is a reference only, not the actual production encoder.
 - Offline Cargo resolution failed on snow. Missing mGBA, actual H.264/Windows, emulator-side input, mixed real devices, high-motion quality, WAN and glass-to-glass latency still need integration testing. No remote operation or publication.
 M1 and M2: local work unit 86f9b49, 2,479 authored changes including this tracker. Native assessment: medium, review_due=false (under_budget), deferred, no approval claimed. No PR.
-Next: run a dependency-complete build and test real game motion and button-to-screen delay before any release.
+
+- [x] M3. Validate the real Linux player after authorized anonymous dependency downloads.
+  - Pinned mGBA 26b7884bc25a5933960f3cdcd98bac1ae14d42e2 and locked crates now available. Debug build succeeded, --help confirmed; 146 tests passed and 3 were ignored. This supersedes the initial missing-dependencies block.
+  - Inline mechanical correction of Linux-only lint failures: gate imports used by Windows x64 and NV12 used by Windows and tests. No behavior change.
+  - Delegated direct for codec integration and measurement: real OpenH264 fallback after exact RGB, real decoded-frame counts, motion quality and encode/decode latency. Reuse the existing measurement, no new dependencies. Estimated 4 rounds, 180 authored lines.
+  - Verify offline build, full player tests, Clippy with warnings denied, formatting and optimized procedural codec measurements locally. Keep display, WAN and real-game claims separate.
+  - Local single-pr strategy unchanged. Revert M3 independently for measurement or platform-gating regressions.
+  - Linux: real build, format, diff and all-target player Clippy with warnings denied passed. Tests: 111 unit + 3 fidelity + 33 loopback passed. Three ignored by default; encode_speed passed separately in release mode. The optional lockstep and external encode-cost measurements were not run.
+  - Two loopback guests decoded identical seven-picture streams across H.264, exact RGB, H.264 fallback, deltas and key recovery. Full-size UDP buffers fixed test-only packet truncation. No game, display, Windows or WAN exercise.
+  - CPU OpenH264 release benchmark: 240/240 pictures decoded per case. Times below are p50/p95/p99 ms. Payload rates assume 60 fps, excluding headers, redundancy and retransmission. Frame skipping is disabled; rates can exceed targets.
+    - 256x224 1x: encode 0.42/0.65/1.20, decode 0.15/0.39/0.89, 1221 kbit/s, RGB PSNR 22.77 dB.
+    - 1280x720 1x: encode 5.81/10.19/11.91, decode 2.13/4.89/5.83, 7998 kbit/s, RGB PSNR 21.15 dB.
+    - 1280x720 High: encode 5.50/9.87/10.78, decode 2.08/4.97/6.56, 9137 kbit/s, RGB PSNR 21.43 dB.
+Next: measure high-motion gameplay on real devices. These synthetic results do not prove near-native motion quality or input-to-display timing.
