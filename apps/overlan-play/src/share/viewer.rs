@@ -883,6 +883,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_roster_from_the_host_lists_every_player_in_the_room() -> Result<()> {
+        use std::io;
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let seat = TcpStream::connect(listener.local_addr()?)?;
+        let (mut host_seat, _) = listener.accept()?;
+        let host: SocketAddr = "127.0.0.1:9".parse().map_err(io::Error::other)?;
+        let mut guest = ShareViewer::start(host, 0, seat)?.with_players("Host", "Me", 3);
+
+        // Until the host sends a roster, only the host and this viewer are known.
+        let fallback: Vec<_> = guest
+            .players()
+            .into_iter()
+            .map(|p| (p.number, p.name, p.me))
+            .collect();
+        assert_eq!(
+            fallback,
+            [(1, "Host".to_owned(), false), (3, "Me".to_owned(), true)]
+        );
+
+        let host_member = Member {
+            player: 1,
+            name: "Host".to_owned(),
+        };
+        let ana = Member {
+            player: 2,
+            name: "Ana".to_owned(),
+        };
+        let me = Member {
+            player: 3,
+            name: "Me".to_owned(),
+        };
+        let roster = Notice::Roster {
+            players: vec![host_member.clone(), ana, me.clone()],
+            max_players: 4,
+        };
+        overlan_lobby::send_notice(&mut host_seat, &roster).map_err(io::Error::other)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            guest.step(Pad::default());
+            if guest.players().len() == 3 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the roster never reached the viewer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let players = guest.players();
+        let listed: Vec<_> = players
+            .iter()
+            .map(|p| (p.number, p.name.as_str(), p.me))
+            .collect();
+        assert_eq!(listed, [(1, "Host", false), (2, "Ana", false), (3, "Me", true)]);
+        assert!(matches!(players[0].signal, Signal::Good { .. }));
+        assert!(matches!(players[1].signal, Signal::Good { ping_ms: None }));
+        assert!(matches!(players[2].signal, Signal::Me));
+        let speeds: Vec<_> = guest
+            .speeds()
+            .into_iter()
+            .map(|s| (s.number, s.name, s.me))
+            .collect();
+        assert_eq!(
+            speeds,
+            [
+                (1, "Host".to_owned(), false),
+                (2, "Ana".to_owned(), false),
+                (3, "Me".to_owned(), true),
+            ]
+        );
+
+        // Someone leaving updates the viewer's list too.
+        let after_leave = Notice::Roster {
+            players: vec![host_member, me],
+            max_players: 4,
+        };
+        overlan_lobby::send_notice(&mut host_seat, &after_leave).map_err(io::Error::other)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            guest.step(Pad::default());
+            if guest.players().len() == 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the updated roster never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listed: Vec<_> = guest
+            .players()
+            .into_iter()
+            .map(|p| (p.number, p.name, p.me))
+            .collect();
+        assert_eq!(
+            listed,
+            [(1, "Host".to_owned(), false), (3, "Me".to_owned(), true)]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn lost_sound_is_made_up_for_and_late_sound_dropped() {
         let mut gaps = Gaps::default();
         let mut out = Vec::new();

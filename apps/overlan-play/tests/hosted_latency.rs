@@ -998,10 +998,7 @@ impl Listener {
 }
 #[derive(Debug)]
 enum Notice {
-    Roster {
-        players: Vec<Member>,
-        max_players: u8,
-    },
+    Roster { players: Vec<Member>, max_players: u8 },
 }
 #[derive(Debug, Clone)]
 struct Member {
