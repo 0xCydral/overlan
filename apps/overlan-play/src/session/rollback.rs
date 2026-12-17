@@ -1001,4 +1001,71 @@ mod tests {
         assert_ne!(checksum(&a), checksum(&b));
         assert_ne!(checksum(&a[..1000]), checksum(&a));
     }
+
+    /// GGRS dropping a silent player while a lockstep game waits for its
+    /// buttons rewound to the current frame and crashed (fixed in the
+    /// vendored copy, `third_party/ggrs/OVERLAN.md`).
+    #[test]
+    fn a_lockstep_game_survives_a_player_going_silent() -> Result<()> {
+        // Two free ports (GGRS sockets do not tell theirs).
+        let free = || -> Result<u16> { Ok(std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port()) };
+        let ports = [free()?, free()?];
+        let sockets = [
+            UdpNonBlockingSocket::bind_to_port(ports[0])?,
+            UdpNonBlockingSocket::bind_to_port(ports[1])?,
+        ];
+        let mut sessions = Vec::new();
+        for (me, socket) in sockets.into_iter().enumerate() {
+            let mut builder = SessionBuilder::<Netplay>::new()
+                .with_num_players(2)?
+                .with_input_delay(2)
+                .with_disconnect_notify_delay(Duration::from_millis(100))
+                .with_disconnect_timeout(Duration::from_millis(400));
+            for handle in 0..2 {
+                let kind = if handle == me {
+                    PlayerType::Local
+                } else {
+                    PlayerType::Remote(SocketAddr::from(([127, 0, 0, 1], ports[handle])))
+                };
+                builder = builder.add_player(kind, handle)?;
+            }
+            sessions.push(builder.start_p2p_session(socket)?);
+        }
+        // Lockstep: a frame runs only once both players' buttons are in.
+        let advance = |session: &mut P2PSession<Netplay>, me: usize| -> Result<()> {
+            session.poll_remote_clients();
+            let frame = session.current_frame();
+            if session.current_state() != SessionState::Running
+                || (frame > 0 && session.confirmed_frame() < frame)
+            {
+                return Ok(());
+            }
+            session.add_local_input(me, Pad::default())?;
+            match session.advance_frame() {
+                Ok(_) | Err(GgrsError::PredictionThreshold) => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        };
+        let start = Instant::now();
+        while sessions[0].current_frame() < 30 && start.elapsed() < Duration::from_secs(10) {
+            for (me, session) in sessions.iter_mut().enumerate() {
+                advance(session, me)?;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(sessions[0].current_frame() >= 30, "the game never ran");
+        // Player 2 goes silent; player 1 waits for their buttons, then GGRS
+        // drops them and the game goes on alone.
+        let silent = Instant::now();
+        let mut dropped = false;
+        while silent.elapsed() < Duration::from_secs(3) {
+            advance(&mut sessions[0], 0)?;
+            dropped |= sessions[0]
+                .events()
+                .any(|e| matches!(e, GgrsEvent::Disconnected { .. }));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dropped, "the silent player was never dropped");
+        Ok(())
+    }
 }

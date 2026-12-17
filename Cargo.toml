@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "apps/*", "tools/*"]
 # Frozen copies of released crates, used only by the cross-version tests.
-exclude = ["crates/overlan-compat/v0.13.0", "crates/overlan-compat/v0.14.0"]
+exclude = ["crates/overlan-compat/v0.13.0", "crates/overlan-compat/v0.14.0", "third_party/ggrs"]
 
 [workspace.package]
 version = "0.14.0"
@@ -99,3 +99,7 @@ strip = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# GGRS with one fix (see third_party/ggrs/OVERLAN.md).
+[patch.crates-io]
+ggrs = { path = "third_party/ggrs" }
