@@ -191,7 +191,10 @@ impl std::fmt::Debug for Rollback {
 impl Rollback {
     /// Takes the local UDP port for a session.
     pub(crate) fn bind(port: u16) -> Result<UdpNonBlockingSocket> {
-        UdpNonBlockingSocket::bind_to_port(port).with_context(|| format!("cannot use UDP port {port}"))
+        let socket = UdpNonBlockingSocket::bind_to_port(port)
+            .with_context(|| format!("cannot use UDP port {port}"))?;
+        crate::net_priority::mark_inputs(socket.socket());
+        Ok(socket)
     }
 
     /// Starts a session with `players` (index = player handle; exactly one

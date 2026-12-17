@@ -26,6 +26,7 @@ mod gl;
 mod guide;
 mod input;
 mod libretro;
+mod net_priority;
 mod overlay;
 mod pad;
 mod pairtest;

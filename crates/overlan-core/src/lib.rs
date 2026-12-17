@@ -27,6 +27,8 @@
 
 mod api;
 mod engine;
+mod pmtu;
+pub mod priority;
 mod routing;
 pub mod stats;
 

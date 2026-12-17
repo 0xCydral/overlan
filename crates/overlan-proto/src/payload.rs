@@ -12,6 +12,11 @@ pub const KIND_CONTROL: u8 = 0x01;
 pub const KIND_FORWARD_TO: u8 = 0x02;
 /// Kind byte for a datagram another member sent through the sender.
 pub const KIND_FORWARDED_FROM: u8 = 0x03;
+/// Kind byte for a path MTU probe: the kind, a 4-byte little-endian probe id
+/// and padding up to the size under test. Parsed by the engine itself (it is
+/// not a [`Payload`]), and only ever sent to members that announced
+/// `FEATURE_PMTU`; older versions drop it as an unknown kind.
+pub const KIND_PROBE: u8 = 0x04;
 
 /// The plaintext of a transport datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

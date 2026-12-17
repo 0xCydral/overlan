@@ -479,6 +479,10 @@ impl ServerMessage {
 /// (shortcuts) and accepts traffic forwarded by one.
 pub const FEATURE_SHORTCUTS: u32 = 1;
 
+/// [`PeerMessage::Hello`] feature: answers path MTU probes
+/// ([`crate::payload::KIND_PROBE`] and [`PeerMessage::MtuAck`]).
+pub const FEATURE_PMTU: u32 = 2;
+
 /// One measured direct path in a [`PeerMessage::Routes`] report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteReport {
@@ -509,6 +513,8 @@ pub enum PeerMessage {
     /// The sender starts a "many doors" attempt toward the receiver now; the
     /// receiver takes its part at once so both sides run it together.
     OpenDoors,
+    /// Answer to a path MTU probe with this id (see [`FEATURE_PMTU`]).
+    MtuAck(u32),
 }
 
 impl PeerMessage {
@@ -657,6 +663,7 @@ mod tests {
                 rtt_ms: 43,
             }]),
             PeerMessage::OpenDoors,
+            PeerMessage::MtuAck(7),
         ] {
             assert_eq!(PeerMessage::decode(&msg.encode()), Ok(msg));
         }

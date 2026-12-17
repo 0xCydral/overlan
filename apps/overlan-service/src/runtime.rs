@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -36,7 +37,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use overlan_core::priority;
+
 use crate::convert::{self, failure};
+use crate::lanes;
 use crate::platform::{Interface, Platform};
 use crate::store::{Profile, Store, encode_hex};
 use crate::updater::{self, UpdateSetup};
@@ -87,6 +91,9 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const INVITE_TTL_SECS: u32 = 7 * 24 * 3600;
 const NET_QUEUE: usize = 1024;
 const TUN_QUEUE: usize = 512;
+/// Small datagrams and packets: kept short, they are never behind bulk.
+const NET_FAST_QUEUE: usize = 256;
+const TUN_FAST_QUEUE: usize = 128;
 const TCP_QUEUE: usize = 256;
 const UPDATE_QUEUE: usize = 16;
 /// A wall clock ahead of the monotonic clock by this much means the device
@@ -123,6 +130,7 @@ struct TunLink {
     prefix_len: u8,
     interface: Interface,
     tx: mpsc::Sender<Vec<u8>>,
+    fast_tx: mpsc::Sender<Vec<u8>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -138,10 +146,10 @@ impl Drop for TunLink {
 struct Link {
     generation: u64,
     engine: Engine,
-    udp: Arc<UdpSocket>,
+    udp: Arc<Udp>,
     udp_task: JoinHandle<()>,
     /// Extra sockets the engine asked for, with their readers.
-    extra: HashMap<SocketId, (Arc<UdpSocket>, JoinHandle<()>)>,
+    extra: HashMap<SocketId, (Arc<Udp>, JoinHandle<()>)>,
     tcp: Option<(mpsc::Sender<Vec<u8>>, JoinHandle<()>)>,
     tun: Option<TunLink>,
     adapter: AdapterState,
@@ -219,6 +227,8 @@ pub(crate) struct Service<P: Platform> {
     last_snapshot: Instant,
     generation: u64,
     net_tx: mpsc::Sender<Tagged>,
+    /// The lane of events that must not wait behind bulk traffic.
+    net_fast_tx: mpsc::Sender<Tagged>,
     updater: Option<updater::Handle>,
     update: Option<ipc::UpdateInfo>,
     update_status: Option<updater::Status>,
@@ -239,9 +249,9 @@ pub async fn run<P: Platform>(
     mut inputs: mpsc::Receiver<Input>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    let (net_tx, mut net_rx) = mpsc::channel(NET_QUEUE);
+    let (net_fast_tx, net_tx, mut net_rx) = lanes::channel(NET_FAST_QUEUE, NET_QUEUE);
     let (update_tx, mut update_rx) = mpsc::channel(UPDATE_QUEUE);
-    let mut service = Service::new(platform, store, config, net_tx, update_tx)?;
+    let mut service = Service::new(platform, store, config, net_tx, net_fast_tx, update_tx)?;
     service.resume().await;
 
     let mut tick = tokio::time::interval(TICK);
@@ -276,6 +286,7 @@ impl<P: Platform> Service<P> {
         store: Store,
         config: Config,
         net_tx: mpsc::Sender<Tagged>,
+        net_fast_tx: mpsc::Sender<Tagged>,
         update_tx: mpsc::Sender<updater::Event>,
     ) -> Result<Self> {
         let device_key = store.device_key()?;
@@ -304,6 +315,7 @@ impl<P: Platform> Service<P> {
             last_snapshot: Instant::now(),
             generation: 0,
             net_tx,
+            net_fast_tx,
             updater,
             update: None,
             update_status: None,
@@ -340,6 +352,7 @@ impl<P: Platform> Service<P> {
             MAIN_SOCKET,
             generation,
             self.net_tx.clone(),
+            self.net_fast_tx.clone(),
         ));
 
         let now = Instant::now();
@@ -408,6 +421,7 @@ impl<P: Platform> Service<P> {
                     };
                     // UDP is lossy anyway: never block the actor on a full buffer.
                     if let Some(udp) = udp {
+                        udp.mark(priority::outer_dscp(datagram.len()));
                         let _ = udp.try_send_to(&datagram, to);
                     }
                 }
@@ -423,6 +437,7 @@ impl<P: Platform> Service<P> {
                                     id,
                                     generation,
                                     self.net_tx.clone(),
+                                    self.net_fast_tx.clone(),
                                 ));
                                 if let Some((_, old)) = link.extra.insert(id, (udp, task)) {
                                     old.abort();
@@ -450,7 +465,12 @@ impl<P: Platform> Service<P> {
                 Output::Tun(packet) => {
                     self.meter.record(packet.len(), Instant::now());
                     if let Some(tun) = &link.tun {
-                        let _ = tun.tx.try_send(packet);
+                        let lane = if priority::classify(&packet).is_fast() {
+                            &tun.fast_tx
+                        } else {
+                            &tun.tx
+                        };
+                        let _ = lane.try_send(packet);
                     }
                 }
                 Output::UseTransport(transport) => self.use_transport(transport),
@@ -577,6 +597,7 @@ impl<P: Platform> Service<P> {
         let generation = link.generation;
         let platform = Arc::clone(&self.platform);
         let net = self.net_tx.clone();
+        let net_fast = self.net_fast_tx.clone();
         tokio::spawn(async move {
             let event = match platform.open_tun(TunConfig::new(address, prefix_len)).await {
                 Ok(tun) => {
@@ -587,9 +608,14 @@ impl<P: Platform> Service<P> {
                         address,
                         prefix_len,
                     };
-                    let (tx, rx) = mpsc::channel(TUN_QUEUE);
+                    let (fast_tx, tx, rx) = lanes::channel(TUN_FAST_QUEUE, TUN_QUEUE);
                     let tasks = vec![
-                        tokio::spawn(tun_reader(Arc::clone(&tun), generation, net.clone())),
+                        tokio::spawn(tun_reader(
+                            Arc::clone(&tun),
+                            generation,
+                            net.clone(),
+                            net_fast.clone(),
+                        )),
                         tokio::spawn(tun_writer(tun, rx)),
                     ];
                     NetEvent::TunReady(Box::new(TunLink {
@@ -597,6 +623,7 @@ impl<P: Platform> Service<P> {
                         prefix_len,
                         interface,
                         tx,
+                        fast_tx,
                         tasks,
                     }))
                 }
@@ -1356,7 +1383,7 @@ impl SleepDetector {
 // ---------------------------------------------------------------------- tasks
 
 /// Opens a UDP socket on any free port of every IPv4 address.
-fn bind_udp() -> std::io::Result<UdpSocket> {
+fn bind_udp() -> std::io::Result<Udp> {
     let socket = socket2::Socket::from(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?);
     // Small default buffers (64 KiB on Windows) drop bursts while the
     // service is busy for a moment.
@@ -1374,16 +1401,68 @@ fn bind_udp() -> std::io::Result<UdpSocket> {
         debug!("could not turn off UDP reset reports: {e}");
     }
     socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket)
+    Ok(Udp {
+        socket: UdpSocket::from_std(socket)?,
+        dscp: AtomicU8::new(0),
+        marking: AtomicBool::new(true),
+    })
 }
 
-async fn udp_reader(socket: Arc<UdpSocket>, id: SocketId, generation: u64, net: mpsc::Sender<Tagged>) {
+/// A UDP socket that marks each outgoing datagram with the DSCP of its
+/// class (see `overlan_core::priority`), so a Wi-Fi router or a QoS-aware
+/// network treats small game datagrams as voice and video as best effort.
+///
+/// The mark is set on the socket only when the class changes. Windows
+/// accepts the option but applies it only when the machine allows programs
+/// to set DSCP (the `DisableUserTOSSetting` policy); elsewhere it always
+/// works. A failure is harmless and stops further attempts.
+#[derive(Debug)]
+struct Udp {
+    socket: UdpSocket,
+    dscp: AtomicU8,
+    marking: AtomicBool,
+}
+
+impl std::ops::Deref for Udp {
+    type Target = UdpSocket;
+
+    fn deref(&self) -> &UdpSocket {
+        &self.socket
+    }
+}
+
+impl Udp {
+    fn mark(&self, dscp: u8) {
+        if !self.marking.load(Ordering::Relaxed) || self.dscp.swap(dscp, Ordering::Relaxed) == dscp {
+            return;
+        }
+        let tos = u32::from(dscp) << 2;
+        if let Err(e) = socket2::SockRef::from(&self.socket).set_tos_v4(tos) {
+            debug!("could not mark datagrams with DSCP {dscp}: {e}");
+            self.marking.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn udp_reader(
+    socket: Arc<Udp>,
+    id: SocketId,
+    generation: u64,
+    net: mpsc::Sender<Tagged>,
+    fast: mpsc::Sender<Tagged>,
+) {
     let mut buf = vec![0u8; MAX_DATAGRAM_LEN];
     loop {
         match socket.recv_from(&mut buf).await {
             Ok((len, from)) => {
                 let event = NetEvent::Udp(id, from, buf[..len].to_vec());
-                if net.send(Tagged { generation, event }).await.is_err() {
+                // Small datagrams (inputs, probes, handshakes) first.
+                let lane = if priority::is_fast_datagram(len) {
+                    &fast
+                } else {
+                    &net
+                };
+                if lane.send(Tagged { generation, event }).await.is_err() {
                     return;
                 }
             }
@@ -1466,13 +1545,24 @@ async fn tcp_link(
     emit(NetEvent::TcpClosed).await;
 }
 
-async fn tun_reader<T: TunDevice>(tun: Arc<T>, generation: u64, net: mpsc::Sender<Tagged>) {
+async fn tun_reader<T: TunDevice>(
+    tun: Arc<T>,
+    generation: u64,
+    net: mpsc::Sender<Tagged>,
+    fast: mpsc::Sender<Tagged>,
+) {
     let mut buf = vec![0u8; usize::from(tun.mtu()).max(MAX_DATAGRAM_LEN)];
     loop {
         match tun.recv(&mut buf).await {
             Ok(len) => {
                 let event = NetEvent::Tun(buf[..len].to_vec());
-                if net.send(Tagged { generation, event }).await.is_err() {
+                // Game inputs first: never behind a burst of video.
+                let lane = if priority::classify(&buf[..len]).is_fast() {
+                    &fast
+                } else {
+                    &net
+                };
+                if lane.send(Tagged { generation, event }).await.is_err() {
                     return;
                 }
             }
@@ -1490,7 +1580,7 @@ async fn tun_reader<T: TunDevice>(tun: Arc<T>, generation: u64, net: mpsc::Sende
     }
 }
 
-async fn tun_writer<T: TunDevice>(tun: Arc<T>, mut rx: mpsc::Receiver<Vec<u8>>) {
+async fn tun_writer<T: TunDevice>(tun: Arc<T>, mut rx: lanes::Lanes<Vec<u8>>) {
     while let Some(packet) = rx.recv().await {
         if let Err(e) = tun.send(&packet).await {
             debug!("writing to the virtual adapter failed: {e}");
@@ -1546,6 +1636,19 @@ fn game_open() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn datagrams_are_marked_by_class_and_the_socket_stays_usable() {
+        let udp = bind_udp().unwrap_or_else(|e| panic!("bind: {e}"));
+        let target = udp.local_addr().unwrap_or_else(|e| panic!("addr: {e}"));
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, target.port()));
+        for len in [100, 1400, 100] {
+            udp.mark(priority::outer_dscp(len));
+            assert!(udp.send_to(&vec![0u8; len], target).await.is_ok());
+        }
+        // The option was accepted (whether the OS applies it is up to its policy).
+        assert!(udp.marking.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn adapter_retries_back_off_to_a_minute() {

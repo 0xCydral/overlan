@@ -202,6 +202,9 @@ pub(crate) struct Impairment {
     /// Bandwidth cap in bytes per second, with a tail-drop queue.
     pub(crate) rate: Option<f64>,
     pub(crate) queue_bytes: usize,
+    /// Largest datagram (IP packet) the link carries; bigger ones vanish, as
+    /// on a path with a smaller MTU that drops instead of fragmenting.
+    pub(crate) max_size: Option<usize>,
 }
 
 impl Impairment {
@@ -216,6 +219,7 @@ impl Impairment {
             reorder_by: Duration::ZERO,
             rate: None,
             queue_bytes: 0,
+            max_size: None,
         }
     }
 
@@ -242,6 +246,12 @@ impl Impairment {
     pub(crate) fn reorder(mut self, p: f64, by_ms: u64) -> Self {
         self.reorder = p;
         self.reorder_by = Duration::from_millis(by_ms);
+        self
+    }
+
+    /// Makes the link drop datagrams over `bytes` (IP packet size, UDP and IP headers included).
+    pub(crate) fn max_size(mut self, bytes: usize) -> Self {
+        self.max_size = Some(bytes);
         self
     }
 
@@ -314,6 +324,9 @@ impl Lane {
             return Vec::new();
         }
         let p = &self.profile;
+        if p.max_size.is_some_and(|max| size > max) {
+            return Vec::new();
+        }
         if let Some(burst) = p.burst {
             let flip = if self.bad { burst.leave } else { burst.enter };
             if rng.gen_bool(flip.clamp(0.0, 1.0)) {
@@ -534,6 +547,8 @@ pub(crate) struct Flow {
     pub(crate) every: Duration,
     pub(crate) size: usize,
     pub(crate) until: Instant,
+    /// IP TOS byte of the packets (DSCP in the upper six bits).
+    pub(crate) tos: u8,
     /// Send time of each sequence number.
     pub(crate) sent: Vec<Instant>,
     /// Arrival times by sequence number.
@@ -556,6 +571,7 @@ pub(crate) struct FlowReport {
     /// Longest time between two arrivals (or from the first send).
     pub(crate) max_gap: Duration,
     pub(crate) p50: Duration,
+    pub(crate) p95: Duration,
     pub(crate) p99: Duration,
     pub(crate) max_latency: Duration,
     /// Send times (since the flow started) of the first lost packets.
@@ -625,6 +641,7 @@ impl Flow {
             max_outage: self.every * longest,
             max_gap,
             p50: pick(0.5),
+            p95: pick(0.95),
             p99: pick(0.99),
             max_latency: latencies.last().copied().unwrap_or_default(),
             lost_at: (0..self.sent.len())
@@ -957,6 +974,7 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
             every,
             size: size.max(8),
             until: self.now + dur,
+            tos: 0,
             sent: Vec::new(),
             arrivals: HashMap::new(),
             duplicates: 0,
@@ -965,6 +983,24 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
         });
         self.schedule(Duration::ZERO, Ev::FlowSend(id));
         id
+    }
+
+    /// Marks the packets of a flow with a DSCP (for example 46, expedited forwarding).
+    pub(crate) fn flow_dscp(&mut self, flow: usize, dscp: u8) {
+        self.flows[flow].tos = dscp << 2;
+    }
+
+    /// Packets of a flow that never arrived or arrived more than `limit` after being sent.
+    pub(crate) fn late_or_lost(&self, flow: usize, limit: Duration) -> usize {
+        let f = &self.flows[flow];
+        (0..f.sent.len())
+            .filter(|seq| {
+                u32::try_from(*seq)
+                    .ok()
+                    .and_then(|s| f.arrivals.get(&s))
+                    .is_none_or(|at| at.saturating_duration_since(f.sent[*seq]) > limit)
+            })
+            .count()
     }
 
     pub(crate) fn report(&self, flow: usize) -> FlowReport {
@@ -1128,7 +1164,8 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
         payload[..2].copy_from_slice(&FLOW_MAGIC);
         payload[2..4].copy_from_slice(&u16::try_from(id).unwrap_or(u16::MAX).to_be_bytes());
         payload[4..8].copy_from_slice(&seq.to_be_bytes());
-        let packet = udp_packet(self.address(from), self.address(to), FLOW_PORT, &payload);
+        let mut packet = udp_packet(self.address(from), self.address(to), FLOW_PORT, &payload);
+        packet[1] = self.flows[id].tos;
         let clock = self.hosts[from].clock(now);
         self.hosts[from].engine.sim_tun(&packet, clock);
         self.pump(from);
