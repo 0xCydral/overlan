@@ -7,8 +7,8 @@
 //! [`QUICK_MS`] is fine anywhere; in between, a few pictures are also
 //! encoded on the CPU, which takes over only when clearly quicker: most of
 //! the hardware encoder's time is spent waiting for the GPU, which leaves
-//! the CPU free, so a tie goes to the hardware.
-
+//! the CPU free, so a tie goes to the hardware. After the trial, [`Watch`]
+//! keeps an eye on it.
 use std::time::{Duration, Instant};
 
 /// How long the hardware encoder is timed.
@@ -92,6 +92,48 @@ impl Trial {
     }
 }
 
+/// Pictures [`Watch`] keeps the timings of (about two seconds).
+const WATCHED: usize = 120;
+/// A picture this slow holds the game up visibly.
+const STALL_MS: f64 = 4.0 * BUDGET_MS;
+/// Stalls among the last [`WATCHED`] pictures that make the hardware
+/// encoder unfit.
+const STALLS: usize = 4;
+
+/// The hardware encoder after its trial: it keeps being timed, because it
+/// can slow down later. When the CPU is busy (a heavy emulator on a modest
+/// PC), the driver's own threads wait for it, and pictures take tens of
+/// milliseconds where `OpenH264`, working on the game's thread, does not.
+#[derive(Debug, Default)]
+pub(super) struct Watch {
+    recent: std::collections::VecDeque<f64>,
+}
+
+impl Watch {
+    /// One more picture took `took`; why the CPU should take over, if it
+    /// should.
+    pub(super) fn add(&mut self, took: Duration) -> Option<String> {
+        if self.recent.len() == WATCHED {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(took.as_secs_f64() * 1000.0);
+        // Stalls count at once: while they last, pictures are few.
+        let stalls = self.recent.iter().filter(|&&ms| ms > STALL_MS).count();
+        if stalls >= STALLS {
+            let pictures = self.recent.len();
+            return Some(format!(
+                "{stalls} of the last {pictures} pictures took over {STALL_MS} ms"
+            ));
+        }
+        if self.recent.len() < WATCHED {
+            return None;
+        }
+        let typical = median(&mut self.recent.iter().copied().collect::<Vec<_>>());
+        (typical > BUDGET_MS)
+            .then(|| format!("{typical:.1} ms per picture lately, over the {BUDGET_MS} ms budget"))
+    }
+}
+
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
     values.get(values.len() / 2).copied().unwrap_or_default()
@@ -158,5 +200,39 @@ mod tests {
             .map(|_| trial.cpu(Duration::from_millis(7)))
             .last();
         assert!(matches!(last, Some(Verdict::Keep { .. })));
+    }
+
+    #[test]
+    fn the_watch_hands_over_on_slow_or_stalling_pictures() {
+        let mut watch = Watch::default();
+        for _ in 0..500 {
+            assert_eq!(watch.add(Duration::from_millis(6)), None);
+        }
+        // Old stalls drop out of the window.
+        for _ in 0..3 {
+            assert_eq!(watch.add(Duration::from_millis(80)), None);
+        }
+        for _ in 0..WATCHED {
+            assert_eq!(watch.add(Duration::from_millis(6)), None);
+        }
+        // Three stalls are bad luck, the fourth a pattern.
+        for _ in 0..3 {
+            assert_eq!(watch.add(Duration::from_millis(80)), None);
+        }
+        assert!(watch.add(Duration::from_millis(80)).is_some());
+
+        let mut watch = Watch::default();
+        let verdicts: Vec<Option<String>> = (0..WATCHED)
+            .map(|_| watch.add(Duration::from_millis(15)))
+            .collect();
+        assert!(verdicts[..WATCHED - 1].iter().all(Option::is_none));
+        assert!(verdicts[WATCHED - 1].is_some());
+
+        // Stalls right from the start count without waiting for a full window.
+        let mut watch = Watch::default();
+        let stalled: Vec<bool> = (0..STALLS)
+            .map(|_| watch.add(Duration::from_millis(100)).is_some())
+            .collect();
+        assert_eq!(stalled.last(), Some(&true));
     }
 }

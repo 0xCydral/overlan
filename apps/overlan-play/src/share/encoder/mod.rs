@@ -6,7 +6,9 @@
 //! The hardware encoder is only kept while it helps: if it cannot be set
 //! up, fails a picture, or turns out slower than the CPU in its first
 //! seconds ([`trial`]), the CPU encoder takes over at once with a key
-//! picture, and the hardware one is not tried again while the program runs.
+//! picture. After a failure the hardware encoder is not tried again while
+//! the program runs; after proving too slow, not for pictures up to that
+//! size.
 //!
 //! `OVERLAN_PLAY_ENCODER=cpu|hardware|auto` (default `auto`) picks the
 //! encoder for tests; `hardware` skips the speed check. For fallback drills,
@@ -240,11 +242,16 @@ mod hardware {
 
     use super::cpu::Cpu;
     use super::media_foundation::Hardware;
-    use super::trial::{Trial, Verdict};
+    use super::trial::{Trial, Verdict, Watch};
     use super::{Backend, bits_per_second};
 
-    /// Why the hardware encoder is not tried again while the program runs.
+    /// Why the hardware encoder is not tried again while the program runs:
+    /// it failed.
     static RULED_OUT: Mutex<Option<String>> = Mutex::new(None);
+    /// The largest picture (in pixels) the hardware encoder was too slow
+    /// for, and why: it is not tried again for pictures up to that size
+    /// (larger ones cost the CPU more, so it may well win there).
+    static TOO_SLOW: Mutex<Option<(u32, String)>> = Mutex::new(None);
 
     fn rule_out(reason: &str) {
         RULED_OUT
@@ -253,8 +260,22 @@ mod hardware {
             .get_or_insert_with(|| reason.to_owned());
     }
 
-    fn ruled_out() -> Option<String> {
-        RULED_OUT.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    fn too_slow(size: (u32, u32), reason: &str) {
+        let mut slow = TOO_SLOW.lock().unwrap_or_else(PoisonError::into_inner);
+        if slow.as_ref().is_none_or(|(pixels, _)| *pixels < size.0 * size.1) {
+            *slow = Some((size.0 * size.1, format!("too slow: {reason}")));
+        }
+    }
+
+    /// Why the hardware encoder is not to be tried for `size` pictures.
+    fn ruled_out(size: (u32, u32)) -> Option<String> {
+        let failed = RULED_OUT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        failed.or_else(|| {
+            let slow = TOO_SLOW.lock().unwrap_or_else(PoisonError::into_inner);
+            slow.as_ref()
+                .filter(|(pixels, _)| size.0 * size.1 <= *pixels)
+                .map(|(_, reason)| reason.clone())
+        })
     }
 
     /// `OVERLAN_PLAY_ENCODER_FAIL_AFTER`: a failure drill.
@@ -271,7 +292,7 @@ mod hardware {
     /// `timed`: dropped if it turns out slower than the CPU.
     pub(super) fn start(size: (u32, u32), bps: u32, timed: bool) -> Option<Backend> {
         let (width, height) = size;
-        if let Some(reason) = ruled_out() {
+        if let Some(reason) = ruled_out(size) {
             tracing::info!(width, height, %reason, "video encoder: OpenH264 on the CPU (the hardware encoder was dropped)");
             return None;
         }
@@ -305,6 +326,8 @@ mod hardware {
         trial: Option<Trial>,
         /// The CPU encoder it is compared with.
         rival: Option<Cpu>,
+        /// Its timings after the trial.
+        watch: Option<Watch>,
         /// Pictures encoded.
         pictures: u64,
         /// A drill: fail after this many pictures.
@@ -326,6 +349,7 @@ mod hardware {
                 encoder,
                 trial: timed.then(Trial::default),
                 rival: None,
+                watch: None,
                 pictures: 0,
                 fail_after: fail_after(),
             }
@@ -393,16 +417,22 @@ mod hardware {
         /// Times the picture just encoded in `took`; a CPU encoder when it
         /// should take over.
         fn judge(&mut self, pixels: &[u32], took: std::time::Duration, scale: f64) -> Option<Cpu> {
-            let trial = self.trial.as_mut()?;
-            let verdict = match &mut self.rival {
-                Some(rival) => {
-                    let begun = Instant::now();
-                    if let Err(error) = rival.encode(pixels, false) {
-                        tracing::debug!("{error:#}");
+            let verdict = if let Some(trial) = &mut self.trial {
+                match &mut self.rival {
+                    Some(rival) => {
+                        let begun = Instant::now();
+                        if let Err(error) = rival.encode(pixels, false) {
+                            tracing::debug!("{error:#}");
+                        }
+                        trial.cpu(begun.elapsed())
                     }
-                    trial.cpu(begun.elapsed())
+                    None => trial.hardware(took, Instant::now()),
                 }
-                None => trial.hardware(took, Instant::now()),
+            } else {
+                match self.watch.as_mut()?.add(took) {
+                    Some(reason) => Verdict::TooSlow { reason },
+                    None => Verdict::Wait,
+                }
             };
             match verdict {
                 Verdict::Wait => None,
@@ -428,6 +458,7 @@ mod hardware {
                     );
                     self.trial = None;
                     self.rival = None;
+                    self.watch = Some(Watch::default());
                     None
                 }
                 Verdict::TooSlow { reason } => {
@@ -436,8 +467,9 @@ mod hardware {
                         %reason,
                         "the hardware encoder is too slow here: OpenH264 on the CPU takes over"
                     );
-                    rule_out(&format!("too slow: {reason}"));
+                    too_slow(self.encoder.size(), &reason);
                     self.trial = None;
+                    self.watch = None;
                     self.cpu(scale)
                         .inspect_err(|error| tracing::error!("{error:#}"))
                         .ok()

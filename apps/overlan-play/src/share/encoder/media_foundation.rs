@@ -64,8 +64,9 @@ const WAIT: Duration = Duration::from_millis(250);
 
 /// A hardware H.264 encoder at one picture size.
 pub(super) struct Hardware {
-    transform: IMFTransform,
-    codec: ICodecAPI,
+    // Released on a thread of their own (see `Drop`).
+    transform: ManuallyDrop<IMFTransform>,
+    codec: ManuallyDrop<ICodecAPI>,
     /// The encoder's events, for an asynchronous one.
     events: Option<Events>,
     name: String,
@@ -110,8 +111,10 @@ impl Hardware {
                 Err(error) => {
                     tracing::info!(encoder = %name, "hardware encoder unsuitable: {error:#}");
                     refused.push(format!("{name}: {error:#}"));
-                    // SAFETY: plain COM call; the encoder is no longer used.
-                    let _ = unsafe { activate.ShutdownObject() };
+                    in_background(Free(activate), |activate| {
+                        // SAFETY: plain COM call; the encoder is no longer used.
+                        let _ = unsafe { activate.ShutdownObject() };
+                    });
                 }
             }
         }
@@ -221,8 +224,8 @@ impl Hardware {
                 "hardware encoder set up"
             );
             Ok(Self {
-                transform,
-                codec,
+                transform: ManuallyDrop::new(transform),
+                codec: ManuallyDrop::new(codec),
                 events,
                 name,
                 size,
@@ -400,16 +403,46 @@ impl Hardware {
 }
 
 impl Drop for Hardware {
+    /// Shuts the encoder down on a thread of its own: that waits for the
+    /// driver, which may be stuck or starved (often why the encoder is being
+    /// dropped), and must not hold up the game (it once took 18 s with the
+    /// CPU saturated).
     fn drop(&mut self) {
-        // SAFETY: plain COM calls; shutting the encoder down also ends the
-        // event thread's wait.
-        unsafe {
-            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
-                let _ = shutdown.Shutdown();
+        // SAFETY: taken once, here, and not used again.
+        let (transform, codec) = unsafe {
+            (
+                ManuallyDrop::take(&mut self.transform),
+                ManuallyDrop::take(&mut self.codec),
+            )
+        };
+        let inputs = std::mem::take(&mut self.inputs);
+        in_background(Free((transform, codec, inputs)), |(transform, codec, inputs)| {
+            // SAFETY: plain COM calls; shutting the encoder down also ends
+            // the event thread's wait.
+            unsafe {
+                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                if let Ok(shutdown) = transform.cast::<IMFShutdown>() {
+                    let _ = shutdown.Shutdown();
+                }
             }
-        }
+            // The last references go here too.
+            drop((inputs, codec, transform));
+        });
+    }
+}
+
+/// Runs `work` on `object` on a thread of its own.
+fn in_background<T: 'static>(object: Free<T>, work: impl FnOnce(T) + Send + 'static) {
+    let spawned = std::thread::Builder::new()
+        .name("encoder teardown".to_owned())
+        .spawn(move || {
+            let object = object;
+            start_com();
+            work(object.0);
+        });
+    if let Err(error) = spawned {
+        tracing::debug!(%error, "cannot start the encoder teardown thread");
     }
 }
 
@@ -429,16 +462,17 @@ struct Events {
     have_output: u32,
 }
 
-/// The encoder's event queue, moved to the event thread.
-struct Queue(IMFMediaEventGenerator);
+/// A Media Foundation object moved to another thread.
+struct Free<T>(T);
 
-// SAFETY: Media Foundation event queues are free-threaded.
-unsafe impl Send for Queue {}
+// SAFETY: only used for Media Foundation objects (and groups of them),
+// which are free-threaded.
+unsafe impl<T> Send for Free<T> {}
 
 impl Events {
     fn listen(queue: &IMFMediaEventGenerator) -> Result<Self> {
         let (sender, receiver) = mpsc::channel();
-        let queue = Queue(queue.clone());
+        let queue = Free(queue.clone());
         std::thread::Builder::new()
             .name("encoder events".to_owned())
             .spawn(move || {
