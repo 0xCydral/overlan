@@ -317,18 +317,31 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream)> {
         Some(game) => overlan_lobby::fingerprint(game).context("cannot read the game")?,
         None => overlan_lobby::NO_GAME.to_owned(),
     };
-    let core = match &args.core {
-        Some(core) => core_identity(core)?,
-        None => overlan_lobby::NO_GAME.to_owned(),
+    let cores = match &args.core {
+        Some(core) => join_identities(core)?,
+        None => vec![overlan_lobby::NO_GAME.to_owned()],
     };
     tracing::info!(%room, "joining the game room");
-    let who = Joiner {
-        game: &game,
-        core: &core,
-        udp_port: args.udp_port,
-        name: &player_name(args),
-    };
-    let joined = overlan_lobby::join(room, who, JOIN_PATIENCE)?;
+    let mut joined = None;
+    for (attempt, core) in cores.iter().enumerate() {
+        let who = Joiner {
+            game: &game,
+            core,
+            udp_port: args.udp_port,
+            name: &player_name(args),
+        };
+        match overlan_lobby::join(room, who, JOIN_PATIENCE) {
+            // The room may link fewer DS consoles (see `pair::identity_suffix`).
+            Err(overlan_lobby::Error::Refused(Refusal::DifferentCore)) if attempt + 1 < cores.len() => {
+                tracing::info!("the room needs another way of linking the consoles: trying that");
+            }
+            other => {
+                joined = Some(other?);
+                break;
+            }
+        }
+    }
+    let joined = joined.context("no way of joining the room")?;
     tracing::info!(mode = ?joined.0.mode, player = joined.0.player, "seat taken");
     if joined.0.mode != Mode::Share && args.game.is_none() {
         bail!("this game is played on every PC: a copy of it is needed");
@@ -361,20 +374,35 @@ fn guest_session(
     })
 }
 
-/// What tells two emulators apart in a game room: the core file's
-/// fingerprint, or the built-in link's name and version.
-fn core_identity(core: &Path) -> Result<String> {
+/// What tells two emulators apart in a game room of `players` players: the
+/// core file's fingerprint, or the built-in link's name and version.
+fn core_identity(core: &Path, players: usize) -> Result<String> {
     if gba::is_builtin(core) {
         return Ok(gba::IDENTITY.to_owned());
     }
     let fingerprint = overlan_lobby::fingerprint(core).context("cannot read the core")?;
     Ok(if pair::supported(core) {
-        // Older players link their DS over the network instead: they
-        // cannot join (and are told their emulator differs).
-        format!("{fingerprint}{}", pair::IDENTITY_SUFFIX)
+        // Older players link their DS over the network instead (or only
+        // two consoles): they cannot join (and are told their emulator
+        // differs).
+        format!("{fingerprint}{}", pair::identity_suffix(players))
     } else {
         fingerprint
     })
+}
+
+/// What a joiner offers a room, most capable first: a DS first takes a seat
+/// in a room of up to four players, then in one of two (see
+/// [`pair::identity_suffix`]).
+fn join_identities(core: &Path) -> Result<Vec<String>> {
+    if !pair::supported(core) {
+        return Ok(vec![core_identity(core, 2)?]);
+    }
+    let fingerprint = overlan_lobby::fingerprint(core).context("cannot read the core")?;
+    Ok(pair::JOIN_SUFFIXES
+        .iter()
+        .map(|suffix| format!("{fingerprint}{suffix}"))
+        .collect())
 }
 
 fn host_session(
@@ -408,7 +436,7 @@ fn host_session(
         console: args.console.clone(),
         game: overlan_lobby::fingerprint(game).context("cannot read the game")?,
         size: std::fs::metadata(game).context("cannot read the game")?.len(),
-        core: core_identity(core)?,
+        core: core_identity(core, usize::from(args.players))?,
         mode,
         udp_port: args.udp_port,
         delay: args.delay,

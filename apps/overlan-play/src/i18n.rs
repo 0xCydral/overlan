@@ -159,6 +159,15 @@ catalog! {
         "Waiting for the connection to recover\u{2026}",
         "Esperando a que la conexi\u{f3}n se recupere\u{2026}"
     ),
+    StalledTitle => ("Waiting for {name}", "Esperando a {name}"),
+    StalledBody => (
+        "Their connection dropped. The game goes on without them in {n} s.",
+        "Se cort\u{f3} su conexi\u{f3}n. La partida sigue sin esa persona en {n} s."
+    ),
+    StalledBodySoon => (
+        "Their connection dropped. The game goes on without them.",
+        "Se cort\u{f3} su conexi\u{f3}n. La partida sigue sin esa persona."
+    ),
     LeftTitle => ("Everyone left", "Todos salieron"),
     LeftBody => (
         "You can keep playing or close the window.",
@@ -267,6 +276,10 @@ catalog! {
         "{game} \u{b7} Compartiendo con {n} amigos"
     ),
     TitleUnstable => ("{game} \u{b7} Unstable connection\u{2026}", "{game} \u{b7} Conexi\u{f3}n inestable\u{2026}"),
+    TitleStalled => (
+        "{game} \u{b7} Waiting for {name}\u{2026}",
+        "{game} \u{b7} Esperando a {name}\u{2026}"
+    ),
     TitleLeft => ("{game} \u{b7} Everyone left the game", "{game} \u{b7} Todos salieron de la partida"),
     TitleClosed => ("{game} \u{b7} The host closed the room", "{game} \u{b7} El anfitri\u{f3}n cerr\u{f3} la sala"),
     TitleHostLeft => ("{game} \u{b7} The host left the game", "{game} \u{b7} El anfitri\u{f3}n sali\u{f3} de la partida"),
@@ -278,6 +291,10 @@ catalog! {
     // Notices.
     ToastJoined => ("{name} joined", "{name} entr\u{f3}"),
     ToastLeft => ("{name} left the game", "{name} sali\u{f3} de la partida"),
+    ToastLeftIdle => (
+        "{name} left the game: their console stays idle",
+        "{name} sali\u{f3} de la partida: su consola queda inactiva"
+    ),
     ToastHostClosed => ("The host closed the room", "El anfitri\u{f3}n cerr\u{f3} la sala"),
     ToastGo => ("Let's play!", "\u{a1}A jugar!"),
     ToastSlowLink => (
@@ -453,6 +470,7 @@ catalog! {
     RowLoss => ("Loss", "P\u{e9}rdida"),
     RowInputDelay => ("Input delay", "Retardo entrada"),
     RowWaits => ("Waits", "Esperas"),
+    RowConsoles => ("Consoles", "Consolas"),
     RowStalls => ("Stalls", "Paradas"),
     RewindsValue => (
         "{rate}/s \u{b7} {replayed} f/s \u{b7} max {deepest} f",

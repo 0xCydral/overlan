@@ -35,6 +35,14 @@ const NOTIFY_AFTER: Duration = Duration::from_secs(1);
 /// Quitting is noticed at once through the room, so this only covers a
 /// network that broke.
 const DROP_AFTER: Duration = Duration::from_secs(8);
+/// In a DS game of three or more the others stand still while someone's
+/// connection is down, so a player silent this long is dropped sooner.
+const LOCKSTEP_DROP_AFTER: Duration = Duration::from_secs(5);
+/// A player who quit is dropped after this long at least, and at most the
+/// next one: the last buttons they sent may still be on their way, and
+/// every PC must drop them at the same frame (see `Rollback::drop_player`).
+const SETTLE_MIN: Duration = Duration::from_millis(300);
+const SETTLE_MAX: Duration = Duration::from_millis(1500);
 /// Every this many frames the games compare fingerprints of their state
 /// (desync detection).
 const CHECK_EVERY: i32 = 60;
@@ -110,6 +118,10 @@ pub(crate) struct Rollback {
     rates: Rates,
     /// How fast this PC's game runs.
     own_rate: Option<FrameRate>,
+    /// Players who quit and wait to be dropped (see `drop_player`).
+    leaving: Vec<(usize, Instant)>,
+    /// When the game gives up on each player whose connection is down.
+    deadlines: Vec<Option<Instant>>,
 }
 
 /// A game that cannot rewind (every player's DS runs on every PC, see
@@ -148,6 +160,13 @@ const LOCKSTEP_CHECK_EVERY: u32 = 60;
 const LOCKSTEP_CALM_CHECKS: u32 = 5;
 /// Ping (ms) to spare before a lockstep delay shrinks.
 const LOCKSTEP_SHRINK_ROOM_MS: u32 = 10;
+
+/// How long a player who quit is waited for (see `Rollback::drop_player`):
+/// the longest trip a packet of theirs may still be on, there and back,
+/// plus a little.
+fn settle_time(worst_ping_ms: u32) -> Duration {
+    Duration::from_millis(u64::from(worst_ping_ms) * 2 + 200).clamp(SETTLE_MIN, SETTLE_MAX)
+}
 
 /// Frames of input delay a lockstep game needs at `ping_ms`: the trip one
 /// way, plus a frame of slack for jitter.
@@ -232,7 +251,11 @@ impl Rollback {
             .with_fps(fps)?
             .with_input_delay(delay)
             .with_disconnect_notify_delay(NOTIFY_AFTER)
-            .with_disconnect_timeout(DROP_AFTER)
+            .with_disconnect_timeout(if lockstep && players.len() > 2 {
+                LOCKSTEP_DROP_AFTER
+            } else {
+                DROP_AFTER
+            })
             // Lockstep saves no states, but fingerprints all the same (see
             // `run_in_lockstep`).
             .with_desync_detection_mode(DesyncDetection::On {
@@ -297,6 +320,8 @@ impl Rollback {
             frame_rate,
             rates: Rates::default(),
             own_rate: None,
+            leaving: Vec::new(),
+            deadlines: vec![None; count],
         })
     }
 
@@ -364,6 +389,7 @@ impl Rollback {
     pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<u32> {
         self.rewound = false;
         self.watch_seats();
+        self.settle_drops();
         self.session.poll_remote_clients();
         self.handle_events();
         self.check_patience();
@@ -558,19 +584,83 @@ impl Rollback {
         }
     }
 
+    /// Whether every PC must drop a player at the same frame: in a DS game
+    /// of three or more, each PC runs every console, and none can rewind to
+    /// undo a frame run with buttons that not everyone got.
+    fn agrees_on_drops(&self) -> bool {
+        self.lockstep.is_some() && self.players.len() > 2
+    }
+
     /// Player `handle` is out of the game: their character stands still and
     /// the others play on.
+    ///
+    /// When they quit, their last buttons may still be on the way to some
+    /// PCs and not to others, and a PC that drops them early replaces those
+    /// with blanks the others did not use. So a DS game of three or more
+    /// first waits until the network has delivered what it will (see
+    /// [`Self::settle_drops`]); the game stands still meanwhile, as it does
+    /// for any missing button.
     fn drop_player(&mut self, handle: usize) {
         self.seats.retain(|(h, _)| *h != handle);
         if handle == self.local || self.reach.get(handle).is_none_or(|r| *r == Reach::Left) {
             return;
         }
+        if self.agrees_on_drops() {
+            if self.leaving.iter().all(|(h, _)| *h != handle) {
+                let worst = (0..self.players.len())
+                    .filter_map(|h| self.ping(h))
+                    .max()
+                    .unwrap_or(0);
+                let settle = settle_time(worst);
+                let at = Instant::now() + settle;
+                self.leaving.push((handle, at));
+                self.deadlines[handle] = Some(at);
+                self.reach[handle] = Reach::Unstable;
+                tracing::info!(
+                    player = handle + 1,
+                    ?settle,
+                    "a player quit: waiting for their last buttons"
+                );
+            }
+            return;
+        }
+        self.finish_drop(handle);
+    }
+
+    /// Drops the players whose wait is over.
+    fn settle_drops(&mut self) {
+        let now = Instant::now();
+        let due: Vec<usize> = self
+            .leaving
+            .iter()
+            .filter(|(_, at)| *at <= now)
+            .map(|(handle, _)| *handle)
+            .collect();
+        self.leaving.retain(|(_, at)| *at > now);
+        for handle in due {
+            self.finish_drop(handle);
+        }
+    }
+
+    /// Takes player `handle` out of the game for good.
+    fn finish_drop(&mut self, handle: usize) {
+        self.seats.retain(|(h, _)| *h != handle);
+        if handle == self.local || self.reach.get(handle).is_none_or(|r| *r == Reach::Left) {
+            return;
+        }
+        self.leaving.retain(|(h, _)| *h != handle);
+        self.deadlines[handle] = None;
         // Already dropped by GGRS itself when it timed out: nothing to do.
         let _ = self.session.disconnect_player(handle);
         self.reach[handle] = Reach::Left;
         self.rates.forget(speed::wire_number(handle + 1));
         tracing::info!(player = handle + 1, "a player left");
-        self.news.push(News::Left(self.players[handle].name.clone()));
+        let name = self.players[handle].name.clone();
+        self.news.push(if self.agrees_on_drops() {
+            News::LeftIdle(name)
+        } else {
+            News::Left(name)
+        });
         if self.hosting {
             #[allow(clippy::cast_possible_truncation)] // at most a handful of players
             let notice = Notice::Left {
@@ -594,6 +684,7 @@ impl Rollback {
                 GgrsEvent::NetworkResumed { addr } => {
                     tracing::info!(%addr, "connection back");
                     self.set_reach(addr, Reach::Playing);
+                    self.set_deadline(addr, None);
                 }
                 GgrsEvent::NetworkInterrupted {
                     addr,
@@ -601,11 +692,13 @@ impl Rollback {
                 } => {
                     tracing::warn!(%addr, disconnect_timeout, "no packets from a player");
                     self.set_reach(addr, Reach::Unstable);
+                    let left = Duration::from_millis(u64::try_from(disconnect_timeout).unwrap_or(0));
+                    self.set_deadline(addr, Some(Instant::now() + left));
                 }
                 GgrsEvent::Disconnected { addr } => {
                     tracing::info!(%addr, "a player stopped answering");
                     for handle in self.session.handles_by_address(addr) {
-                        self.drop_player(handle);
+                        self.finish_drop(handle);
                     }
                 }
                 GgrsEvent::WaitRecommendation { skip_frames } => {
@@ -616,6 +709,17 @@ impl Rollback {
                     tracing::error!(frame, %addr, "the games no longer match");
                     self.desynced = true;
                 }
+            }
+        }
+    }
+
+    /// Remembers when the game gives up on the players at `addr`.
+    fn set_deadline(&mut self, addr: SocketAddr, at: Option<Instant>) {
+        for handle in self.session.handles_by_address(addr) {
+            if self.leaving.iter().all(|(h, _)| *h != handle)
+                && let Some(deadline) = self.deadlines.get_mut(handle)
+            {
+                *deadline = at;
             }
         }
     }
@@ -641,7 +745,7 @@ impl Rollback {
             .collect();
         for handle in stuck {
             tracing::warn!(player = handle + 1, "never reached: playing without them");
-            self.drop_player(handle);
+            self.finish_drop(handle);
         }
     }
 
@@ -655,6 +759,20 @@ impl Rollback {
         }
         if remotes().all(|h| self.reach[h] == Reach::Left) {
             return Status::Left;
+        }
+        if self.agrees_on_drops()
+            && let Some((handle, deadline)) = remotes()
+                .filter(|&h| self.reach[h] == Reach::Unstable)
+                .filter_map(|h| self.deadlines[h].map(|at| (h, at)))
+                .min_by_key(|&(_, at)| at)
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // Rounded up, so the count ends at 1 and not at 0.
+            let seconds = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+            return Status::Stalled {
+                name: self.players[handle].name.clone(),
+                seconds: Some(seconds).filter(|s| *s > 0),
+            };
         }
         if remotes().any(|h| self.reach[h] == Reach::Unstable) {
             return Status::Unstable;
@@ -1052,6 +1170,14 @@ pub(crate) fn checksum(state: &[u8]) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_player_who_quit_is_waited_for_as_long_as_their_buttons_may_travel() {
+        assert_eq!(settle_time(0), Duration::from_millis(300));
+        assert_eq!(settle_time(60), Duration::from_millis(320));
+        assert_eq!(settle_time(150), Duration::from_millis(500));
+        assert_eq!(settle_time(5_000), SETTLE_MAX);
+    }
 
     #[test]
     fn lockstep_delay_covers_the_trip_one_way() {

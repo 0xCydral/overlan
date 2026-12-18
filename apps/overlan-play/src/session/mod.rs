@@ -42,6 +42,9 @@ pub(crate) enum Status {
     Watching { ping_ms: Option<u32> },
     /// Someone's connection is shaky.
     Unstable,
+    /// A DS game of three or more waits for `name`, whose connection
+    /// dropped; the game goes on without them in `seconds` (when known).
+    Stalled { name: String, seconds: Option<u32> },
     /// Every other player left.
     Left,
     /// The host closed the room before the game started.
@@ -57,6 +60,8 @@ pub(crate) enum Status {
 pub(crate) enum News {
     Joined(String),
     Left(String),
+    /// A player left a game whose consoles all run here: theirs stays idle.
+    LeftIdle(String),
     HostClosed,
     /// A notice about the picture quality, already worded.
     Quality(String),

@@ -13,6 +13,7 @@ mod pads;
 mod snapshots;
 mod text;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -243,7 +244,7 @@ impl Overlay {
         } else if let Some((title, message, tone)) = banner(&facts.status)
             && (facts.fresh || !matches!(facts.status, Status::Left))
         {
-            painter.banner(title, message, tone);
+            painter.banner(&title, &message, tone);
         }
         if !lobby && facts.menu.is_none() && facts.settings.show_players && facts.players.len() > 1 {
             painter.players(&facts.players);
@@ -266,15 +267,24 @@ impl Overlay {
 }
 
 /// The message for a status that needs one: title, text and colour.
-fn banner(status: &Status) -> Option<(&'static str, &'static str, u32)> {
+fn banner(status: &Status) -> Option<(Cow<'static, str>, Cow<'static, str>, u32)> {
+    let fixed = |title: Key, body: Key, tone| (Cow::Borrowed(t(title)), Cow::Borrowed(t(body)), tone);
     Some(match status {
-        Status::Connecting => (t(Key::ConnectingTitle), t(Key::ConnectingBody), color::ACCENT),
-        Status::Waiting => (t(Key::WaitingTitle), t(Key::WaitingBody), color::ACCENT),
-        Status::Unstable => (t(Key::UnstableTitle), t(Key::UnstableBody), color::WARN),
-        Status::Left => (t(Key::LeftTitle), t(Key::LeftBody), color::MUTED),
-        Status::Closed => (t(Key::ClosedTitle), t(Key::ClosedBody), color::DANGER),
-        Status::HostLeft => (t(Key::HostLeftTitle), t(Key::HostLeftBody), color::MUTED),
-        Status::Desynced => (t(Key::DesyncedTitle), t(Key::DesyncedBody), color::DANGER),
+        Status::Connecting => fixed(Key::ConnectingTitle, Key::ConnectingBody, color::ACCENT),
+        Status::Waiting => fixed(Key::WaitingTitle, Key::WaitingBody, color::ACCENT),
+        Status::Unstable => fixed(Key::UnstableTitle, Key::UnstableBody, color::WARN),
+        Status::Stalled { name, seconds } => (
+            Cow::Owned(tf(Key::StalledTitle, &[("name", name)])),
+            seconds.map_or_else(
+                || Cow::Borrowed(t(Key::StalledBodySoon)),
+                |n| Cow::Owned(tn(Key::StalledBody, n)),
+            ),
+            color::WARN,
+        ),
+        Status::Left => fixed(Key::LeftTitle, Key::LeftBody, color::MUTED),
+        Status::Closed => fixed(Key::ClosedTitle, Key::ClosedBody, color::DANGER),
+        Status::HostLeft => fixed(Key::HostLeftTitle, Key::HostLeftBody, color::MUTED),
+        Status::Desynced => fixed(Key::DesyncedTitle, Key::DesyncedBody, color::DANGER),
         _ => return None,
     })
 }
