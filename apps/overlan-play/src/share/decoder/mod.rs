@@ -148,6 +148,8 @@ impl Default for Compared {
 /// The viewer's decoder.
 pub(crate) struct ViewerDecoder {
     cpu: VideoDecoder,
+    // Only the card decoders (Windows) are chosen between.
+    #[cfg_attr(not(windows), allow(dead_code))]
     choice: Choice,
     stage: Stage,
     #[cfg(windows)]

@@ -871,14 +871,11 @@ async fn a_server_without_reports_makes_the_member_keep_them() {
         "{answer:?}"
     );
     // The network keeps working as before.
-    assert!(
-        member
-            .state()
-            .await
-            .members
-            .iter()
-            .any(|m| m.name == "Ana" && m.online)
-    );
+    member
+        .wait_for("the owner online", |s| {
+            s.members.iter().any(|m| m.name == "Ana" && m.online)
+        })
+        .await;
     owner.stop().await;
     member.stop().await;
     server.stop().await;
