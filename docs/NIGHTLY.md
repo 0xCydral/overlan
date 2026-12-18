@@ -22,10 +22,13 @@ does not downgrade, reinstall an equal version or disable an installed feature.
 
 Use the workspace Rust toolchain, the platform dependencies from
 `.github/workflows/build.yml` and a checkout with the pinned mGBA submodule.
-Use separate output directories to keep the two players apart:
+Use separate output directories to keep the two players apart. The branch makes
+the difference: build the first from `main` and the second from `nightly`.
 
 ```sh
+git switch main
 cargo build --locked --release --target-dir target/stable -p overlan-play
+git switch nightly
 cargo build --locked --release --target-dir target/nightly -p overlan-play
 cargo test --locked -p overlan-update -p overlan-sign -p overlan-ipc
 cargo test --locked -p overlan-service updater

@@ -6,7 +6,8 @@ Scope: one end-to-end vertical slice, including tests, release tooling and docum
 Route: delegated direct, one writer for linked changes across Rust crates and release packaging. Estimate 12 rounds including checks. Delivery: single-pr strategy, local only, no publishing. Forecast 700 authored lines; 1,350 authored lines including tracking notes, excluding the generated lockfile. Keep the trust and release path coherent even if above 400 lines.
 Recovery: odd/tasks/overlan-nightly.md; Engram odd/overlan-nightly/tasks.
 
-- [ ] N1. Deliver a selectable, signed Nightly build with per-viewer congestion control.
+- [ ] N1. Deliver a selectable, signed Nightly build.
+  - Changed 2026-12-18: our per-viewer congestion control and its build-time player feature were dropped, because upstream v0.16.0 gives a weak viewer its own lighter stream. Do not rebuild them; the lines below about them are history.
   - Stable default, preserve old manifest signatures. Reject cross-feed installs, invalid URLs and non-newer versions. Persist in service; invalidate incompatible staged data even on restart.
   - Settings in existing locales and IPC; do not offer an unsupported switch. Nightly release procedure must not publish to Stable or push main.
   - Build-time Nightly player feature only. Separate viewer congestion histories, ignore expired samples, protect healthy repairs while keeping one shared encoder. No rollback or wire changes.
