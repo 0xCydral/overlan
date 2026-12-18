@@ -84,6 +84,8 @@ pub(crate) enum Item {
     Controls,
     /// "Configurar mando".
     PadSetup,
+    /// How the Wii remote of port `.0` (0-based) is held.
+    Wiimote(u8),
     Quit,
 }
 
@@ -147,6 +149,8 @@ pub(crate) struct Facts {
     pub(crate) nerd: Option<std::sync::Arc<nerd::View>>,
     /// What the menu says about the picture quality (only while it is open).
     pub(crate) quality: QualityNote,
+    /// How each player holds the Wii remote (empty unless this is a Wii game).
+    pub(crate) styles: Vec<crate::wiimote::Style>,
 }
 
 /// The lines under the menu's entries about the shared picture: what a
@@ -350,6 +354,20 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
                 n => tn(Key::PadsMany, n),
             },
         ),
+        Item::Wiimote(port) => {
+            let style = facts.styles.get(usize::from(port)).copied().unwrap_or_default();
+            let value = format!("‹  {}  ›", t(style.key()));
+            // Everyone at a shared screen has a remote: say whose it is.
+            let value = if facts.styles.len() > 1 {
+                format!(
+                    "{} \u{b7} {value}",
+                    tn(Key::DefaultPlayerName, u32::from(port) + 1)
+                )
+            } else {
+                value
+            };
+            (t(Key::MenuWiimote), value)
+        }
         Item::Quit => (t(Key::MenuQuit), String::new()),
     }
 }
@@ -1032,7 +1050,7 @@ fn elide(text: &str, max: usize) -> String {
 
 /// The menu entries for a session: the picture quality only when sharing or
 /// watching a shared screen.
-pub(crate) fn items(sharing: bool, watching: bool) -> Vec<Item> {
+pub(crate) fn items(sharing: bool, watching: bool, wiimotes: usize) -> Vec<Item> {
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
     if sharing {
         items.push(Item::Quality);
@@ -1047,8 +1065,13 @@ pub(crate) fn items(sharing: bool, watching: bool) -> Vec<Item> {
         Item::Fullscreen,
         Item::Controls,
         Item::PadSetup,
-        Item::Quit,
     ]);
+    items.extend(
+        (0..wiimotes)
+            .filter_map(|port| u8::try_from(port).ok())
+            .map(Item::Wiimote),
+    );
+    items.push(Item::Quit);
     items
 }
 
@@ -1147,7 +1170,7 @@ mod tests {
             ],
             speeds: Vec::new(),
             settings: Settings::default(),
-            items: items(false, false),
+            items: items(false, false, 0),
             menu: None,
             fullscreen: false,
             paused: false,
@@ -1160,6 +1183,7 @@ mod tests {
             wizard: None,
             nerd: None,
             quality: QualityNote::default(),
+            styles: Vec::new(),
         }
     }
 
@@ -1237,9 +1261,19 @@ mod tests {
             viewer_note(&QualityView::default()).lines[0],
             "Recibes esperando la imagen…"
         );
-        assert_eq!(items(false, true)[3], Item::WatchQuality);
-        assert_eq!(items(true, false)[3], Item::Quality);
-        assert!(!items(false, false).contains(&Item::WatchQuality));
+        assert_eq!(items(false, true, 0)[3], Item::WatchQuality);
+        assert_eq!(items(true, false, 0)[3], Item::Quality);
+        assert!(!items(false, false, 0).contains(&Item::WatchQuality));
+        let wii = items(false, false, 2);
+        assert_eq!(
+            wii[wii.len() - 3..],
+            [Item::Wiimote(0), Item::Wiimote(1), Item::Quit]
+        );
+        assert!(
+            !items(false, false, 0)
+                .iter()
+                .any(|i| matches!(i, Item::Wiimote(_)))
+        );
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 

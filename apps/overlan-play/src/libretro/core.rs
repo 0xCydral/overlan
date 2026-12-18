@@ -274,6 +274,11 @@ impl Core {
         }
     }
 
+    /// Holds the Wii remote of `port` the way `style` says.
+    pub(crate) fn plug_wiimote(&mut self, port: usize, style: crate::wiimote::Style) {
+        self.plug(port, style.core_name());
+    }
+
     /// Plugs the device whose name contains `name` (any case) into `port`;
     /// an empty name means a plain joypad.
     fn plug(&mut self, port: usize, name: &str) {

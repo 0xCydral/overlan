@@ -39,6 +39,7 @@ use crate::settings::Settings;
 use crate::share::preference::Preference;
 use crate::share::quality::Quality;
 use crate::video::Presenter;
+use crate::wiimote::Style;
 
 /// How the picture reaches the window.
 #[derive(Debug)]
@@ -138,6 +139,8 @@ pub(crate) struct App {
     /// How Overlan carries the traffic to each player (see `route.rs`); it
     /// only runs while the advanced panel is shown.
     routes: Watcher,
+    /// How each of the four Wii remotes is held.
+    wiimotes: [Style; 4],
     /// The console's short id.
     console: Option<String>,
     /// Control is held (Ctrl+F3 is the advanced panel, F3 alone the speeds).
@@ -273,6 +276,14 @@ impl App {
         if let Some(viewer) = session.share_viewer() {
             viewer.set_preference(window.settings.watch_quality);
         }
+        let mut wiimotes = [Style::default(); 4];
+        wiimotes[0] = window.settings.wiimote_style;
+        if window.console.as_deref() == Some("wii")
+            && let Some(core) = &mut core
+            && wiimotes[0] != Style::default()
+        {
+            core.plug_wiimote(0, wiimotes[0]);
+        }
         tracing::debug!(console = ?window.console, "window ready");
         Self {
             session,
@@ -305,6 +316,7 @@ impl App {
             waiter: Waiter::new(),
             nerd: Nerd::new(),
             routes: Watcher::new(),
+            wiimotes,
             console: window.console,
             ctrl: false,
             error: None,
@@ -641,6 +653,7 @@ impl App {
         let size = window.inner_size();
         let sharing = self.session.shares();
         let watching = self.session.watches();
+        let wiimote_count = self.wiimote_count();
         let nerd = if self.settings.nerd {
             if self.nerd.due(now) {
                 let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
@@ -681,7 +694,7 @@ impl App {
             players: self.session.players(),
             speeds: self.session.speeds(),
             settings: self.settings.clone(),
-            items: overlay::items(sharing, watching),
+            items: overlay::items(sharing, watching, wiimote_count),
             menu: self.menu,
             fullscreen: window.fullscreen().is_some(),
             paused: self.menu.is_some() && self.session.can_pause(),
@@ -707,6 +720,7 @@ impl App {
             } else {
                 QualityNote::default()
             },
+            styles: self.wiimotes[..wiimote_count].to_vec(),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -749,7 +763,11 @@ impl App {
 
     /// Carries out a menu command.
     fn navigate(&mut self, nav: Nav, event_loop: &ActiveEventLoop) {
-        let items = overlay::items(self.session.shares(), self.session.watches());
+        let items = overlay::items(
+            self.session.shares(),
+            self.session.watches(),
+            self.wiimote_count(),
+        );
         let Some(menu) = &mut self.menu else {
             if nav == Nav::Toggle {
                 self.input.release_keys();
@@ -931,8 +949,33 @@ impl App {
                     menu.action = 0;
                 }
             }
+            Item::Wiimote(port) => self.change_wiimote(usize::from(port), forward),
             Item::Quit if nav == Nav::Accept => event_loop.exit(),
             Item::Resume | Item::Controls | Item::PadSetup | Item::Quit => {}
+        }
+    }
+
+    /// How many Wii remotes the menu lists: one for each player of a Wii
+    /// game (none for any other game).
+    fn wiimote_count(&self) -> usize {
+        if self.console.as_deref() != Some("wii") || self.core.is_none() {
+            return 0;
+        }
+        let last = self.session.players().iter().map(|p| p.number).max().unwrap_or(1);
+        last.clamp(1, self.wiimotes.len())
+    }
+
+    /// Holds the Wii remote of `port` another way.
+    fn change_wiimote(&mut self, port: usize, forward: bool) {
+        let Some(style) = self.wiimotes.get(port).map(|s| s.step(forward)) else {
+            return;
+        };
+        let Some(core) = &mut self.core else { return };
+        core.plug_wiimote(port, style);
+        self.wiimotes[port] = style;
+        if port == 0 {
+            self.settings.wiimote_style = style;
+            self.settings_changed();
         }
     }
 
@@ -987,7 +1030,11 @@ impl App {
                 self.settings_changed();
             }
             Step::Menu => {
-                let items = overlay::items(self.session.shares(), self.session.watches());
+                let items = overlay::items(
+                    self.session.shares(),
+                    self.session.watches(),
+                    self.wiimote_count(),
+                );
                 let selected = items
                     .iter()
                     .position(|i| matches!(i, Item::Quality | Item::WatchQuality))

@@ -61,7 +61,7 @@ fn facts(status: Status) -> Facts {
         ],
         speeds: vec![speed(1, "Jean", Some(60.0)), speed(2, "Ana", Some(59.7))],
         settings: Settings::default(),
-        items: items(false, false),
+        items: items(false, false, 0),
         menu: None,
         fullscreen: false,
         paused: false,
@@ -74,6 +74,7 @@ fn facts(status: Status) -> Facts {
         wizard: None,
         nerd: None,
         quality: QualityNote::default(),
+        styles: Vec::new(),
     }
 }
 
@@ -113,7 +114,7 @@ fn scenes() -> Vec<Scene> {
     solo_menu.paused = true;
     solo_menu.players.truncate(1);
     let mut share_menu = menu(facts(Status::Sharing { viewers: 2 }), 3);
-    share_menu.items = items(true, false);
+    share_menu.items = items(true, false, 0);
     share_menu.quality = host_note(&[
         ViewerQuality {
             player: 2,
@@ -138,7 +139,7 @@ fn scenes() -> Vec<Scene> {
         },
     ]);
     let mut watch_menu = menu(facts(Status::Watching { ping_ms: Some(60) }), 3);
-    watch_menu.items = items(false, true);
+    watch_menu.items = items(false, true, 0);
     watch_menu.settings.watch_quality = Preference::Max;
     watch_menu.quality = viewer_note(&view(Preference::Max, Which::Main, false));
     let mut watch_saver = watch_menu.clone();

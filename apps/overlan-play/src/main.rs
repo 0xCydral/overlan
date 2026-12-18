@@ -43,6 +43,7 @@ mod session;
 mod settings;
 mod share;
 mod video;
+mod wiimote;
 
 use std::path::{Path, PathBuf};
 

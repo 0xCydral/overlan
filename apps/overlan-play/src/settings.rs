@@ -39,6 +39,8 @@ pub(crate) struct Settings {
     /// The buttons the player set for a controller ("Configurar mando"), by
     /// the controller model's GUID: SDL mapping strings.
     pub(crate) pad_mappings: BTreeMap<String, String>,
+    /// How this player holds the Wii remote.
+    pub(crate) wiimote_style: crate::wiimote::Style,
 }
 
 impl Default for Settings {
@@ -54,6 +56,7 @@ impl Default for Settings {
             nerd: false,
             nerd_compact: false,
             pad_mappings: BTreeMap::new(),
+            wiimote_style: crate::wiimote::Style::default(),
         }
     }
 }
@@ -133,6 +136,7 @@ mod tests {
                 "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa,Pad,a:b1".to_owned(),
             )]),
+            wiimote_style: crate::wiimote::Style::Sideways,
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);
