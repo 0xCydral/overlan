@@ -28,6 +28,14 @@
 //! the bounded waits AMF's calls have (`QueryOutput`, `SubmitInput`).
 //! A refused bitrate rebuilds the encoder at most once every 10 seconds.
 //!
+//! Setting a native encoder up (test pictures and the reference check
+//! included) takes hundreds of milliseconds, so the game's thread never does
+//! it: a worker thread builds it ([`hardware::build_later`], one at a time),
+//! `OpenH264` (a few milliseconds) or the encoder already in use sends the
+//! pictures meanwhile, and the new encoder takes over at a key picture once
+//! it is ready. The crash note, the fallback order and the back-off are the
+//! same as ever; only the thread differs.
+//!
 //! `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` (default `auto`)
 //! picks the encoder for tests; everything but `auto` skips the speed
 //! check, and a named encoder is the only hardware one tried. For fallback
@@ -357,7 +365,10 @@ impl VideoEncoder {
             hardware::Poll::Ready(run, scale) => {
                 self.pending = None;
                 hardware::start_com();
-                tracing::info!(encoder = run.name(), "video encoder: the hardware encoder takes over");
+                tracing::info!(
+                    encoder = run.name(),
+                    "video encoder: the hardware encoder takes over"
+                );
                 self.backend = Backend::Hardware(run);
                 self.scale = scale;
                 self.key_next = true;
@@ -450,7 +461,8 @@ impl VideoEncoder {
                         // The next hardware encoder of the plan is set up on
                         // a worker thread; the CPU one takes the pictures
                         // meanwhile.
-                        self.pending = hardware::build_later(self.size, self.scale, retry.choice, Some(retry.after));
+                        self.pending =
+                            hardware::build_later(self.size, self.scale, retry.choice, Some(retry.after));
                     }
                     self.confirmed = None;
                     self.confirm_pending = None;
@@ -708,7 +720,12 @@ mod hardware {
     /// Starts setting up the first hardware encoder of `choice`'s plan (after
     /// `after`) for `size` pictures at `scale` times the usual bitrate on a
     /// thread of its own, so that the game's thread never waits for the driver.
-    pub(super) fn build_later(size: (u32, u32), scale: f64, choice: Choice, after: Option<Kind>) -> Option<Pending> {
+    pub(super) fn build_later(
+        size: (u32, u32),
+        scale: f64,
+        choice: Choice,
+        after: Option<Kind>,
+    ) -> Option<Pending> {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -875,7 +892,8 @@ mod hardware {
                             // Not even the CPU starts: the next hardware
                             // encoder, awaited (nothing else to encode with).
                             let never = AtomicBool::new(false);
-                            if let Some(run) = start_after(size, bps, self.choice, Some(retry.after), &never) {
+                            if let Some(run) = start_after(size, bps, self.choice, Some(retry.after), &never)
+                            {
                                 return Outcome::Failed(Backend::Hardware(Box::new(run)), None);
                             }
                             // Nothing else to do: no picture until the next
