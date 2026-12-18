@@ -1,14 +1,26 @@
 //! A network test hook: delays (and optionally jitters or drops) the
 //! game's outgoing UDP packets, so two copies of the player on one PC see
 //! an internet-like connection. Off unless `OVERLAN_PLAY_TEST_NET` is set,
-//! as `delay_ms[,jitter_ms[,loss_percent]]` (one way, this PC's sends).
+//! as `delay_ms[,jitter_ms[,loss_percent[,outage_from_s,outage_for_s]]]`
+//! (one way, this PC's sends).
+//!
+//! The outage cuts every packet this PC sends or receives from second
+//! `outage_from_s` for `outage_for_s` seconds, as a dropped Wi-Fi would
+//! (seconds count from the first time the hook is used; the seats' TCP
+//! connections are not touched).
+//!
+//! It covers the rollback game's socket ([`Socket`]) and the shared
+//! screen's ([`Udp`]).
 //!
 //! Held packets leave from a thread of their own at the time they are
 //! due, like a real link would deliver them, not at the game's next poll.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ggrs::{Message, NonBlockingSocket, UdpNonBlockingSocket};
@@ -16,75 +28,216 @@ use ggrs::{Message, NonBlockingSocket, UdpNonBlockingSocket};
 /// The game's socket, with the test conditions applied when asked for.
 pub(crate) struct Socket {
     inner: Arc<Mutex<UdpNonBlockingSocket>>,
-    /// The test conditions and the way to the sending thread, when on.
-    test: Option<(Conditions, Sender<Held>)>,
-    seed: u64,
+    /// The test conditions, when on.
+    test: Option<Impairment<Message>>,
 }
 
 /// A packet held back: when it leaves, what, where to.
-type Held = (Instant, Message, SocketAddr);
+type Held<P> = (Instant, P, SocketAddr);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Conditions {
     delay: Duration,
     jitter: Duration,
     loss: f64,
+    outage: Option<Outage>,
+}
+
+/// A stretch of time with no network, counted from [`origin`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Outage {
+    from: Duration,
+    length: Duration,
+}
+
+impl Outage {
+    fn on(self) -> bool {
+        let now = origin().elapsed();
+        now >= self.from && now < self.from + self.length
+    }
+}
+
+/// When the hook was first used: the outage's seconds count from here.
+fn origin() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+/// The conditions `OVERLAN_PLAY_TEST_NET` asks for, if it is set.
+fn from_env() -> Option<Conditions> {
+    static CONDITIONS: OnceLock<Option<Conditions>> = OnceLock::new();
+    *CONDITIONS.get_or_init(|| {
+        let conditions = std::env::var("OVERLAN_PLAY_TEST_NET")
+            .ok()
+            .and_then(|text| parse(&text))?;
+        origin();
+        Some(conditions)
+    })
+}
+
+/// Whether the test network is cut right now. The sockets above lose their
+/// packets then; this is for what opens connections of its own (a seat
+/// taken again), which would otherwise get through.
+pub(crate) fn outage() -> bool {
+    from_env()
+        .and_then(|conditions| conditions.outage)
+        .is_some_and(Outage::on)
+}
+
+/// What the test conditions do to one socket's packets: drop them, hold
+/// them back, or cut the link altogether. `P` is what the socket sends.
+#[derive(Debug)]
+struct Impairment<P> {
+    conditions: Conditions,
+    /// The way to the sending thread.
+    held: Sender<Held<P>>,
+    seed: AtomicU64,
+}
+
+impl<P: Send + 'static> Impairment<P> {
+    /// Starts the sending thread, which calls `send` for each packet when
+    /// it is due.
+    fn start(conditions: Conditions, mut send: impl FnMut(&P, &SocketAddr) + Send + 'static) -> Option<Self> {
+        tracing::warn!(?conditions, "test network conditions on");
+        let (held, due) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("test-net".into())
+            .spawn(move || deliver(&due, &mut send))
+            .map_err(|error| tracing::warn!(%error, "no test network thread"))
+            .ok()?;
+        Some(Self {
+            conditions,
+            held,
+            seed: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
+        })
+    }
+
+    fn random(&self) -> f64 {
+        let mut seed = self.seed.load(Ordering::Relaxed);
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        self.seed.store(seed, Ordering::Relaxed);
+        #[allow(clippy::cast_precision_loss)] // a fraction is enough
+        let fraction = (seed >> 11) as f64 / (1u64 << 53) as f64;
+        fraction
+    }
+
+    /// Whether the link is cut right now.
+    fn cut(&self) -> bool {
+        self.conditions.outage.is_some_and(Outage::on)
+    }
+
+    /// Sends `packet` to `to` the way the conditions say: not at all, or
+    /// later.
+    fn send(&self, packet: P, to: SocketAddr) {
+        if self.cut() || self.random() < self.conditions.loss {
+            return;
+        }
+        let due = Instant::now() + self.conditions.delay + self.conditions.jitter.mul_f64(self.random());
+        // The thread only stops when this is dropped.
+        let _ = self.held.send((due, packet, to));
+    }
 }
 
 impl Socket {
     pub(crate) fn new(inner: UdpNonBlockingSocket) -> Self {
-        let conditions = std::env::var("OVERLAN_PLAY_TEST_NET")
-            .ok()
-            .and_then(|text| parse(&text));
-        Self::with(inner, conditions)
+        Self::with(inner, from_env())
     }
 
     /// The socket with these test conditions (none: a plain socket).
     fn with(inner: UdpNonBlockingSocket, conditions: Option<Conditions>) -> Self {
         let inner = Arc::new(Mutex::new(inner));
+        let socket = Arc::clone(&inner);
         let test = conditions.and_then(|conditions| {
-            tracing::warn!(?conditions, "test network conditions on");
-            let (sender, held) = mpsc::channel();
-            let socket = Arc::clone(&inner);
-            std::thread::Builder::new()
-                .name("test-net".into())
-                .spawn(move || deliver(&held, &socket))
-                .map_err(|error| tracing::warn!(%error, "no test network thread"))
-                .ok()
-                .map(|_| (conditions, sender))
+            Impairment::start(conditions, move |message: &Message, address| {
+                socket
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send_to(message, address);
+            })
+        });
+        Self { inner, test }
+    }
+}
+
+/// The shared screen's socket, with the test conditions applied when asked
+/// for. Reads and writes like the [`UdpSocket`] it wraps (the rest of that
+/// socket's methods go straight through).
+#[derive(Debug)]
+pub(crate) struct Udp {
+    socket: UdpSocket,
+    test: Option<Arc<Impairment<Vec<u8>>>>,
+}
+
+impl Udp {
+    pub(crate) fn new(socket: UdpSocket) -> Self {
+        Self::with(socket, from_env())
+    }
+
+    /// The socket with these test conditions (none: a plain socket).
+    fn with(socket: UdpSocket, conditions: Option<Conditions>) -> Self {
+        let test = conditions.and_then(|conditions| {
+            let sending = socket.try_clone().ok()?;
+            Impairment::start(conditions, move |packet: &Vec<u8>, to| {
+                let _ = sending.send_to(packet, to);
+            })
         });
         Self {
-            inner,
-            test,
-            seed: 0x9E37_79B9_7F4A_7C15,
+            socket,
+            test: test.map(Arc::new),
         }
     }
 
-    fn random(&mut self) -> f64 {
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 7;
-        self.seed ^= self.seed << 17;
-        #[allow(clippy::cast_precision_loss)] // a fraction is enough
-        let fraction = (self.seed >> 11) as f64 / (1u64 << 53) as f64;
-        fraction
+    /// Another handle on the same socket and conditions.
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            socket: self.socket.try_clone()?,
+            test: self.test.clone(),
+        })
+    }
+
+    pub(crate) fn send_to(&self, packet: &[u8], to: SocketAddr) -> io::Result<usize> {
+        match &self.test {
+            None => self.socket.send_to(packet, to),
+            Some(test) => {
+                test.send(packet.to_vec(), to);
+                Ok(packet.len())
+            }
+        }
+    }
+
+    pub(crate) fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            let received = self.socket.recv_from(buffer)?;
+            // What arrives while the link is cut is lost.
+            if !self.test.as_ref().is_some_and(|test| test.cut()) {
+                return Ok(received);
+            }
+        }
+    }
+}
+
+impl Deref for Udp {
+    type Target = UdpSocket;
+
+    fn deref(&self) -> &UdpSocket {
+        &self.socket
     }
 }
 
 /// The sending thread: sends each held packet when it is due, until the
-/// socket is gone.
-fn deliver(held: &mpsc::Receiver<Held>, socket: &Mutex<UdpNonBlockingSocket>) {
-    let mut waiting: Vec<Held> = Vec::new();
+/// sender is gone.
+fn deliver<P>(held: &mpsc::Receiver<Held<P>>, send: &mut impl FnMut(&P, &SocketAddr)) {
+    let mut waiting: Vec<Held<P>> = Vec::new();
     loop {
         let now = Instant::now();
         // Jitter can put a packet behind a later one: send all that are due.
         let mut index = 0;
         while index < waiting.len() {
             if waiting[index].0 <= now {
-                let (_, message, address) = waiting.swap_remove(index);
-                socket
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .send_to(&message, &address);
+                let (_, packet, address) = waiting.swap_remove(index);
+                send(&packet, &address);
             } else {
                 index += 1;
             }
@@ -107,38 +260,46 @@ fn parse(text: &str) -> Option<Conditions> {
     let delay = numbers.next()??;
     let jitter = numbers.next().flatten().unwrap_or(0.0);
     let loss = numbers.next().flatten().unwrap_or(0.0);
-    let ms = |v: f64| Duration::from_secs_f64(v.max(0.0) / 1000.0);
+    let seconds = |v: f64| Duration::from_secs_f64(v.max(0.0));
+    let outage = match (numbers.next().flatten(), numbers.next().flatten()) {
+        (Some(from), Some(length)) => Some(Outage {
+            from: seconds(from),
+            length: seconds(length),
+        }),
+        _ => None,
+    };
+    let ms = |v: f64| seconds(v / 1000.0);
     Some(Conditions {
         delay: ms(delay),
         jitter: ms(jitter),
         loss: (loss / 100.0).clamp(0.0, 1.0),
+        outage,
     })
 }
 
 impl NonBlockingSocket<SocketAddr> for Socket {
     fn send_to(&mut self, msg: &Message, addr: &SocketAddr) {
-        let Some((conditions, _)) = self.test else {
-            self.inner
+        match &self.test {
+            None => self
+                .inner
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .send_to(msg, addr);
-            return;
-        };
-        if self.random() < conditions.loss {
-            return;
-        }
-        let due = Instant::now() + conditions.delay + conditions.jitter.mul_f64(self.random());
-        if let Some((_, sender)) = &self.test {
-            // The thread only stops when this socket is dropped.
-            let _ = sender.send((due, msg.clone(), *addr));
+                .send_to(msg, addr),
+            Some(test) => test.send(msg.clone(), *addr),
         }
     }
 
     fn receive_all_messages(&mut self) -> Vec<(SocketAddr, Message)> {
-        self.inner
+        let received = self
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .receive_all_messages()
+            .receive_all_messages();
+        match &self.test {
+            // What arrives while the link is cut is lost.
+            Some(test) if test.cut() => Vec::new(),
+            _ => received,
+        }
     }
 }
 
@@ -153,7 +314,8 @@ mod tests {
             Some(Conditions {
                 delay: Duration::from_millis(40),
                 jitter: Duration::ZERO,
-                loss: 0.0
+                loss: 0.0,
+                outage: None,
             })
         );
         assert_eq!(
@@ -161,10 +323,81 @@ mod tests {
             Some(Conditions {
                 delay: Duration::from_millis(25),
                 jitter: Duration::from_millis(10),
-                loss: 0.05
+                loss: 0.05,
+                outage: None,
             })
         );
         assert_eq!(parse("fast"), None);
+    }
+
+    /// Loopback sockets, the first one with the test conditions.
+    #[allow(clippy::unwrap_used)] // a test
+    fn pair(conditions: Option<Conditions>) -> (Udp, UdpSocket, SocketAddr) {
+        let near = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let far = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        far.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        near.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let far_address = far.local_addr().unwrap();
+        (Udp::with(near, conditions), far, far_address)
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // a test
+    fn a_plain_socket_passes_packets_through_and_a_cut_one_loses_them_both_ways() {
+        let calm = Conditions {
+            delay: Duration::ZERO,
+            jitter: Duration::ZERO,
+            loss: 0.0,
+            outage: None,
+        };
+        let cut = Conditions {
+            outage: Some(Outage {
+                from: Duration::ZERO,
+                length: Duration::from_secs(3600),
+            }),
+            ..calm
+        };
+        let mut buffer = [0u8; 16];
+        for (conditions, arrives) in [(None, true), (Some(calm), true), (Some(cut), false)] {
+            let (near, far, far_address) = pair(conditions);
+            near.send_to(b"out", far_address).unwrap();
+            assert_eq!(
+                far.recv_from(&mut buffer).is_ok(),
+                arrives,
+                "{conditions:?} sending"
+            );
+            far.send_to(b"in", near.local_addr().unwrap()).unwrap();
+            assert_eq!(
+                near.recv_from(&mut buffer).is_ok(),
+                arrives,
+                "{conditions:?} receiving"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // a test
+    fn an_outage_is_read_and_counts_from_the_first_use() {
+        let conditions = parse("30,5,1,12.5,8").unwrap();
+        assert_eq!(
+            conditions.outage,
+            Some(Outage {
+                from: Duration::from_millis(12_500),
+                length: Duration::from_secs(8),
+            })
+        );
+        // Only one of the two numbers: no outage.
+        assert_eq!(parse("30,5,1,12").unwrap().outage, None);
+        let now = Outage {
+            from: Duration::ZERO,
+            length: Duration::from_secs(3600),
+        };
+        let later = Outage {
+            from: Duration::from_secs(3600),
+            length: Duration::from_secs(1),
+        };
+        assert!(now.on());
+        assert!(!later.on());
     }
 
     struct Bare;
@@ -202,6 +435,7 @@ mod tests {
                 delay: Duration::from_millis(rtt / 2),
                 jitter: Duration::ZERO,
                 loss: 0.0,
+                outage: None,
             };
             let mut builder = ggrs::SessionBuilder::<Bare>::new()
                 .with_num_players(2)
