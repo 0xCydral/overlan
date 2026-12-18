@@ -71,6 +71,31 @@ pub(super) fn vbv_bits(bps: u32) -> u32 {
     bits.max(8_000)
 }
 
+/// The most bytes one encoded picture may have: a driver that claims more
+/// (or hands over a null pointer) is not to be believed.
+pub(super) const MAX_PICTURE_BYTES: u64 = 16 << 20;
+
+/// The length of an encoded picture the driver reports, if it can be read:
+/// a pointer that is not null, `0 < size <= 16 MiB`, and inside the buffer
+/// the encoder has (`capacity`, when known).
+pub(super) fn output_len(null: bool, size: u64, capacity: Option<u64>) -> Option<usize> {
+    if null || size == 0 || size > MAX_PICTURE_BYTES || capacity.is_some_and(|capacity| size > capacity) {
+        return None;
+    }
+    usize::try_from(size).ok()
+}
+
+/// A runtime of the graphics driver, loaded from the system folder only
+/// (never from the program's folder or the current one, where a planted
+/// DLL of the same name would be found first).
+#[cfg(windows)]
+pub(super) fn load_system_library(name: &str) -> Result<libloading::Library, libloading::Error> {
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+    // SAFETY: loading a driver runtime from System32.
+    #[allow(unsafe_code)]
+    unsafe { Library::load_with_flags(name, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map(Into::into)
+}
+
 #[cfg(windows)]
 pub(super) use windows_only::{deferred, picture_time};
 
@@ -121,5 +146,16 @@ mod tests {
         assert!((55_000..70_000).contains(&bits), "{bits}");
         // Never so small that a key picture of a still screen cannot fit.
         assert_eq!(vbv_bits(100_000), 8_000);
+    }
+
+    #[test]
+    fn driver_output_is_only_believed_when_sane() {
+        assert_eq!(output_len(false, 1000, None), Some(1000));
+        assert_eq!(output_len(false, 1000, Some(1000)), Some(1000));
+        assert_eq!(output_len(true, 1000, None), None, "null pointer");
+        assert_eq!(output_len(false, 0, None), None, "empty");
+        assert_eq!(output_len(false, MAX_PICTURE_BYTES + 1, None), None, "absurd");
+        assert_eq!(output_len(false, MAX_PICTURE_BYTES, None), Some(16 << 20));
+        assert_eq!(output_len(false, 1001, Some(1000)), None, "past the buffer");
     }
 }

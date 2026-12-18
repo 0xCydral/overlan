@@ -162,8 +162,16 @@ fn host_name(args: &Args) -> String {
     }
 }
 
+/// The video encoders' crash notes go beside the settings.
+fn encoder_notes_beside(args: &Args) {
+    if let Some(folder) = args.settings.as_deref().and_then(std::path::Path::parent) {
+        share::encoder::set_data_dir(folder);
+    }
+}
+
 fn run(args: &Args) -> Result<()> {
     let settings = Settings::load(args.settings.as_deref());
+    encoder_notes_beside(args);
     // Joining happens before the core starts: the host's options apply, and
     // a shared screen needs no core at all.
     let joined = match args.join {

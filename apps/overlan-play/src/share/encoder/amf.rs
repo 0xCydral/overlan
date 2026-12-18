@@ -25,7 +25,8 @@ use windows::core::Interface;
 use super::backend::Kind;
 use super::gpu::{self, Converter, Device};
 use super::native::{
-    FIRST_PICTURES, FIRST_WAIT, HardwareEncoder, RATE, WAIT, deferred, min_qp, picture_time, vbv_bits,
+    FIRST_PICTURES, FIRST_WAIT, HardwareEncoder, RATE, WAIT, deferred, load_system_library, min_qp,
+    output_len, picture_time, vbv_bits,
 };
 use super::slots::Step;
 use super::{KEY_EVERY_FRAMES, h264};
@@ -329,7 +330,7 @@ fn runtime() -> Result<&'static Runtime> {
 
 fn load() -> Result<Runtime> {
     // SAFETY: loading the driver's own runtime from the system folder.
-    let library = unsafe { libloading::Library::new("amfrt64.dll") }
+    let library = load_system_library("amfrt64.dll")
         .context("no AMD runtime (amfrt64.dll): this is not a Radeon with its driver")?;
     // The runtime must stay loaded for good.
     let library: &'static libloading::Library = Box::leak(Box::new(library));
@@ -360,6 +361,29 @@ fn load() -> Result<Runtime> {
 // ---------------------------------------------------------------------
 // The encoder.
 // ---------------------------------------------------------------------
+
+/// Runs its closure when dropped, unless disarmed: ends a half-built AMF
+/// object the way AMD wants (terminated before it is released) on every
+/// failure of the setup.
+struct OnFail<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> OnFail<F> {
+    fn new(work: F) -> Self {
+        Self(Some(work))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for OnFail<F> {
+    fn drop(&mut self) {
+        if let Some(work) = self.0.take() {
+            work();
+        }
+    }
+}
 
 /// AMD's encoder at one picture size.
 pub(super) struct Amf {
@@ -447,6 +471,10 @@ impl Amf {
             "cannot create the AMF context",
         )?;
         let context = Object::<ContextTable>::new(context, "context")?;
+        // SAFETY: a live context.
+        let context_guard = OnFail::new(|| unsafe {
+            let _ = (context.table().terminate)(context.this());
+        });
         // SAFETY: a live context; the device is a live Direct3D 11 device.
         check(
             unsafe { (context.table().init_dx11)(context.this(), device.device.as_raw(), DX11_0) },
@@ -467,6 +495,10 @@ impl Amf {
             "cannot create the AMD H.264 encoder",
         )?;
         let component = Object::<ComponentTable>::new(component, "encoder")?;
+        // SAFETY: a live encoder.
+        let component_guard = OnFail::new(|| unsafe {
+            let _ = (component.table().terminate)(component.this());
+        });
 
         for (name, value) in settings(bps) {
             if let Err(error) = component.set(name, value) {
@@ -518,6 +550,8 @@ impl Amf {
                 unsafe { buffer_bytes(pointer) }
             });
         tracing::debug!(encoder = %name, header = header.len(), ltr, waits, "AMD encoder set up");
+        component_guard.disarm();
+        context_guard.disarm();
         Ok(Self {
             parts: Some(Parts {
                 component,
@@ -572,10 +606,11 @@ unsafe fn buffer_bytes(pointer: *mut c_void) -> Vec<u8> {
         let table = &*(*pointer.cast::<Raw<DataTable>>()).table;
         let size = (table.get_size)(pointer);
         let data = (table.get_native)(pointer);
-        if data.is_null() || size == 0 {
+        // A null pointer or an absurd size is no buffer: nothing.
+        let Some(length) = output_len(data.is_null(), size as u64, None) else {
             return Vec::new();
-        }
-        std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec()
+        };
+        std::slice::from_raw_parts(data.cast::<u8>(), length).to_vec()
     }
 }
 

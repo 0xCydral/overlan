@@ -324,6 +324,51 @@ fn control(key: bool) -> Option<Control> {
     })
 }
 
+/// Checks that what the runtime reads back of the parameters (after a
+/// successful start) is what was written: a layout of the structures that
+/// differs from this code's would show up here as other numbers, and such
+/// a runtime must not be trusted with pictures.
+fn layout_matches(written: &VideoParam, read: &VideoParam) -> Result<(), String> {
+    use layout::*;
+    let mfx = VP_MFX;
+    let crop = mfx + MFX_FRAME_INFO;
+    let checks = [
+        (
+            "codec",
+            written.get32(mfx + MFX_CODEC_ID),
+            read.get32(mfx + MFX_CODEC_ID),
+        ),
+        (
+            "width",
+            u32::from(written.get16(crop + FI_CROP_W)),
+            u32::from(read.get16(crop + FI_CROP_W)),
+        ),
+        (
+            "height",
+            u32::from(written.get16(crop + FI_CROP_H)),
+            u32::from(read.get16(crop + FI_CROP_H)),
+        ),
+        (
+            "bit rate",
+            u32::from(written.get16(mfx + MFX_TARGET_KBPS)),
+            u32::from(read.get16(mfx + MFX_TARGET_KBPS)),
+        ),
+        (
+            "slices",
+            u32::from(written.get16(mfx + MFX_NUM_SLICE)),
+            u32::from(read.get16(mfx + MFX_NUM_SLICE)),
+        ),
+    ];
+    for (what, wrote, got) in checks {
+        if wrote != got {
+            return Err(format!(
+                "the Intel runtime reads the {what} back as {got}, not {wrote}: its structures are not the ones this program knows"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A short name for an `mfxStatus`, for the logs.
 fn status_name(code: i32) -> &'static str {
     match code {
@@ -380,13 +425,13 @@ mod session {
     use anyhow::{Context, Result, bail};
 
     use super::super::backend::{Kind, Vendor};
-    use super::super::native::{HardwareEncoder, deferred};
+    use super::super::native::{HardwareEncoder, deferred, load_system_library, output_len};
     use super::super::slots::Step;
     use super::super::{gpu, h264, yuv};
     use super::{
-        Bitstream, CodingOption, CodingOption2, MIN_STREAM_BYTES, Surface, VideoParam, aligned,
-        buffer_kilobytes, coding_option, coding_option2, control, layout, status_advice, status_name,
-        surface_info, video_param,
+        Bitstream, CodingOption, CodingOption2, Control, MIN_STREAM_BYTES, Surface, VideoParam, aligned,
+        buffer_kilobytes, coding_option, coding_option2, control, layout, layout_matches, status_advice,
+        status_name, surface_info, video_param,
     };
     use crate::share::video::VideoDecoder;
 
@@ -404,6 +449,7 @@ mod session {
         close: Close,
         encoder_init: WithParam,
         encoder_reset: WithParam,
+        encoder_param: WithParam,
         encoder_close: Close,
         encode: Encode,
         sync: Sync,
@@ -417,12 +463,13 @@ mod session {
     }
 
     fn load() -> Result<Api> {
-        // The dispatcher if the PC has one, else the driver's runtime.
-        let names = ["libvpl.dll", "libmfxhw64.dll"];
-        let library = names
+        // The dispatcher or the driver's runtime in the system folder, else
+        // the runtime in the Intel driver's own folder of the driver store
+        // (where current drivers put it).
+        let library = ["libvpl.dll", "libmfxhw64.dll"]
             .iter()
-            // SAFETY: loading Intel's runtime from the system folders.
-            .find_map(|name| unsafe { libloading::Library::new(*name) }.ok())
+            .find_map(|name| load_system_library(name).ok())
+            .or_else(from_driver_store)
             .context("no Intel runtime (libvpl.dll or libmfxhw64.dll): this PC has no Intel graphics driver with Quick Sync")?;
         // The runtime stays loaded for good.
         let library: &'static libloading::Library = Box::leak(Box::new(library));
@@ -438,10 +485,36 @@ mod session {
             close: symbol!("MFXClose", Close),
             encoder_init: symbol!("MFXVideoENCODE_Init", WithParam),
             encoder_reset: symbol!("MFXVideoENCODE_Reset", WithParam),
+            encoder_param: symbol!("MFXVideoENCODE_GetVideoParam", WithParam),
             encoder_close: symbol!("MFXVideoENCODE_Close", Close),
             encode: symbol!("MFXVideoENCODE_EncodeFrameAsync", Encode),
             sync: symbol!("MFXVideoCORE_SyncOperation", Sync),
         })
+    }
+
+    /// `libmfxhw64.dll` from the folder of the Intel adapter's driver in the
+    /// driver store (a folder the system reports, under System32), with that
+    /// folder searched for the runtime's own dependencies.
+    fn from_driver_store() -> Option<libloading::Library> {
+        use libloading::os::windows::{
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library,
+        };
+        let folder = gpu::card_of(Vendor::Intel)?.driver_folder()?;
+        let path = folder.join("libmfxhw64.dll");
+        if !path.is_file() {
+            tracing::debug!(folder = %folder.display(), "no libmfxhw64.dll in the Intel driver's folder");
+            return None;
+        }
+        // SAFETY: loading Intel's runtime from the driver store.
+        unsafe {
+            Library::load_with_flags(
+                &path,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .inspect_err(|error| tracing::debug!(%error, "cannot load the Intel driver's runtime"))
+        .ok()
+        .map(Into::into)
     }
 
     fn failed(code: Status, what: &str) -> anyhow::Error {
@@ -473,9 +546,21 @@ mod session {
         extra: Box<[*mut u8; 2]>,
     }
 
+    /// The structures the runtime reads and writes during a picture. They
+    /// live as long as the session does: a picture that does not finish in
+    /// time is still being worked on by the runtime, and must find them
+    /// where it left them until the encoder is closed.
+    struct Work {
+        surface: Surface,
+        stream: Bitstream,
+        /// The control of a key picture (never changes).
+        key: Control,
+    }
+
     /// Intel's encoder at one picture size.
     pub(in crate::share::encoder) struct Vpl {
         open: Option<Open>,
+        work: Option<Box<Work>>,
         name: String,
         size: (u32, u32),
         keep: Option<Keep>,
@@ -539,6 +624,7 @@ mod session {
             // The fixed-function low power encoder first, then the other,
             // then without the options.
             let mut failure = None;
+            let mut used_options = false;
             for (low_power, with_options) in [(true, true), (false, true), (false, false)] {
                 *keep.param = video_param(size, bps, low_power);
                 if with_options {
@@ -552,6 +638,7 @@ mod session {
                 let status = unsafe { (api.encoder_init)(session, keep.param.0.as_mut_ptr()) };
                 if status >= 0 {
                     open.encoder = true;
+                    used_options = with_options;
                     failure = None;
                     tracing::debug!(
                         encoder = %name, low_power, with_options, status = status_name(status),
@@ -563,7 +650,11 @@ mod session {
             }
             if let Some(error) = failure {
                 // The session is closed by the drop of `open`.
-                drop(Self::closing(open));
+                drop(Self::closing(open, None));
+                return Err(error);
+            }
+            if let Err(error) = Self::read_back(api, session, &keep.param, used_options, size) {
+                drop(Self::closing(open, Some(keep)));
                 return Err(error);
             }
             let pitch = aligned(size.0, 16);
@@ -572,8 +663,17 @@ mod session {
             let memory = vec![0u8; luma_bytes * 3 / 2 + 16];
             let start = memory.as_ptr().align_offset(16);
             let stream = vec![0u8; MIN_STREAM_BYTES.max((size.0 * size.1 * 3 / 2) as usize)];
+            let mut key = Control::new();
+            if let Some(control) = control(true) {
+                key = control;
+            }
             Ok(Self {
                 open: Some(open),
+                work: Some(Box::new(Work {
+                    surface: Surface::new(),
+                    stream: Bitstream::new(),
+                    key,
+                })),
                 name,
                 size,
                 keep: Some(keep),
@@ -588,13 +688,39 @@ mod session {
             })
         }
 
+        /// Reads the parameters back from the started encoder and compares
+        /// them with what was written (see [`layout_matches`]).
+        fn read_back(
+            api: &'static Api,
+            session: Session,
+            written: &VideoParam,
+            with_options: bool,
+            size: (u32, u32),
+        ) -> Result<()> {
+            let mut read = VideoParam::new();
+            let mut options = (coding_option(), coding_option2());
+            let mut extra = [std::ptr::null_mut::<u8>(); 2];
+            if with_options {
+                extra[0] = options.0.0.as_mut_ptr();
+                extra[1] = options.1.0.as_mut_ptr();
+                read.put64(layout::VP_EXT_PARAM, extra.as_mut_ptr() as usize as u64);
+                read.put16(layout::VP_NUM_EXT_PARAM, 2);
+            }
+            // SAFETY: a live session; the structures live through the call.
+            let status = unsafe { (api.encoder_param)(session, read.0.as_mut_ptr()) };
+            check(status, "the Intel encoder cannot tell its settings")?;
+            layout_matches(written, &read)
+                .map_err(|reason| anyhow::anyhow!("{reason} (for {}x{})", size.0, size.1))
+        }
+
         /// A session without an encoder, to be closed.
-        fn closing(open: Open) -> Self {
+        fn closing(open: Open, keep: Option<Keep>) -> Self {
             Self {
                 open: Some(open),
+                work: None,
                 name: String::new(),
                 size: (0, 0),
-                keep: None,
+                keep,
                 memory: Vec::new(),
                 start: 0,
                 pitch: 0,
@@ -709,35 +835,41 @@ mod session {
             let number = self.pictures;
             self.pictures += 1;
             let open = self.open.as_ref().context("the encoder is closed")?;
+            let work = self.work.as_mut().context("the encoder is closed")?;
             let api = open.api;
-            let mut surface: Surface = surface_info(size, self.pitch, number);
+            // The structures are the encoder's own (see `Work`), written anew.
+            work.surface = surface_info(size, self.pitch, number);
             let luma = self.memory[self.start..].as_ptr();
-            // SAFETY: both planes lie inside `memory`, which outlives the call.
+            // SAFETY: both planes lie inside `memory`, which outlives the session.
             let colour = unsafe { luma.add(self.luma_bytes) };
-            surface.put64(layout::FS_DATA + layout::FD_Y, luma as usize as u64);
-            surface.put64(layout::FS_DATA + layout::FD_UV, colour as usize as u64);
-            let mut stream = Bitstream::new();
-            stream.put64(layout::BS_DATA, self.stream.as_mut_ptr() as usize as u64);
-            stream.put32(
+            work.surface
+                .put64(layout::FS_DATA + layout::FD_Y, luma as usize as u64);
+            work.surface
+                .put64(layout::FS_DATA + layout::FD_UV, colour as usize as u64);
+            work.stream = Bitstream::new();
+            work.stream
+                .put64(layout::BS_DATA, self.stream.as_mut_ptr() as usize as u64);
+            work.stream.put32(
                 layout::BS_MAX_LENGTH,
                 u32::try_from(self.stream.len()).unwrap_or(u32::MAX),
             );
-            let mut control = control(key);
+            let control_ptr = if key {
+                work.key.0.as_ptr()
+            } else {
+                std::ptr::null()
+            };
             let mut sync: *mut c_void = std::ptr::null_mut();
             let mut tries = 0;
             loop {
-                let control_ptr = control
-                    .as_mut()
-                    .map_or(std::ptr::null(), |control| control.0.as_ptr());
-                // SAFETY: a live session; every pointer is to a value that
-                // lives through the call, and the stream buffer holds
-                // `MaxLength` bytes.
+                // SAFETY: a live session; every pointer is to a structure the
+                // encoder keeps until it is closed, and the stream buffer
+                // holds `MaxLength` bytes.
                 let status = unsafe {
                     (api.encode)(
                         open.session,
                         control_ptr,
-                        surface.0.as_mut_ptr(),
-                        stream.0.as_mut_ptr(),
+                        work.surface.0.as_mut_ptr(),
+                        work.stream.0.as_mut_ptr(),
                         &raw mut sync,
                     )
                 };
@@ -753,19 +885,21 @@ mod session {
             if sync.is_null() {
                 bail!("the Intel encoder gave no picture");
             }
+            // Only "done" is done: a warning (still executing, after the
+            // wait) means the runtime goes on using the picture's
+            // structures, so the encoder is given up on and closed.
             // SAFETY: a live session and a sync point it just gave.
-            check(
-                unsafe { (api.sync)(open.session, sync, 2000) },
-                "the Intel encoder did not finish the picture",
-            )?;
-            let offset = stream.get32(layout::BS_DATA_OFFSET) as usize;
-            let length = stream.get32(layout::BS_DATA_LENGTH) as usize;
-            let Some(bytes) = self
-                .stream
-                .get(offset..offset + length)
-                .filter(|bytes| !bytes.is_empty())
+            let status = unsafe { (api.sync)(open.session, sync, 2000) };
+            if status != 0 {
+                return Err(failed(status, "the Intel encoder did not finish the picture"));
+            }
+            let offset = work.stream.get32(layout::BS_DATA_OFFSET) as usize;
+            let length = work.stream.get32(layout::BS_DATA_LENGTH);
+            let window = self.stream.len().saturating_sub(offset) as u64;
+            let Some(bytes) = output_len(false, u64::from(length), Some(window))
+                .and_then(|length| self.stream.get(offset..offset + length))
             else {
-                bail!("the Intel encoder gave an empty picture");
+                bail!("the Intel encoder gave an empty or impossible picture");
             };
             let stream = h264::without_filler(bytes.to_vec());
             let is_key = h264::is_key(&stream);
@@ -790,6 +924,7 @@ mod session {
                 // The parameters and options stay alive until the runtime is done.
                 let keep = (
                     self.keep.take(),
+                    self.work.take(),
                     std::mem::take(&mut self.memory),
                     std::mem::take(&mut self.stream),
                 );
@@ -922,5 +1057,28 @@ mod tests {
         assert_eq!(FOURCC_NV12, 0x3231_564e);
         assert_eq!(CODEC_AVC, 0x2043_5641);
         assert_eq!(EXTBUFF_CODING_OPTION, MFX_EXTBUFF_CO);
+    }
+
+    #[test]
+    fn the_read_back_must_match_what_was_written() {
+        let written = video_param((640, 480), 2_500_000, true);
+        // A runtime that echoes the settings is believed.
+        assert!(layout_matches(&written, &written.clone()).is_ok());
+        // Zeros (a runtime that wrote nothing, or elsewhere) are not.
+        let zeros = VideoParam::new();
+        let error = layout_matches(&written, &zeros).err().unwrap_or_default();
+        assert!(error.contains("codec"), "{error}");
+        // Each checked number is checked.
+        for at in [
+            VP_MFX + MFX_TARGET_KBPS,
+            VP_MFX + MFX_NUM_SLICE,
+            VP_MFX + MFX_FRAME_INFO + FI_CROP_W,
+            VP_MFX + MFX_FRAME_INFO + FI_CROP_H,
+        ] {
+            let mut read = written.clone();
+            let was = read.get16(at);
+            read.put16(at, was ^ 1);
+            assert!(layout_matches(&written, &read).is_err(), "offset {at}");
+        }
     }
 }
