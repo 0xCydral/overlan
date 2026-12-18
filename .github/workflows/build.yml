@@ -11,28 +11,23 @@ env:
   OVERLAN_REQUIRE_NASM: "1"
 
 jobs:
-  channel:
+  release-tag:
     runs-on: ubuntu-22.04
-    outputs:
-      features: ${{ steps.select.outputs.features }}
     steps:
       - uses: actions/checkout@v7
-      - id: select
-        name: Validate release tag and choose player features
+      - name: The tag matches the workspace version
         shell: bash
         run: |
           set -euo pipefail
           version=$(cargo metadata --format-version=1 --no-deps --locked | jq -er '.packages[] | select(.name == "overlan-play") | .version')
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           case "$GITHUB_REF" in
-            # Nightly and Stable build the same player features.
-            "refs/tags/v$version-nightly"|"refs/tags/v$version"|refs/heads/*)
-              echo 'features=' >> "$GITHUB_OUTPUT" ;;
+            "refs/tags/v$version-nightly"|"refs/tags/v$version"|refs/heads/*) ;;
             *) echo "Unexpected release ref for $version" >&2; exit 1 ;;
           esac
 
   linux:
-    needs: channel
+    needs: release-tag
     # The oldest supported runner keeps the glibc requirement low.
     runs-on: ubuntu-22.04
     steps:
@@ -47,7 +42,7 @@ jobs:
         with:
           # Builds from before nasm was required hold a plain-C OpenH264.
           prefix-key: v1-nasm
-      - run: cargo build --release --locked -p overlan-server -p overlan-service -p overlan -p overlan-play ${{ needs.channel.outputs.features }}
+      - run: cargo build --release --locked -p overlan-server -p overlan-service -p overlan -p overlan-play
       - name: Package
         run: |
           mkdir -p dist/server dist/overlan
@@ -77,7 +72,7 @@ jobs:
           path: dist/tarball/overlan-linux-x86_64.tar.gz
 
   windows:
-    needs: channel
+    needs: release-tag
     runs-on: windows-latest
     env:
       # Line tables go to separate PDB files (the programs stay as they
@@ -104,7 +99,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-nasm
-      - run: cargo build --release --locked -p overlan-service -p overlan -p overlan-play ${{ needs.channel.outputs.features }}
+      - run: cargo build --release --locked -p overlan-service -p overlan -p overlan-play
       - name: Download and verify Wintun
         shell: pwsh
         run: |

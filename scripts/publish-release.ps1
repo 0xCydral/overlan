@@ -43,8 +43,9 @@
 
 .PARAMETER ArtifactsDir
     A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz
-    and overlan-linux-x86_64.tar.gz for a dry run. Publication requires CI
-    artifacts from the exact pushed tag and commit.
+    and overlan-linux-x86_64.tar.gz to use instead of waiting for CI (dry
+    runs, and recovery after a CI failure: the tag is still made and
+    pushed, and the installer must report the released version).
 
 .PARAMETER OutDir
     Where the release files are gathered. Default: dist\release-X.Y.Z.
@@ -98,7 +99,6 @@ if ($Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')
     throw "Version must be MAJOR.MINOR.PATCH (for example 0.2.0), not '$Version'."
 }
 if ($ReleasesRepo -cne 'Jchnc/overlan-releases') { throw 'The release repository must match the compiled update feed.' }
-if ($ArtifactsDir -and -not $DryRun) { throw 'Only tag workflow artifacts can be published. Use -ArtifactsDir with -DryRun.' }
 if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
     throw "The signing key was not found at $KeyPath (pass -KeyPath)."
 }
