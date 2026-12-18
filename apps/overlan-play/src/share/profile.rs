@@ -20,7 +20,7 @@ const STRUGGLING_LOSS: f64 = 80.0;
 const QUEUED_MS: u16 = 40;
 const QUEUED_REPORTS: u32 = 2;
 /// Queueing (ms) that is more than the network shuffling pictures about.
-const SIGN_OF_QUEUE_MS: u16 = 25;
+const SIGN_OF_QUEUE_MS: u16 = 30;
 /// Loss (per thousand) and queueing that together mean a full connection.
 const FULL_LOSS: u16 = 20;
 const FULL_QUEUE_MS: u16 = 20;
