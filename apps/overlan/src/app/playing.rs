@@ -5,7 +5,7 @@
 //! the UI thread and comes back as a [`Message`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
@@ -39,6 +39,10 @@ pub(crate) struct Running {
     previous: Option<Hosting>,
     /// The user closed it from the app.
     stopped: bool,
+    /// Who is in the room, the host included (from the local room query).
+    pub(crate) players: Vec<overlan_lobby::Member>,
+    /// A room query is in flight.
+    querying: bool,
 }
 
 impl Running {
@@ -50,6 +54,8 @@ impl Running {
             hosting: false,
             previous: None,
             stopped: false,
+            players: Vec::new(),
+            querying: false,
         }
     }
 }
@@ -511,6 +517,8 @@ impl App {
             hosting: true,
             previous,
             stopped: false,
+            players: Vec::new(),
+            querying: false,
         });
         let room = Hosting {
             game: title.chars().take(MAX_GAME_CHARS).collect(),
@@ -558,7 +566,20 @@ impl App {
             return Task::none();
         };
         let stopped = match running.child.try_wait() {
-            Ok(None) => return Task::none(),
+            Ok(None) => {
+                // While a room is open, ask it who has taken a seat.
+                if running.hosting && !running.querying {
+                    running.querying = true;
+                    return Task::perform(
+                        blocking(|| {
+                            let room = overlan_lobby::room_address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                            overlan_lobby::query(room).ok().map(|offer| offer.members)
+                        }),
+                        |members| Message::RoomMembers(members.flatten()),
+                    );
+                }
+                return Task::none();
+            }
             Ok(Some(_)) if running.stopped => Stopped::Done,
             Ok(Some(status)) => Stopped::from_code(status.code()),
             Err(_) => Stopped::Done,
@@ -584,6 +605,17 @@ impl App {
             Told::Problem(problem) => tasks.push(self.show_problem(*problem)),
         }
         Task::batch(tasks)
+    }
+
+    /// The local room answered who is in it (or could not be reached).
+    pub(super) fn room_members(&mut self, members: Option<Vec<overlan_lobby::Member>>) -> Task<Message> {
+        if let Some(running) = &mut self.running {
+            running.querying = false;
+            if let Some(members) = members {
+                running.players = members;
+            }
+        }
+        Task::none()
     }
 
     /// A room announced by an earlier run of the app whose game is gone.

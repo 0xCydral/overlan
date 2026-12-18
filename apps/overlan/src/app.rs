@@ -131,6 +131,8 @@ pub(crate) enum Message {
     Problem(play::problem::Msg),
     /// Checks whether the running game has closed.
     PlayTick,
+    /// The local room answered who is in it (or could not be reached).
+    RoomMembers(Option<Vec<overlan_lobby::Member>>),
     Navigate(Tab),
     /// Open a member's details in Members.
     ShowMember(u32),
@@ -416,6 +418,7 @@ impl App {
             Message::Frame(_)
                 | Message::Ipc(_)
                 | Message::PlayTick
+                | Message::RoomMembers(_)
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
@@ -482,6 +485,7 @@ impl App {
                 Task::none()
             }
             Message::PlayTick => self.play_tick(),
+            Message::RoomMembers(members) => self.room_members(members),
             Message::FilesHovered(on) => self.files_hovered(on),
             Message::FileDropped(path) => {
                 if self.route() == Route::Main {
@@ -1157,6 +1161,12 @@ impl App {
             .map(Message::Settings),
         };
         let mut banners = Vec::new();
+        if let Some(running) = &self.running
+            && running.hosting
+            && !running.players.is_empty()
+        {
+            banners.push(crate::screen::shell::hosting_players(ctx, &running.players));
+        }
         if let Some(code) = snapshot
             .problem
             .filter(|code| self.dismissed_problem != Some(*code))

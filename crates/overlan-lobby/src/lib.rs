@@ -109,6 +109,9 @@ pub struct Offer {
     /// The game has started: nobody else can join.
     #[serde(default)]
     pub started: bool,
+    /// Who is in the room, the host included (empty from older hosts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Member>,
 }
 
 const fn first_version() -> u32 {
@@ -313,22 +316,23 @@ pub struct Room {
 #[derive(Debug)]
 struct Shared {
     table: Table,
-    /// Taken seats: index 0 is player 2.
-    taken: Mutex<Vec<bool>>,
+    /// Taken seats: index 0 is player 2; the player's name while held.
+    seats: Mutex<Vec<Option<String>>>,
     started: AtomicBool,
     closed: AtomicBool,
 }
 
 impl Shared {
-    fn taken(&self) -> std::sync::MutexGuard<'_, Vec<bool>> {
-        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
+    fn seats(&self) -> std::sync::MutexGuard<'_, Vec<Option<String>>> {
+        self.seats.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Claims the first free seat: its player number, or `None` when full.
-    fn take_seat(&self) -> Option<u8> {
-        let mut taken = self.taken();
-        let index = taken.iter().position(|t| !t)?;
-        taken[index] = true;
+    /// Claims the first free seat for `name`: its player number, or `None`
+    /// when full.
+    fn take_seat(&self, name: &str) -> Option<u8> {
+        let mut seats = self.seats();
+        let index = seats.iter().position(Option::is_none)?;
+        seats[index] = Some(name.to_owned());
         u8::try_from(index + 2).ok()
     }
 }
@@ -366,7 +370,7 @@ impl Room {
         let port = listener.local_addr()?.port();
         let (found, guests) = mpsc::channel();
         let shared = Arc::new(Shared {
-            taken: Mutex::new(vec![false; usize::from(table.seats)]),
+            seats: Mutex::new(vec![None; usize::from(table.seats)]),
             table,
             started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -404,9 +408,9 @@ impl Room {
     /// starts).
     pub fn release(&self, player: u8) {
         if let Some(seat) = usize::from(player).checked_sub(2)
-            && let Some(taken) = self.shared.taken().get_mut(seat)
+            && let Some(taken) = self.shared.seats().get_mut(seat)
         {
-            *taken = false;
+            *taken = None;
         }
     }
 
@@ -427,8 +431,25 @@ impl Room {
 }
 
 fn players(shared: &Shared) -> u8 {
-    let taken = shared.taken().iter().filter(|t| **t).count();
+    let taken = shared.seats().iter().filter(|t| t.is_some()).count();
     u8::try_from(taken + 1).unwrap_or(u8::MAX)
+}
+
+/// Everyone in the room, the host included, by player number.
+fn members(shared: &Shared) -> Vec<Member> {
+    let mut members = vec![Member {
+        player: 1,
+        name: shared.table.host_name.clone(),
+    }];
+    members.extend(shared.seats().iter().enumerate().filter_map(|(index, name)| {
+        name.as_ref().and_then(|name| {
+            u8::try_from(index + 2).ok().map(|player| Member {
+                player,
+                name: name.clone(),
+            })
+        })
+    }));
+    members
 }
 
 impl Drop for Room {
@@ -460,11 +481,12 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
             size: table.size,
             core: table.core.clone(),
             mode: table.mode,
-            open: !started && shared.taken().iter().any(|t| !t),
+            open: !started && shared.seats().iter().any(Option::is_none),
             version: VERSION,
             players: players(shared),
             max_players: table.max_players(),
             started,
+            members: members(shared),
         }),
         Request::Join { version, .. } if version != VERSION => Answer::Refused {
             reason: Refusal::Version,
@@ -479,7 +501,8 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
             reason: Refusal::Started,
         },
         Request::Join { udp_port, name, .. } => {
-            if let Some(player) = shared.take_seat() {
+            let name = clean_name(&name);
+            if let Some(player) = shared.take_seat(&name) {
                 send(
                     &mut stream,
                     &Answer::Seat(Seat {
@@ -499,7 +522,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
                     stream,
                     udp,
                     player,
-                    name: clean_name(&name),
+                    name,
                 });
                 return Ok(());
             }
@@ -1031,6 +1054,38 @@ mod tests {
             r#"{"title":"t","console":null,"game":"g","size":1,"core":"c","mode":"rollback","open":true}"#;
         let offer: Offer = serde_json::from_str(old).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((offer.version, offer.players, offer.started), (1, 0, false));
+        assert!(offer.members.is_empty());
+    }
+
+    #[test]
+    fn a_query_names_everyone_in_the_room() -> Result<(), Error> {
+        let mut table = table(Mode::Rollback);
+        table.seats = 3;
+        let room = Room::open(0, table)?;
+        assert_eq!(
+            query(local(&room))?.members,
+            [Member {
+                player: 1,
+                name: "Jean".into()
+            }]
+        );
+        let _ = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
+        let _ = join(local(&room), who("aa", "cc", 2), Duration::ZERO)?;
+        let named = |player, name: &str| Member {
+            player,
+            name: name.into(),
+        };
+        assert_eq!(
+            query(local(&room))?.members,
+            [named(1, "Jean"), named(2, "AkiraRub"), named(3, "AkiraRub")]
+        );
+        // A free seat leaves the list; the other player keeps their number.
+        room.release(2);
+        assert_eq!(
+            query(local(&room))?.members,
+            [named(1, "Jean"), named(3, "AkiraRub")]
+        );
+        Ok(())
     }
 
     #[test]

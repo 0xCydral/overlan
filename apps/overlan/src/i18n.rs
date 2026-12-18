@@ -809,6 +809,8 @@ catalog! {
     SidebarNetworkTitle => ("Your network", "Tu red"),
     SearchTip => ("Find games, members, settings and actions (Ctrl K)", "Busca juegos, miembros, ajustes y acciones (Ctrl K)"),
     PlayingNow => ("Playing {game}", "Jugando {game}"),
+    HostingPlayers => ("In this game: {players}", "En esta partida: {players}"),
+    PlayerNumber => ("Player {n}", "Jugador {n}"),
     LibrarySummary => ("{n} games, {ready} ready to play", "{n} juegos, {ready} listos para jugar"),
     ViewRows => ("Compact rows", "Filas compactas"),
     ViewList => ("List with details", "Lista con detalles"),
