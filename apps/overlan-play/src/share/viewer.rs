@@ -1231,6 +1231,7 @@ impl Receiver {
         self.repair = Repair::default();
         self.repair.set_recoverable(self.recovers());
         self.broken = false;
+        // Deltas refer to pictures that never arrived: wait for the new key.
         self.need_h264_key = true;
         self.recovering = None;
         self.mark = None;
@@ -1323,10 +1324,12 @@ impl Receiver {
                 }
                 // A decoder may hold its first picture back. It has the key
                 // all the same, so the pictures after it are good.
-                Ok(false) if frame.key || frame.recovery => {
+                Ok(false) if frame.key => {
                     self.broken = false;
                     self.need_h264_key = false;
                 }
+                // A recovery picture only helps a decoder that had a key.
+                Ok(false) if frame.recovery && !self.need_h264_key => self.broken = false,
                 Ok(false) => {}
                 Err(error) => {
                     tracing::debug!(%error, frame = frame.frame, "picture lost");
@@ -1865,6 +1868,32 @@ mod tests {
                 (3, "Me".to_owned(), true),
             ]
         );
+
+        // The host moves this viewer to the second controller and the other
+        // friend to watching: the numbers follow the controllers.
+        let seats = Notice::Seats {
+            frame: 0,
+            ports: vec![0, NO_PORT, 1],
+        };
+        overlan_lobby::send_notice(&mut host_seat, &seats).map_err(io::Error::other)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while guest.port() != Some(1) {
+            guest.step(Pad::default());
+            assert!(
+                Instant::now() < deadline,
+                "the controllers never reached the viewer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let numbers: Vec<_> = guest.players().iter().map(|p| p.number).collect();
+        assert_eq!(numbers, [1, 0, 2]);
+        let numbers: Vec<_> = guest.speeds().iter().map(|s| s.number).collect();
+        assert_eq!(numbers, [1, 0, 2]);
+        let home = Notice::Seats {
+            frame: 0,
+            ports: vec![0, 1, 2],
+        };
+        overlan_lobby::send_notice(&mut host_seat, &home).map_err(io::Error::other)?;
 
         // Someone leaving updates the viewer's list too.
         let after_leave = Notice::Roster {

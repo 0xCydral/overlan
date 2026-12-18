@@ -263,7 +263,7 @@ if ($ArtifactsDir) {
     try {
         Run gh run watch $runId --exit-status | Out-Host
     } catch {
-        throw "The Build workflow failed. Fix the problem on $ReleaseBranch, then remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
+        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). Only if the build failed, fix the problem on $ReleaseBranch and remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
     }
     Say 'Downloading the build artifacts'
     $download = Join-Path $OutDir 'artifacts'
