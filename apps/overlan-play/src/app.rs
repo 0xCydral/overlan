@@ -112,6 +112,8 @@ pub(crate) struct App {
     screen: Option<Screen>,
     window: Option<Arc<OsWindow>>,
     frame_time: Duration,
+    /// Catches a core that reports twice the frame rate it makes sound for.
+    rate_watch: RateWatch,
     next_frame: Instant,
     title: String,
     last_status: Option<Status>,
@@ -289,6 +291,7 @@ impl App {
             screen: None,
             window: None,
             frame_time: frame_time(fps),
+            rate_watch: RateWatch::default(),
             next_frame: Instant::now(),
             title: String::new(),
             last_status: None,
@@ -486,6 +489,7 @@ impl App {
                     self.warn_if_slow(fps, now);
                 }
                 let sound = self.after_frame();
+                self.watch_rate(frames_run, sound.len() / 2);
                 // Show the picture before the work of sharing it.
                 if precise && !(self.session.shares() && matches!(self.screen, Some(Screen::Gl(_)))) {
                     self.present_now();
@@ -1062,6 +1066,9 @@ impl App {
                 core.av = info;
             }
             self.frame_time = frame_time(info.timing.fps);
+            if self.rate_watch.doubled {
+                self.fix_timing();
+            }
             self.audio.set_input_rate(info.timing.sample_rate);
         }
         if let Some(geometry) = geometry {
@@ -1072,6 +1079,38 @@ impl App {
         }
         self.audio.push(&audio);
         audio
+    }
+
+    /// A core that reports twice the frame rate it makes sound for (Dolphin
+    /// says 119.88 and mixes 800 frames of sound on every run, a 59.94 Hz
+    /// frame's worth) runs its game at double speed when paced by what it
+    /// reports, and makes twice as much sound as the device can take. The
+    /// sound is the core's own clock: pace by that.
+    fn watch_rate(&mut self, runs: u32, audio_frames: usize) {
+        if self.core.is_none() || !rate_watch_on() {
+            return;
+        }
+        let fps = self.av.timing.fps;
+        let rate = self.av.timing.sample_rate;
+        match self.rate_watch.look(runs, audio_frames, fps, rate) {
+            RateVerdict::Waiting | RateVerdict::Fine => {}
+            RateVerdict::Doubled => {
+                tracing::info!(
+                    fps,
+                    "the core makes sound for half the frame rate it reports; pacing by the sound"
+                );
+                self.fix_timing();
+            }
+        }
+    }
+
+    /// Halves the reported frame rate of a core found to report double.
+    fn fix_timing(&mut self) {
+        self.av.timing.fps /= 2.0;
+        if let Some(core) = &mut self.core {
+            core.av.timing.fps = self.av.timing.fps;
+        }
+        self.frame_time = frame_time(self.av.timing.fps);
     }
 
     /// Sends the frame to the viewers when sharing; an OpenGL picture is
@@ -1244,6 +1283,62 @@ fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
     }
 }
 
+/// Test knob `OVERLAN_PLAY_RATE_WATCH=off`: pace by what the core reports.
+fn rate_watch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OVERLAN_PLAY_RATE_WATCH").is_none_or(|v| v != "off"))
+}
+
+/// Runs counted before judging a core's frame rate by its sound (about
+/// two seconds at 60 Hz: long enough for a core's start-up bursts to even out).
+const RATE_WATCH_RUNS: u32 = 180;
+/// Frame rates above this are the ones worth checking (screens show 60).
+const RATE_WATCH_FPS: f64 = 90.0;
+
+/// What [`RateWatch::look`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateVerdict {
+    Waiting,
+    /// The sound agrees with the frame rate (or the rate is an ordinary one).
+    Fine,
+    /// Twice as much sound per run as the frame rate says.
+    Doubled,
+}
+
+/// Compares the sound a core makes per run with the frame rate it reports.
+#[derive(Debug, Default)]
+struct RateWatch {
+    runs: u32,
+    frames: u64,
+    done: bool,
+    /// The core was found to report double: its later reports are halved too.
+    doubled: bool,
+}
+
+impl RateWatch {
+    /// One loop's `runs` and the sound frames they made.
+    fn look(&mut self, runs: u32, audio_frames: usize, fps: f64, rate: f64) -> RateVerdict {
+        if self.done || fps < RATE_WATCH_FPS || !rate.is_finite() || rate <= 0.0 {
+            return RateVerdict::Fine;
+        }
+        self.runs += runs;
+        self.frames += audio_frames as u64;
+        if self.runs < RATE_WATCH_RUNS {
+            return RateVerdict::Waiting;
+        }
+        self.done = true;
+        let expected = rate / fps * f64::from(self.runs);
+        #[allow(clippy::cast_precision_loss)] // a few thousand frames
+        let ratio = self.frames as f64 / expected;
+        if (1.8..=2.2).contains(&ratio) {
+            self.doubled = true;
+            RateVerdict::Doubled
+        } else {
+            RateVerdict::Fine
+        }
+    }
+}
+
 fn frame_time(fps: f64) -> Duration {
     let fps = if fps.is_finite() && fps >= 1.0 { fps } else { 60.0 };
     Duration::from_secs_f64(1.0 / fps)
@@ -1275,6 +1370,40 @@ fn title(game: &str, status: &Status) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_core_that_mixes_a_frames_sound_per_double_rate_run_is_caught() {
+        // Dolphin: 119.88 reported, 800 frames of 48 kHz sound a run.
+        let mut watch = RateWatch::default();
+        let mut verdict = RateVerdict::Waiting;
+        for _ in 0..RATE_WATCH_RUNS {
+            verdict = watch.look(1, 800, 119.88, 48_000.0);
+        }
+        assert_eq!(verdict, RateVerdict::Doubled);
+        assert!(watch.doubled);
+    }
+
+    #[test]
+    fn honest_cores_and_ordinary_rates_are_left_alone() {
+        // A real 120 Hz core makes 400 frames a run.
+        let mut watch = RateWatch::default();
+        let mut verdict = RateVerdict::Waiting;
+        for _ in 0..RATE_WATCH_RUNS {
+            verdict = watch.look(1, 400, 119.88, 48_000.0);
+        }
+        assert_eq!(verdict, RateVerdict::Fine);
+        // 60 Hz is never looked at, even with odd sound.
+        let mut watch = RateWatch::default();
+        for _ in 0..1000 {
+            assert_eq!(watch.look(1, 1600, 59.94, 48_000.0), RateVerdict::Fine);
+        }
+        // Frames that run in a burst and then not at all average out.
+        let mut watch = RateWatch::default();
+        for _ in 0..RATE_WATCH_RUNS / 2 {
+            verdict = watch.look(2, 800, 119.88, 48_000.0);
+        }
+        assert_eq!(verdict, RateVerdict::Fine);
+    }
 
     #[test]
     fn only_a_clear_drop_counts_as_slow() {

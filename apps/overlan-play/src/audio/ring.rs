@@ -49,6 +49,10 @@ pub(crate) struct Ring {
     device_micros: AtomicU32,
     /// The device stopped working (unplugged, or its stream failed).
     broken: AtomicBool,
+    /// The volume the player applies at the very end, as `f32` bits: always
+    /// 1.0 except while a test records the sound (see [`super::tap`]), which
+    /// takes it before the volume.
+    out_gain: AtomicU32,
 }
 
 impl Ring {
@@ -67,6 +71,7 @@ impl Ring {
             callback_frames: AtomicUsize::new(usize::MAX),
             device_micros: AtomicU32::new(0),
             broken: AtomicBool::new(false),
+            out_gain: AtomicU32::new(1.0f32.to_bits()),
         }
     }
 
@@ -154,6 +159,10 @@ impl Ring {
 
     pub(crate) fn set_device_micros(&self, micros: u32) {
         self.device_micros.store(micros, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_out_gain(&self, gain: f32) {
+        self.out_gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
     pub(crate) fn is_broken(&self) -> bool {
@@ -272,6 +281,13 @@ impl Player {
             ring.underruns.fetch_add(1, Ordering::Relaxed);
         }
         ring.read.store(read, Ordering::Release);
+        super::tap::record(out);
+        let gain = f32::from_bits(ring.out_gain.load(Ordering::Relaxed));
+        if gain.to_bits() != 1.0f32.to_bits() {
+            for sample in out.iter_mut() {
+                *sample *= gain;
+            }
+        }
     }
 
     /// The next frame to play, with fades applied.

@@ -70,13 +70,34 @@ with the shortest period the driver offers, 10 ms on many sound cards, 3 ms on
 others; cpal with a small fixed buffer elsewhere), the game pushes a frame at a
 time into a lock-free queue, and the queue is held a margin above what the
 device pulls by bending the resampling rate by at most 0.5% (2.5% for a second
-after a pile-up). The margin starts at 5 ms, grows by how late the sound was
-after every break and gives back 10% for every 8 s of clean sound; a stream
-over a network never goes below 6 ms. When the queue does run dry the sound
-fades out and back in instead of clicking. Test knobs:
+after a pile-up). For a game on this PC the margin starts at 5 ms, grows by how
+late the sound was after every break and gives back 10% for every 8 s of clean
+sound. A shared game's sound (a viewer) is sized from the jitter of its stream
+instead (`audio/jitter.rs`): each block is compared with the clock (`late =
+arrival - first arrival - sound before it`), the least lateness of the last 6 s
+is the on-time reference, and the queue is built on the 99.9th percentile of
+the lateness above it (decayed with an 8 s half life, so a calm link gives the
+queue back slowly; stalls over 60 ms and a stream's first 3 s are not counted)
+plus 3 ms; a growing jitter bends the rate up to 1.5% to get there before the
+next late block, and a break adds at most 5 ms (10 in all) on top. It needs
+nothing from the sender and works for Opus and ADPCM alike. When the queue does
+run dry the sound fades out and back in instead of clicking.
+The viewer logs `play_ms` (host stamp to heard, per sound burst) next to the
+picture's display latency: their difference is the sound's offset from the
+picture (the sound is a little behind, never ahead, on a loaded link). Test
+knobs: `OVERLAN_PLAY_AUDIO_WAV=<path>` (records what the device is given, before
+the volume, and what was queued for it to `<path>.in.wav`),
+`OVERLAN_PLAY_AUDIO_LEGACY=1` (the old network queue), `OVERLAN_PLAY_RATE_WATCH=off`,
 `OVERLAN_PLAY_CPAL_AUDIO=1` (always use cpal), `OVERLAN_PLAY_AUDIO_PERIOD=<frames>`,
 `OVERLAN_PLAY_AUDIO_FILL=<tenths of a period>`, `OVERLAN_PLAY_SHARE_ADPCM=1`
 (behave like v0.14.x in a shared game), `OVERLAN_PLAY_OPUS_MS=<ms>`.
+
+The sound is also the core's clock: Dolphin reports 119.88 fps but mixes a whole
+59.94 Hz frame of sound (800 frames) on every run, so pacing by the report ran the
+game at double speed and made twice the sound the device can play (a queue of 80 ms
+with a 150 ms cut every few frames). After 180 runs above 90 fps, a core that made
+1.8 to 2.2 times the sound its frame rate says (`RateWatch` in `app.rs`) has its
+reported rate halved, for good (also when it reports again).
 
 Every game must start identical: same core build, same game file, same
 core options and no cartridge save (rollback sessions neither load nor
@@ -158,7 +179,7 @@ Hardware LTR was measured on this PC's AMD encoder (CBR, N64): 2.99 Mbit/s again
 
 **Video encoders.** Whatever encodes, the stream is the same: H.264 Constrained Baseline, one slice, no B-pictures, constant bit rate with a video buffer of about 1.5 pictures, key pictures on request and every 1800 pictures, so 0.14.x viewers decode it as before. The host tries, in order, the maker's own runtime for each graphics card it finds (biggest card first): NVIDIA NVENC (`nvEncodeAPI64.dll`, P3 preset with the ultra low latency tuning), AMD AMF (`amfrt64.dll`, ultra low latency usage), Intel oneVPL / Quick Sync (`libvpl.dll`, or the driver's `libmfxhw64.dll`; fastest target usage, `AsyncDepth` 1, low power when the hardware has it), then Media Foundation's hardware encoder, then OpenH264 on the CPU. All of those runtimes come with the graphics driver and are loaded when needed: nothing of theirs is shipped or linked. NVIDIA and AMD take the picture as an NV12 Direct3D 11 texture converted on the GPU (BT.601 limited range, byte for byte what the CPU conversion gives, a test checks it), so the picture is uploaded once and never read back; Intel gets NV12 in system memory from the CPU conversion. Every encoder has to pass two test pictures (a key picture, Baseline, which OpenH264 decodes) and a long-term reference check (marks, a loss, a repair that must be as clean as the picture before the loss) before it is believed to keep references; one that fails the second goes on without them (key pictures repair). Then the usual 2 s trial (budget 12 ms a picture, never slower than the CPU by the old rule) and the watch afterwards apply to the first choice; any failure, at the start or in the middle of a share, hands over to the next encoder in the list and finally the CPU, with a key picture, without stopping the share, and a failed encoder is not tried again in that run. `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` forces one (`hardware` skips the CPU comparison, a named one uses only that encoder and the CPU if it fails). The host log and the nerd panel show the encoder in use (`encoder=`, e.g. `AMD AMF (AMD Radeon RX 7800 XT)`) and the encode time. `OVERLAN_PLAY_HW_LTR=0` still turns off the long-term references of every hardware encoder.
 
-**Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps (GameCube at 119.88) sends one picture out of every 2 (`thin_by`): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
+**Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps sends one picture out of every 2 (`thin_by`): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
 
 **One struggling viewer.** The host normally encodes once for everybody and
 its bit rate follows the worst viewer. When one viewer keeps losing

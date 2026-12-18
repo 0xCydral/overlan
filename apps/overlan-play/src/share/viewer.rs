@@ -607,6 +607,12 @@ struct AudioFigures {
     /// From the host making the sound to it being decoded, in milliseconds
     /// (only meaningful when both clocks agree, as in tests on one PC).
     latency: Spread,
+    /// From the host making the sound to it being heard: the above plus the
+    /// queue and the device. Against the picture's display latency this is the
+    /// sound's offset from the picture (one figure per burst, its first block).
+    play: Spread,
+    /// The stamp of the last burst counted in `play`.
+    last_stamp: Option<u32>,
     /// The loudest sample decoded: tells sound from silence in a muted test.
     peak: u16,
     /// Whether Opus or ADPCM was heard in this window.
@@ -841,7 +847,12 @@ impl Receiver {
                 audio.concealed += outcome.concealed;
                 audio.opus_heard = true;
                 audio.latency.add(f64::from(latency));
-                self.deliver(opus::RATE, &sound);
+                let fresh = audio.last_stamp.replace(stamp) != Some(stamp);
+                if let Some(ahead) = self.deliver(opus::RATE, &sound)
+                    && fresh
+                {
+                    self.audio.play.add(f64::from(latency) + ahead);
+                }
             }
             Some(Packet::Ping { stamp }) => self.send(&Packet::Pong { stamp }),
             Some(Packet::Hello { caps }) => {
@@ -869,19 +880,26 @@ impl Receiver {
     /// Plays `sound` (interleaved stereo at `rate` Hz): straight into the
     /// sound queue, so it does not wait for the window's next frame; or, with
     /// no sound device to take it, to the window to drop.
-    fn deliver(&mut self, rate: u32, sound: &[i16]) {
+    /// Returns how long until the sound is heard (milliseconds) when the
+    /// device took it.
+    fn deliver(&mut self, rate: u32, sound: &[i16]) -> Option<f64> {
         let peak = sound.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         self.audio.peak = self.audio.peak.max(peak);
-        let live = !sound.is_empty() && crate::audio::push_live(f64::from(rate), sound);
+        let live = if sound.is_empty() {
+            None
+        } else {
+            crate::audio::push_live(f64::from(rate), sound)
+        };
         let mut inbox = lock(&self.inbox);
         inbox.rate = rate;
-        if sound.is_empty() || live {
-            return;
+        if sound.is_empty() || live.is_some() {
+            return live;
         }
         inbox.sound.extend_from_slice(sound);
         // Never let sound pile up while the window is not reading.
         let excess = inbox.sound.len().saturating_sub(48_000);
         inbox.sound.drain(..excess - excess % 2);
+        None
     }
 
     /// Decodes every frame that is complete and next in line; the newest
@@ -1311,6 +1329,7 @@ impl Receiver {
                 recovered = audio.recovered,
                 concealed = audio.concealed,
                 latency_ms = audio.latency.show(),
+                play_ms = audio.play.show(),
                 peak = audio.peak,
                 "share audio"
             );
