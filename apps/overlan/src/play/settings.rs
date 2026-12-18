@@ -1,6 +1,7 @@
 //! Overlan Play's own settings, edited from the app: the same file the
 //! player reads and writes from its in-game menu (`play-settings.json`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,9 @@ pub(crate) struct PlaySettings {
     pub(crate) quality: Quality,
     /// The players and their ping stay on screen while playing.
     pub(crate) show_players: bool,
+    /// The number of players the user set for a game (see
+    /// `Game::choice_key`), where it differs from what the app knows.
+    pub(crate) game_players: BTreeMap<String, u8>,
     /// Everything else in the file, written back untouched.
     #[serde(flatten)]
     pub(crate) others: serde_json::Map<String, serde_json::Value>,
@@ -46,6 +50,7 @@ impl Default for PlaySettings {
             muted: false,
             quality: Quality::Auto,
             show_players: true,
+            game_players: BTreeMap::new(),
             others: serde_json::Map::new(),
         }
     }
@@ -124,8 +129,25 @@ mod tests {
         let text = serde_json::to_string(&PlaySettings::default()).unwrap_or_default();
         assert_eq!(
             text,
-            r#"{"volume":100,"muted":false,"quality":"auto","show_players":true}"#
+            r#"{"volume":100,"muted":false,"quality":"auto","show_players":true,"game_players":{}}"#
         );
+    }
+
+    #[test]
+    fn games_players_are_kept_with_the_settings() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("overlan-play-settings-games-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = PlaySettings::default();
+        settings.game_players.insert("nes/contra".into(), 3);
+        settings.store(&dir)?;
+        assert_eq!(PlaySettings::load(&dir).game_players.get("nes/contra"), Some(&3));
+        settings.game_players.clear();
+        settings.store(&dir)?;
+        assert!(
+            PlaySettings::load(&dir).game_players.is_empty(),
+            "a choice taken back is gone"
+        );
+        std::fs::remove_dir_all(&dir)
     }
 
     #[test]

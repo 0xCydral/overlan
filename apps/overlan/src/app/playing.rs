@@ -23,6 +23,7 @@ use crate::play::components::{self, InstallError};
 use crate::play::covers;
 use crate::play::launch::{self, Stopped, Way};
 use crate::play::library::{self, Game};
+use crate::play::settings::PlaySettings;
 use crate::play::switch;
 use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event, Request};
@@ -196,6 +197,10 @@ impl App {
                 reveal(&path);
                 Task::none()
             }
+            Request::Players { key, players } => {
+                self.set_players(key, players);
+                Task::none()
+            }
             Request::FinishSetup => {
                 self.prefs.play_picked = true;
                 self.save_prefs();
@@ -213,12 +218,31 @@ impl App {
         self.scan_games()
     }
 
+    /// Keeps the number of players the user set for a game (or takes it
+    /// back). The file is read again first: the player may have changed
+    /// its own settings since this app loaded them.
+    fn set_players(&mut self, key: String, players: Option<u8>) {
+        let Some(data) = &self.play_data else {
+            return;
+        };
+        let mut settings = PlaySettings::load(data);
+        match players {
+            Some(n) => settings.game_players.insert(key, n),
+            None => settings.game_players.remove(&key),
+        };
+        if let Err(error) = settings.store(data) {
+            tracing::warn!(%error, "cannot save the number of players");
+        }
+        self.play_settings.game_players = settings.game_players;
+    }
+
     pub(super) fn scan_games(&mut self) -> Task<Message> {
         let Some(folder) = self.prefs.games_dir.clone() else {
             return Task::none();
         };
         self.play.update(screen::Msg::Event(Event::Scanning));
-        Task::perform(blocking(move || library::scan(&folder)), |games| {
+        let choices = self.play_settings.game_players.clone();
+        Task::perform(blocking(move || library::scan(&folder, &choices)), |games| {
             Message::LibraryScanned(games.unwrap_or_default())
         })
     }
@@ -912,6 +936,7 @@ mod tests {
             size: 4,
             together: Console::Snes.together(),
             archive: None,
+            players: crate::play::players::Players::default(),
         }
     }
 
@@ -958,7 +983,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("Kart.sfc"), b"kart")?;
         std::fs::write(dir.join("Other.sfc"), b"else")?;
-        let games = library::scan(&dir);
+        let games = library::scan(&dir, &BTreeMap::new());
         let table = Table {
             title: "Super Mario Kart".into(),
             console: Some("snes".into()),

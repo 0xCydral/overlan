@@ -39,6 +39,10 @@ pub(crate) struct Settings {
     /// The buttons the player set for a controller ("Configurar mando"), by
     /// the controller model's GUID: SDL mapping strings.
     pub(crate) pad_mappings: BTreeMap<String, String>,
+    /// Fields only the app knows (the numbers of players it keeps per game),
+    /// written back untouched.
+    #[serde(flatten)]
+    pub(crate) others: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -54,6 +58,7 @@ impl Default for Settings {
             nerd: false,
             nerd_compact: false,
             pad_mappings: BTreeMap::new(),
+            others: serde_json::Map::new(),
         }
     }
 }
@@ -133,6 +138,10 @@ mod tests {
                 "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa,Pad,a:b1".to_owned(),
             )]),
+            others: serde_json::Map::from_iter([(
+                "game_players".to_owned(),
+                serde_json::json!({"nes/contra": 3}),
+            )]),
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);
@@ -155,5 +164,21 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         assert!((Settings::default().gain() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn what_only_the_app_keeps_survives_a_save() {
+        let dir = std::env::temp_dir().join(format!("overlan-play-settings-app-{}", std::process::id()));
+        let path = dir.join("play.json");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, br#"{"volume":30,"game_players":{"nes/contra":3}}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut settings = Settings::load(Some(&path));
+        settings.volume = 80;
+        settings.store(&path);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(text.contains("nes/contra"), "{text}");
+        assert!(text.contains(r#""volume": 80"#), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

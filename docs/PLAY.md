@@ -26,7 +26,7 @@ Racing); PCSX2 is far too heavy to rewind.
 ### Waiting room
 
 A rollback game starts from a waiting room: the host's room takes up to the
-console's number of players (`--players`), every guest keeps its seat
+game's number of players (`--players`, see "Players per game" below), every guest keeps its seat
 connection open, and the host's game shows who is in. The host presses
 Start (Enter) to begin, or the game begins by itself once the room is full.
 Nobody has run a frame until then, so every PC starts the same. A guest who
@@ -281,6 +281,19 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | GameCube | Dolphin (`.rvz`, `.gcz`, `.ciso`, `.gcm`, `.iso`) | Screen share | 4 |
 | PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share | 4 (multitap) |
 | Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`) | Local network | 8 consoles |
+
+The Players column is the console's top. The library shows each game's own
+number when it knows it: the app compiles in libretro-database's max-users
+lists for the NES, SNES, Genesis, Game Boy, GBA and N64
+(`third_party/libretro_maxusers`, regenerated with `tools/overlan-players`) and
+a short hand-made list (`apps/overlan/src/play/players/curated.txt`) for the
+PlayStation, GameCube, PS2 and popular Switch games, looked up by the name
+without tags (and a Switch title id in the file name). Games in neither show
+"up to" the console's top. The user can set a number for any game (game page,
+kept as `game_players` in `play-settings.json`). `--players` is that number
+(at least 2: a room always has a seat for a friend), so a two player game's
+room takes nobody else; on a shared Switch screen it is also capped by what
+the game shows on one screen and by Ryubing's four remote controllers.
 
 Every console can also be played alone.
 
