@@ -7,6 +7,8 @@
 
 use std::fmt::{self, Write as _};
 
+use crate::i18n::{Key, t};
+
 /// A place on the controller that can be pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -367,7 +369,7 @@ pub(crate) fn friendly_name(name: &str) -> String {
     .iter()
     .any(|v| lower == *v);
     if letters < 3 || broken || vague {
-        "Mando genérico".to_owned()
+        t(Key::PadGeneric).to_owned()
     } else {
         name
     }

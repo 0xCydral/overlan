@@ -3839,6 +3839,7 @@ dependencies = [
  "serde_json",
  "socket2",
  "softbuffer",
+ "sys-locale",
  "tokio",
  "tracing",
  "tracing-subscriber",

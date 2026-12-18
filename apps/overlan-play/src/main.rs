@@ -25,6 +25,7 @@ mod gamepad;
 mod gba;
 mod gl;
 mod guide;
+mod i18n;
 mod input;
 mod lagtest;
 mod libretro;
@@ -112,6 +113,7 @@ fn main() -> ExitCode {
         };
     }
     let args = Args::parse();
+    i18n::init(args.lang);
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -156,7 +158,7 @@ fn player_name(args: &Args) -> String {
 fn host_name(args: &Args) -> String {
     let name = player_name(args);
     if name.is_empty() {
-        "Jugador 1".to_owned()
+        crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, 1)
     } else {
         name
     }

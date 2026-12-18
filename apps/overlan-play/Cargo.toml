@@ -53,6 +53,8 @@ raw-window-handle = "0.6"
 fontdue = "0.9"
 # Opus (libopus, built from source) for the shared screen's sound.
 opus = "0.4"
+# The system language, when Overlan does not say which to use.
+sys-locale.workspace = true
 
 # Only the joystick is built, so SDL must not insist on X11 or Wayland headers.
 [target.'cfg(target_os = "linux")'.dependencies]

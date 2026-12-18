@@ -442,7 +442,7 @@ impl ShareHost {
     fn seat_newcomers(&mut self, now: Instant) {
         while let Some(guest) = self.room.guest() {
             let name = if guest.name.is_empty() {
-                format!("Jugador {}", guest.player)
+                crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, guest.player)
             } else {
                 guest.name.clone()
             };

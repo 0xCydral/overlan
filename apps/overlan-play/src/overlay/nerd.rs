@@ -6,6 +6,7 @@
 
 use super::text::Weight;
 use super::{Painter, Rect, color};
+use crate::i18n::{Key, t};
 
 /// How a value is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +185,7 @@ impl Painter<'_> {
         self.text(
             left,
             rect.y + self.px(22.0),
-            "Estadísticas",
+            t(Key::StatsTitle),
             13.0,
             Weight::Bold,
             color::TEXT,
@@ -255,9 +256,9 @@ impl Painter<'_> {
             left,
             rect.y + rect.h - self.px(10.0),
             if view.compact {
-                "Ctrl+F3 ocultar · F4 vista completa"
+                t(Key::StatsFooterCompact)
             } else {
-                "Ctrl+F3 ocultar · F4 vista compacta"
+                t(Key::StatsFooterFull)
             },
             10.0,
             Weight::Regular,

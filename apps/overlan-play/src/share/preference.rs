@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::quality::Quality;
 use super::stream::Which;
 use super::wire;
+use crate::i18n::{Key, t};
 
 /// What a viewer wants from the host.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,13 +31,13 @@ pub(crate) enum Preference {
 impl Preference {
     pub(crate) const ALL: [Self; 3] = [Self::Auto, Self::Max, Self::Saver];
 
-    /// Spanish name for the menu.
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Automática",
-            Self::Max => "Máxima",
-            Self::Saver => "Ahorro de datos",
-        }
+    /// Name for the menu, in the language in use.
+    pub(crate) fn label(self) -> &'static str {
+        t(match self {
+            Self::Auto => Key::QualityAuto,
+            Self::Max => Key::PrefMax,
+            Self::Saver => Key::PrefSaver,
+        })
     }
 
     /// The next choice, going `forward` or back (wrapping).

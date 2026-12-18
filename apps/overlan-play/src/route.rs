@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::i18n::{Key, t, tf};
+
 /// How often the service is asked while the panel is visible.
 const POLL: Duration = Duration::from_millis(1500);
 /// The panel stopped asking this long ago: the connection is dropped.
@@ -63,11 +65,11 @@ impl Route {
     /// measured round trip after it.
     pub(crate) fn label(&self) -> String {
         let way = match &self.way {
-            Way::Direct => "directa".to_owned(),
-            Way::Server { tcp: false } => "servidor".to_owned(),
-            Way::Server { tcp: true } => "servidor (TCP)".to_owned(),
-            Way::Via(Some(name)) => format!("vía {name}"),
-            Way::Via(None) => "vía otro jugador".to_owned(),
+            Way::Direct => t(Key::RouteDirect).to_owned(),
+            Way::Server { tcp: false } => t(Key::RouteServer).to_owned(),
+            Way::Server { tcp: true } => t(Key::RouteServerTcp).to_owned(),
+            Way::Via(Some(name)) => tf(Key::RouteVia, &[("name", name)]),
+            Way::Via(None) => t(Key::RouteViaOther).to_owned(),
         };
         match self.rtt_ms {
             Some(ms) => format!("{way} · {ms} ms"),

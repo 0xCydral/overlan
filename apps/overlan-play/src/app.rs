@@ -22,6 +22,7 @@ use crate::bot::Bot;
 use crate::clock::{self, Percentiles, Spread, Waiter};
 use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
+use crate::i18n::{Key, t, tf};
 use crate::input::Input;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
@@ -601,9 +602,9 @@ impl App {
         self.slow_warned = Some(now);
         let fps = fps.round();
         let text = if matches!(self.session, Session::Link(_)) {
-            format!("El juego va a {fps} fps: la conexi\u{f3}n es lenta para jugar enlazados")
+            tf(Key::ToastSlowLink, &[("fps", &fps.to_string())])
         } else {
-            format!("El juego va a {fps} fps: esta PC no alcanza la velocidad normal")
+            tf(Key::ToastSlowPc, &[("fps", &fps.to_string())])
         };
         tracing::warn!(fps, target, "the game runs slowly");
         self.overlay.toast(text);
@@ -613,9 +614,9 @@ impl App {
     fn follow_session(&mut self) {
         for news in self.session.take_news() {
             let text = match news {
-                News::Joined(name) => format!("{name} entró"),
-                News::Left(name) => format!("{name} salió de la partida"),
-                News::HostClosed => "El anfitrión cerró la sala".to_owned(),
+                News::Joined(name) => tf(Key::ToastJoined, &[("name", &name)]),
+                News::Left(name) => tf(Key::ToastLeft, &[("name", &name)]),
+                News::HostClosed => t(Key::ToastHostClosed).to_owned(),
                 News::Quality(text) => text,
             };
             self.overlay.toast(text);
@@ -628,7 +629,7 @@ impl App {
         let started = matches!(previous, Some(Status::Lobby { .. } | Status::Connecting))
             && matches!(status, Status::Playing { .. });
         if started {
-            self.overlay.toast("¡A jugar!".to_owned());
+            self.overlay.toast(t(Key::ToastGo).to_owned());
         }
     }
 
@@ -835,22 +836,20 @@ impl App {
     fn follow_pads(&mut self) {
         for event in self.input.take_events() {
             let text = match event {
-                PadEvent::Connected(label) => format!("Mando conectado: {label}"),
-                PadEvent::Disconnected(label) => format!("Mando desconectado: {label}"),
+                PadEvent::Connected(label) => tf(Key::ToastPadConnected, &[("name", &label)]),
+                PadEvent::Disconnected(label) => tf(Key::ToastPadDisconnected, &[("name", &label)]),
                 PadEvent::Configured { label, guid, mapping } => {
                     self.settings.pad_mappings.insert(guid, mapping);
                     self.settings_changed();
-                    format!("Mando configurado: {label}")
+                    tf(Key::ToastPadConfigured, &[("name", &label)])
                 }
                 PadEvent::Reset { label, guid } => {
                     self.settings.pad_mappings.remove(&guid);
                     self.settings_changed();
-                    format!("Mando restablecido: {label}")
+                    tf(Key::ToastPadReset, &[("name", &label)])
                 }
-                PadEvent::Aborted { idle: true, .. } => {
-                    "No se detectó ningún botón: configuración cancelada".to_owned()
-                }
-                PadEvent::Aborted { label, idle: false } => format!("Sin cambios en el mando: {label}"),
+                PadEvent::Aborted { idle: true, .. } => t(Key::ToastPadNoButton).to_owned(),
+                PadEvent::Aborted { label, idle: false } => tf(Key::ToastPadUnchanged, &[("name", &label)]),
             };
             self.overlay.toast(text);
         }
@@ -882,8 +881,10 @@ impl App {
             }
             Item::Quality => {
                 self.settings.quality = overlay::next_quality(self.settings.quality, forward);
-                self.overlay
-                    .toast(format!("Calidad: {}", self.settings.quality.label()));
+                self.overlay.toast(tf(
+                    Key::ToastQuality,
+                    &[("quality", self.settings.quality.label())],
+                ));
                 self.settings_changed();
             }
             Item::WatchQuality => {
@@ -892,8 +893,7 @@ impl App {
                     .share_viewer()
                     .is_some_and(|v| v.quality().supported == Some(false));
                 if unavailable {
-                    self.overlay
-                        .toast("El anfitri\u{f3}n usa una versi\u{f3}n anterior".to_owned());
+                    self.overlay.toast(t(Key::ToastHostOld).to_owned());
                 } else {
                     self.choose_preference(self.settings.watch_quality.step(forward));
                 }
@@ -959,7 +959,8 @@ impl App {
         }
         tracing::info!(?pref, "picture quality chosen");
         self.settings.watch_quality = pref;
-        self.overlay.toast(format!("Calidad: {}", pref.label()));
+        self.overlay
+            .toast(tf(Key::ToastQuality, &[("quality", pref.label())]));
         self.settings_changed();
     }
 
@@ -977,7 +978,8 @@ impl App {
             Step::Watch(pref) if self.session.watches() => self.choose_preference(pref),
             Step::Host(quality) if self.session.shares() => {
                 self.settings.quality = quality;
-                self.overlay.toast(format!("Calidad: {}", quality.label()));
+                self.overlay
+                    .toast(tf(Key::ToastQuality, &[("quality", quality.label())]));
                 self.settings_changed();
             }
             Step::Menu => {
@@ -1251,24 +1253,31 @@ fn frame_time(fps: f64) -> Duration {
 
 /// The window title: the game and how the session is going.
 fn title(game: &str, status: &Status) -> String {
+    let with_game = |key| tf(key, &[("game", game)]);
     match status {
-        Status::Solo => format!("{game} · Overlan Play"),
-        Status::Connecting => format!("Conectando… · {game}"),
-        Status::Lobby { players, max, .. } => format!("Sala de espera ({players}/{max}) · {game}"),
-        Status::Waiting => format!("Esperando a tus amigos · {game}"),
+        Status::Solo => with_game(Key::TitleSolo),
+        Status::Connecting => with_game(Key::TitleConnecting),
+        Status::Lobby { players, max, .. } => tf(
+            Key::TitleLobby,
+            &[("game", game), ("n", &format!("{players}/{max}"))],
+        ),
+        Status::Waiting => with_game(Key::TitleWaiting),
         Status::Playing { ping_ms: Some(ms) } | Status::Watching { ping_ms: Some(ms) } => {
-            format!("{game} · Jugando juntos · {ms} ms")
+            tf(Key::TitlePlayingPing, &[("game", game), ("ms", &ms.to_string())])
         }
         Status::Playing { ping_ms: None } | Status::Watching { ping_ms: None } => {
-            format!("{game} · Jugando juntos")
+            with_game(Key::TitlePlaying)
         }
-        Status::Sharing { viewers: 1 } => format!("{game} · Compartiendo con 1 amigo"),
-        Status::Sharing { viewers } => format!("{game} · Compartiendo con {viewers} amigos"),
-        Status::Unstable => format!("{game} · Conexión inestable…"),
-        Status::Left => format!("{game} · Todos salieron de la partida"),
-        Status::Closed => format!("{game} · El anfitrión cerró la sala"),
-        Status::HostLeft => format!("{game} · El anfitrión salió de la partida"),
-        Status::Desynced => format!("{game} · Las partidas dejaron de coincidir: vuelvan a empezar"),
+        Status::Sharing { viewers: 1 } => with_game(Key::TitleSharingOne),
+        Status::Sharing { viewers } => tf(
+            Key::TitleSharingMany,
+            &[("game", game), ("n", &viewers.to_string())],
+        ),
+        Status::Unstable => with_game(Key::TitleUnstable),
+        Status::Left => with_game(Key::TitleLeft),
+        Status::Closed => with_game(Key::TitleClosed),
+        Status::HostLeft => with_game(Key::TitleHostLeft),
+        Status::Desynced => with_game(Key::TitleDesynced),
     }
 }
 
