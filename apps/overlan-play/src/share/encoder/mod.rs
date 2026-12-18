@@ -14,7 +14,19 @@
 //! fails a picture, or turns out slower than the CPU in its first seconds
 //! ([`trial`]), the next one (or the CPU) takes over at once with a key
 //! picture. After a failure that encoder is not tried again while the
-//! program runs; after proving too slow, not for pictures up to that size.
+//! program runs (for 30 seconds only, when the reason was a passing one:
+//! no memory just now, the encoder busy; see [`policy`]); after proving too
+//! slow, not for pictures up to that size. If no encoder can start at all
+//! (the CPU one included) it is tried again only every few seconds.
+//!
+//! A driver that crashes the whole program cannot be caught: while a native
+//! encoder is first opened a note is left on disk, removed once it passed its
+//! test pictures, and a note found at the next start skips that encoder with
+//! that driver version ([`probe`]). A call into a driver that never returns
+//! (NVENC and AMF are used synchronously) cannot be interrupted from here;
+//! only the first open, test pictures included, is covered by the note, and
+//! the bounded waits AMF's calls have (`QueryOutput`, `SubmitInput`).
+//! A refused bitrate rebuilds the encoder at most once every 10 seconds.
 //!
 //! `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` (default `auto`)
 //! picks the encoder for tests; everything but `auto` skips the speed

@@ -556,6 +556,22 @@ impl Converter {
 mod tests {
     use std::rc::Rc;
 
+    /// The driver's folder, where the system gives one, is in the driver store.
+    #[test]
+    fn a_cards_driver_folder_is_in_the_driver_store() {
+        for card in super::cards() {
+            eprintln!(
+                "{}: driver {} folder {:?}",
+                card.name,
+                card.driver,
+                card.driver_folder()
+            );
+            if let Some(folder) = card.driver_folder() {
+                assert!(folder.to_string_lossy().to_lowercase().contains("driverstore"));
+            }
+        }
+    }
+
     use super::*;
     use crate::share::encoder::yuv;
 
