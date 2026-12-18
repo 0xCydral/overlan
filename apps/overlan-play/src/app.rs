@@ -1240,7 +1240,9 @@ impl App {
         if self.wiimote_count() == 0 {
             return;
         }
-        let Some(share) = self.session.share_host() else { return };
+        let Some(share) = self.session.share_host() else {
+            return;
+        };
         for (port, byte) in share.viewer_remotes() {
             let (port, style) = (usize::from(port), Style::from_byte(byte));
             if port > 0 && self.wiimotes.get(port).is_some_and(|held| *held != style) {

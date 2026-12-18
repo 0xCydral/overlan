@@ -154,25 +154,34 @@ fn degrade(inside: *const c_void, conditions: Conditions) -> Result<()> {
         .is_ok(),
         "the core's sockets are already degraded"
     );
-    std::thread::Builder::new().name("test-net-core".into()).spawn(move || {
-        #[link(name = "ws2_32")]
-        unsafe extern "system" {
-            fn sendto(socket: usize, data: *const u8, length: i32, flags: i32, to: *const u8, to_length: i32) -> i32;
-        }
-        netsim::deliver(&held, |(socket, data, flags, to)| {
-            // SAFETY: the buffers are the copies made when the core sent them.
-            unsafe {
-                sendto(
-                    socket,
-                    data.as_ptr(),
-                    i32::try_from(data.len()).unwrap_or(0),
-                    flags,
-                    to.as_ptr(),
-                    i32::try_from(to.len()).unwrap_or(0),
-                );
+    std::thread::Builder::new()
+        .name("test-net-core".into())
+        .spawn(move || {
+            #[link(name = "ws2_32")]
+            unsafe extern "system" {
+                fn sendto(
+                    socket: usize,
+                    data: *const u8,
+                    length: i32,
+                    flags: i32,
+                    to: *const u8,
+                    to_length: i32,
+                ) -> i32;
             }
-        });
-    })?;
+            netsim::deliver(&held, |(socket, data, flags, to)| {
+                // SAFETY: the buffers are the copies made when the core sent them.
+                unsafe {
+                    sendto(
+                        socket,
+                        data.as_ptr(),
+                        i32::try_from(data.len()).unwrap_or(0),
+                        flags,
+                        to.as_ptr(),
+                        i32::try_from(to.len()).unwrap_or(0),
+                    );
+                }
+            });
+        })?;
     // SAFETY: `shaped_sendto` has the signature of `sendto` and lives as long as the program.
     // MinGW imports it by name or by its `ws2_32` ordinal (20).
     let changed = unsafe {

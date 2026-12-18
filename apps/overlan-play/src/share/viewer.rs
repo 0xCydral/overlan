@@ -1184,7 +1184,9 @@ impl Receiver {
         };
         if !pending
             || self.host_caps & wire::CAP_REMOTE == 0
-            || self.remote_sent.is_some_and(|t| now.duration_since(t) < REMOTE_EVERY)
+            || self
+                .remote_sent
+                .is_some_and(|t| now.duration_since(t) < REMOTE_EVERY)
         {
             return;
         }

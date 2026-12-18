@@ -876,7 +876,11 @@ impl ShareHost {
                     if viewer.remote.is_none() || viewer.remote_seq != seq {
                         viewer.remote = Some(style);
                         viewer.remote_seq = seq;
-                        tracing::info!(player = viewer.player, style, "a viewer chose how to hold its Wii remote");
+                        tracing::info!(
+                            player = viewer.player,
+                            style,
+                            "a viewer chose how to hold its Wii remote"
+                        );
                     }
                     let answer = Packet::Remote {
                         style: viewer.remote.unwrap_or(style),

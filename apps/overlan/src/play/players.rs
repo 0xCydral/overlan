@@ -188,7 +188,13 @@ mod tests {
     fn wii_and_psp_games_have_their_own_numbers() {
         assert_eq!(max(Console::Wii, "Mario Kart Wii (USA)"), 4);
         assert_eq!(max(Console::Wii, "Super Smash Bros. Brawl (USA)"), 4);
-        assert_eq!(max(Console::Wii, "Mario & Sonic at the London 2012 Olympic Games (Europe)"), 4);
+        assert_eq!(
+            max(
+                Console::Wii,
+                "Mario & Sonic at the London 2012 Olympic Games (Europe)"
+            ),
+            4
+        );
         assert_eq!(max(Console::Wii, "Super Mario Galaxy 2 (USA)"), 2);
         assert_eq!(max(Console::Wii, "Legend of Zelda, The - Skyward Sword (USA)"), 1);
         assert_eq!(max(Console::Psp, "Monster Hunter Freedom Unite (USA)"), 4);
