@@ -67,6 +67,11 @@ a place Overlan Play reads:
    create them, Ryubing copies the picture to host memory (a buffer the GPU
    writes) and from there into a shared-memory ring.
 
+Games often draw into an sRGB image that is shown through a plain view. A blit
+goes by the image's own format, so such a picture is blitted into an sRGB image
+first and its bytes are then copied to the slot; blitted straight into the plain
+slot it would come out linear, that is too dark. Builds up to overlan2 did that.
+
 Both ways use one shared-memory block `Local\olf-<name>-<generation>` (header,
 four slots; layout in `OverlanFrames.cs` and `frames.rs`) and an auto-reset
 event `Local\olf-<name>-ev-<generation>` set for every picture. Each slot
@@ -86,7 +91,7 @@ Setup goes over the controls connection, which becomes **version 2**:
 Compatibility: Overlan Play only passes `--overlan-frames` and only answers
 version 2 messages, so
 
-| | old Ryubing build (overlan1) | new build (overlan2) |
+| | old Ryubing build (overlan1) | new build (overlan2 and later) |
 |---|---|---|
 | **old Overlan Play** | as before (window capture) | as before: no option, so hello version 1, nothing sent |
 | **new Overlan Play** | the option is taken as a path the game replaces; no setup arrives, the window is captured | frames |
@@ -122,8 +127,8 @@ with the `publish` folder at the top (Overlan runs `publish/Ryujinx.exe` or
 ```sh
 cd out
 rm publish/libarmeilleure-jitsupport.dylib   # macOS only
-7z a ryujinx-1.4.0-overlan2-win_x64.zip publish          # Windows
-tar -czf ryujinx-1.4.0-overlan2-linux_x64.tar.gz publish # Linux
+7z a ryujinx-1.4.0-overlan3-win_x64.zip publish          # Windows
+tar -czf ryujinx-1.4.0-overlan3-linux_x64.tar.gz publish # Linux
 ```
 
 The Windows archive holds 12 files (about 100 MB unpacked, 37 MB zipped).
