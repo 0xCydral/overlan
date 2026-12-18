@@ -179,6 +179,26 @@ catalog! {
         "Close the game and start again.",
         "Cierren y vuelvan a empezar la partida."
     ),
+    PausedTitle => ("Waiting for {names}\u{2026}", "Esperando a {names}\u{2026}"),
+    PausedBodyHost => (
+        "Press Start (Enter) to go on without them.",
+        "Pulsa Start (Enter) para seguir sin ellos."
+    ),
+    PausedBodyGuest => (
+        "The game goes on when they are back, or when the host decides to go on without them.",
+        "El juego sigue cuando regresen, o cuando el anfitri\u{f3}n decida seguir sin ellos."
+    ),
+    PausedCountdown => ("It goes on by itself in {time}.", "Sigue solo en {time}."),
+    ReconnectingTitle => ("Reconnecting\u{2026}", "Reconectando\u{2026}"),
+    ReconnectingBody => (
+        "Taking your place in the game again ({secs} s).",
+        "Volviendo a tu lugar en la partida ({secs} s)."
+    ),
+    ResumingTitle => ("One moment", "Un momento"),
+    ResumingBody => (
+        "Getting everyone back to the same point of the game\u{2026}",
+        "Poniendo a todos en el mismo punto de la partida\u{2026}"
+    ),
 
     // Menu entries and their values.
     MenuResume => ("Back to game", "Volver al juego"),
@@ -199,6 +219,16 @@ catalog! {
     MenuFullscreen => ("Fullscreen", "Pantalla completa"),
     MenuControls => ("Controls", "Controles"),
     MenuPadSetup => ("Set up controller", "Configurar mando"),
+    MenuSeats => ("Who plays where", "Qui\u{e9}n juega d\u{f3}nde"),
+    SeatsCount => ("{n} players", "{n} jugadores"),
+    SeatsTitle => ("Who plays where", "Qui\u{e9}n juega d\u{f3}nde"),
+    SeatPlayer => ("Player {n}", "Jugador {n}"),
+    SeatWatching => ("Watching", "Mirando"),
+    SeatsHint => (
+        "\u{2190}\u{2192} change controller   Esc back",
+        "\u{2190}\u{2192} cambiar mando   Esc volver"
+    ),
+    SeatsBack => ("Back", "Volver"),
     PadsNone => ("None connected", "Ninguno conectado"),
     PadsOne => ("1 connected", "1 conectado"),
     PadsMany => ("{n} connected", "{n} conectados"),
@@ -267,6 +297,15 @@ catalog! {
         "{game} \u{b7} Compartiendo con {n} amigos"
     ),
     TitleUnstable => ("{game} \u{b7} Unstable connection\u{2026}", "{game} \u{b7} Conexi\u{f3}n inestable\u{2026}"),
+    TitlePaused => (
+        "{game} \u{b7} Waiting for {names}\u{2026}",
+        "{game} \u{b7} Esperando a {names}\u{2026}"
+    ),
+    TitleReconnecting => ("{game} \u{b7} Reconnecting\u{2026}", "{game} \u{b7} Reconectando\u{2026}"),
+    TitleResuming => (
+        "{game} \u{b7} Getting back into the game\u{2026}",
+        "{game} \u{b7} Volviendo a la partida\u{2026}"
+    ),
     TitleLeft => ("{game} \u{b7} Everyone left the game", "{game} \u{b7} Todos salieron de la partida"),
     TitleClosed => ("{game} \u{b7} The host closed the room", "{game} \u{b7} El anfitri\u{f3}n cerr\u{f3} la sala"),
     TitleHostLeft => ("{game} \u{b7} The host left the game", "{game} \u{b7} El anfitri\u{f3}n sali\u{f3} de la partida"),
@@ -278,6 +317,10 @@ catalog! {
     // Notices.
     ToastJoined => ("{name} joined", "{name} entr\u{f3}"),
     ToastLeft => ("{name} left the game", "{name} sali\u{f3} de la partida"),
+    ToastSeatPlays => ("{name} now plays as Player {n}", "{name} ahora juega como Jugador {n}"),
+    ToastSeatPlaysYou => ("You now play as Player {n}", "Ahora juegas como Jugador {n}"),
+    ToastSeatWatches => ("{name} is now watching", "{name} ahora solo mira"),
+    ToastSeatWatchesYou => ("You are now watching", "Ahora solo est\u{e1}s mirando"),
     ToastHostClosed => ("The host closed the room", "El anfitri\u{f3}n cerr\u{f3} la sala"),
     ToastGo => ("Let's play!", "\u{a1}A jugar!"),
     ToastSlowLink => (

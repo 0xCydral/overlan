@@ -154,6 +154,10 @@ pub struct Seat {
     /// The host's name, for the others.
     #[serde(default)]
     pub host_name: String,
+    /// The game has started: the host sends the state to go on from
+    /// ([`Notice::Resume`]) instead of the start.
+    #[serde(default)]
+    pub late: bool,
 }
 
 /// Why a room turned a player away.
@@ -601,6 +605,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
                         delay: table.delay,
                         options: table.options.clone(),
                         host_name: table.host_name.clone(),
+                        late: started,
                     }),
                 )?;
                 stream.set_read_timeout(None)?;
@@ -898,19 +903,27 @@ impl Listener {
         send_locked(&self.stream, notice)
     }
 
-    /// Sends `notices` one after the other from a thread of its own, so the
-    /// caller never waits for the network (a game state takes megabytes).
-    /// Every line is sent whole, so the `Alive` notices still go out
-    /// between them. Gives up on the first error: the seat is gone.
-    pub fn send_later(&self, notices: Vec<Notice>) {
-        let stream = self.stream.clone();
-        thread::spawn(move || {
-            for notice in notices {
-                if send_locked(&stream, &notice).is_err() {
-                    return;
-                }
+    /// A way to send over this seat from another thread (see [`Outbox`]).
+    pub fn outbox(&self) -> Outbox {
+        Outbox(self.stream.clone())
+    }
+}
+
+/// Sends over a seat's connection from any thread: for what is too big to
+/// send from the game's (a game state takes megabytes). Every line goes out
+/// whole, so the seat's `Alive` notices still go out between them.
+#[derive(Debug, Clone)]
+pub struct Outbox(Arc<Mutex<TcpStream>>);
+
+impl Outbox {
+    /// Sends `notices` one after the other, waiting on the network. Gives up
+    /// on the first error: the seat is gone.
+    pub fn send_all(&self, notices: Vec<Notice>) {
+        for notice in notices {
+            if send_locked(&self.0, &notice).is_err() {
+                return;
             }
-        });
+        }
     }
 }
 
@@ -1289,16 +1302,20 @@ mod tests {
         let (_, stream) = join(local(&room), who_back(1), Duration::ZERO)?;
         let guest_end = Listener::new(stream)?;
         let host_end = Listener::new(next_guest(&room).stream)?;
-        let pieces: Vec<Notice> = (0..40)
+        let pieces: Vec<Notice> = (0..40u8)
             .map(|index| Notice::State {
                 epoch: 7,
-                index,
-                data: to_hex(&vec![index as u8; 100_000]),
+                index: u32::from(index),
+                data: to_hex(&vec![index; 100_000]),
             })
             .collect();
-        host_end.send_later(pieces.clone());
+        let (outbox, sending) = (host_end.outbox(), pieces.clone());
+        thread::spawn(move || outbox.send_all(sending));
         for piece in pieces {
-            assert_eq!(heard_within(&guest_end, Duration::from_secs(5)), Some(Heard::Notice(piece)));
+            assert_eq!(
+                heard_within(&guest_end, Duration::from_secs(5)),
+                Some(Heard::Notice(piece))
+            );
         }
         Ok(())
     }
@@ -1394,6 +1411,7 @@ mod tests {
                 delay: 2,
                 options: BTreeMap::new(),
                 host_name: String::new(),
+                late: false,
             });
             let mut bytes = serde_json::to_vec(&seat).map_err(io::Error::other)?;
             bytes.extend_from_slice(b"\ncable");

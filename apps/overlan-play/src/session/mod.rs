@@ -4,6 +4,7 @@
 mod link;
 mod lobby;
 mod netsim;
+mod rejoin;
 mod rollback;
 pub(crate) mod speed;
 mod timing;
@@ -17,6 +18,7 @@ use crate::share::{ShareHost, ShareViewer};
 
 pub(crate) use self::link::Link;
 pub(crate) use self::lobby::Lobby;
+pub(crate) use self::rejoin::Rejoiner;
 pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest, checksum};
 
 /// How the session is going, in a word.
@@ -42,6 +44,18 @@ pub(crate) enum Status {
     Watching { ping_ms: Option<u32> },
     /// Someone's connection is shaky.
     Unstable,
+    /// The game stands still: these players stopped answering. The host
+    /// decides (`decides`) whether to go on without them, or after `secs`
+    /// more seconds it does by itself.
+    Paused {
+        waiting: Vec<String>,
+        secs: u32,
+        decides: bool,
+    },
+    /// This PC lost the game and is trying to take its seat again.
+    Reconnecting { secs: u32 },
+    /// The game goes on from a saved state: players came back or joined.
+    Resuming,
     /// Every other player left.
     Left,
     /// The host closed the room before the game started.
@@ -60,6 +74,22 @@ pub(crate) enum News {
     HostClosed,
     /// A notice about the picture quality, already worded.
     Quality(String),
+    /// A player's controller changed (`port` 0-based; `None`: they only
+    /// watch now).
+    Seat {
+        name: String,
+        me: bool,
+        port: Option<u8>,
+    },
+}
+
+/// A player and the controller they play on, for the host's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatRow {
+    pub(crate) name: String,
+    pub(crate) me: bool,
+    /// 0-based controller port; `None`: only watching.
+    pub(crate) port: Option<u8>,
 }
 
 /// One player, as the overlay shows them.
@@ -135,7 +165,14 @@ impl Session {
                     // Every PC sets the consoles up the same way before the
                     // first frame.
                     core.prepare_players(started.players);
-                    core.start_link(&started.names, &started.saves, started.clock_ms);
+                    match &started.state {
+                        // A game already running: go on from the others' state.
+                        Some(state) if !core.load_state(state) => {
+                            bail!("the game does not load the state of the others");
+                        }
+                        Some(_) => {}
+                        None => core.start_link(&started.names, &started.saves, started.clock_ms),
+                    }
                     core.set_view(started.local);
                     *self = Self::Rollback(Box::new(started.rollback));
                 }
@@ -244,6 +281,24 @@ impl Session {
         match self {
             Self::Rollback(rollback) => Some(rollback.local()),
             _ => None,
+        }
+    }
+
+    /// Who plays on which controller, when the host may change it (a
+    /// rollback game that can go on from a saved state, or a shared screen);
+    /// empty otherwise.
+    pub(crate) fn seat_rows(&self) -> Vec<SeatRow> {
+        match self {
+            Self::Rollback(rollback) if rollback.can_rejoin() && rollback.hosts() => rollback.seat_rows(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The host moves the `row`th player of [`seat_rows`](Self::seat_rows)
+    /// to the next or previous controller.
+    pub(crate) fn move_seat(&mut self, row: usize, forward: bool) {
+        if let Self::Rollback(rollback) = self {
+            rollback.move_seat(row, forward);
         }
     }
 

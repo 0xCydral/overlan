@@ -22,7 +22,7 @@ use crate::bot::Bot;
 use crate::clock::{self, Percentiles, Spread, Waiter};
 use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
-use crate::i18n::{Key, t, tf};
+use crate::i18n::{Key, t, tf, tn};
 use crate::input::Input;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
@@ -622,6 +622,15 @@ impl App {
                 News::Left(name) => tf(Key::ToastLeft, &[("name", &name)]),
                 News::HostClosed => t(Key::ToastHostClosed).to_owned(),
                 News::Quality(text) => text,
+                News::Seat { name, me, port } => match (me, port) {
+                    (true, Some(port)) => tn(Key::ToastSeatPlaysYou, port + 1),
+                    (true, None) => t(Key::ToastSeatWatchesYou).to_owned(),
+                    (false, Some(port)) => tf(
+                        Key::ToastSeatPlays,
+                        &[("name", &name), ("n", &(port + 1).to_string())],
+                    ),
+                    (false, None) => tf(Key::ToastSeatWatches, &[("name", &name)]),
+                },
             };
             self.overlay.toast(text);
         }
@@ -675,13 +684,15 @@ impl App {
         } else {
             None
         };
+        let seats = self.session.seat_rows();
         let facts = Facts {
             title: self.game.clone(),
             status: self.session.status(),
             players: self.session.players(),
             speeds: self.session.speeds(),
             settings: self.settings.clone(),
-            items: overlay::items(sharing, watching),
+            items: overlay::items(sharing, watching, !seats.is_empty()),
+            seats,
             menu: self.menu,
             fullscreen: window.fullscreen().is_some(),
             paused: self.menu.is_some() && self.session.can_pause(),
@@ -749,7 +760,11 @@ impl App {
 
     /// Carries out a menu command.
     fn navigate(&mut self, nav: Nav, event_loop: &ActiveEventLoop) {
-        let items = overlay::items(self.session.shares(), self.session.watches());
+        let items = overlay::items(
+            self.session.shares(),
+            self.session.watches(),
+            !self.session.seat_rows().is_empty(),
+        );
         let Some(menu) = &mut self.menu else {
             if nav == Nav::Toggle {
                 self.input.release_keys();
@@ -770,6 +785,10 @@ impl App {
             }
             Page::Pads => {
                 self.navigate_pads(nav, &items);
+                return;
+            }
+            Page::Seats => {
+                self.navigate_seats(nav, &items);
                 return;
             }
             Page::Learn => {
@@ -831,6 +850,27 @@ impl App {
                 } else if self.input.start_wizard(index) {
                     menu.page = Page::Learn;
                 }
+            }
+        }
+    }
+
+    /// Commands on the seats page: pick a player, then change the
+    /// controller they play on.
+    fn navigate_seats(&mut self, nav: Nav, items: &[Item]) {
+        let rows = self.session.seat_rows().len() + 1;
+        let Some(menu) = &mut self.menu else { return };
+        let leave = |menu: &mut Menu| {
+            menu.page = Page::Entries;
+            menu.selected = items.iter().position(|item| *item == Item::Seats).unwrap_or(0);
+        };
+        match nav {
+            Nav::Toggle | Nav::Back => leave(menu),
+            Nav::Up => menu.selected = (menu.selected + rows - 1) % rows,
+            Nav::Down => menu.selected = (menu.selected + 1) % rows,
+            Nav::Accept if menu.selected + 1 >= rows => leave(menu),
+            Nav::Left | Nav::Right | Nav::Accept => {
+                let row = menu.selected;
+                self.session.move_seat(row, nav != Nav::Left);
             }
         }
     }
@@ -931,8 +971,15 @@ impl App {
                     menu.action = 0;
                 }
             }
+            Item::Seats if nav == Nav::Accept => {
+                if let Some(menu) = &mut self.menu {
+                    menu.page = Page::Seats;
+                    menu.selected = 0;
+                    menu.action = 0;
+                }
+            }
             Item::Quit if nav == Nav::Accept => event_loop.exit(),
-            Item::Resume | Item::Controls | Item::PadSetup | Item::Quit => {}
+            Item::Resume | Item::Controls | Item::PadSetup | Item::Seats | Item::Quit => {}
         }
     }
 
@@ -987,7 +1034,7 @@ impl App {
                 self.settings_changed();
             }
             Step::Menu => {
-                let items = overlay::items(self.session.shares(), self.session.watches());
+                let items = overlay::items(self.session.shares(), self.session.watches(), false);
                 let selected = items
                     .iter()
                     .position(|i| matches!(i, Item::Quality | Item::WatchQuality))
@@ -1369,6 +1416,12 @@ fn title(game: &str, status: &Status) -> String {
             &[("game", game), ("n", &viewers.to_string())],
         ),
         Status::Unstable => with_game(Key::TitleUnstable),
+        Status::Paused { waiting, .. } => tf(
+            Key::TitlePaused,
+            &[("game", game), ("names", &waiting.join(", "))],
+        ),
+        Status::Reconnecting { .. } => with_game(Key::TitleReconnecting),
+        Status::Resuming => with_game(Key::TitleResuming),
         Status::Left => with_game(Key::TitleLeft),
         Status::Closed => with_game(Key::TitleClosed),
         Status::HostLeft => with_game(Key::TitleHostLeft),

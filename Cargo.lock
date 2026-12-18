@@ -3820,6 +3820,7 @@ dependencies = [
  "clap",
  "cmake",
  "cpal",
+ "flate2",
  "fontdue",
  "ggrs",
  "glow",

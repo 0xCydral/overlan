@@ -21,6 +21,8 @@ console = []
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# Compresses the game state sent to a player who comes back (see session/rejoin.rs).
+flate2 = "1"
 overlan-lobby.workspace = true
 anyhow.workspace = true
 clap.workspace = true

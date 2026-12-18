@@ -26,6 +26,19 @@ impl UdpNonBlockingSocket {
         &self.socket
     }
 
+    /// Wraps a socket that is already bound (a clone of the OS socket of an
+    /// earlier one), so a new session keeps the port the others know.
+    ///
+    /// # Errors
+    /// Returns an [`std::io::Error`] if the socket cannot be set to non-blocking mode.
+    pub fn from_socket(socket: UdpSocket) -> Result<Self, std::io::Error> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            buffer: [0; RECV_BUFFER_SIZE],
+        })
+    }
+
     /// Binds an UDP Socket to 0.0.0.0:port and set it to non-blocking mode.
     ///
     /// # Errors

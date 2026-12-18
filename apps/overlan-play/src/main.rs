@@ -54,11 +54,11 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use overlan_lobby::{Joiner, Listener, Mode, Refusal, Room, Seat, Table};
+use overlan_lobby::{CAP_REJOIN, Joiner, Listener, Mode, Refusal, Room, Seat, Table};
 
 use crate::cli::Args;
 use crate::libretro::{Core, SystemAvInfo, host, netpacket, pair};
-use crate::session::{Link, Lobby, Rollback, Session, SyncTest};
+use crate::session::{Link, Lobby, Rejoiner, Rollback, Session, SyncTest};
 use crate::settings::Settings;
 use crate::share::{ShareHost, ShareViewer};
 
@@ -171,6 +171,7 @@ fn encoder_notes_beside(args: &Args) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run(args: &Args) -> Result<()> {
     let settings = Settings::load(args.settings.as_deref());
     encoder_notes_beside(args);
@@ -209,7 +210,7 @@ fn run(args: &Args) -> Result<()> {
         console: args.console.clone(),
     };
     let joined = match joined {
-        Some((room, (seat, stream))) if seat.mode == Mode::Share => {
+        Some((room, (seat, stream, _))) if seat.mode == Mode::Share => {
             let host = SocketAddr::new(room.ip(), seat.udp_port);
             let viewer = ShareViewer::start(host, args.udp_port, stream)?.with_players(
                 &seat.host_name,
@@ -235,7 +236,7 @@ fn run(args: &Args) -> Result<()> {
     let save_dir = args.save_dir.clone().unwrap_or_else(|| game_dir.clone());
 
     let mut options = args.option_map();
-    if let Some((_, (seat, _))) = &joined {
+    if let Some((_, (seat, _, _))) = &joined {
         if pair::supported(core_path) {
             // Every PC runs every player's DS: exactly the host's options.
             options.clone_from(&seat.options);
@@ -269,10 +270,14 @@ fn run(args: &Args) -> Result<()> {
         let players = usize::from(args.players);
         core.prepare_players(players);
         Session::SyncTest(Box::new(SyncTest::start(players)?))
-    } else if let Some((room, (seat, stream))) = joined {
-        guest_session(args, room, &seat, stream, own_save.as_deref())?
+    } else if let Some((room, (seat, stream, who))) = joined {
+        guest_session(args, room, &seat, stream, who, own_save.as_deref())?
     } else if args.host {
-        host_session(args, core_path, game, title, &window.settings, own_save)?
+        // A game that every PC runs from one console can go on from a saved
+        // state when someone comes back; linked consoles cannot (see
+        // `Rollback::with_rejoin`).
+        let rejoin = !core.links_consoles();
+        host_session(args, core_path, game, title, &window.settings, own_save, rejoin)?
     } else {
         Session::Solo
     };
@@ -312,7 +317,7 @@ fn play(
 
 /// Takes a seat in the friend's room. Without a game the seat can only be
 /// one at a shared screen.
-fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream)> {
+fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner)> {
     let game = match &args.game {
         Some(game) => overlan_lobby::fingerprint(game).context("cannot read the game")?,
         None => overlan_lobby::NO_GAME.to_owned(),
@@ -327,13 +332,22 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream)> {
         core: &core,
         udp_port: args.udp_port,
         name: &player_name(args),
+        caps: CAP_REJOIN,
     };
-    let joined = overlan_lobby::join(room, who, JOIN_PATIENCE)?;
-    tracing::info!(mode = ?joined.0.mode, player = joined.0.player, "seat taken");
-    if joined.0.mode != Mode::Share && args.game.is_none() {
+    let (seat, stream) = overlan_lobby::join(room, who, JOIN_PATIENCE)?;
+    tracing::info!(mode = ?seat.mode, player = seat.player, late = seat.late, "seat taken");
+    if seat.mode != Mode::Share && args.game.is_none() {
         bail!("this game is played on every PC: a copy of it is needed");
     }
-    Ok(joined)
+    // What it takes to find the way back into the room after a drop.
+    let again = Rejoiner {
+        room,
+        game,
+        core,
+        name: player_name(args),
+        udp_port: args.udp_port,
+    };
+    Ok((seat, stream, again))
 }
 
 fn guest_session(
@@ -341,6 +355,7 @@ fn guest_session(
     room: SocketAddr,
     seat: &Seat,
     stream: TcpStream,
+    who: Rejoiner,
     own_save: Option<&[u8]>,
 ) -> Result<Session> {
     Ok(match seat.mode {
@@ -350,7 +365,8 @@ fn guest_session(
             let listener = Listener::new(stream).context("cannot keep the seat")?;
             Session::Lobby(Box::new(
                 Lobby::guest(listener, host, seat.player, socket, seat.delay, own_save)
-                    .with_lockstep(args.core.as_deref().is_some_and(pair::supported)),
+                    .with_lockstep(args.core.as_deref().is_some_and(pair::supported))
+                    .with_rejoin(Some(who), seat.late),
             ))
         }
         Mode::Link if args.core.as_deref().is_some_and(gba::is_builtin) => {
@@ -384,6 +400,7 @@ fn host_session(
     title: String,
     settings: &Settings,
     own_save: Option<Vec<u8>>,
+    rejoin: bool,
 ) -> Result<Session> {
     let mode = args.mode.map_or_else(
         || {
@@ -425,9 +442,12 @@ fn host_session(
         Mode::Rollback => {
             // Take the UDP port first: the room promises it to the guests.
             let socket = Rollback::bind(args.udp_port)?;
-            Session::Lobby(Box::new(
-                Lobby::host(open(table)?, socket, args.delay, &name, own_save).with_lockstep(paired),
-            ))
+            let lobby = Lobby::host(open(table)?, socket, args.delay, &name, own_save).with_lockstep(paired);
+            Session::Lobby(Box::new(if rejoin && !paired {
+                lobby.with_rejoin(None, false)
+            } else {
+                lobby
+            }))
         }
         Mode::Link => Session::Link(Link::host(open(table)?, &name)?),
         Mode::Share => Session::Share(Box::new(ShareHost::start(

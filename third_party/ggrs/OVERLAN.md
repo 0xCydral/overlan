@@ -23,3 +23,10 @@ release carries the fix.
 
 A getter for the underlying `UdpSocket`, so Overlan Play can set the DSCP of
 the game inputs it sends (`apps/overlan-play/src/net_priority.rs`).
+
+# Third change: `UdpNonBlockingSocket::from_socket`
+
+Wraps an already bound `UdpSocket` (a `try_clone` of an earlier session's), so
+a session that starts again from a saved state (a player came back, see
+`apps/overlan-play/src/session/rollback/resume.rs`) keeps the UDP port the
+other players know.
