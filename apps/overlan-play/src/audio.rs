@@ -11,8 +11,10 @@
 //! for the driver's shortest period ([`wasapi`]); elsewhere (or when that
 //! fails) through cpal with a small fixed buffer where the device allows.
 
+mod jitter;
 mod rate;
 mod ring;
+mod tap;
 #[cfg(windows)]
 mod wasapi;
 
@@ -24,6 +26,7 @@ use crate::nerd::AudioStats;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
+use jitter::Jitter;
 use rate::RateControl;
 pub(crate) use rate::Resampler;
 use ring::{Player, Ring};
@@ -39,12 +42,17 @@ const PAUSE: Duration = Duration::from_millis(250);
 const RUNNING: Duration = Duration::from_millis(100);
 /// Breaks closer together than this are one episode: the margin grows once.
 const GLITCH_EPISODE: Duration = Duration::from_secs(1);
+/// The least margin of a network stream when it is not measured (the test
+/// knob below).
+const LEGACY_LIVE_FLOOR_MS: f64 = 6.0;
+/// How quickly the average lateness of network sound follows each block.
+const LATE_SMOOTHING: f64 = 0.02;
 /// After the sound starts (or resumes from a pause) breaks are expected, as
 /// decoders and caches warm up, and do not make the queue longer.
 const GRACE: Duration = Duration::from_secs(3);
-/// The least margin of a stream over a network (milliseconds); more is learnt
-/// from the glitches it has.
-const LIVE_FLOOR_MS: f64 = 6.0;
+/// The least margin of a stream over a network (milliseconds) beside the
+/// jitter it measures; more is learnt from the glitches it has.
+const LIVE_FLOOR_MS: f64 = 2.0;
 /// How long to wait before opening a device that failed again.
 const REOPEN_AFTER: Duration = Duration::from_secs(2);
 
@@ -94,6 +102,15 @@ struct Feed {
     taken_breaks: u64,
     /// How much the last push bent the resampling (1.0: not at all).
     last_bend: f64,
+    /// How late a stream over a network comes (see [`Jitter`]).
+    jitter: Jitter,
+    /// The lateness of recent blocks, smoothed (milliseconds): the queue the
+    /// controller steers is longer than the one there is by about this.
+    late_mean_ms: f64,
+    /// The queue at each push of this window, for the log: the sum of the
+    /// levels (the mean of before and after a push) and how many there were.
+    queue_sum_ms: f64,
+    queue_pushes: u32,
 }
 
 /// The one [`Audio`] of this process, for [`push_live`].
@@ -110,26 +127,25 @@ fn locked(feed: &Mutex<Feed>) -> MutexGuard<'_, Feed> {
 }
 
 /// Queues sound from any thread (a viewer's receiver) for the device, as
-/// soon as it arrives. `false` when there is no device to take it: the
-/// caller then hands it to the frame loop instead.
-pub(crate) fn push_live(rate: f64, samples: &[i16]) -> bool {
-    let feed = LIVE.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
-    let Some(feed) = feed else {
-        return false;
-    };
+/// soon as it arrives. `None` when there is no device to take it: the
+/// caller then hands it to the frame loop instead. Else: how long until
+/// the first of this sound is heard (milliseconds: what is queued before it
+/// and what the device holds).
+pub(crate) fn push_live(rate: f64, samples: &[i16]) -> Option<f64> {
+    let feed = LIVE.lock().unwrap_or_else(PoisonError::into_inner).upgrade()?;
     let mut feed = locked(&feed);
     if !feed.ready {
-        return false;
+        return None;
     }
     feed.set_input_rate(rate);
-    feed.push(samples, true);
-    true
+    Some(feed.push(samples, true))
 }
 
 impl Audio {
     /// Opens the default output device. Without one the game runs silent.
     pub(crate) fn new(in_rate: f64, _fps: f64) -> Self {
         let ring = Arc::new(Ring::new());
+        tap::start(); // (a test knob: see the module)
         let (backend, out_rate) = match open(&ring) {
             Ok((backend, rate)) => (Some(backend), rate),
             Err(error) => {
@@ -155,6 +171,10 @@ impl Audio {
             taken_underruns: 0,
             taken_breaks: 0,
             last_bend: 1.0,
+            jitter: Jitter::default(),
+            late_mean_ms: 0.0,
+            queue_sum_ms: 0.0,
+            queue_pushes: 0,
         }));
         *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&feed);
         Self {
@@ -189,9 +209,12 @@ impl Audio {
         let callback_ms = feed.callback_ms();
         tracing::debug!(
             queue_ms = format!("{queue_ms:.1}"),
+            queue_avg_ms = format!("{:.1}", feed.take_queue_average()),
             device_ms = format!("{:.1}", f64::from(feed.ring.device_micros()) / 1000.0),
             callback_ms = format!("{callback_ms:.1}"),
-            target_ms = format!("{:.1}", feed.control.target_ms(callback_ms)),
+            target_ms = format!("{:.1}", feed.shown_target_ms(callback_ms)),
+            late_ms = format!("{:.1}", feed.late_mean_ms),
+            need_ms = format!("{:.1}", feed.jitter.need_ms()),
             margin_ms = format!("{:.1}", feed.control.margin_ms()),
             "sound latency"
         );
@@ -213,7 +236,7 @@ impl Audio {
         AudioStats {
             rate_hz: feed.out_rate as u32,
             queue_ms: feed.frames_to_ms(feed.ring.queued_frames()) as f32,
-            target_ms: feed.control.target_ms(feed.callback_ms()) as f32,
+            target_ms: feed.shown_target_ms(feed.callback_ms()) as f32,
             underruns: feed.taken_underruns + underruns,
             breaks: feed.taken_breaks + breaks,
             bend_ppm: ((bend - 1.0).abs() > 1e-7).then(|| ((bend - 1.0) * 1e6).round() as i32),
@@ -278,6 +301,18 @@ impl Feed {
         frames as f64 * 1000.0 / self.out_rate
     }
 
+    /// The mean queue over the pushes since the last call (milliseconds).
+    fn take_queue_average(&mut self) -> f64 {
+        let mean = if self.queue_pushes > 0 {
+            self.queue_sum_ms / f64::from(self.queue_pushes)
+        } else {
+            0.0
+        };
+        self.queue_sum_ms = 0.0;
+        self.queue_pushes = 0;
+        mean
+    }
+
     /// What the device pulls at a time, in milliseconds.
     fn callback_ms(&self) -> f64 {
         self.ring
@@ -287,7 +322,8 @@ impl Feed {
 
     /// Queues interleaved stereo samples; `live` ones come over a network, in
     /// blocks that arrive when they please.
-    fn push(&mut self, samples: &[i16], live: bool) {
+    /// Returns how long until the first of this sound is heard (milliseconds).
+    fn push(&mut self, samples: &[i16], live: bool) -> f64 {
         let now = Instant::now();
         let gap = self.last_push.replace(now).map(|last| now.duration_since(last));
         let breaks = self.ring.break_total();
@@ -324,21 +360,40 @@ impl Feed {
         if gap.is_none_or(|gap| gap >= PAUSE) {
             // Starting or resuming: what the queue held before says nothing.
             self.control.restart();
+            self.jitter.restart();
             self.started = Some(now);
         }
-        if live {
-            // Over a network sound arrives when it pleases: keep a little more.
+        // What the queue is held to: over a network, the queue plus how late
+        // this block is (the two add up to the same whatever the network
+        // does), so a late block does not look like a queue that drained.
+        let mut steered_ms = queue_ms;
+        if live && legacy() {
+            // Test knob: the sound queue as it was before the jitter measure.
+            self.control.set_floor(LEGACY_LIVE_FLOOR_MS);
+        } else if live {
             self.control.set_floor(LIVE_FLOOR_MS);
+            let late = self.jitter.observe(now, block_ms);
+            self.late_mean_ms += (late - self.late_mean_ms) * LATE_SMOOTHING;
+            self.control.set_live_need(self.jitter.need_ms());
+            steered_ms += late;
         }
-        let steer = self.control.steer(queue_ms, callback_ms, block_ms);
+        let steer = self.control.steer(steered_ms, callback_ms, block_ms);
         self.last_bend = steer.bend;
         if steer.cut_ms > 0.0 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few thousand samples
             self.ring
                 .skip((steer.cut_ms * self.out_rate / 1000.0) as usize * 2);
         }
-        // A curve, so the low half of the slider is still audible.
-        let gain_to = self.gain * self.gain;
+        // A curve, so the low half of the slider is still audible. (While a
+        // test records the sound, the player applies the volume after the
+        // recording instead.)
+        let curve = self.gain * self.gain;
+        let gain_to = if tap::active() {
+            self.ring.set_out_gain(curve);
+            1.0
+        } else {
+            curve
+        };
         self.scratch.clear();
         self.resampler.process(
             samples,
@@ -350,12 +405,41 @@ impl Feed {
         // After running dry (or at the start) wait for the target plus one
         // block: that is what the queue holds just after a push when it is
         // right before the next one.
+        // (Over a network the queue just before a late block is what is left
+        // of the margin after the lateness, so it waits for half the jitter.)
+        let wait_ms = if live {
+            self.control.live_refill_ms()
+        } else {
+            self.control.target_ms(callback_ms)
+        };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few hundred frames
-        self.ring.set_refill(
-            ((self.control.target_ms(callback_ms) + block_ms / self.pace) * self.out_rate / 1000.0) as usize,
-        );
+        self.ring
+            .set_refill(((wait_ms + block_ms / self.pace) * self.out_rate / 1000.0) as usize);
+        tap::record_input(&self.scratch);
         self.ring.push(&self.scratch);
+        self.queue_sum_ms += queue_ms + block_ms / 2.0 / self.pace;
+        self.queue_pushes += 1;
+        queue_ms + f64::from(self.ring.device_micros()) / 1000.0
     }
+
+    /// The queue length the sound aims for, as shown (milliseconds): over a
+    /// network the controller aims at queue plus lateness, so the queue it
+    /// holds is shorter than that by the lateness blocks have on average.
+    fn shown_target_ms(&self, callback_ms: f64) -> f64 {
+        let target = self.control.target_ms(callback_ms);
+        if self.control.is_live() {
+            (target - self.late_mean_ms).max(0.0)
+        } else {
+            target
+        }
+    }
+}
+
+/// Test knob `OVERLAN_PLAY_AUDIO_LEGACY`: network sound queued as before the
+/// jitter was measured, to compare the two.
+fn legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var_os("OVERLAN_PLAY_AUDIO_LEGACY").is_some())
 }
 
 /// Opens the best output there is: the low-latency one on Windows, else (or

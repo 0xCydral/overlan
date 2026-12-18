@@ -39,6 +39,19 @@ const MAX_LATE_MS: f64 = 25.0;
 const STALL_MARGIN_MS: f64 = 3.0;
 /// Seconds of clean sound before the margin gives a little back.
 const RELAX_AFTER_SECS: f64 = 8.0;
+/// What a stream over a network keeps on top of its measured jitter, so a
+/// block that comes right at the worst delay still finds sound playing
+/// (milliseconds).
+const LIVE_SAFETY_MS: f64 = 3.0;
+/// What a break adds to the margin of a stream whose jitter is measured, and
+/// the most those additions come to (milliseconds).
+const LIVE_GLITCH_ADD_MS: f64 = 5.0;
+const LIVE_GLITCH_MAX_MS: f64 = 10.0;
+/// The most the rate bends to make a stream's queue longer when its jitter
+/// grew (it must not run dry before the queue got there).
+const GROW_BEND: f64 = 0.015;
+/// The queue is this much under its target to start growing faster.
+const GROW_START_MS: f64 = 6.0;
 
 /// Steers the queue's length.
 #[derive(Debug, Clone)]
@@ -56,6 +69,9 @@ pub(crate) struct RateControl {
     catching_up: bool,
     /// Sound pushed since the last glitch or relaxation (seconds).
     clean_secs: f64,
+    /// How much jitter a stream over a network has (see [`Jitter`](super::jitter::Jitter)):
+    /// the margin is then built on it, not only on what glitches taught.
+    need_ms: Option<f64>,
 }
 
 impl Default for RateControl {
@@ -68,6 +84,7 @@ impl Default for RateControl {
             trim: 0.0,
             catching_up: false,
             clean_secs: 0.0,
+            need_ms: None,
         }
     }
 }
@@ -86,11 +103,37 @@ impl RateControl {
     /// The queue length to hold (measured just before a push, the lowest
     /// point of its saw tooth), given what the device takes per callback.
     pub(crate) fn target_ms(&self, callback_ms: f64) -> f64 {
-        callback_ms + self.margin_ms
+        callback_ms + self.margin_ms()
     }
 
+    /// The margin in use: built on the jitter measured when there is any (the
+    /// glitches learnt since then add to it), else what glitches taught.
     pub(crate) fn margin_ms(&self) -> f64 {
-        self.margin_ms
+        match self.need_ms {
+            Some(need) => need + LIVE_SAFETY_MS + (self.margin_ms - self.floor_ms).max(0.0),
+            None => self.margin_ms,
+        }
+    }
+
+    /// Tells the jitter a stream over a network has now (milliseconds).
+    pub(crate) fn set_live_need(&mut self, need_ms: f64) {
+        if self.need_ms.is_none() {
+            // Measured, not guessed, from here on: what glitches taught
+            // before it was known is not carried over.
+            self.margin_ms = self.floor_ms;
+        }
+        self.need_ms = Some(need_ms);
+    }
+
+    /// The queue to wait for after running dry, for a stream over a network
+    /// (milliseconds, before the block that ends the wait).
+    pub(crate) fn live_refill_ms(&self) -> f64 {
+        self.need_ms.unwrap_or(0.0) / 2.0 + LIVE_SAFETY_MS
+    }
+
+    /// Whether the margin follows a measured jitter.
+    pub(crate) fn is_live(&self) -> bool {
+        self.need_ms.is_some()
     }
 
     /// Sets how low the margin may go, lifting it to that now.
@@ -118,7 +161,13 @@ impl RateControl {
         } else {
             late_ms.max(0.0) + 2.0
         };
-        self.margin_ms = (self.margin_ms + add).min(MAX_MARGIN_MS);
+        self.margin_ms = if self.need_ms.is_some() {
+            // The jitter is measured: a break is a miss of that measure, worth
+            // a little more, not a new guess.
+            (self.margin_ms + add.min(LIVE_GLITCH_ADD_MS)).min(self.floor_ms + LIVE_GLITCH_MAX_MS)
+        } else {
+            (self.margin_ms + add).min(MAX_MARGIN_MS)
+        };
         self.clean_secs = 0.0;
     }
 
@@ -144,7 +193,15 @@ impl RateControl {
         } else if over < CATCH_UP_STOP_MS {
             self.catching_up = false;
         }
-        let limit = if self.catching_up { CATCH_UP_BEND } else { MAX_BEND };
+        let limit = if self.catching_up {
+            CATCH_UP_BEND
+        } else if self.need_ms.is_some() && over < -GROW_START_MS {
+            // A stream whose jitter just grew must get its queue there
+            // before the next late block does.
+            GROW_BEND
+        } else {
+            MAX_BEND
+        };
         // Short queue: bend below 1 (more sound out per sound in).
         let error = (over / FULL_BEND_MS).clamp(-1.0, 1.0);
         if !self.catching_up {
