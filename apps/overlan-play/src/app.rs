@@ -1751,6 +1751,7 @@ fn title(game: &str, status: &Status) -> String {
         Status::Left => with_game(Key::TitleLeft),
         Status::Closed => with_game(Key::TitleClosed),
         Status::HostLeft => with_game(Key::TitleHostLeft),
+        Status::Dropped => with_game(Key::TitleDropped),
         Status::Desynced => with_game(Key::TitleDesynced),
     }
 }

@@ -217,7 +217,7 @@ impl Rollback {
     pub(crate) fn continue_without(&mut self) {
         for handle in self.away() {
             tracing::info!(player = handle + 1, "going on without a player");
-            self.drop_player(handle);
+            self.finish_drop(handle);
         }
     }
 
@@ -264,7 +264,7 @@ impl Rollback {
             // Nothing to come back with: the way it always was.
             let host = self.host_handle();
             self.rejoin = None;
-            self.drop_player(host);
+            self.finish_drop(host);
             return;
         };
         tracing::warn!("the game is lost: trying to come back");

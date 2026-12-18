@@ -863,6 +863,25 @@ pub enum Notice {
     /// A viewer that does not know it reads it as the connection closing,
     /// which is what it means to that viewer anyway.
     End,
+    /// A game where every PC runs every player's console (linked DSs of
+    /// three or more) is about to drop `player` (host to guests): the PC
+    /// stops where it is and answers with [`Notice::Frozen`].
+    Dropping { player: u8 },
+    /// A PC stopped for a dropping player (guest to host): `next` is the
+    /// first frame it has not run, and `pads` the player's buttons in the
+    /// frames it ran last (6 bytes each as hex, oldest first, ending at
+    /// frame `next - 1`).
+    Frozen { player: u8, next: i32, pads: String },
+    /// Where a dropped player ends (host to everyone, the player included):
+    /// their buttons count for the frames before `until` and are neutral
+    /// from `until` on. `pads` are their buttons from frame `first` up to
+    /// `until - 1`, in the same format as [`Notice::Frozen`]'s.
+    DropAt {
+        player: u8,
+        until: i32,
+        first: i32,
+        pads: String,
+    },
 }
 
 /// The port of a player who only watches (see [`Notice::Seats`]).
@@ -1450,6 +1469,28 @@ mod tests {
             Err(Error::Refused(Refusal::Full))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn the_notices_of_an_agreed_drop_round_trip_and_older_players_cannot_read_them() {
+        for notice in [
+            Notice::Dropping { player: 3 },
+            Notice::Frozen {
+                player: 3,
+                next: 6629,
+                pads: "000000010000".into(),
+            },
+            Notice::DropAt {
+                player: 3,
+                until: 6629,
+                first: 6628,
+                pads: "000000010000".into(),
+            },
+        ] {
+            let line = serde_json::to_string(&notice).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(serde_json::from_str::<Notice>(&line).ok(), Some(notice));
+            assert!(serde_json::from_str::<v0_14_0::Notice>(&line).is_err());
+        }
     }
 
     #[test]

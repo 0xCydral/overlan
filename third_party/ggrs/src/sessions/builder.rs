@@ -51,6 +51,7 @@ where
     check_dist: usize,
     max_frames_behind: usize,
     catchup_speed: usize,
+    never_rewind: bool,
 }
 
 impl<T: Config> Default for SessionBuilder<T> {
@@ -76,6 +77,7 @@ impl<T: Config> SessionBuilder<T> {
             check_dist: DEFAULT_CHECK_DISTANCE,
             max_frames_behind: DEFAULT_MAX_FRAMES_BEHIND,
             catchup_speed: DEFAULT_CATCHUP_SPEED,
+            never_rewind: false,
         }
     }
 
@@ -219,6 +221,14 @@ impl<T: Config> SessionBuilder<T> {
     /// If a desync is found, the session sends a `DesyncDetected` event. `DesyncDetection::On` requires an interval higher than 0 when starting a P2P session.
     pub fn with_desync_detection_mode(mut self, desync_detection: DesyncDetection) -> Self {
         self.desync_detection = desync_detection;
+        self
+    }
+
+    /// Overlan: a game that never runs a frame on a guess (lockstep) cannot
+    /// rewind, so a player dropping must never ask for a rewind: the game
+    /// itself decides from which frame the player's input is neutral.
+    pub fn with_never_rewind(mut self, never_rewind: bool) -> Self {
+        self.never_rewind = never_rewind;
         self
     }
 
@@ -376,6 +386,7 @@ impl<T: Config> SessionBuilder<T> {
             self.desync_detection,
             self.input_delay,
             self.fps,
+            self.never_rewind,
         ))
     }
 

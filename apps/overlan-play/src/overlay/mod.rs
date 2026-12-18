@@ -302,6 +302,7 @@ fn banner(status: &Status) -> Option<(String, Vec<String>, u32)> {
         Status::Left => plain(Key::LeftTitle, Key::LeftBody, color::MUTED),
         Status::Closed => plain(Key::ClosedTitle, Key::ClosedBody, color::DANGER),
         Status::HostLeft => plain(Key::HostLeftTitle, Key::HostLeftBody, color::MUTED),
+        Status::Dropped => plain(Key::DroppedTitle, Key::DroppedBody, color::MUTED),
         Status::Desynced => plain(Key::DesyncedTitle, Key::DesyncedBody, color::DANGER),
         Status::Resuming => plain(Key::ResumingTitle, Key::ResumingBody, color::ACCENT),
         Status::Reconnecting { secs } => Some((

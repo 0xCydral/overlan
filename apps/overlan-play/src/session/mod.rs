@@ -67,6 +67,9 @@ pub(crate) enum Status {
     Closed,
     /// The host stopped sharing the screen being watched.
     HostLeft,
+    /// The others went on without this PC (a DS game of three or more
+    /// whose host dropped it: its connection stopped).
+    Dropped,
     /// The games stopped matching (rollback): the session must restart.
     Desynced,
 }

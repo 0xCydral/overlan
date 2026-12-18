@@ -591,19 +591,68 @@ lockstep. Two to four players; each PC shows its own console.
   two-player rooms.
 - **Latency.** The input delay adapts to the slowest peer's ping and jitter,
   like the other lockstep modes.
-- **A player who leaves.** The others wait a short while (a little over
-  twice the worst ping, between 0.3 and 1.5 s, after the seat closes; five
-  seconds if the connection just goes quiet), with a banner that says who
-  and for how long. Then every PC drops the player at the same moment and
-  their console carries on with neutral input, so nobody freezes. A toast
-  tells who left.
+- **A player who leaves** (three or four players). Each PC runs a frame as
+  soon as it has everyone's buttons, so when someone quits the last frames
+  of their buttons may have reached some PCs and not others, and a console
+  cannot take a frame back. The host decides where they end and every PC
+  follows it. The host notices (the seat closed, or five seconds without a
+  packet from them, with a banner that says who and for how long) and tells
+  the guests; each PC stands still at the frame it is at and answers with
+  that frame and the leaver's buttons in the frames it ran last; the host
+  takes the furthest frame any PC reached as the end (`DropAt`), and sends
+  it with the leaver's buttons from the slowest PC's frame on. From then on
+  every PC takes that player's buttons from the agreement (the recorded ones
+  up to that frame, neutral from it on), whatever GGRS knows or guesses, so
+  their console carries on idle the same way everywhere. A PC that does not
+  answer within 3 s is dropped as well. GGRS's own timeout (60 s) is only a
+  backstop: it never decides a drop by itself (`never_rewind` in
+  `third_party/ggrs`), and one that fires on a guest ends its game. A player
+  dropped while their connection was only quiet is told and ends their game
+  ("You were disconnected"). The messages are `Dropping`, `Frozen` and
+  `DropAt` notices over the seat connections (`session/rollback/drops.rs`).
+  In a two-player room the one left plays on without any of this.
+- **The host leaves** (three or four players). Nobody is left to decide where
+  players end, and the guests have no connection to each other besides the
+  game's UDP, so the game ends for the guests with "The host left" instead of
+  guessing. (Electing another host over UDP would be one more protocol to get
+  right for a case where the room, which lives in the host's process, is gone
+  anyway.)
 - **Stats for nerds** show a Consoles row: milliseconds each console held
   the turn per frame, and microseconds per handover. It turns yellow when
   the sum no longer fits the frame.
 
-Every console costs about 2 to 3 ms a frame in Skyjo's wireless lobby, and
-the consoles run one after the other, so four DSs need roughly four times
-what two do. A fast 6 to 8 core PC holds 60 fps; slower ones may not.
+Every console costs about 2 to 3 ms a frame in Skyjo's wireless lobby (a 3D
+homebrew, Bunnygarden, 1.2 to 1.5 ms), and the consoles run one after the
+other, so four DSs need roughly four times what two do. A fast 6 to 8 core PC
+holds 60 fps; slower ones may not.
+
+What was tried to make room, and what came of it:
+
+- **Skipping the drawing of consoles nobody watches: not possible.** The DS
+  core (melonDS DS 1.4.0) does not implement `GET_AUDIO_VIDEO_ENABLE`, and
+  could not skip safely if it did: display capture writes what the engine
+  drew back into VRAM, so drawing can shape the console's state. What is
+  skipped is only the frontend's copy of the picture and the sound of the
+  consoles this PC does not show (`av_enable` in `libretro/host.rs`); the
+  memory fingerprints agree between PCs that watch different consoles. The
+  gain is small (2 to 5% of CPU).
+- **Core settings.** JIT, fast memory and the block size are already at their
+  best; turning the JIT off makes a console about three times slower.
+- **The core's drawing thread.** It costs about 20% more CPU in total with four
+  consoles, helps only with many cores and is slower on two logical CPUs. It
+  does not change what a console computes, so a PC with fewer than six logical
+  CPUs turns it off (unless the game's options say otherwise).
+- **Running consoles at the same time: not done.** The wireless packets a
+  console sees depend on which console ran before it. Overlapping them would
+  change that order, so it would break two-player rooms with older builds and,
+  unless made exact, the agreement between PCs. Overlapping the frontend with
+  the consoles would add a frame of input delay.
+- **A slow PC** slows the whole game down evenly: nobody advances without
+  everyone's buttons, so the others wait for it (the lockstep stalls and the
+  Consoles row in the stats show who).
+
+Test builds can write the memory fingerprint of every Nth frame
+(`OVERLAN_PLAY_TEST_DS_HASH=N`, debug level) to compare PCs.
 
 ## Graphics and controls
 
