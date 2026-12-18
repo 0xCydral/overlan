@@ -980,6 +980,7 @@ catalog! {
     RdDesyncValue => ("frame {frame} ({sums})", "fotograma {frame} ({sums})"),
     RdOs => ("System", "Sistema"),
     RdGpu => ("Graphics", "Gr\u{e1}ficos"),
+    RdRenderer => ("OpenGL", "OpenGL"),
     RdPads => ("Controllers", "Mandos"),
     RdFailedEncoders => ("Encoders that crashed", "Codificadores que se cayeron"),
     RdVersions => ("Versions", "Versiones"),
@@ -1060,6 +1061,7 @@ mod tests {
             Key::NatEasy,
             Key::Seconds,
             Key::RdRollback,
+            Key::RdRenderer,
         ];
         for &key in Key::ALL {
             if !shared.contains(&key) {

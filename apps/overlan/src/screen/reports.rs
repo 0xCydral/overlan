@@ -436,6 +436,10 @@ fn machine_lines(out: &mut Gather, report: &Report) {
         })
         .collect();
     out.add(Key::RdGpu, gpus.join("; "));
+    out.add(
+        Key::RdRenderer,
+        report.machine.renderer.clone().unwrap_or_default(),
+    );
     out.add(Key::RdPads, report.machine.pads.join("; "));
     out.add(Key::RdFailedEncoders, report.machine.failed_encoders.join("; "));
     let versions = &report.versions;
