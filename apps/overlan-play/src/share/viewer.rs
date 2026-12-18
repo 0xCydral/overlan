@@ -423,6 +423,7 @@ impl ShareViewer {
                 number: 1,
                 name: host.clone(),
                 ping_ms,
+                addr: Some(self.host.ip()),
                 ..Peer::default()
             }],
             watching: Some(watching),

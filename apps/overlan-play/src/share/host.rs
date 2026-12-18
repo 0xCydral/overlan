@@ -1155,6 +1155,7 @@ impl ShareHost {
                     name: v.name.clone(),
                     ping_ms: v.ping_ms,
                     loss_permille: v.loss.map(|l| l.0),
+                    addr: Some(v.addr.ip()),
                     ..Peer::default()
                 })
                 .collect(),
