@@ -41,9 +41,19 @@ use super::window::Target;
 use crate::libretro::host::Frame;
 
 /// The largest picture shared: bigger game areas are halved on the GPU
-/// until they fit (the encoder's cost grows with the pixels). A 1080p game
-/// stays at its native size.
-pub(crate) const MAX_SIZE: (u32, u32) = (1920, 1080);
+/// until they fit (the encoder's cost grows with the pixels). With a
+/// hardware encoder at work a 1080p game stays at its native size.
+const MAX_SIZE: (u32, u32) = (1280, 720);
+const MAX_SIZE_HARDWARE: (u32, u32) = (1920, 1080);
+
+/// The size cap for the next picture, see [`crate::share::encoder::large_pictures`].
+fn max_size() -> (u32, u32) {
+    if crate::share::encoder::large_pictures() {
+        MAX_SIZE_HARDWARE
+    } else {
+        MAX_SIZE
+    }
+}
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const BUFFERS: i32 = 2;
 
@@ -272,11 +282,11 @@ fn d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     ))
 }
 
-/// How many times `size` is halved to fit [`MAX_SIZE`].
-fn halvings(size: (u32, u32)) -> u32 {
+/// How many times `size` is halved to fit `max`.
+fn halvings(size: (u32, u32), max: (u32, u32)) -> u32 {
     let mut steps = 0;
     let (mut width, mut height) = size;
-    while (width > MAX_SIZE.0 || height > MAX_SIZE.1) && steps < 4 {
+    while (width > max.0 || height > max.1) && steps < 4 {
         width = width.div_ceil(2);
         height = height.div_ceil(2);
         steps += 1;
@@ -303,7 +313,7 @@ impl Gpu {
         // SAFETY: the surface is a D3D11 texture.
         let source: ID3D11Texture2D = unsafe { access.GetInterface() }?;
         let size = (area.width, area.height);
-        let steps = halvings(size);
+        let steps = halvings(size, max_size());
         let out = level_size(size, steps);
         let staging = self.staging(out)?;
         let region = D3D11_BOX {
@@ -437,15 +447,26 @@ mod tests {
 
     #[test]
     fn big_pictures_are_halved_until_they_fit() {
-        assert_eq!(halvings((1920, 1080)), 0);
+        let cpu = MAX_SIZE;
+        assert_eq!(halvings((1280, 720), cpu), 0);
+        assert_eq!(halvings((1920, 1080), cpu), 1);
+        assert_eq!(level_size((1920, 1080), 1), (960, 540));
+        assert_eq!(halvings((3840, 2160), cpu), 2);
+        assert_eq!(halvings((1281, 400), cpu), 1);
+    }
+
+    #[test]
+    fn a_hardware_encoder_keeps_1080p_whole() {
+        let hardware = MAX_SIZE_HARDWARE;
+        assert_eq!(halvings((1920, 1080), hardware), 0);
         assert_eq!(level_size((1920, 1080), 0), (1920, 1080));
-        assert_eq!(halvings((1280, 720)), 0);
-        assert_eq!(halvings((2560, 1440)), 1);
+        assert_eq!(halvings((1280, 720), hardware), 0);
+        assert_eq!(halvings((2560, 1440), hardware), 1);
         assert_eq!(level_size((2560, 1440), 1), (1280, 720));
-        assert_eq!(halvings((3840, 2160)), 1);
+        assert_eq!(halvings((3840, 2160), hardware), 1);
         assert_eq!(level_size((3840, 2160), 1), (1920, 1080));
-        assert_eq!(halvings((1921, 1080)), 1);
-        assert_eq!(halvings((1281, 400)), 0);
-        assert_eq!(halvings((1921, 400)), 1);
+        assert_eq!(halvings((1921, 1080), hardware), 1);
+        assert_eq!(halvings((1281, 400), hardware), 0);
+        assert_eq!(halvings((1921, 400), hardware), 1);
     }
 }

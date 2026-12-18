@@ -528,10 +528,19 @@ fn even_pixels<'a>(frame: &'a Frame, size: (u32, u32), cropped: &'a mut Vec<u32>
     Ok(pixels)
 }
 
+/// Whether shared windows may be captured above 720p. Only a hardware
+/// encoder keeps up with 1080p at 60 pictures a second without taking CPU
+/// time from the game, so this holds once one has opened, and stops for
+/// good once none works (the capture never swings between the two sizes).
+#[cfg(windows)]
+pub(crate) fn large_pictures() -> bool {
+    hardware::large_pictures()
+}
+
 /// The hardware encoder at work, and what replaces it when it does not do.
 #[cfg(windows)]
 mod hardware {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::Instant;
@@ -643,6 +652,26 @@ mod hardware {
         })
     }
 
+    /// What [`large_pictures`] answers: no encoder tried yet, one opened,
+    /// or none works.
+    const UNKNOWN: u8 = 0;
+    const WORKS: u8 = 1;
+    const NONE: u8 = 2;
+    static LARGE: AtomicU8 = AtomicU8::new(UNKNOWN);
+
+    pub(super) fn large_pictures() -> bool {
+        LARGE.load(Ordering::Relaxed) == WORKS
+    }
+
+    /// Records whether a hardware encoder opened. A failure is final.
+    fn note_hardware(opened: bool) {
+        if opened {
+            let _ = LARGE.compare_exchange(UNKNOWN, WORKS, Ordering::Relaxed, Ordering::Relaxed);
+        } else {
+            LARGE.store(NONE, Ordering::Relaxed);
+        }
+    }
+
     /// The hardware encoders `choice` would try on this PC, best first.
     fn plan(choice: Choice) -> Vec<Kind> {
         let cards: Vec<_> = gpu::cards().iter().map(|card| card.vendor).collect();
@@ -684,6 +713,7 @@ mod hardware {
                         setup_ms = begun.elapsed().as_millis(),
                         "video encoder: hardware"
                     );
+                    note_hardware(true);
                     return Some(Run::new(encoder, choice));
                 }
                 Err(error) => {
@@ -699,6 +729,7 @@ mod hardware {
             height,
             "video encoder: OpenH264 on the CPU (no suitable hardware encoder)"
         );
+        note_hardware(false);
         None
     }
 
