@@ -457,6 +457,11 @@ pub(crate) unsafe extern "C" fn video_refresh(
     height: c_uint,
     pitch: usize,
 ) {
+    // A console nobody watches (see `pair`) has its picture dropped here:
+    // what the core draws has already shaped its state by now.
+    if try_with(false, |host| host.av_enable & 1 == 0) {
+        return;
+    }
     // Null means "same picture as last time".
     if data.is_null() {
         try_with((), |host| host.pictures.1 += 1);
@@ -751,7 +756,11 @@ pub(crate) unsafe fn string(ptr: *const c_char) -> String {
 /// from any other thread, aside until [`take_audio`].
 fn push_audio(samples: &[i16]) {
     if CORE_THREAD.get() {
-        try_with((), |host| host.audio.extend_from_slice(samples));
+        try_with((), |host| {
+            if host.av_enable & 2 != 0 {
+                host.audio.extend_from_slice(samples);
+            }
+        });
     } else if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
         && waiting.len() + samples.len() <= FOREIGN_AUDIO_MAX
     {
