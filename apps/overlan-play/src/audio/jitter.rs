@@ -42,6 +42,12 @@ const STALL_MS: f64 = 60.0;
 /// A stream's first seconds are not counted: a game that is starting up (or a
 /// viewer joining) is late in ways that say nothing about the link.
 const START_SECS: f64 = 3.0;
+/// When not one block of this long came within [`LEVEL_SHIFT_MS`] of the
+/// reference, the reference is stale and starts over.
+const LEVEL_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+/// How far above the reference even the best block of a window may be before
+/// the reference is stale (milliseconds): far above any jitter's spread.
+const LEVEL_SHIFT_MS: f64 = 20.0;
 /// What the stream is assumed to need until it has been heard for a while.
 pub(crate) const INITIAL_MS: f64 = 30.0;
 
@@ -53,6 +59,9 @@ pub(crate) struct Jitter {
     origin: Option<(Instant, f64)>,
     /// Least lateness per second, newest last: `(second, least)`.
     least: VecDeque<(u64, f64)>,
+    /// The lateness of the last [`LEVEL_WINDOW`] as a sliding minimum (the
+    /// front is the least of them).
+    recent: VecDeque<(Instant, f64)>,
     /// Weight of the observations by whole milliseconds of jitter.
     bins: Box<[f64; BINS]>,
     weight: f64,
@@ -66,6 +75,7 @@ impl Default for Jitter {
         Self {
             origin: None,
             least: VecDeque::new(),
+            recent: VecDeque::new(),
             bins: Box::new([0.0; BINS]),
             weight: 0.0,
             last: None,
@@ -80,6 +90,7 @@ impl Jitter {
     pub(crate) fn restart(&mut self) {
         self.origin = None;
         self.least.clear();
+        self.recent.clear();
         self.last = None;
         self.latest_ms = 0.0;
     }
@@ -104,7 +115,29 @@ impl Jitter {
                 }
             }
         }
-        let reference = self.least.iter().map(|&(_, l)| l).fold(f64::INFINITY, f64::min);
+        // The least lateness of the last moments.
+        while self.recent.back().is_some_and(|&(_, l)| l >= late) {
+            self.recent.pop_back();
+        }
+        self.recent.push_back((now, late));
+        while self
+            .recent
+            .front()
+            .is_some_and(|&(t, _)| now.duration_since(t) > LEVEL_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        let mut reference = self.least.iter().map(|&(_, l)| l).fold(f64::INFINITY, f64::min);
+        let floor = self.recent.front().map_or(late, |&(_, l)| l);
+        if now.duration_since(*origin) >= LEVEL_WINDOW && floor > reference + LEVEL_SHIFT_MS {
+            // Not one block of a good while came near the reference: the
+            // sound's timeline moved (a gap in the stream, as a game or a
+            // viewer starts up), the old best case is not the network's any
+            // more. What came before cannot be waited for, so go on from here.
+            self.least.clear();
+            self.least.push_back((second, floor));
+            reference = floor;
+        }
         let jitter = (late - reference).max(0.0);
         // Older sound counts less.
         if let Some(last) = self.last.replace(now) {
@@ -271,6 +304,13 @@ mod tests {
     /// the controller steers: returns (breaks after 12 s, mean queue in ms
     /// after 12 s).
     fn simulate_link(spread: f64, seconds: u64, seed: u64) -> (u32, f64) {
+        simulate_start(spread, seconds, seed, 0.0, 12_000)
+    }
+
+    /// Like [`simulate_link`], but the sound's first block comes `hole_ms` before
+    /// the rest (a viewer joining as the game starts: the stream has a gap right
+    /// after its first block) and breaks count from `count_from` ms on.
+    fn simulate_start(spread: f64, seconds: u64, seed: u64, hole_ms: f64, count_from: u64) -> (u32, f64) {
         use super::super::rate::RateControl;
         let mut rng = Lcg(seed);
         let start = Instant::now();
@@ -280,7 +320,8 @@ mod tests {
         let mut frame = 0.0;
         while frame < seconds as f64 * 1000.0 {
             for block in [5.0, 5.0, 16.667 - 10.0] {
-                let at = (frame + 16.667 + 30.0 + rng.unit() * spread).max(last);
+                let hole = if arrivals.is_empty() { 0.0 } else { hole_ms };
+                let at = (frame + 16.667 + 30.0 + hole + rng.unit() * spread).max(last);
                 last = at;
                 arrivals.push((at, block));
             }
@@ -313,12 +354,12 @@ mod tests {
                 if queue <= -DEVICE_CUSHION_MS {
                     queue = 0.0;
                     playing = false;
-                    if ms > 12_000 {
+                    if ms > count_from {
                         breaks += 1;
                     }
                 }
             }
-            if ms > 12_000 {
+            if ms > count_from {
                 sum += queue;
                 n += 1;
             }
@@ -340,6 +381,42 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_gap_after_the_first_block_is_not_jitter() {
+        let mut jitter = Jitter::default();
+        let start = Instant::now();
+        // The first block comes alone, and the rest of the sound 120 ms later
+        // (the host was starting up): from then on it flows in real time.
+        jitter.observe(start, 5.0);
+        feed(&mut jitter, start, 0.125, 2.0, 3, |_| 30.0);
+        // Judged against that first block, every later one looks 120 ms late
+        // for as long as the reference remembers it (six seconds).
+        assert!(jitter.latest_ms() < 11.0, "{}", jitter.latest_ms());
+    }
+
+    #[test]
+    fn a_stream_that_starts_with_a_gap_plays_from_the_start_without_breaks() {
+        for hole in [80.0, 120.0, 190.0] {
+            for seed in [1, 2, 3] {
+                // Breaks from the first second on (the gap itself is a few
+                // hundred ms of sound that never existed).
+                let (breaks, queue) = simulate_start(10.0, 30, seed, hole, 1_000);
+                assert_eq!(breaks, 0, "gap {hole} ms, seed {seed}");
+                assert!(queue > 5.0, "the queue holds something: {queue}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_mid_stream_that_stays_moves_the_reference_too() {
+        let mut jitter = Jitter::default();
+        let start = Instant::now();
+        feed(&mut jitter, start, 0.0, 10.0, 3, |_| 30.0);
+        // The game hitches for 100 ms and the sound is 100 ms behind from then on.
+        feed(&mut jitter, start, 10.0, 3.0, 3, |_| 130.0);
+        assert!(jitter.latest_ms() < 11.0, "{}", jitter.latest_ms());
+    }
+
     #[test]
     fn restarting_forgets_the_reference() {
         let mut jitter = Jitter::default();

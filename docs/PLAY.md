@@ -81,7 +81,12 @@ queue back slowly; stalls over 60 ms and a stream's first 3 s are not counted)
 plus 3 ms; a growing jitter bends the rate up to 1.5% to get there before the
 next late block, and a break adds at most 5 ms (10 in all) on top. It needs
 nothing from the sender and works for Opus and ADPCM alike. When the queue does
-run dry the sound fades out and back in instead of clicking.
+run dry the sound fades out and back in instead of clicking. The reference follows a
+step in the stream: if not one block of 300 ms comes within 20 ms of it (the
+host had a gap right after its first block, a game hitched for good), it starts
+over from those blocks. Without that a viewer joining a game that is starting
+up measured every block as ~120 ms late for 6 s, steered a queue of "queue +
+lateness" it did not have and drained it (breaks for the first 5-12 s).
 The viewer logs `play_ms` (host stamp to heard, per sound burst) next to the
 picture's display latency: their difference is the sound's offset from the
 picture (the sound is a little behind, never ahead, on a loaded link). Test
