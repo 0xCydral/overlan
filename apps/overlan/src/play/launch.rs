@@ -14,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use super::catalog::{Console, Together};
 use super::components;
 use super::library::Game;
+use crate::i18n::Lang;
 
 /// What Overlan Play calls its built-in linked GBAs (instead of a core file).
 const BUILTIN_GBA_LINK: &str = "builtin:gba-link";
@@ -73,7 +74,15 @@ impl Stopped {
 pub(crate) struct Player<'a> {
     /// The user's name in the network, shown to the other players.
     pub(crate) name: &'a str,
+    /// The app's language: the player shows its overlay in it.
+    pub(crate) lang: Lang,
 }
+
+/// The environment variable that tells Overlan Play which language to use.
+/// A variable, not an option, so that an older player (which rejects options
+/// it does not know) just ignores it and an older app (which sets nothing)
+/// leaves a newer player to the system's language.
+const LANGUAGE_VARIABLE: &str = "OVERLAN_LANG";
 
 /// Overlan Play's own settings file (volume, shared picture quality).
 pub(crate) fn settings_file(data: &Path) -> PathBuf {
@@ -173,7 +182,7 @@ pub(crate) fn start(
 ) -> io::Result<Child> {
     fs::create_dir_all(data.join("system"))?;
     tracing::info!(game = %game.title, ?way, "starting Overlan Play");
-    spawn(program, data, arguments(data, game, way, player))
+    spawn(program, data, arguments(data, game, way, player), player.lang)
 }
 
 /// Starts the player to watch the screen shared from `address` (no game
@@ -197,7 +206,7 @@ pub(crate) fn watch(
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
-    spawn(program, data, args)
+    spawn(program, data, args, player.lang)
 }
 
 /// The arguments to share the window of `program` (an emulator of its own,
@@ -247,22 +256,29 @@ pub(crate) fn share_program(
         player,
         data,
         share_program_arguments(data, game, program, program_args, me),
+        me.lang,
     )
 }
 
-fn spawn(player: &Path, data: &Path, args: Vec<OsString>) -> io::Result<Child> {
+fn spawn(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang) -> io::Result<Child> {
     let logs = data.join("logs");
     fs::create_dir_all(&logs)?;
     let log = File::create(logs.join("overlan-play.log"))?;
-    Command::new(player)
+    command(player, data, args, lang).stderr(log).spawn()
+}
+
+/// The player's command line and environment.
+fn command(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang) -> Command {
+    let mut command = Command::new(player);
+    command
         .args(args)
+        .env(LANGUAGE_VARIABLE, lang.code())
         // A folder of the user's, never Overlan's own under Program Files:
         // cores that write next to the working directory would fail there.
         .current_dir(data)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log)
-        .spawn()
+        .stdout(Stdio::null());
+    command
 }
 
 #[cfg(test)]
@@ -284,7 +300,26 @@ mod tests {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
-    const ME: Player<'static> = Player { name: "Jean" };
+    const ME: Player<'static> = Player {
+        name: "Jean",
+        lang: Lang::En,
+    };
+
+    #[test]
+    fn the_player_is_told_the_apps_language_in_its_environment() {
+        for lang in Lang::ALL {
+            let command = command(Path::new("overlan-play"), Path::new("data"), Vec::new(), lang);
+            let value = command
+                .get_envs()
+                .find(|(name, _)| *name == "OVERLAN_LANG")
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned());
+            assert_eq!(value.as_deref(), Some(lang.code()));
+        }
+        // Never as an option: an older player rejects options it does not know.
+        let args = text(&arguments(Path::new("data"), &game(), Way::Alone, ME));
+        assert!(!args.iter().any(|a| a == "--lang"));
+    }
 
     #[test]
     fn hosting_and_joining_add_their_flag() {

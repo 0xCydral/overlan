@@ -24,6 +24,7 @@ use super::repair::{Counts, Repair};
 use super::stats::{self, Spread, Timing};
 use super::stream::Which;
 use super::wire::{self, Packet};
+use crate::i18n::{Key, t, tf, tn};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
 use crate::nerd::{Insight, Kind, Peer, Watching};
@@ -123,12 +124,12 @@ impl QualityView {
     /// The choice and the stream, in a few words (the advanced panel).
     pub(crate) fn summary(&self) -> String {
         if self.supported == Some(false) {
-            return "no disponible (anfitri\u{f3}n anterior)".to_owned();
+            return t(Key::QualityHostOldShort).to_owned();
         }
         let stream = match self.state.map(|s| s.stream) {
-            Some(Which::Low) => "flujo ligero",
-            Some(Which::Main) => "flujo principal",
-            None => "esperando",
+            Some(Which::Low) => t(Key::StreamLight),
+            Some(Which::Main) => t(Key::StreamMain),
+            None => t(Key::StreamWaiting),
         };
         format!("{} \u{b7} {stream}", self.pref.label())
     }
@@ -253,9 +254,13 @@ impl ShareViewer {
 
     /// Who shares the screen and who watches it here (player `number`).
     pub(crate) fn with_players(mut self, host: &str, me: &str, number: u8) -> Self {
-        let host = if host.is_empty() { "Anfitrión" } else { host };
+        let host = if host.is_empty() {
+            t(Key::DefaultHostName)
+        } else {
+            host
+        };
         let me = if me.is_empty() {
-            format!("Jugador {number}")
+            tn(Key::DefaultPlayerName, number)
         } else {
             me.to_owned()
         };
@@ -1025,25 +1030,23 @@ impl Receiver {
         let Some(before) = before else { return };
         if before.quality != state.quality {
             tracing::info!(quality = ?state.quality, "the host changed the picture quality");
-            inbox.notes.push(format!(
-                "El anfitri\u{f3}n cambi\u{f3} la calidad: {}",
-                state.quality.label()
+            inbox.notes.push(tf(
+                Key::ToastHostChangedQuality,
+                &[("quality", state.quality.label())],
             ));
         }
         if state.limited && !before.limited && inbox.quality.acked {
-            inbox
-                .notes
-                .push("El anfitri\u{f3}n no puede enviar el flujo ligero ahora".to_owned());
+            inbox.notes.push(t(Key::ToastNoLightStream).to_owned());
         }
         // Moved by the host's own judgement (the choice is the automatic one
         // and did not change).
         if before.stream != state.stream && before.pref == state.pref && state.pref == Preference::Auto {
             inbox.notes.push(
-                if state.stream == Which::Low {
-                    "Calidad ajustada a tu conexi\u{f3}n"
+                t(if state.stream == Which::Low {
+                    Key::ToastQualityLowered
                 } else {
-                    "Calidad completa de nuevo"
-                }
+                    Key::ToastQualityRestored
+                })
                 .to_owned(),
             );
         }

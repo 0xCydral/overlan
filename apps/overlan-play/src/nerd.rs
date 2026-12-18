@@ -24,6 +24,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::i18n::{Key, t, tf, tn};
 use crate::overlay::nerd::{Graph, Row, Section, Tone, View};
 use crate::route::Routes;
 use crate::runahead;
@@ -431,12 +432,12 @@ impl Builder<'_> {
         }
         View {
             title: match self.sources.insight.kind {
-                Kind::Solo => "Solo",
+                Kind::Solo => t(Key::KindSolo),
                 Kind::Rollback => "Rollback",
                 Kind::Lockstep => "Lockstep",
-                Kind::Link => "Enlace",
-                Kind::ShareHost => "Anfitrión",
-                Kind::ShareView => "Espectador",
+                Kind::Link => t(Key::KindLink),
+                Kind::ShareHost => t(Key::KindHost),
+                Kind::ShareView => t(Key::KindViewer),
             },
             sections,
             compact: self.compact,
@@ -484,7 +485,7 @@ impl Builder<'_> {
         });
         rows.push(match (mean(&late), percentile(&mut late, 0.5), p99(&mut late)) {
             (Some(_), Some(p50), Some(p99)) => Row::new(
-                "Inicio tarde",
+                t(Key::RowLateStart),
                 format!("p50 {} · p99 {}", fine(p50), fine(p99)),
                 if f64::from(p99) > budget_us * 0.25 {
                     Tone::Warn
@@ -492,10 +493,10 @@ impl Builder<'_> {
                     Tone::Normal
                 },
             ),
-            _ => Row::new("Inicio tarde", NONE, Tone::Dim),
+            _ => Row::new(t(Key::RowLateStart), NONE, Tone::Dim),
         });
         if !self.compact {
-            rows.insert(0, Row::new("Juego", elide(s.game, 30), Tone::Normal));
+            rows.insert(0, Row::new(t(Key::RowGame), elide(s.game, 30), Tone::Normal));
             let console = s.console.map_or_else(|| NONE.to_owned(), str::to_uppercase);
             rows.insert(
                 1,
@@ -504,9 +505,9 @@ impl Builder<'_> {
                     s.core.map_or_else(
                         || {
                             if s.console.is_some() {
-                                format!("{console} · pantalla compartida")
+                                format!("{console} · {}", t(Key::SharedScreen))
                             } else {
-                                "pantalla compartida".to_owned()
+                                t(Key::SharedScreen).to_owned()
                             }
                         },
                         |(name, version)| format!("{console} · {name} {version}"),
@@ -517,7 +518,7 @@ impl Builder<'_> {
             rows.insert(
                 2,
                 Row::new(
-                    "Resolución",
+                    t(Key::RowResolution),
                     if s.resolution.0 > 0 {
                         format!("{}×{}", s.resolution.0, s.resolution.1)
                     } else {
@@ -530,14 +531,14 @@ impl Builder<'_> {
         // After FPS and Frame.
         let at = rows
             .iter()
-            .position(|r| r.label == "Inicio tarde")
+            .position(|r| r.label == t(Key::RowLateStart))
             .unwrap_or(rows.len());
         if !self.compact {
             rows.insert(
                 at,
                 match (mean(&work), p99(&mut work)) {
                     (Some(avg), Some(p)) => Row::new(
-                        "Trabajo",
+                        t(Key::RowWork),
                         format!("{} · p99 {} ms", ms(avg), ms(f64::from(p))),
                         if f64::from(p) > budget_us {
                             Tone::Bad
@@ -545,54 +546,66 @@ impl Builder<'_> {
                             Tone::Normal
                         },
                     ),
-                    _ => Row::new("Trabajo", NONE, Tone::Dim),
+                    _ => Row::new(t(Key::RowWork), NONE, Tone::Dim),
                 },
             );
             rows.push(match (percentile(&mut age, 0.5), p99(&mut age)) {
                 (Some(p50), Some(p99)) => Row::new(
-                    "Edad entrada",
+                    t(Key::RowInputAge),
                     format!("p50 {} · p99 {}", fine(p50), fine(p99)),
                     Tone::Normal,
                 ),
-                _ => Row::new("Edad entrada", NONE, Tone::Dim),
+                _ => Row::new(t(Key::RowInputAge), NONE, Tone::Dim),
             });
             rows.push(Row::new("Run-ahead", run_ahead(s.run_ahead), Tone::Normal));
             rows.push(Row::new(
                 "CPU",
                 self.cpu
-                    .map_or_else(|| NONE.to_owned(), |c| format!("{c:.0} % de 1 núcleo")),
+                    .map_or_else(|| NONE.to_owned(), |c| tn(Key::CpuOfCore, format!("{c:.0}"))),
                 Tone::Normal,
             ));
         }
-        Section::new("Juego", rows)
+        Section::new(t(Key::SecGame), rows)
     }
 
     fn sound(&self) -> Section {
         let a = self.sources.audio;
         if a.rate_hz == 0 {
-            return Section::new("Sonido", vec![Row::new("Salida", "sin dispositivo", Tone::Dim)]);
+            return Section::new(
+                t(Key::SecSound),
+                vec![Row::new(t(Key::RowOutput), t(Key::NoDevice), Tone::Dim)],
+            );
         }
         let low = a.target_ms > 0.0 && a.queue_ms < a.target_ms * 0.4;
         Section::new(
-            "Sonido",
+            t(Key::SecSound),
             vec![
-                Row::new("Salida", format!("{} Hz", a.rate_hz), Tone::Normal),
+                Row::new(t(Key::RowOutput), format!("{} Hz", a.rate_hz), Tone::Normal),
                 Row::new(
-                    "Cola",
+                    t(Key::RowQueue),
                     if a.target_ms > 0.0 {
-                        format!("{:.0} ms · obj {:.0}", a.queue_ms, a.target_ms)
+                        tf(
+                            Key::QueueTarget,
+                            &[
+                                ("ms", &format!("{:.0}", a.queue_ms)),
+                                ("target", &format!("{:.0}", a.target_ms)),
+                            ],
+                        )
                     } else {
                         format!("{:.0} ms", a.queue_ms)
                     },
                     if low { Tone::Warn } else { Tone::Normal },
                 ),
                 Row::new(
-                    "Cortes",
-                    format!("{} · pausas {}", a.underruns, a.breaks),
+                    t(Key::RowDropouts),
+                    tf(
+                        Key::DropoutsValue,
+                        &[("n", &a.underruns.to_string()), ("breaks", &a.breaks.to_string())],
+                    ),
                     if a.underruns > 0 { Tone::Warn } else { Tone::Normal },
                 ),
                 Row::new(
-                    "Corrección",
+                    t(Key::RowCorrection),
                     a.bend_ppm.map_or_else(
                         || NONE.to_owned(),
                         |ppm| format!("{:+.2} %", f64::from(ppm) / 10_000.0),
@@ -611,7 +624,7 @@ impl Builder<'_> {
         // Without the service's answer (not installed, older, not asked
         // yet) there is one quiet row, not one per player.
         let (Some(routes), false) = (self.sources.routes, peers.is_empty()) else {
-            return Section::new("Overlan", vec![Row::new("Ruta", NONE, Tone::Dim)]);
+            return Section::new("Overlan", vec![Row::new(t(Key::RowRoute), NONE, Tone::Dim)]);
         };
         let rows = peers
             .into_iter()
@@ -648,10 +661,10 @@ impl Builder<'_> {
         };
         let title = match insight.kind {
             Kind::Solo => return None,
-            Kind::Rollback | Kind::Lockstep => "Red · GGRS",
-            Kind::Link => "Red · cable",
-            Kind::ShareHost => "Red · compartir",
-            Kind::ShareView => "Red · ver",
+            Kind::Rollback | Kind::Lockstep => t(Key::SecNetGgrs),
+            Kind::Link => t(Key::SecNetCable),
+            Kind::ShareHost => t(Key::SecNetShare),
+            Kind::ShareView => t(Key::SecNetWatch),
         };
         for peer in &insight.peers {
             let mut parts = Vec::new();
@@ -660,10 +673,10 @@ impl Builder<'_> {
                     .map_or_else(|| NONE.to_owned(), |p| format!("{p} ms")),
             );
             if let Some(loss) = peer.loss_permille {
-                parts.push(format!("pérd {:.1} %", f64::from(loss) / 10.0));
+                parts.push(tn(Key::PartLoss, format!("{:.1}", f64::from(loss) / 10.0)));
             }
             if let Some(queue) = peer.send_queue {
-                parts.push(format!("cola {queue}"));
+                parts.push(tn(Key::PartQueue, queue));
             }
             let tone = match peer.ping_ms {
                 Some(p) if p > 150 => Tone::Bad,
@@ -686,64 +699,68 @@ impl Builder<'_> {
                 Tone::Normal,
             ));
             // GGRS does not expose lost packets.
-            rows.push(Row::new("Pérdida", NONE, Tone::Dim));
+            rows.push(Row::new(t(Key::RowLoss), NONE, Tone::Dim));
             rows.push(Row::new(
-                "Retardo entrada",
+                t(Key::RowInputDelay),
                 format!("{} f", rw.input_delay),
                 Tone::Normal,
             ));
             if insight.kind == Kind::Lockstep {
                 rows.push(Row::new(
-                    "Esperas",
+                    t(Key::RowWaits),
                     format!("{} · {:.1}/s", rw.stalled, r.stalled),
                     if r.stalled > 0.5 { Tone::Warn } else { Tone::Normal },
                 ));
             } else {
                 rows.push(Row::new(
                     "Rewinds",
-                    format!(
-                        "{:.1}/s · {:.1} f/s · máx {} f",
-                        r.rewinds, r.replayed, rw.deepest
+                    tf(
+                        Key::RewindsValue,
+                        &[
+                            ("rate", &format!("{:.1}", r.rewinds)),
+                            ("replayed", &format!("{:.1}", r.replayed)),
+                            ("deepest", &rw.deepest.to_string()),
+                        ],
                     ),
                     if rw.deepest >= 8 { Tone::Warn } else { Tone::Normal },
                 ));
                 rows.push(Row::new(
-                    "Paradas",
+                    t(Key::RowStalls),
                     format!("{} · {:.1}/s", rw.stalled, r.stalled),
                     if r.stalled > 0.5 { Tone::Warn } else { Tone::Normal },
                 ));
             }
             rows.push(if rw.desync {
-                Row::new("Desync", "DETECTADO", Tone::Bad)
+                Row::new("Desync", t(Key::Detected), Tone::Bad)
             } else {
-                Row::new("Desync", format!("ok · {} chequeos", rw.checks), Tone::Good)
+                Row::new("Desync", tn(Key::DesyncOk, rw.checks), Tone::Good)
             });
         }
         if let Some(cable) = &insight.cable {
             rows.push(Row::new(
                 "Cable",
                 if cable.connected {
-                    "conectado"
+                    t(Key::CableConnected)
                 } else {
-                    "sin conectar"
+                    t(Key::CableDisconnected)
                 },
                 if cable.connected { Tone::Good } else { Tone::Dim },
             ));
             rows.push(Row::new(
-                "Paquetes",
+                t(Key::RowPackets),
                 format!("↑ {:.0}/s · ↓ {:.0}/s", r.cable_out, r.cable_in),
                 Tone::Normal,
             ));
             rows.push(Row::new(
-                "Latidos",
+                t(Key::RowBeats),
                 format!("↑ {:.1}/s · ↓ {:.1}/s", r.beats_out, r.beats_in),
                 Tone::Normal,
             ));
             rows.push(Row::new(
-                "Último oído",
+                t(Key::RowLastHeard),
                 cable
                     .heard_ms_ago
-                    .map_or_else(|| NONE.to_owned(), |ago| format!("hace {ago} ms")),
+                    .map_or_else(|| NONE.to_owned(), |ago| tn(Key::HeardAgo, ago)),
                 match cable.heard_ms_ago {
                     Some(ago) if ago > 2_000 => Tone::Warn,
                     _ => Tone::Normal,
@@ -752,38 +769,54 @@ impl Builder<'_> {
         }
         if let Some(host) = &insight.hosting {
             rows.push(Row::new(
-                "Codificador",
+                t(Key::RowEncoder),
                 host.encoder.clone().unwrap_or_else(|| NONE.to_owned()),
                 Tone::Normal,
             ));
             rows.push(Row::new(
-                "Codificar",
+                t(Key::RowEncode),
                 r.encode_ms
                     .map_or_else(|| NONE.to_owned(), |v| format!("{v:.1} ms")),
                 Tone::Normal,
             ));
             rows.push(Row::new(
                 "Bitrate",
-                format!("{:.2} Mbps · escala {:.2}", r.kbps / 1000.0, host.scale),
+                tf(
+                    Key::BitrateScale,
+                    &[
+                        ("mbps", &format!("{:.2}", r.kbps / 1000.0)),
+                        ("scale", &format!("{:.2}", host.scale)),
+                    ],
+                ),
                 Tone::Normal,
             ));
             rows.push(Row::new(
-                "Imágenes",
-                format!("{:.1}/s · claves {:.1}/s", r.pictures, r.keys),
+                t(Key::RowPictures),
+                tf(
+                    Key::PicturesValue,
+                    &[
+                        ("n", &format!("{:.1}", r.pictures)),
+                        ("keys", &format!("{:.1}", r.keys)),
+                    ],
+                ),
                 Tone::Normal,
             ));
             rows.push(Row::new(
-                "Reparación",
-                format!(
-                    "reenv {} · NACK {} · pet. clave {}",
-                    host.resent, host.nacks, host.key_requests
+                t(Key::RowRepair),
+                tf(
+                    Key::RepairValue,
+                    &[
+                        ("resent", &host.resent.to_string()),
+                        ("nacks", &host.nacks.to_string()),
+                        ("keys", &host.key_requests.to_string()),
+                    ],
                 ),
                 Tone::Normal,
             ));
         }
         if let Some(view) = &insight.watching {
             rows.push(Row::new(
-                "Mostradas",
+                t(Key::RowShown),
                 format!("{:.1}/s", r.pictures),
                 Tone::Normal,
             ));
@@ -793,36 +826,46 @@ impl Builder<'_> {
                 Tone::Normal,
             ));
             rows.push(Row::new(
-                "Paquetes",
-                format!(
-                    "perd {} · rec {} · rep {} · caídas {}",
-                    view.missed, view.rebuilt, view.repaired, view.lost
+                t(Key::RowPackets),
+                tf(
+                    Key::PacketsViewerValue,
+                    &[
+                        ("missed", &view.missed.to_string()),
+                        ("rebuilt", &view.rebuilt.to_string()),
+                        ("repaired", &view.repaired.to_string()),
+                        ("lost", &view.lost.to_string()),
+                    ],
                 ),
                 if view.lost > 0 { Tone::Warn } else { Tone::Normal },
             ));
             rows.push(Row::new(
-                "NACK / claves",
+                t(Key::RowNackKeys),
                 format!("{} / {}", view.nacks, view.key_requests),
                 Tone::Normal,
             ));
             if let Some(quality) = &view.quality {
-                rows.push(Row::new("Calidad", quality.clone(), Tone::Normal));
+                rows.push(Row::new(t(Key::RowQuality), quality.clone(), Tone::Normal));
             }
             rows.push(Row::new(
-                "Latencia",
+                t(Key::RowLatency),
                 view.latency_ms.map_or_else(
                     || NONE.to_owned(),
-                    |(avg, max)| format!("{avg:.0} · máx {max:.0} ms"),
+                    |(avg, max)| {
+                        tf(
+                            Key::LatencyValue,
+                            &[("avg", &format!("{avg:.0}")), ("max", &format!("{max:.0}"))],
+                        )
+                    },
                 ),
                 Tone::Normal,
             ));
             rows.push(Row::new(
-                "Decodificador",
+                t(Key::RowDecoder),
                 view.decoder.clone().unwrap_or_else(|| NONE.to_owned()),
                 Tone::Normal,
             ));
             rows.push(Row::new(
-                "Decodificar",
+                t(Key::RowDecode),
                 r.decode_ms
                     .map_or_else(|| NONE.to_owned(), |v| format!("{v:.1} ms")),
                 Tone::Normal,
@@ -867,10 +910,12 @@ impl Builder<'_> {
             bars,
             slots: HISTORY,
             limit,
-            caption: format!(
-                "barras 0–{:.0} ms · línea {:.1} ms",
-                top / 1000.0,
-                budget / 1000.0
+            caption: tf(
+                Key::GraphFrames,
+                &[
+                    ("top", &format!("{:.0}", top / 1000.0)),
+                    ("line", &format!("{:.1}", budget / 1000.0)),
+                ],
             ),
         })
     }
@@ -916,16 +961,19 @@ fn run_ahead(state: Option<runahead::State>) -> String {
         None => NONE.to_owned(),
         Some(State::On(1)) => "1 frame".to_owned(),
         Some(State::On(n)) => format!("{n} frames"),
-        Some(State::Off(why)) => format!(
-            "no · {}",
-            match why {
-                Off::Setting => "desactivado",
-                Off::Unsupported => "no disponible",
-                Off::WarmUp => "arrancando",
-                Off::Loading => "cargando",
-                Off::Inexact => "core inexacto",
-                Off::NoRoom => "sin margen",
-            }
+        Some(State::Off(why)) => tf(
+            Key::RunAheadOffWhy,
+            &[(
+                "why",
+                t(match why {
+                    Off::Setting => Key::OffSetting,
+                    Off::Unsupported => Key::OffUnsupported,
+                    Off::WarmUp => Key::OffWarmUp,
+                    Off::Loading => Key::OffLoading,
+                    Off::Inexact => Key::OffInexact,
+                    Off::NoRoom => Key::OffNoRoom,
+                }),
+            )],
         ),
     }
 }

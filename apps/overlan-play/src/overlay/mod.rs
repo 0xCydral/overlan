@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use self::text::{Fonts, Weight};
+use crate::i18n::{Key, t, tf, tn};
 use crate::session::speed::{Pace, SpeedView};
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
@@ -242,7 +243,7 @@ impl Overlay {
         } else if let Some((title, message, tone)) = banner(&facts.status)
             && (facts.fresh || !matches!(facts.status, Status::Left))
         {
-            painter.banner(title, &message, tone);
+            painter.banner(title, message, tone);
         }
         if !lobby && facts.menu.is_none() && facts.settings.show_players && facts.players.len() > 1 {
             painter.players(&facts.players);
@@ -261,41 +262,22 @@ impl Overlay {
 }
 
 /// The message for a status that needs one: title, text and colour.
-fn banner(status: &Status) -> Option<(&'static str, String, u32)> {
+fn banner(status: &Status) -> Option<(&'static str, &'static str, u32)> {
     Some(match status {
-        Status::Connecting => ("Conectando", "Uniendo a los jugadores…".to_owned(), color::ACCENT),
-        Status::Waiting => (
-            "Esperando amigos",
-            "Tus amigos verán tu partida en Overlan y podrán unirse.".to_owned(),
-            color::ACCENT,
-        ),
-        Status::Unstable => (
-            "Conexión inestable",
-            "Esperando a que la conexión se recupere…".to_owned(),
-            color::WARN,
-        ),
-        Status::Left => (
-            "Todos salieron",
-            "Puedes seguir jugando o cerrar la ventana.".to_owned(),
-            color::MUTED,
-        ),
-        Status::Closed => (
-            "La sala se cerró",
-            "El anfitrión cerró la partida antes de empezar.".to_owned(),
-            color::DANGER,
-        ),
-        Status::HostLeft => (
-            "El anfitrión salió",
-            "La partida terminó: ya puedes cerrar la ventana.".to_owned(),
-            color::MUTED,
-        ),
-        Status::Desynced => (
-            "Las partidas dejaron de coincidir",
-            "Cierren y vuelvan a empezar la partida.".to_owned(),
-            color::DANGER,
-        ),
+        Status::Connecting => (t(Key::ConnectingTitle), t(Key::ConnectingBody), color::ACCENT),
+        Status::Waiting => (t(Key::WaitingTitle), t(Key::WaitingBody), color::ACCENT),
+        Status::Unstable => (t(Key::UnstableTitle), t(Key::UnstableBody), color::WARN),
+        Status::Left => (t(Key::LeftTitle), t(Key::LeftBody), color::MUTED),
+        Status::Closed => (t(Key::ClosedTitle), t(Key::ClosedBody), color::DANGER),
+        Status::HostLeft => (t(Key::HostLeftTitle), t(Key::HostLeftBody), color::MUTED),
+        Status::Desynced => (t(Key::DesyncedTitle), t(Key::DesyncedBody), color::DANGER),
         _ => return None,
     })
+}
+
+/// "Yes" or "No".
+fn yes_no(on: bool) -> &'static str {
+    t(if on { Key::Yes } else { Key::No })
 }
 
 /// The text of a menu entry: its name and its value.
@@ -303,102 +285,103 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
     let settings = &facts.settings;
     match item {
         Item::Resume => (
-            if facts.paused {
-                "Continuar"
+            t(if facts.paused {
+                Key::MenuContinue
             } else {
-                "Volver al juego"
-            },
+                Key::MenuResume
+            }),
             String::new(),
         ),
-        Item::Volume => ("Volumen", format!("‹  {} %  ›", settings.volume)),
+        Item::Volume => (t(Key::MenuVolume), format!("‹  {} %  ›", settings.volume)),
         Item::Mute => (
-            "Sonido",
-            if settings.muted { "Silenciado" } else { "Activado" }.to_owned(),
+            t(Key::MenuSound),
+            t(if settings.muted {
+                Key::SoundMuted
+            } else {
+                Key::SoundOn
+            })
+            .to_owned(),
         ),
-        Item::Quality => ("Calidad de imagen", format!("‹  {}  ›", settings.quality.label())),
+        Item::Quality => (
+            t(Key::MenuPictureQuality),
+            format!("‹  {}  ›", settings.quality.label()),
+        ),
         Item::WatchQuality => (
-            "Calidad de imagen",
+            t(Key::MenuPictureQuality),
             if facts.quality.unavailable {
-                "No disponible".to_owned()
+                t(Key::Unavailable).to_owned()
             } else {
                 format!("‹  {}  ›", settings.watch_quality.label())
             },
         ),
-        Item::ShowPlayers => (
-            "Mostrar jugadores y ping",
-            if settings.show_players { "Sí" } else { "No" }.to_owned(),
-        ),
-        Item::ShowFps => (
-            "Mostrar FPS de cada jugador",
-            if settings.show_fps { "Sí" } else { "No" }.to_owned(),
-        ),
+        Item::ShowPlayers => (t(Key::MenuShowPlayers), yes_no(settings.show_players).to_owned()),
+        Item::ShowFps => (t(Key::MenuShowFps), yes_no(settings.show_fps).to_owned()),
         Item::Nerd => (
-            "Estadísticas avanzadas",
-            if !settings.nerd {
-                "No"
+            t(Key::MenuAdvancedStats),
+            t(if !settings.nerd {
+                Key::No
             } else if settings.nerd_compact {
-                "Compactas"
+                Key::StatsCompact
             } else {
-                "Completas"
-            }
+                Key::StatsFull
+            })
             .to_owned(),
         ),
         Item::RunAhead => (
-            "Respuesta r\u{e1}pida (run-ahead)",
-            if settings.run_ahead {
-                "Autom\u{e1}tica"
+            t(Key::MenuRunAhead),
+            t(if settings.run_ahead {
+                Key::RunAheadAutomatic
             } else {
-                "No"
-            }
+                Key::No
+            })
             .to_owned(),
         ),
-        Item::Fullscreen => (
-            "Pantalla completa",
-            if facts.fullscreen { "Sí" } else { "No" }.to_owned(),
-        ),
-        Item::Controls => ("Controles", String::new()),
+        Item::Fullscreen => (t(Key::MenuFullscreen), yes_no(facts.fullscreen).to_owned()),
+        Item::Controls => (t(Key::MenuControls), String::new()),
         Item::PadSetup => (
-            "Configurar mando",
+            t(Key::MenuPadSetup),
             match facts.pads.len() {
-                0 => "Ninguno conectado".to_owned(),
-                1 => "1 conectado".to_owned(),
-                n => format!("{n} conectados"),
+                0 => t(Key::PadsNone).to_owned(),
+                1 => t(Key::PadsOne).to_owned(),
+                n => tn(Key::PadsMany, n),
             },
         ),
-        Item::Quit => ("Salir del juego", String::new()),
+        Item::Quit => (t(Key::MenuQuit), String::new()),
     }
 }
 
-/// The keyboard layout, for the controls page.
-const CONTROLS: [(&str, &str); 12] = [
-    ("Flechas", "Cruceta / stick izquierdo"),
-    ("X  ·  Z", "A  ·  B"),
-    ("S  ·  A", "X  ·  Y"),
-    ("Q  ·  W", "L  ·  R"),
-    ("E  ·  R", "L2  ·  R2"),
-    ("Enter  ·  Retroceso", "Start  ·  Select"),
-    ("I  J  K  L", "Stick derecho"),
-    ("F11", "Pantalla completa"),
-    ("F3", "Mostrar u ocultar los FPS"),
-    ("Ctrl+F3  ·  F4", "Estadísticas avanzadas  ·  vista"),
-    ("Esc", "Menú"),
-    ("Mando", "Guide, o Select + Start: menú"),
-];
+/// The keyboard layout, for the controls page: keys and what they do.
+fn controls() -> [(&'static str, &'static str); 12] {
+    [
+        (t(Key::ArrowsRow), t(Key::ActionDpad)),
+        ("X  ·  Z", "A  ·  B"),
+        ("S  ·  A", "X  ·  Y"),
+        ("Q  ·  W", "L  ·  R"),
+        ("E  ·  R", "L2  ·  R2"),
+        (t(Key::EnterBackspaceKeys), "Start  ·  Select"),
+        ("I  J  K  L", t(Key::ActionRightStick)),
+        ("F11", t(Key::MenuFullscreen)),
+        ("F3", t(Key::ActionToggleFps)),
+        ("Ctrl+F3  ·  F4", t(Key::ActionStatsView)),
+        ("Esc", t(Key::HeadingMenu)),
+        (t(Key::ControllerRow), t(Key::ActionGuide)),
+    ]
+}
 
 /// The controllers lines of the controls page (at most four pads).
 fn controller_lines(controllers: Option<&[String]>) -> Vec<String> {
     const MAX: usize = 4;
     match controllers {
-        None => vec!["Mandos no disponibles: solo teclado".to_owned()],
-        Some([]) => vec!["Ningún mando conectado".to_owned()],
+        None => vec![t(Key::ControllersUnavailable).to_owned()],
+        Some([]) => vec![t(Key::ControllersNone).to_owned()],
         Some(names) => {
             let mut lines: Vec<String> = names
                 .iter()
                 .take(MAX)
-                .map(|name| format!("Mando conectado: {}", elide(name, 32)))
+                .map(|name| tf(Key::ControllerConnectedLine, &[("name", &elide(name, 32))]))
                 .collect();
             if names.len() > MAX {
-                lines.push(format!("y {} más", names.len() - MAX));
+                lines.push(tn(Key::AndNMore, names.len() - MAX));
             }
             lines
         }
@@ -688,7 +671,7 @@ impl Painter<'_> {
         self.text(
             left,
             rect.y + self.px(38.0),
-            "Sala de espera",
+            t(Key::WaitingRoom),
             18.0,
             Weight::Bold,
             color::TEXT,
@@ -736,7 +719,7 @@ impl Painter<'_> {
                 Some(player) => {
                     let mut name = elide(&player.name, 28);
                     if player.me {
-                        name.push_str("  (tú)");
+                        name = format!("{name}  {}", t(Key::YouTag));
                     }
                     self.text(
                         line.x + self.px(36.0),
@@ -747,7 +730,7 @@ impl Painter<'_> {
                         color::TEXT,
                     );
                     if slot == 0 {
-                        let tag = "Anfitrión";
+                        let tag = t(Key::HostTag);
                         let tag_w = self.width(tag, 12.0, Weight::Regular);
                         self.text(
                             line.x + line.w - self.px(12.0) - tag_w,
@@ -770,7 +753,7 @@ impl Painter<'_> {
                     self.text(
                         line.x + self.px(36.0),
                         baseline,
-                        "Libre",
+                        t(Key::SlotFree),
                         14.0,
                         Weight::Regular,
                         color::MUTED,
@@ -780,11 +763,11 @@ impl Painter<'_> {
             top += row;
         }
         let hint = match (hosting, players >= 2) {
-            (true, true) => "Pulsa Start (Enter) para empezar".to_owned(),
-            (true, false) => "Tus amigos pueden unirse desde Overlan".to_owned(),
+            (true, true) => t(Key::LobbyStart).to_owned(),
+            (true, false) => t(Key::LobbyInvite).to_owned(),
             (false, _) => {
-                let host = facts.players.first().map_or("el anfitrión", |p| p.name.as_str());
-                format!("Esperando a que {} empiece…", elide(host, 24))
+                let host = facts.players.first().map_or(t(Key::TheHost), |p| p.name.as_str());
+                tf(Key::LobbyWaitingFor, &[("host", &elide(host, 24))])
             }
         };
         let colour = if hosting && players >= 2 {
@@ -824,7 +807,7 @@ impl Painter<'_> {
         let width = self.px(420.0).min(w - self.px(24.0));
         if menu.page == Page::Controls {
             let pads = controller_lines(facts.controllers.as_deref());
-            let lines = i32::try_from(CONTROLS.len()).unwrap_or(0);
+            let lines = i32::try_from(controls().len()).unwrap_or(0);
             let pad_lines = i32::try_from(pads.len()).unwrap_or(0);
             // On a small window the rows close up so the page still fits.
             let fixed = self.px(104.0) + self.px(22.0) * pad_lines;
@@ -844,13 +827,13 @@ impl Painter<'_> {
             self.text(
                 left,
                 rect.y + self.px(38.0),
-                "Controles del teclado",
+                t(Key::KeyboardControls),
                 18.0,
                 Weight::Bold,
                 color::TEXT,
             );
             let mut baseline = rect.y + self.px(72.0);
-            for (keys, action) in CONTROLS {
+            for (keys, action) in controls() {
                 self.text(left, baseline, keys, 13.0, Weight::Bold, color::TEXT);
                 self.text(
                     left + self.px(150.0),
@@ -870,7 +853,7 @@ impl Painter<'_> {
             self.text(
                 left,
                 rect.y + rect.h - self.px(14.0),
-                "Esc o B para volver",
+                t(Key::ControlsBack),
                 12.0,
                 Weight::Regular,
                 color::MUTED,
@@ -886,7 +869,11 @@ impl Painter<'_> {
         };
         self.panel(rect);
         let left = rect.x + self.px(24.0);
-        let heading = if facts.paused { "Pausa" } else { "Menú" };
+        let heading = t(if facts.paused {
+            Key::HeadingPause
+        } else {
+            Key::HeadingMenu
+        });
         self.text(
             left,
             rect.y + self.px(38.0),
@@ -896,7 +883,7 @@ impl Painter<'_> {
             color::TEXT,
         );
         if !facts.paused {
-            let note = "El juego sigue para los demás";
+            let note = t(Key::GameKeepsRunning);
             let note_w = self.width(note, 12.0, Weight::Regular);
             self.text(
                 rect.x + rect.w - self.px(24.0) - note_w,
@@ -975,7 +962,7 @@ impl Painter<'_> {
         self.text(
             left,
             rect.y + rect.h - self.px(16.0),
-            "↑↓ elegir   ←→ cambiar   Enter aceptar   Esc cerrar",
+            t(Key::MenuHint),
             12.0,
             Weight::Regular,
             color::MUTED,
@@ -987,16 +974,16 @@ impl Painter<'_> {
 fn player_line(player: &PlayerView) -> (String, String, u32) {
     let mut name = format!("{}  {}", player.number, elide(&player.name, 20));
     if player.me {
-        name.push_str(" (tú)");
+        name = format!("{name} {}", t(Key::YouTag));
     }
     let (ping, colour) = match player.signal {
         Signal::Me => (String::new(), color::ACCENT),
-        Signal::Waiting => ("en la sala".to_owned(), color::MUTED),
-        Signal::Connecting => ("conectando…".to_owned(), color::MUTED),
+        Signal::Waiting => (t(Key::PingInRoom).to_owned(), color::MUTED),
+        Signal::Connecting => (t(Key::PingConnecting).to_owned(), color::MUTED),
         Signal::Good { ping_ms: Some(ms) } => (format!("{ms} ms"), ping_colour(ms)),
         Signal::Good { ping_ms: None } => ("—".to_owned(), color::SUCCESS),
-        Signal::Unstable => ("inestable".to_owned(), color::WARN),
-        Signal::Left => ("salió".to_owned(), color::DANGER),
+        Signal::Unstable => (t(Key::PingUnstable).to_owned(), color::WARN),
+        Signal::Left => (t(Key::PingLeft).to_owned(), color::DANGER),
     };
     (name, ping, colour)
 }
@@ -1006,7 +993,7 @@ fn player_line(player: &PlayerView) -> (String, String, u32) {
 fn speed_line(speed: &SpeedView) -> (String, String, u32) {
     let mut name = format!("{}  {}", speed.number, elide(&speed.name, 16));
     if speed.me {
-        name.push_str(" (tú)");
+        name = format!("{name} {}", t(Key::YouTag));
     }
     let Some(fps) = speed.fps else {
         return (name, "— fps".to_owned(), color::MUTED);
@@ -1067,27 +1054,27 @@ pub(crate) fn viewer_note(view: &QualityView) -> QualityNote {
             "{height}p \u{b7} {:.0} fps \u{b7} {:.1} Mb/s",
             view.fps, view.mbps
         ),
-        _ => "esperando la imagen\u{2026}".to_owned(),
+        _ => t(Key::WaitingPicture).to_owned(),
     };
     let unavailable = view.supported == Some(false);
     let state = view.state;
-    let why = if unavailable {
-        "El anfitri\u{f3}n usa una versi\u{f3}n anterior"
+    let why = t(if unavailable {
+        Key::WhyHostOld
     } else if state.is_some_and(|s| s.limited) {
-        "El anfitri\u{f3}n no puede enviar el flujo ligero ahora"
+        Key::WhyHostLimited
     } else if view.supported == Some(true) && !view.acked {
-        "Avisando al anfitri\u{f3}n\u{2026}"
+        Key::WhyNotifying
     } else {
         match (view.pref, state.map(|s| s.stream)) {
-            (Preference::Max, _) => "Siempre el flujo principal",
-            (Preference::Saver, _) => "Flujo ligero: menos datos, las mismas im\u{e1}genes por segundo",
-            (Preference::Auto, Some(Which::Low)) => "Tu conexi\u{f3}n va justa: flujo ligero por ahora",
-            (Preference::Auto, _) => "Se ajusta a tu conexi\u{f3}n",
+            (Preference::Max, _) => Key::WhyAlwaysMain,
+            (Preference::Saver, _) => Key::WhySaver,
+            (Preference::Auto, Some(Which::Low)) => Key::WhyTight,
+            (Preference::Auto, _) => Key::WhyAdapts,
         }
-    };
+    });
     QualityNote {
         unavailable,
-        lines: vec![format!("Recibes {received}"), why.to_owned()],
+        lines: vec![tf(Key::YouReceive, &[("what", &received)]), why.to_owned()],
     }
 }
 
@@ -1100,18 +1087,18 @@ pub(crate) fn host_note(viewers: &[ViewerQuality]) -> QualityNote {
         .map(|v| {
             let name = elide(&v.name, 16);
             if !v.supported {
-                return format!("{name}: versi\u{f3}n anterior, sin elecci\u{f3}n");
+                return tf(Key::ViewerOld, &[("name", &name)]);
             }
-            let stream = if v.stream == Which::Low {
-                "flujo ligero"
+            let stream = t(if v.stream == Which::Low {
+                Key::StreamLight
             } else {
-                "flujo principal"
-            };
+                Key::StreamMain
+            });
             format!("{name}: {} \u{b7} {stream}", v.pref.label())
         })
         .collect();
     if viewers.len() > SHOWN {
-        lines.push(format!("y {} m\u{e1}s", viewers.len() - SHOWN));
+        lines.push(tn(Key::AndNMore, viewers.len() - SHOWN));
     }
     QualityNote {
         unavailable: false,

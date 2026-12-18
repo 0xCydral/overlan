@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{Key, t};
+
 /// The host's choice.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,14 +24,14 @@ pub(crate) enum Quality {
 impl Quality {
     pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::High, Self::Medium, Self::Low];
 
-    /// Spanish name for the menu.
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Automática",
-            Self::High => "Alta",
-            Self::Medium => "Media",
-            Self::Low => "Baja",
-        }
+    /// Name for the menu, in the language in use.
+    pub(crate) fn label(self) -> &'static str {
+        t(match self {
+            Self::Auto => Key::QualityAuto,
+            Self::High => Key::QualityHigh,
+            Self::Medium => Key::QualityMedium,
+            Self::Low => Key::QualityLow,
+        })
     }
 }
 

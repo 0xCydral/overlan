@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use clap::{ArgGroup, Parser, ValueEnum};
 use overlan_lobby::{Mode, ROOM_PORT};
 
+use crate::i18n::Lang;
 use crate::session::DEFAULT_DELAY;
 
 /// Default local UDP port for rollback.
@@ -114,6 +115,12 @@ pub(crate) struct Args {
     /// run-ahead, driven by this script (see `lagtest.rs`).
     #[arg(long, hide = true)]
     pub(crate) lag_test: Option<PathBuf>,
+
+    /// The language of the overlay, menus and notices. Without it: the
+    /// `OVERLAN_LANG` variable (Overlan sets it to the app's language),
+    /// then the system's language, then English.
+    #[arg(long, value_enum)]
+    pub(crate) lang: Option<Lang>,
 }
 
 /// `--mode` values.
@@ -160,6 +167,7 @@ impl Args {
             external_arguments: Vec::new(),
             pair_test: None,
             lag_test: None,
+            lang: None,
         }
     }
 

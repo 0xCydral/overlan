@@ -61,6 +61,7 @@ use sdl3_sys::stdinc::SDL_free;
 
 use self::mapping::{Mapping, Role, Shape, friendly_name};
 use self::wizard::{Outcome, Snapshot, Wizard};
+use crate::i18n::{Key, t};
 
 /// A gamepad button, by position (south = the bottom face button).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,8 +196,8 @@ impl Kind {
             Self::DualShock4 => "DualShock 4",
             Self::DualSense => "DualSense",
             Self::SwitchPro => "Switch Pro",
-            Self::JoyConLeft => "Joy-Con (izquierdo)",
-            Self::JoyConRight => "Joy-Con (derecho)",
+            Self::JoyConLeft => t(Key::JoyConLeft),
+            Self::JoyConRight => t(Key::JoyConRight),
             Self::JoyConPair => "Joy-Con",
             Self::GameCube => "GameCube",
             Self::Steam => "Steam Controller",

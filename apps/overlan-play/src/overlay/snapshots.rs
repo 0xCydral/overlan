@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use super::{Facts, Item, Layer, Menu, Overlay, PadRow, Page, QualityNote, host_note, items, viewer_note};
 use crate::gamepad::mapping::Role;
 use crate::gamepad::wizard::{Action, STEPS, View};
+use crate::i18n::{Key, Lang, t, tf, with_lang};
 use crate::nerd::{AudioStats, Cable, Hosting, Insight, Kind, Nerd, Peer, Rewinds, Sources, Watching};
 use crate::route::{Route, Routes, Way};
 use crate::session::speed::SpeedView;
@@ -104,7 +105,7 @@ fn menu(mut facts: Facts, selected: usize) -> Facts {
     facts
 }
 
-type Scene = (&'static str, Facts, Vec<&'static str>);
+type Scene = (&'static str, Facts, Vec<String>);
 
 #[allow(clippy::too_many_lines)] // one list of scenes
 fn scenes() -> Vec<Scene> {
@@ -158,11 +159,7 @@ fn scenes() -> Vec<Scene> {
         action: 0,
     });
     let mut many_pads = controls.clone();
-    many_pads.controllers = Some(
-        (1..=6)
-            .map(|n| format!("Mando de juego genérico número {n}"))
-            .collect(),
-    );
+    many_pads.controllers = Some((1..=6).map(|n| format!("Generic gamepad number {n}")).collect());
     let page = |page, selected, action| Menu {
         selected,
         page,
@@ -177,7 +174,7 @@ fn scenes() -> Vec<Scene> {
     pads_list.menu = Some(page(Page::Pads, 1, 1));
     pads_list.pads = vec![
         pad("DualSense", false),
-        pad("Mando genérico", true),
+        pad(t(Key::PadGeneric), true),
         pad("8BitDo SN30 Pro", false),
     ];
     let mut pads_none = pads_list.clone();
@@ -188,7 +185,7 @@ fn scenes() -> Vec<Scene> {
         scene.paused = true;
         scene.menu = Some(page(Page::Learn, 0, 0));
         scene.wizard = Some(View {
-            pad: "Mando genérico".into(),
+            pad: t(Key::PadGeneric).into(),
             step,
             total: STEPS.len(),
             role,
@@ -274,7 +271,7 @@ fn scenes() -> Vec<Scene> {
         (
             "toast-quality",
             facts(Status::Watching { ping_ms: Some(60) }),
-            vec!["Calidad: Máxima"],
+            vec![tf(Key::ToastQuality, &[("quality", Preference::Max.label())])],
         ),
         ("menu-controls", controls, vec![]),
         ("menu-controls-pads", many_pads, vec![]),
@@ -285,7 +282,7 @@ fn scenes() -> Vec<Scene> {
         (
             "pad-wizard-dpad",
             wizard_dpad,
-            vec!["Mando conectado: Mando genérico"],
+            vec![tf(Key::ToastPadConnected, &[("name", t(Key::PadGeneric))])],
         ),
         (
             "lobby-host",
@@ -316,9 +313,16 @@ fn scenes() -> Vec<Scene> {
         (
             "playing-2",
             facts(Status::Playing { ping_ms: Some(38) }),
-            vec!["¡A jugar!"],
+            vec![t(Key::ToastGo).to_owned()],
         ),
-        ("playing-4", four, vec!["Bruno entró", "Ana salió de la partida"]),
+        (
+            "playing-4",
+            four,
+            vec![
+                tf(Key::ToastJoined, &[("name", "Bruno")]),
+                tf(Key::ToastLeft, &[("name", "Ana")]),
+            ],
+        ),
         ("fps-slow", fps_slow, vec![]),
         ("fps-hidden", fps_hidden, vec![]),
         ("fps-guest", fps_guest, vec![]),
@@ -326,17 +330,20 @@ fn scenes() -> Vec<Scene> {
         (
             "toast-slow",
             facts(Status::Solo),
-            vec!["El juego va a 41 fps: esta PC no alcanza la velocidad normal"],
+            vec![tf(Key::ToastSlowPc, &[("fps", "41")])],
         ),
         (
             "toast-slow-link",
             facts(Status::Playing { ping_ms: Some(25) }),
-            vec!["El juego va a 48 fps: la conexión es lenta para jugar enlazados"],
+            vec![tf(Key::ToastSlowLink, &[("fps", "48")])],
         ),
         (
             "sharing",
             facts(Status::Sharing { viewers: 3 }),
-            vec!["Ana entró", "Bruno entró", "Carla entró"],
+            vec!["Ana", "Bruno", "Carla"]
+                .into_iter()
+                .map(|name| tf(Key::ToastJoined, &[("name", name)]))
+                .collect(),
         ),
         ("watching", facts(Status::Watching { ping_ms: Some(60) }), vec![]),
     ];
@@ -405,31 +412,52 @@ fn every_overlay_state_draws_inside_the_window() {
     if wanted.is_some() {
         std::fs::create_dir_all(&dir).expect("the snapshot folder is created");
     }
-    for (name, facts, toasts) in scenes() {
-        for (width, height, scale) in SIZES {
-            let mut overlay = Overlay::new();
-            for toast in &toasts {
-                overlay.toast((*toast).to_owned());
+    for (lang, code) in [(Lang::Es, "es"), (Lang::En, "en")] {
+        with_lang(lang, || {
+            for (name, facts, toasts) in scenes() {
+                for (width, height, scale) in SIZES {
+                    let mut overlay = Overlay::new();
+                    for toast in &toasts {
+                        overlay.toast(toast.clone());
+                    }
+                    assert!(overlay.update(&facts, (width, height), scale, Instant::now()));
+                    let layer = overlay.layer();
+                    for rect in &layer.rects {
+                        assert!(
+                            rect.x >= 0
+                                && rect.y >= 0
+                                && rect.x + rect.w <= i32::try_from(width).unwrap_or(i32::MAX)
+                                && rect.y + rect.h <= i32::try_from(height).unwrap_or(i32::MAX),
+                            "{code} {name} at {width}x{height}: a panel leaves the window: {rect:?}"
+                        );
+                    }
+                    if wanted
+                        .as_deref()
+                        .is_some_and(|filter| filter == "1" || name.contains(filter))
+                    {
+                        save(
+                            &dir.join(format!("play-{name}-{code}-{width}x{height}.png")),
+                            layer,
+                        );
+                    }
+                }
             }
-            assert!(overlay.update(&facts, (width, height), scale, Instant::now()));
-            let layer = overlay.layer();
-            for rect in &layer.rects {
-                assert!(
-                    rect.x >= 0
-                        && rect.y >= 0
-                        && rect.x + rect.w <= i32::try_from(width).unwrap_or(i32::MAX)
-                        && rect.y + rect.h <= i32::try_from(height).unwrap_or(i32::MAX),
-                    "{name} at {width}x{height}: a panel leaves the window: {rect:?}"
-                );
-            }
-            if wanted
-                .as_deref()
-                .is_some_and(|filter| filter == "1" || name.contains(filter))
-            {
-                save(&dir.join(format!("play-{name}-{width}x{height}.png")), layer);
-            }
-        }
+        });
     }
+}
+
+#[test]
+fn the_languages_draw_different_text() {
+    let draw = |lang| {
+        with_lang(lang, || {
+            let mut overlay = Overlay::new();
+            let mut scene = menu(facts(Status::Solo), 2);
+            scene.paused = true;
+            assert!(overlay.update(&scene, (800, 600), 1.0, Instant::now()));
+            overlay.layer().pixels.clone()
+        })
+    };
+    assert_ne!(draw(Lang::En), draw(Lang::Es));
 }
 
 #[test]
@@ -683,7 +711,7 @@ fn nerd_scenes() -> Vec<Scene> {
             decodes: 3_900,
             decoder: Some("GPU (D3D11VA)".to_owned()),
             latency_ms: Some((38.0, 61.0)),
-            quality: Some("Automática · flujo principal".to_owned()),
+            quality: Some(format!("{} · {}", Quality::Auto.label(), t(Key::StreamMain))),
         }),
         ..Insight::default()
     };

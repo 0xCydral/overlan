@@ -5,6 +5,7 @@ use super::text::Weight;
 use super::{Facts, Menu, Rect, color, elide};
 use crate::gamepad::mapping::Role;
 use crate::gamepad::wizard::{Action, STEPS, View};
+use crate::i18n::{Key, t, tf, tn};
 
 /// Idle parts of the pad drawing (flat, between the panel and the text).
 const IDLE: u32 = 0x3A_404A;
@@ -14,37 +15,38 @@ const VISIBLE_ROWS: usize = 6;
 
 /// What to press, in words: the title and a hint of where it is.
 pub(super) fn prompt(role: Role) -> (&'static str, &'static str) {
-    match role {
-        Role::East => ("Pulsa A", "El botón de la derecha"),
-        Role::South => ("Pulsa B", "El botón de abajo"),
-        Role::North => ("Pulsa X", "El botón de arriba"),
-        Role::West => ("Pulsa Y", "El botón de la izquierda"),
-        Role::LeftShoulder => ("Pulsa L", "El botón de hombro izquierdo"),
-        Role::RightShoulder => ("Pulsa R", "El botón de hombro derecho"),
-        Role::LeftTrigger => ("Pulsa ZL", "El gatillo izquierdo (si no tiene, omite)"),
-        Role::RightTrigger => ("Pulsa ZR", "El gatillo derecho (si no tiene, omite)"),
-        Role::Back => ("Pulsa Select", "El botón de la izquierda del centro"),
-        Role::Start => ("Pulsa Start", "El botón de la derecha del centro"),
-        Role::DpadUp => ("Cruceta: arriba", "Pulsa la cruceta hacia arriba"),
-        Role::DpadRight => ("Cruceta: derecha", "Pulsa la cruceta hacia la derecha"),
-        Role::DpadDown => ("Cruceta: abajo", "Pulsa la cruceta hacia abajo"),
-        Role::DpadLeft => ("Cruceta: izquierda", "Pulsa la cruceta hacia la izquierda"),
-        Role::LeftX => ("Stick izquierdo →", "Muévelo hasta el fondo a la derecha"),
-        Role::LeftY => ("Stick izquierdo ↓", "Muévelo hasta el fondo hacia abajo"),
-        Role::RightX => ("Stick derecho →", "Muévelo hasta el fondo a la derecha"),
-        Role::RightY => ("Stick derecho ↓", "Muévelo hasta el fondo hacia abajo"),
-        Role::LeftStick => ("Pulsa el stick izquierdo", "Presiónalo como un botón (L3)"),
-        Role::RightStick => ("Pulsa el stick derecho", "Presiónalo como un botón (R3)"),
-    }
+    let (title, hint) = match role {
+        Role::East => (Key::PressA, Key::HintEast),
+        Role::South => (Key::PressB, Key::HintSouth),
+        Role::North => (Key::PressX, Key::HintNorth),
+        Role::West => (Key::PressY, Key::HintWest),
+        Role::LeftShoulder => (Key::PressL, Key::HintLeftShoulder),
+        Role::RightShoulder => (Key::PressR, Key::HintRightShoulder),
+        Role::LeftTrigger => (Key::PressZl, Key::HintLeftTrigger),
+        Role::RightTrigger => (Key::PressZr, Key::HintRightTrigger),
+        Role::Back => (Key::PressSelect, Key::HintBack),
+        Role::Start => (Key::PressStart, Key::HintStart),
+        Role::DpadUp => (Key::DpadUp, Key::HintDpadUp),
+        Role::DpadRight => (Key::DpadRight, Key::HintDpadRight),
+        Role::DpadDown => (Key::DpadDown, Key::HintDpadDown),
+        Role::DpadLeft => (Key::DpadLeft, Key::HintDpadLeft),
+        Role::LeftX => (Key::StickLeftX, Key::HintPushRight),
+        Role::LeftY => (Key::StickLeftY, Key::HintPushDown),
+        Role::RightX => (Key::StickRightX, Key::HintPushRight),
+        Role::RightY => (Key::StickRightY, Key::HintPushDown),
+        Role::LeftStick => (Key::PressLeftStick, Key::HintClickL3),
+        Role::RightStick => (Key::PressRightStick, Key::HintClickR3),
+    };
+    (t(title), t(hint))
 }
 
 /// The labels of the wizard's buttons.
 fn action_label(action: Action) -> &'static str {
-    match action {
-        Action::Skip => "Omitir",
-        Action::Finish => "Terminar y guardar",
-        Action::Cancel => "Cancelar",
-    }
+    t(match action {
+        Action::Skip => Key::ActionSkip,
+        Action::Finish => Key::ActionFinish,
+        Action::Cancel => Key::ActionCancel,
+    })
 }
 
 impl super::Painter<'_> {
@@ -74,7 +76,7 @@ impl super::Painter<'_> {
         self.text(
             left,
             rect.y + self.px(38.0),
-            "Configurar mando",
+            t(Key::MenuPadSetup),
             18.0,
             Weight::Bold,
             color::TEXT,
@@ -84,7 +86,7 @@ impl super::Painter<'_> {
             self.text(
                 left,
                 top + self.px(20.0),
-                "Ningún mando conectado",
+                t(Key::PadsPageNone),
                 14.0,
                 Weight::Bold,
                 color::TEXT,
@@ -92,7 +94,7 @@ impl super::Painter<'_> {
             self.text(
                 left,
                 top + self.px(42.0),
-                "Conecta uno y aparecerá aquí al instante.",
+                t(Key::PadsPagePlugIn),
                 13.0,
                 Weight::Regular,
                 color::TEXT_2,
@@ -132,14 +134,14 @@ impl super::Painter<'_> {
                     );
                     let value = if selected {
                         if pad.custom && menu.action == 1 {
-                            "‹  Restablecer  ›"
+                            t(Key::PadActionReset)
                         } else if pad.custom {
-                            "‹  Configurar  ›"
+                            t(Key::PadActionSetup)
                         } else {
-                            "Configurar"
+                            t(Key::PadSetupPlain)
                         }
                     } else if pad.custom {
-                        "Personalizado"
+                        t(Key::PadCustom)
                     } else {
                         ""
                     };
@@ -156,7 +158,7 @@ impl super::Painter<'_> {
                 None => self.text(
                     line.x + self.px(14.0),
                     baseline,
-                    "Volver",
+                    t(Key::Back),
                     14.0,
                     Weight::Regular,
                     color::TEXT,
@@ -165,9 +167,9 @@ impl super::Painter<'_> {
             top += row;
         }
         let hint = if facts.pads.iter().any(|p| p.custom) {
-            "↑↓ elegir   ←→ acción   Enter aceptar   Esc volver"
+            t(Key::PadsHintCustom)
         } else {
-            "↑↓ elegir   Enter aceptar   Esc volver"
+            t(Key::PadsHint)
         };
         self.text(
             left,
@@ -198,12 +200,18 @@ impl super::Painter<'_> {
         self.text(
             left,
             rect.y + self.px(38.0),
-            "Configurar mando",
+            t(Key::MenuPadSetup),
             18.0,
             Weight::Bold,
             color::TEXT,
         );
-        let step = format!("Paso {} de {}", view.step + 1, view.total);
+        let step = tf(
+            Key::WizardStep,
+            &[
+                ("n", &(view.step + 1).to_string()),
+                ("total", &view.total.to_string()),
+            ],
+        );
         let step_w = self.width(&step, 13.0, Weight::Regular);
         self.text(
             rect.x + rect.w - self.px(24.0) - step_w,
@@ -237,7 +245,7 @@ impl super::Painter<'_> {
             Weight::Regular,
             color::TEXT_2,
         );
-        let countdown = format!("Se omite en {} s", view.seconds_left);
+        let countdown = tn(Key::WizardCountdown, view.seconds_left);
         let countdown_w = self.width(&countdown, 12.0, Weight::Regular);
         self.text(
             rect.x + rect.w - self.px(24.0) - countdown_w,
@@ -317,7 +325,7 @@ impl super::Painter<'_> {
         self.text(
             left,
             rect.y + rect.h - self.px(14.0),
-            "←→ elegir   Enter aceptar   Esc cancelar",
+            t(Key::WizardHint),
             12.0,
             Weight::Regular,
             color::MUTED,

@@ -136,8 +136,16 @@ impl Link {
             connection: None,
             left: false,
             names: (
-                if name.is_empty() { "Jugador 2" } else { name }.to_owned(),
-                if host.is_empty() { "Anfitrión" } else { host }.to_owned(),
+                if name.is_empty() {
+                    crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, 2)
+                } else {
+                    name.to_owned()
+                },
+                if host.is_empty() {
+                    crate::i18n::t(crate::i18n::Key::DefaultHostName).to_owned()
+                } else {
+                    host.to_owned()
+                },
             ),
             own_rate: None,
         })
@@ -215,7 +223,7 @@ impl Link {
             End::Host(room) => match room.guest() {
                 Some(guest) if netpacket::connected(GUEST_ID) => {
                     self.names.1 = if guest.name.is_empty() {
-                        format!("Jugador {}", guest.player)
+                        crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, guest.player)
                     } else {
                         guest.name
                     };
