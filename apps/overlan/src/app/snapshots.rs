@@ -258,8 +258,10 @@ fn toast_on(app: &mut App, kind: toast::Kind, text: &str) {
 
 /// A shared game running from the app, with `names` seated in its room.
 fn hosting_game(app: &mut App, names: &[&str]) {
-    let child = std::process::Command::new("cmd")
-        .args(["/C", "exit"])
+    // Any program that ends at once, on every system: this one, listing its tests.
+    let child = std::process::Command::new(std::env::current_exe().expect("this program"))
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
         .spawn()
         .expect("a child process");
     let mut running = super::playing::Running::new(child, "Mario Party Superstars".into());

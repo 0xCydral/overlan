@@ -131,8 +131,9 @@ pub(crate) enum Message {
     Problem(play::problem::Msg),
     /// Checks whether the running game has closed.
     PlayTick,
-    /// The local room answered who is in it (or could not be reached).
-    RoomMembers(Option<Vec<overlan_lobby::Member>>),
+    /// The room of the game with this process id answered who is in it (or
+    /// could not be reached).
+    RoomMembers(u32, Option<Vec<overlan_lobby::Member>>),
     Navigate(Tab),
     /// Open a member's details in Members.
     ShowMember(u32),
@@ -418,7 +419,7 @@ impl App {
             Message::Frame(_)
                 | Message::Ipc(_)
                 | Message::PlayTick
-                | Message::RoomMembers(_)
+                | Message::RoomMembers(..)
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
@@ -485,7 +486,7 @@ impl App {
                 Task::none()
             }
             Message::PlayTick => self.play_tick(),
-            Message::RoomMembers(members) => self.room_members(members),
+            Message::RoomMembers(game, members) => self.room_members(game, members),
             Message::FilesHovered(on) => self.files_hovered(on),
             Message::FileDropped(path) => {
                 if self.route() == Route::Main {
