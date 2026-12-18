@@ -32,6 +32,11 @@ pub(crate) enum Purpose {
     Stats,
     PublishMove,
     SetConnection,
+    /// A queued diagnostic report is on its way to the server.
+    SubmitReport,
+    /// A page of the reports the server holds, from the given one.
+    ListReports(u32),
+    GetReport(String),
 }
 
 impl Purpose {
@@ -51,6 +56,8 @@ impl Purpose {
             // A switch can wait for an in-flight 15-minute download.
             Self::SetUpdateChannel => 17 * 60,
             Self::Repair | Self::CheckUpdate | Self::ApplyUpdate | Self::PublishMove => 90,
+            // A report may be sent over a slow link in chunks.
+            Self::SubmitReport => 180,
             _ => 30,
         };
         std::time::Duration::from_secs(seconds)
@@ -113,4 +120,10 @@ pub(crate) enum Action {
     SetCovers(bool),
     /// Start a chat message to someone.
     Mention(String),
+    /// Allow diagnostics (or not).
+    SetDiagnostics(bool),
+    /// Queue a member's report of a problem (their description).
+    ReportProblem(String),
+    /// Keep a report the owner read in a folder they pick.
+    SaveReport { id: String, json: String, dump: Vec<u8> },
 }

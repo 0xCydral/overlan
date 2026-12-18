@@ -43,6 +43,10 @@ const KIND_PREFER: u8 = 14;
 /// What the host gives a viewer ([`Packet::StreamState`]): the answer to
 /// [`Packet::Prefer`], repeated about every second and whenever it changes.
 const KIND_STREAM_STATE: u8 = 15;
+/// How a viewer holds its Wii remote ([`Packet::Remote`]), and the host's
+/// answer. Unknown to older versions, which ignore it (and are never sent
+/// it: see [`CAP_REMOTE`]).
+const KIND_REMOTE: u8 = 16;
 
 // Nightly-only kinds live from 0x80 up, so the kinds upstream adds in order
 // (16, 17...) never collide with them. Every released version ignores them.
@@ -82,6 +86,9 @@ pub(crate) const CAP_PROFILES: u8 = 4;
 /// announcing it can choose its picture quality, a host announcing it honours
 /// the choice and says what each viewer gets.
 pub(crate) const CAP_QUALITY: u8 = 16;
+/// A host announcing it plays Wii remotes and lets each viewer choose how its
+/// own is held ([`Packet::Remote`]).
+pub(crate) const CAP_REMOTE: u8 = 32;
 
 /// [`Packet::StreamState`] flag: the choice cannot be honoured at the moment
 /// (the lighter stream was asked for and the PC cannot encode it).
@@ -271,6 +278,14 @@ pub(crate) enum Packet<'a> {
         quality: u8,
         flags: u8,
     },
+    /// How a viewer's Wii remote is held (`style`, see `wiimote::Style`),
+    /// numbered by `seq`: a viewer asks with it, and the host says what it
+    /// holds for that viewer, with the number of the choice it answers. A
+    /// host that changes it for its viewer counts on from the last number.
+    Remote {
+        style: u8,
+        seq: u8,
+    },
     /// How the pictures are arriving at a viewer (every half second).
     Report {
         /// Fragments that did not arrive, per thousand.
@@ -366,6 +381,10 @@ impl Packet<'_> {
             Self::Prefer { pref, seq } => {
                 out.push(KIND_PREFER);
                 out.extend_from_slice(&[*pref, *seq]);
+            }
+            Self::Remote { style, seq } => {
+                out.push(KIND_REMOTE);
+                out.extend_from_slice(&[*style, *seq]);
             }
             Self::StreamState {
                 pref,
@@ -482,6 +501,10 @@ impl Packet<'_> {
             KIND_RECOVER => Packet::Recover { newest: u32_at(0)? },
             KIND_PREFER => Packet::Prefer {
                 pref: *body.first()?,
+                seq: *body.get(1)?,
+            },
+            KIND_REMOTE => Packet::Remote {
+                style: *body.first()?,
                 seq: *body.get(1)?,
             },
             KIND_STREAM_STATE => Packet::StreamState {
@@ -772,6 +795,7 @@ mod tests {
             },
             Packet::Recover { newest: 77 },
             Packet::Prefer { pref: 2, seq: 255 },
+            Packet::Remote { style: 3, seq: 9 },
             Packet::StreamState {
                 pref: 1,
                 seq: 7,
@@ -985,6 +1009,9 @@ mod tests {
     fn quality_packets_are_invisible_to_older_peers_and_truncated_ones_are_refused() {
         use super::super::wire_v0_14_1 as old;
         let prefer = Packet::Prefer { pref: 1, seq: 3 }.encode();
+        let remote = Packet::Remote { style: 2, seq: 3 }.encode();
+        assert!(old::Packet::decode(&remote).is_none());
+        assert!(Packet::decode(&remote[..remote.len() - 1]).is_none());
         let state = Packet::StreamState {
             pref: 1,
             seq: 3,

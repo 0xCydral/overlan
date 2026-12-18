@@ -34,6 +34,8 @@ impl Guest {
             core: "-",
             udp_port: socket.local_addr()?.port(),
             name: "Guest",
+            caps: 0,
+            token: 0,
         };
         let (_, seat) = overlan_lobby::join(
             SocketAddr::from(([127, 0, 0, 1], room.port())),

@@ -1,19 +1,20 @@
 //! A real viewer and a real host over loopback UDP, seated by a real room:
-//! the seat handshake, exact RGB pictures and a reseat at the same address.
+//! the seat handshake, exact RGB pictures, a reseat at the same address and
+//! a viewer that comes back by itself.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use overlan_lobby::{Joiner, Mode, NO_GAME, Room, Table};
+use overlan_lobby::{CAP_REJOIN, Joiner, Mode, NO_GAME, Room, Table};
 
 use super::quality::Quality;
 use super::{ShareHost, ShareViewer};
 use crate::libretro::host::{self, Frame};
 use crate::pad::Pad;
-use crate::session::Status;
+use crate::session::{Rejoiner, Status};
 
 fn pad(buttons: u16, x: i8) -> Pad {
     Pad {
@@ -26,7 +27,7 @@ fn free_port() -> Result<u16> {
     Ok(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port())
 }
 
-fn room() -> Result<Room> {
+fn room(seats: u8) -> Result<Room> {
     Ok(Room::open(
         0,
         Table {
@@ -39,19 +40,37 @@ fn room() -> Result<Room> {
             udp_port: 0,
             delay: 0,
             options: BTreeMap::new(),
-            seats: 1,
+            seats,
             host_name: "P1".into(),
         },
     )?)
 }
 
+/// The viewer listening on UDP `port`, as it takes its seat in `room` again.
+fn again(room: SocketAddr, port: u16) -> Rejoiner {
+    Rejoiner {
+        room,
+        game: NO_GAME.into(),
+        core: "-".into(),
+        name: "P2".into(),
+        udp_port: port,
+        token: 7,
+    }
+}
+
 /// Takes a seat in `room` for a viewer listening on UDP `port`.
 fn sit(room: SocketAddr, port: u16) -> Result<TcpStream> {
+    sit_as(room, port, "P2", 7)
+}
+
+fn sit_as(room: SocketAddr, port: u16, name: &str, token: u64) -> Result<TcpStream> {
     let joiner = Joiner {
         game: NO_GAME,
         core: "-",
         udp_port: port,
-        name: "P2",
+        name,
+        caps: CAP_REJOIN,
+        token,
     };
     Ok(overlan_lobby::join(room, joiner, Duration::ZERO)?.1)
 }
@@ -90,7 +109,7 @@ fn until_gone(host: &mut ShareHost) {
 
 #[test]
 fn real_viewer_negotiates_then_displays_native_rgb_over_udp() -> Result<()> {
-    let room = room()?;
+    let room = room(1)?;
     let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
     let (host_port, viewer_port) = (free_port()?, free_port()?);
     let _seat = sit(room_addr, viewer_port)?;
@@ -98,7 +117,8 @@ fn real_viewer_negotiates_then_displays_native_rgb_over_udp() -> Result<()> {
     host.set_probe_limit(Duration::MAX);
     let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
     let (_notices, notice_seat) = notices()?;
-    let mut guest = ShareViewer::start(host_addr, viewer_port, notice_seat)?.with_players("P1", "P2", 2);
+    let mut guest = ShareViewer::start(host_addr, viewer_port, notice_seat, again(room_addr, viewer_port))?
+        .with_players("P1", "P2", 2);
     let (tx, ready) = mpsc::channel();
     guest.set_waker(Box::new(move || {
         let _ = tx.send(());
@@ -145,7 +165,7 @@ fn real_viewer_negotiates_then_displays_native_rgb_over_udp() -> Result<()> {
 
 #[test]
 fn real_viewer_recovers_controls_after_same_address_reseat() -> Result<()> {
-    let room = room()?;
+    let room = room(1)?;
     let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
     let (host_port, viewer_port) = (free_port()?, free_port()?);
     let seat = sit(room_addr, viewer_port)?;
@@ -153,7 +173,8 @@ fn real_viewer_recovers_controls_after_same_address_reseat() -> Result<()> {
     host.set_probe_limit(Duration::MAX);
     let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
     let (_notices, notice_seat) = notices()?;
-    let mut guest = ShareViewer::start(host_addr, viewer_port, notice_seat)?.with_players("P1", "P2", 2);
+    let mut guest = ShareViewer::start(host_addr, viewer_port, notice_seat, again(room_addr, viewer_port))?
+        .with_players("P1", "P2", 2);
     until_played(
         &mut guest,
         &mut host,
@@ -175,5 +196,57 @@ fn real_viewer_recovers_controls_after_same_address_reseat() -> Result<()> {
     );
     drop(guest);
     until_gone(&mut host);
+    Ok(())
+}
+
+#[test]
+fn a_viewer_whose_seat_drops_comes_back_and_plays_again() -> Result<()> {
+    let room = room(1)?;
+    let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
+    let (host_port, viewer_port) = (free_port()?, free_port()?);
+    let seat = sit(room_addr, viewer_port)?;
+    let cable = seat.try_clone()?;
+    let mut host = ShareHost::start(room, host_port, Quality::Auto, "P1")?;
+    let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
+    let mut guest = ShareViewer::start(host_addr, viewer_port, seat, again(room_addr, viewer_port))?
+        .with_players("P1", "P2", 2);
+    until_played(
+        &mut guest,
+        &mut host,
+        pad(1, 22),
+        &[(2, pad(1, 22))],
+        "initial seat never bound",
+    );
+    cable.shutdown(Shutdown::Both)?;
+    until_gone(&mut host);
+    until_played(
+        &mut guest,
+        &mut host,
+        pad(2, 33),
+        &[(2, pad(2, 33))],
+        "the viewer did not come back with its controls",
+    );
+    let numbers: Vec<_> = guest.players().iter().map(|p| (p.number, p.me)).collect();
+    assert_eq!(numbers, [(1, false), (2, true)]);
+    Ok(())
+}
+
+#[test]
+fn a_viewer_back_in_another_seat_frees_its_old_one() -> Result<()> {
+    let room = room(2)?;
+    let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
+    let (host_port, viewer_port) = (free_port()?, free_port()?);
+    let mut host = ShareHost::start(room, host_port, Quality::Auto, "P1")?;
+    let _old = sit(room_addr, viewer_port)?;
+    // The app started over: same address, new token, old seat still open.
+    let _new = sit_as(room_addr, viewer_port, "P2", 8)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while host.seat_rows().len() != 1 || host.pads() != [(3, Pad::default())] {
+        host.poll();
+        assert!(Instant::now() < deadline, "the old seat stayed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // A friend finds the old seat free.
+    let _friend = sit_as(room_addr, free_port()?, "P3", 9)?;
     Ok(())
 }

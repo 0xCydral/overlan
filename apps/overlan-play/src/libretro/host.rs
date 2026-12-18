@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender};
 
 use crate::pad::Pad;
-use crate::pointer::Touch;
+use crate::pointer::{Buttons, Touch};
 
 use super::ffi::{
     self, GameGeometry, HwRenderCallback, NetpacketCallback, SystemAvInfo, env, hw, input, pixel,
@@ -73,6 +73,11 @@ pub(crate) struct Host {
     pub(crate) inputs: [Pad; MAX_PORTS],
     /// This PC's own touch (the mouse over the picture).
     pub(crate) touch: Touch,
+    /// Where this PC's mouse aims the Wii remote, when it does: read in
+    /// place of the right stick (see [`crate::pointer::Aim`]).
+    pub(crate) aim: Option<(i16, i16)>,
+    /// The mouse buttons the core may read (the Wii's A, B and shake).
+    pub(crate) mouse: Buttons,
     /// `GET_AUDIO_VIDEO_ENABLE` bits: 1 = video, 2 = audio.
     pub(crate) av_enable: i32,
     options: Options,
@@ -113,6 +118,8 @@ impl Default for Host {
             audio: Vec::new(),
             inputs: [Pad::default(); MAX_PORTS],
             touch: Touch::default(),
+            aim: None,
+            mouse: Buttons::default(),
             av_enable: 3,
             options: Options::default(),
             controllers: Vec::new(),
@@ -634,6 +641,9 @@ pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index:
     if device == input::DEVICE_POINTER {
         return try_with(0, |host| pointer_state(host.touch, port, index, id));
     }
+    if device == input::DEVICE_MOUSE {
+        return try_with(0, |host| mouse_state(host.mouse, port, id));
+    }
     if device != input::DEVICE_JOYPAD && device != input::DEVICE_ANALOG {
         return 0;
     }
@@ -642,6 +652,10 @@ pub(crate) unsafe extern "C" fn input_state(port: c_uint, device: c_uint, index:
             return 0;
         };
         if device == input::DEVICE_ANALOG {
+            // The mouse aims in place of the first player's right stick.
+            if let (0, input::STICK_RIGHT, Some((x, y))) = (port, index, host.aim) {
+                return if id == 0 { x } else { y };
+            }
             return pad.axis(index, id);
         }
         let mask = pad.buttons;
@@ -664,6 +678,20 @@ fn log_device_once(device: c_uint) {
     if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         tracing::info!(device, "the core reads an input device");
     }
+}
+
+/// The mouse buttons, for the first player only. Its motion is never read:
+/// the pointer follows the cursor's place (see [`Host::aim`]).
+fn mouse_state(mouse: Buttons, port: c_uint, id: c_uint) -> i16 {
+    if port != 0 {
+        return 0;
+    }
+    i16::from(match id {
+        input::MOUSE_LEFT => mouse.left,
+        input::MOUSE_RIGHT => mouse.right,
+        input::MOUSE_MIDDLE => mouse.middle,
+        _ => false,
+    })
 }
 
 /// The touch, for the first player only (each PC touches its own screen).

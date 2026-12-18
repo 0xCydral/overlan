@@ -68,6 +68,12 @@ pub(crate) enum Request {
     FinishSetup,
     /// Show a file in the system's file manager.
     Reveal(PathBuf),
+    /// Keep the number of players the user set for a game (`None`: back to
+    /// what the app knows), under `key` (see `Game::choice_key`).
+    Players {
+        key: String,
+        players: Option<u8>,
+    },
 }
 
 /// Results of the application's work.
@@ -135,6 +141,9 @@ pub(crate) enum Msg {
     SetUpSwitch,
     Start(usize, Way),
     Reveal(usize),
+    /// The user's own number of players for a game, or `None` for the
+    /// app's.
+    Players(usize, Option<u8>),
     Join(IpAddr),
     Event(Event),
 }
@@ -246,6 +255,14 @@ impl State {
                 Request::Start(Box::new(game), way)
             }
             Msg::Reveal(index) => Request::Reveal(self.games.get(index)?.path.clone()),
+            Msg::Players(index, chosen) => {
+                let game = self.games.get_mut(index)?;
+                game.players.choose(chosen, game.console);
+                Request::Players {
+                    key: game.choice_key(),
+                    players: game.players.chosen(),
+                }
+            }
             Msg::Join(address) => Request::Join { address },
             Msg::Event(event) => {
                 self.apply(event);
@@ -346,7 +363,7 @@ impl State {
             Sort::Console => shown.sort_by_key(|&i| (games[i].console, games[i].title.to_lowercase())),
             Sort::Players => shown.sort_by_key(|&i| {
                 (
-                    std::cmp::Reverse(games[i].console.max_players()),
+                    std::cmp::Reverse(games[i].max_players()),
                     games[i].title.to_lowercase(),
                 )
             }),
@@ -580,6 +597,7 @@ pub(crate) const fn mode_look(console: Console) -> (Icon, Key, Key) {
         Together::Rollback => (Icon::Network, Key::ModeRollback, Key::ModeRollbackHelp),
         Together::Share => (Icon::Monitor, Key::ModeShare, Key::ModeShareHelp),
         Together::Lan => (Icon::Network, Key::ModeLan, Key::ModeLanHelp),
+        Together::Adhoc => (Icon::Signal, Key::ModeAdhoc, Key::ModeAdhocHelp),
         Together::Alone => (Icon::User, Key::ModeAlone, Key::ModeAloneHelp),
     }
 }
@@ -688,6 +706,18 @@ fn note_line<'a>(body: &str) -> Element<'a, Msg> {
     .into()
 }
 
+/// "Up to 4 players" for a game whose number is its console's top, "2 players"
+/// for one whose number is known.
+fn players_long(lang: Lang, game: &Game) -> String {
+    let n = game.max_players().to_string();
+    let key = if game.players.is_exact() {
+        Key::PlayersExact
+    } else {
+        Key::PlayersUpToLong
+    };
+    lang.tf(key, &[("n", &n)])
+}
+
 /// A console badge drawn in place of a missing cover.
 fn badge<'a>(console: Console, size: f32) -> Element<'a, Msg> {
     container(
@@ -722,6 +752,7 @@ mod tests {
             size: 1,
             together: console.together(),
             archive: None,
+            players: crate::play::players::Players::default(),
         }
     }
 

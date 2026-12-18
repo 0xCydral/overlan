@@ -1,0 +1,209 @@
+# How many players take part at once, for the consoles libretro-database has
+# no list for (see third_party/libretro_maxusers). Hand-made and short: only
+# games whose number is well known; everything else shows the console's top.
+#
+# One game a line: its name as the dump is called (tags and the article "the"
+# do not matter), then the number. For the Switch the number is the most
+# players in all, a slash and the most on one console ("8/4": eight Switches
+# in local wireless play, four on one screen), and a game's title id (16 hex
+# digits, found in many file names as "[0100152000022000]") may come first.
+
+[ps1]
+Crash Team Racing 4
+Crash Bash 4
+Micro Machines V3 4
+Tekken 2
+Tekken 2 2
+Tekken 3 2
+Mortal Kombat Trilogy 2
+Mortal Kombat 4 2
+Street Fighter Alpha 2 2
+Street Fighter Alpha 3 2
+Marvel vs. Capcom 2
+X-Men vs. Street Fighter 2
+Soul Blade 2
+Bloody Roar 2
+Gran Turismo 2 2
+Twisted Metal 2 2
+Bust-A-Move 4 2
+Final Fantasy VII 1
+Final Fantasy VIII 1
+Final Fantasy IX 1
+Final Fantasy Tactics 1
+Chrono Cross 1
+Xenogears 1
+Legend of Dragoon 1
+Metal Gear Solid 1
+Resident Evil 1
+Resident Evil 2 1
+Resident Evil 3 - Nemesis 1
+Silent Hill 1
+Castlevania - Symphony of the Night 1
+Vagrant Story 1
+Parasite Eve 1
+Spyro the Dragon 1
+Tomb Raider 1
+Crash Bandicoot 1
+Crash Bandicoot 2 - Cortex Strikes Back 1
+Crash Bandicoot - Warped 1
+Dino Crisis 1
+Dino Crisis 2 1
+Ape Escape 1
+Bushido Blade 2
+Bushido Blade 2 2
+Ultimate Mortal Kombat 3 2
+Poy Poy 4
+
+[gc]
+Super Smash Bros. Melee 4
+Mario Kart - Double Dash!! 4
+Mario Party 4 4
+Mario Party 5 4
+Mario Party 6 4
+Mario Party 7 4
+Super Monkey Ball 4
+Super Monkey Ball 2 4
+Mario Strikers 4
+Mario Golf - Toadstool Tour 4
+Mario Power Tennis 4
+WarioWare, Inc. - Mega Party Game$! 4
+Kirby Air Ride 4
+F-Zero GX 4
+Star Fox Assault 4
+Legend of Zelda, The - Four Swords Adventures 4
+Metroid Prime 2 - Echoes 4
+TimeSplitters 2 4
+Donkey Konga 4
+Tales of Symphonia 4
+Sonic Adventure 2 Battle 2
+Sonic Heroes 2
+Pikmin 2 2
+Pokemon Colosseum 2
+SoulCalibur II 2
+Metroid Prime 1
+Resident Evil 4 1
+Legend of Zelda, The - The Wind Waker 1
+Super Mario Sunshine 1
+Paper Mario - The Thousand-Year Door 1
+Luigi's Mansion 1
+Pikmin 1
+Eternal Darkness - Sanity's Requiem 1
+Animal Crossing 1
+Mario Superstar Baseball 4
+Wario World 1
+Donkey Kong Jungle Beat 1
+Pokemon XD - Gale of Darkness 1
+Resident Evil Zero 1
+
+[ps2]
+Tekken 4 2
+Tekken 5 2
+Tekken Tag Tournament 2
+SoulCalibur II 2
+SoulCalibur III 2
+Mortal Kombat - Deadly Alliance 2
+Mortal Kombat - Armageddon 2
+Dragon Ball Z - Budokai Tenkaichi 3 2
+TimeSplitters 2 4
+TimeSplitters - Future Perfect 4
+God of War 1
+God of War II 1
+Shadow of the Colossus 1
+Final Fantasy X 1
+Final Fantasy XII 1
+Metal Gear Solid 3 - Snake Eater 1
+Resident Evil 4 1
+Silent Hill 2 1
+Kingdom Hearts 1
+Kingdom Hearts II 1
+Okami 1
+Dragon Ball Z - Budokai 3 2
+Mortal Kombat - Deception 2
+Mortal Kombat - Shaolin Monks 2
+Gran Turismo 4 2
+Ratchet & Clank 1
+Jak and Daxter - The Precursor Legacy 1
+Grand Theft Auto - San Andreas 1
+Grand Theft Auto - Vice City 1
+
+[wii]
+Mario Kart Wii 4
+New Super Mario Bros. Wii 4
+Wii Sports 4
+Wii Sports Resort 4
+Super Smash Bros. Brawl 4
+Wii Party 4
+Mario Party 8 4
+Mario Party 9 4
+Mario Sports Mix 4
+Mario Strikers Charged 4
+Mario & Sonic at the Olympic Games 4
+Mario & Sonic at the London 2012 Olympic Games 4
+Kirby's Return to Dream Land 4
+Super Mario Galaxy 2
+Super Mario Galaxy 2 2
+Donkey Kong Country Returns 2
+Kirby's Epic Yarn 2
+Pikmin 2 2
+Legend of Zelda, The - Twilight Princess 1
+Legend of Zelda, The - Skyward Sword 1
+Metroid Prime 3 - Corruption 1
+Xenoblade Chronicles 1
+
+[psp]
+Monster Hunter Freedom Unite 4
+Monster Hunter Freedom 2 4
+Monster Hunter Portable 3rd 4
+God Eater Burst 4
+God Eater 2 4
+Phantasy Star Portable 4
+Phantasy Star Portable 2 4
+Patapon 2 4
+Patapon 3 4
+Tekken - Dark Resurrection 2
+Soulcalibur - Broken Destiny 2
+Dissidia - Final Fantasy 2
+Dissidia 012 - Final Fantasy 2
+God of War - Chains of Olympus 1
+God of War - Ghost of Sparta 1
+Final Fantasy - Crisis Core 1
+Persona 3 Portable 1
+
+[switch]
+0100152000022000 Mario Kart 8 Deluxe 8/4
+01006A800016E000 Super Smash Bros. Ultimate 8/8
+01006FE013472000 Mario Party Superstars 4/4
+Super Mario Party 4/4
+Super Mario Party Jamboree 4/4
+010015100B514000 Super Mario Bros. Wonder 4/4
+New Super Mario Bros. U Deluxe 4/4
+Super Mario 3D World + Bowser's Fury 4/4
+Super Mario Maker 2 2/2
+0100000000010000 Super Mario Odyssey 2/2
+Mario Tennis Aces 4/4
+Mario Golf - Super Rush 4/4
+Kirby Star Allies 4/4
+Kirby's Return to Dream Land Deluxe 4/4
+Kirby and the Forgotten Land 2/2
+01003BC0000A0000 Splatoon 2 10/1
+0100C2500FC20000 Splatoon 3 8/1
+01006F8002326000 Animal Crossing - New Horizons 8/2
+Luigi's Mansion 3 8/2
+Nintendo Switch Sports 4/4
+Arms 4/2
+Pokken Tournament DX 2/2
+Snipperclips 4/4
+Overcooked! 2 4/4
+Overcooked! All You Can Eat 4/4
+Super Bomberman R 8/8
+Rocket League 4/4
+Castle Crashers Remastered 4/4
+Cuphead 2/2
+Streets of Rage 4 4/4
+Teenage Mutant Ninja Turtles - Shredder's Revenge 6/6
+Moving Out 4/4
+Puyo Puyo Tetris 4/4
+Puyo Puyo Tetris 2 4/4
+Mortal Kombat 11 2/2
+Hyrule Warriors - Age of Calamity 2/2
+01007EF00011E000 The Legend of Zelda - Breath of the Wild 1/1

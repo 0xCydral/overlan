@@ -205,6 +205,43 @@ the folder that holds `overlan-server.sh`:
 It downloads the latest release, checks it against the published
 `.sha256`, and reinstalls the binary keeping the network, port and members.
 
+### Diagnostic reports
+
+A server from this version on keeps the diagnostics members send (game
+summaries, crash reports, problem descriptions) in `/var/lib/overlan-server/reports`,
+one folder per member, 20 MiB each, 1 GiB in all, 30 days (the oldest go first);
+nothing to install or open on the firewall, and the unit file already lets the
+server write under its data directory. Updating the server is all it takes
+(`./overlan-server.sh update`, on the live one too: the network, port and members
+stay, and it needs no new option); members on older apps simply send nothing, and
+members on newer apps keep their reports until the server takes them.
+
+`./overlan-server.sh status` shows how many are kept and how much space they
+use. The owner reads them from their own PC, not from the VPS:
+
+```sh
+overlan-service ctl reports                  # the list, newest first
+overlan-service ctl reports get <id> --out .  # the report (and crash dump) as files
+```
+
+or in the app: *Manage*, *Reports*.
+
+Only when the defaults do not suit, put flags of `overlan-server run` in
+`/etc/default/overlan-server` as one line (an update keeps it):
+
+```sh
+OVERLAN_ARGS=--report-quota-mib 50 --report-total-mib 2048 --report-retention-days 14
+```
+
+The flags: `--reports-dir DIR` (it must be under `/var/lib/overlan-server`, the
+only place the unit lets the server write), `--report-quota-mib N` (per member),
+`--report-total-mib N` (all members together), `--report-retention-days N` and
+`--no-reports`. Then `systemctl restart overlan-server`. If the folder cannot be
+created the server logs it and does not announce reports, so members keep theirs.
+A full disk makes uploads fail without leaving half-written files; members retry
+later on their own. The reports are not part of `backup`: they are for fixing bugs
+now, not worth keeping.
+
 ## 6. Back up
 
 The whole network (server key, members, pending invites) is one file:

@@ -402,6 +402,28 @@ pub(crate) fn update_ready<'a>(ctx: &Ctx<'_>, update: &UpdateInfo, installing: b
     banner(color::ACCENT, Icon::Download, title, actions)
 }
 
+/// The one-time notice that diagnostics go to the network's owner.
+pub(crate) fn diagnostics_notice<'a>(ctx: &Ctx<'_>) -> Element<'a, Message> {
+    let lang = ctx.lang;
+    banner(
+        color::ACCENT,
+        Icon::Stethoscope,
+        lang.t(Key::DiagNotice).to_owned(),
+        vec![
+            ui_button(lang.t(Key::DiagNoticeOff))
+                .size(Size::Small)
+                .variant(Variant::Ghost)
+                .on_press(Message::DiagnosticsNotice(true))
+                .into(),
+            ui_button(lang.t(Key::DiagNoticeOk))
+                .size(Size::Small)
+                .variant(Variant::Primary)
+                .on_press(Message::DiagnosticsNotice(false))
+                .into(),
+        ],
+    )
+}
+
 /// Stacks the header, the banners and the page.
 pub(crate) fn frame<'a>(
     header: Element<'a, Message>,

@@ -33,7 +33,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_long, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -48,9 +47,23 @@ use super::{faults, imports, netpacket};
 use crate::pad::Pad;
 use crate::pointer::Touch;
 
-/// Appended to the core's fingerprint in game rooms: only players who
-/// also link DS consoles this way can join.
-pub(crate) const IDENTITY_SUFFIX: &str = ":ds-link-1";
+/// Appended to the core's fingerprint in game rooms of two players: only
+/// players who also link DS consoles this way can join.
+const IDENTITY_TWO: &str = ":ds-link-1";
+
+/// The same for rooms that take three or four: players with an older
+/// build only link two consoles, so they must not take a seat there. (A
+/// joiner tries this identity first and the older one after, so a room of
+/// two works with both.)
+const IDENTITY_MANY: &str = ":ds-link-2";
+
+/// The identity suffix of a room for `players` players.
+pub(crate) fn identity_suffix(players: usize) -> &'static str {
+    if players > 2 { IDENTITY_MANY } else { IDENTITY_TWO }
+}
+
+/// The suffixes a joiner offers, in order (see [`IDENTITY_MANY`]).
+pub(crate) const JOIN_SUFFIXES: [&str; 2] = [IDENTITY_MANY, IDENTITY_TWO];
 
 /// Consoles a pair links at most (each costs a CPU core's share).
 pub(crate) const MAX_CONSOLES: usize = 4;
@@ -64,16 +77,25 @@ const LOOKAHEAD: u64 = 1;
 /// Stack of a console's thread (the main thread's size).
 const STACK_SIZE: usize = 8 << 20;
 
-/// How long a thread watches for its turn before it sleeps.
-const SPIN_FOR: Duration = Duration::from_micros(300);
-
-/// Whether waiting threads may watch for their turn instead of sleeping
-/// at once: only with CPU threads to spare (on fewer, watching takes the
-/// time the other console needs).
-fn spin_allowed() -> bool {
-    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ALLOWED.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4))
+/// Puts the calling console thread above ordinary work for as long as it
+/// lives. A console only ever runs while every other console waits for its
+/// turn, so this takes no CPU from the others; what it buys is that a
+/// console handed the turn is on a CPU at once, even when the PC is busy
+/// with other programs (waking a thread that waits at normal priority
+/// can take milliseconds then, many times a frame). Waiting threads also
+/// sleep instead of watching for their turn: that burned the other half of
+/// the CPU core the running console shares and slowed it down.
+#[cfg(windows)]
+fn raise_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    // SAFETY: a plain system call on the calling thread's pseudo handle.
+    if let Err(error) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } {
+        tracing::debug!(%error, "a console thread keeps its priority");
+    }
 }
+
+#[cfg(not(windows))]
+fn raise_priority() {}
 
 /// Frames between two traffic reports in the log.
 const REPORT_EVERY: u64 = 600;
@@ -145,16 +167,6 @@ enum Turn {
     Console(usize),
 }
 
-impl Turn {
-    /// The turn as a number, for [`Shared::turn`].
-    fn code(self) -> usize {
-        match self {
-            Self::Frontend => usize::MAX,
-            Self::Console(index) => index,
-        }
-    }
-}
-
 /// Where a console stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -198,6 +210,9 @@ struct Sched {
     memories: Vec<Memories>,
     quit: bool,
     stats: Stats,
+    /// When the turn was last handed over, and when its holder took it.
+    handed_at: Instant,
+    taken_at: Instant,
 }
 
 /// A console's memories, as the core exposes them.
@@ -243,6 +258,37 @@ pub(crate) struct Stats {
     pub(crate) gave_up: u64,
     /// Packets sent between the consoles.
     pub(crate) packets: u64,
+    /// Looks for packets (the core asks about every poll, waiting or not).
+    pub(crate) polls: u64,
+    /// Time each console held the turn (its emulation).
+    pub(crate) ran: [Duration; MAX_CONSOLES],
+    /// Time between one thread handing the turn over and the next one
+    /// taking it.
+    pub(crate) handover: Duration,
+}
+
+impl Stats {
+    /// What a frame cost on average over the report: each console's
+    /// emulation (ms) and each hand-over of the turn (us).
+    pub(crate) fn cost(&self, consoles: usize) -> (Vec<f64>, f64) {
+        #[allow(clippy::cast_precision_loss)] // small counts
+        let (frames, switches) = (REPORT_EVERY as f64, self.switches.max(1) as f64);
+        let ran = self.ran[..consoles]
+            .iter()
+            .map(|d| d.as_secs_f64() * 1000.0 / frames)
+            .collect();
+        (ran, self.handover.as_secs_f64() * 1e6 / switches)
+    }
+
+    /// The counters and [`Self::cost`], for the log.
+    pub(crate) fn summary(&self, consoles: usize) -> String {
+        let (ran, handover) = self.cost(consoles);
+        let ran: Vec<String> = ran.iter().map(|ms| format!("{ms:.2}")).collect();
+        format!(
+            "switches={} waits={} gave_up={} packets={} polls={} ran_ms={ran:?} handover_us={handover:.1}",
+            self.switches, self.waits, self.gave_up, self.packets, self.polls
+        )
+    }
 }
 
 impl Sched {
@@ -309,15 +355,12 @@ impl Sched {
     }
 }
 
-/// The lock and the bell of a pair.
+/// The lock and the bells of a pair: one per console and one for the
+/// frontend, so a hand-over wakes only the thread that takes the turn.
 #[derive(Debug)]
 struct Shared {
     sched: Mutex<Sched>,
-    bell: Condvar,
-    /// A copy of `sched.turn` ([`Turn::code`]) that waiting threads watch
-    /// without the lock for a moment before they sleep: waking a
-    /// sleeping thread takes longer than a console needs for a turn.
-    turn: AtomicUsize,
+    bells: Vec<Condvar>,
 }
 
 impl Shared {
@@ -325,30 +368,26 @@ impl Shared {
         self.sched.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The bell that wakes `who`.
+    fn bell(&self, who: Turn) -> &Condvar {
+        match who {
+            Turn::Console(index) => &self.bells[index],
+            Turn::Frontend => &self.bells[self.bells.len() - 1],
+        }
+    }
+
     /// Waits until `who` has the turn (or the pair shuts down).
     fn wait_turn<'a>(&'a self, mut sched: MutexGuard<'a, Sched>, who: Turn) -> MutexGuard<'a, Sched> {
         if sched.turn == who || sched.quit {
             return sched;
         }
-        drop(sched);
-        let started = Instant::now();
-        let mut spins = 0u32;
-        while spin_allowed() && self.turn.load(Ordering::Acquire) != who.code() {
-            spins += 1;
-            if spins.is_multiple_of(64) {
-                if started.elapsed() > SPIN_FOR {
-                    break;
-                }
-                // Lets the other console run if they share a CPU.
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
-        }
-        sched = self.lock();
         while sched.turn != who && !sched.quit {
-            sched = self.bell.wait(sched).unwrap_or_else(PoisonError::into_inner);
+            sched = self.bell(who).wait(sched).unwrap_or_else(PoisonError::into_inner);
         }
+        let now = Instant::now();
+        let gap = now.saturating_duration_since(sched.handed_at);
+        sched.stats.handover += gap;
+        sched.taken_at = now;
         sched
     }
 
@@ -356,10 +395,15 @@ impl Shared {
     fn hand_over(&self, sched: &mut Sched, me: Turn) {
         let next = sched.next();
         sched.turn = next;
-        self.turn.store(next.code(), Ordering::Release);
         if next != me {
             sched.stats.switches += 1;
-            self.bell.notify_all();
+            let now = Instant::now();
+            if let Turn::Console(index) = me {
+                let held = now.saturating_duration_since(sched.taken_at);
+                sched.stats.ran[index] += held;
+            }
+            sched.handed_at = now;
+            self.bell(next).notify_one();
         }
     }
 }
@@ -374,6 +418,8 @@ pub(crate) struct DsPair {
     /// Where the copies of the core live (removed at the end).
     copies: PathBuf,
     hash: [u8; 16],
+    /// How the consoles took turns in the last [`REPORT_EVERY`] frames.
+    report: Stats,
 }
 
 impl std::fmt::Debug for DsPair {
@@ -429,9 +475,10 @@ impl DsPair {
                 memories: vec![Memories::default(); consoles],
                 quit: false,
                 stats: Stats::default(),
+                handed_at: Instant::now(),
+                taken_at: Instant::now(),
             }),
-            bell: Condvar::new(),
-            turn: AtomicUsize::new(Turn::Frontend.code()),
+            bells: (0..=consoles).map(|_| Condvar::new()).collect(),
         });
         let options = pair_options(&config.options, config.clock_ms);
         let names = distinct_names(&config.names);
@@ -443,6 +490,7 @@ impl DsPair {
             consoles,
             copies: copies.clone(),
             hash: [0; 16],
+            report: Stats::default(),
         };
         for (index, name) in names.into_iter().enumerate() {
             let copy = copies.join(format!("melondsds_libretro-{}.dll", index + 1));
@@ -514,12 +562,13 @@ impl DsPair {
         let av_info = sched.av_info.take();
         if frame.is_multiple_of(REPORT_EVERY) {
             let stats = std::mem::take(&mut sched.stats);
+            self.report = stats;
             // Every PC logs the same memory at the same frame while their
             // games match.
             let memory = sched.memory_fingerprint();
             tracing::debug!(
                 frame,
-                ?stats,
+                stats = %stats.summary(self.consoles),
                 memory = format_args!("{memory:032x}"),
                 "DS link: last {REPORT_EVERY} frames"
             );
@@ -576,9 +625,15 @@ impl DsPair {
         self.shared.lock().pictures.clone()
     }
 
-    /// How the consoles took turns since the last report.
-    pub(crate) fn take_stats(&self) -> Stats {
-        std::mem::take(&mut self.shared.lock().stats)
+    /// How the consoles took turns in the last [`REPORT_EVERY`] frames.
+    pub(crate) fn last_report(&self) -> Stats {
+        self.report
+    }
+
+    /// What the last report says each console's frame cost (see
+    /// [`Stats::cost`]); `None` before the first report.
+    pub(crate) fn cost(&self) -> Option<(Vec<f64>, f64)> {
+        (self.report.switches > 0).then(|| self.report.cost(self.consoles))
     }
 }
 
@@ -587,7 +642,9 @@ impl Drop for DsPair {
         {
             let mut sched = self.shared.lock();
             sched.quit = true;
-            self.shared.bell.notify_all();
+            for bell in &self.shared.bells {
+                bell.notify_all();
+            }
         }
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -612,6 +669,7 @@ struct Console {
 
 impl Console {
     fn run(self, ready: &mpsc::Sender<Result<()>>) {
+        raise_priority();
         let mut core = match self.load() {
             Ok(core) => {
                 let _ = ready.send(Ok(()));
@@ -849,6 +907,7 @@ unsafe extern "C" fn poll_receive() {
         let seat = seat.as_ref()?;
         let me = Turn::Console(seat.index);
         let mut sched = seat.shared.lock();
+        sched.stats.polls += 1;
         if sched.inbox[seat.index].is_empty() && waiting {
             if sched.quit {
                 GIVE_UP.set(true);
@@ -997,6 +1056,8 @@ mod tests {
             memories: vec![Memories::default(); consoles],
             quit: false,
             stats: Stats::default(),
+            handed_at: Instant::now(),
+            taken_at: Instant::now(),
         }
     }
 
@@ -1029,5 +1090,57 @@ mod tests {
         s.phase[1] = Phase::Idle;
         s.done[1] = 1;
         assert_eq!(s.next(), Turn::Frontend);
+    }
+
+    #[test]
+    fn four_consoles_take_turns_the_same_way_on_every_pc() {
+        let mut s = sched(4);
+        s.limit = 2;
+        s.target = 1;
+        // Between frames, the console with the fewest frames goes first,
+        // the lowest number among equals.
+        assert_eq!(s.next(), Turn::Console(0));
+        s.done[0] = 1;
+        assert_eq!(s.next(), Turn::Console(1));
+        s.done[1] = 1;
+        s.done[2] = 1;
+        assert_eq!(s.next(), Turn::Console(3));
+        // Two consoles wait for packets and only one has its packet: that
+        // one resumes, whatever the numbers.
+        s.phase[1] = Phase::Blocked;
+        s.phase[2] = Phase::Blocked;
+        s.inbox[2].push_back((0, vec![7]));
+        assert_eq!(s.next(), Turn::Console(2));
+        // Nobody can run and two still wait: the lowest gives up first.
+        s.inbox[2].clear();
+        s.target = 2;
+        s.done[3] = 2;
+        s.done[0] = 2;
+        assert_eq!(s.next(), Turn::Console(1));
+        assert!(s.give_up[1] && !s.give_up[2]);
+    }
+
+    #[test]
+    fn rooms_of_more_than_two_are_told_apart_from_older_ones() {
+        assert_eq!(identity_suffix(2), ":ds-link-1");
+        assert_eq!(identity_suffix(3), ":ds-link-2");
+        assert_eq!(identity_suffix(4), ":ds-link-2");
+        // A joiner offers the newer link first and the older one after.
+        assert_eq!(JOIN_SUFFIXES, [":ds-link-2", ":ds-link-1"]);
+    }
+
+    #[test]
+    fn a_frame_costs_what_the_consoles_held_the_turn() {
+        let mut stats = Stats {
+            switches: 1_000,
+            handover: Duration::from_millis(10),
+            ..Stats::default()
+        };
+        stats.ran[0] = Duration::from_millis(1_200);
+        stats.ran[1] = Duration::from_millis(600);
+        let (ms, handover_us) = stats.cost(2);
+        assert_eq!(ms.len(), 2);
+        assert!((ms[0] - 2.0).abs() < 1e-9 && (ms[1] - 1.0).abs() < 1e-9);
+        assert!((handover_us - 10.0).abs() < 1e-9);
     }
 }

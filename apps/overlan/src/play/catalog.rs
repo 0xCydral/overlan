@@ -25,6 +25,10 @@ pub(crate) enum Together {
     /// others by itself, as on a real local network (the Switch's local
     /// wireless play).
     Lan,
+    /// Every player runs the game on their own PC and the game's own
+    /// wireless play goes over a room one of them hosts (the PSP's ad hoc
+    /// mode, through an ad hoc server the host runs).
+    Adhoc,
     /// Not yet: one player at a time.
     Alone,
 }
@@ -43,6 +47,8 @@ pub(crate) enum Console {
     GameCube,
     Ps2,
     Switch,
+    Psp,
+    Wii,
 }
 
 /// One downloadable file.
@@ -108,6 +114,70 @@ pub(crate) struct Core {
     pub(crate) options: &'static [(&'static str, &'static str)],
 }
 
+/// Dolphin: the GameCube and the Wii are one emulator (the game decides
+/// which console it starts), so both consoles share one install.
+const DOLPHIN: Core = Core {
+    name: "Dolphin",
+    license: "GPL-2.0-or-later",
+    packaging: Packaging::Core,
+    windows: Pinned {
+        file: "dolphin_libretro.dll",
+        size: 18_736_060,
+        sha256: "7b25a5417a2a33e6e2feea373a601af0295b409433b0998719d6d18f07701710",
+    },
+    linux: Pinned {
+        file: "dolphin_libretro.so",
+        size: 15_615_208,
+        sha256: "5b57b03eaefd1d69ca28fa35e3cf3971d96bfb67cc25f207e5ccc206e4531a34",
+    },
+    // Dolphin's `Sys` folder (fonts, game settings, shaders).
+    system: Some(Pinned {
+        file: "dolphin-sys.zip",
+        size: 3_199_886,
+        sha256: "8e6a2b1f8aa41eb050fc57e4c675714f54a52930fbd478f9035e8784a5ee1fcb",
+    }),
+    // Shaders compiled while playing stall the game for a moment whenever
+    // something new appears (Dolphin's background compiling needs contexts
+    // Overlan Play does not share); ubershaders never stall.
+    options: &[("dolphin_shader_compilation_mode", "1")],
+};
+
+/// PPSSPP, with the files it reads from `system/PPSSPP` (fonts, its
+/// on-screen display's atlas, compatibility settings).
+const PPSSPP: Core = Core {
+    name: "PPSSPP",
+    license: "GPL-2.0-or-later",
+    packaging: Packaging::Core,
+    windows: Pinned {
+        file: "ppsspp_libretro.dll",
+        size: 16_026_624,
+        sha256: "d328db8d85472dda3be78623868bf71e7839d7968d4ee43c588f7083a44c4313",
+    },
+    linux: Pinned {
+        file: "ppsspp_libretro.so",
+        size: 22_729_400,
+        sha256: "ca307eea64462838216562bbae2cae105a49fbc7b47aaa42242e9bb605bc6e1e",
+    },
+    system: Some(Pinned {
+        file: "ppsspp-system.zip",
+        size: 10_019_721,
+        sha256: "dd4953a9ae4639ab3fca98e4cb13c5d69e5798d5a13e1b0465378c52398d9c9f",
+    }),
+    options: &[
+        // The graphics API Overlan Play offers its cores (OpenGL), at twice
+        // the PSP's resolution, every frame drawn.
+        ("ppsspp_backend", "opengl"),
+        ("ppsspp_internal_resolution", "960x544"),
+        ("ppsspp_frameskip", "disabled"),
+        ("ppsspp_auto_frameskip", "disabled"),
+        // Runs the emulation in step with real time instead of a frame at
+        // a time: less sound, button and network delay.
+        ("ppsspp_force_lag_sync", "enabled"),
+        // Never open a port on the router.
+        ("ppsspp_enable_upnp", "disabled"),
+    ],
+};
+
 impl Core {
     /// The build for this operating system.
     pub(crate) const fn file(&self) -> Pinned {
@@ -124,7 +194,7 @@ impl Core {
 }
 
 impl Console {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Nes,
         Self::Snes,
         Self::Genesis,
@@ -136,6 +206,8 @@ impl Console {
         Self::GameCube,
         Self::Ps2,
         Self::Switch,
+        Self::Psp,
+        Self::Wii,
     ];
 
     /// Short id used in game rooms and settings files.
@@ -152,6 +224,8 @@ impl Console {
             Self::GameCube => "gc",
             Self::Ps2 => "ps2",
             Self::Switch => "switch",
+            Self::Psp => "psp",
+            Self::Wii => "wii",
         }
     }
 
@@ -173,6 +247,8 @@ impl Console {
             Self::GameCube => "GameCube",
             Self::Ps2 => "PlayStation 2",
             Self::Switch => "Nintendo Switch",
+            Self::Psp => "PlayStation Portable",
+            Self::Wii => "Wii",
         }
     }
 
@@ -190,6 +266,8 @@ impl Console {
             Self::GameCube => "GameCube",
             Self::Ps2 => "PlayStation 2",
             Self::Switch => "Switch",
+            Self::Psp => "PSP",
+            Self::Wii => "Wii",
         }
     }
 
@@ -207,6 +285,8 @@ impl Console {
             Self::GameCube => "GC",
             Self::Ps2 => "PS2",
             Self::Switch => "NSW",
+            Self::Psp => "PSP",
+            Self::Wii => "WII",
         }
     }
 
@@ -225,8 +305,14 @@ impl Console {
             Self::Ps1 => &["cue", "chd", "pbp", "iso"],
             Self::N64 => &["n64", "z64", "v64"],
             Self::GameCube => &["rvz", "gcz", "ciso", "gcm"],
+            // Wii discs also come as `.iso`, `.rvz` and `.gcz` (the library
+            // looks inside, see [`super::disc`]).
+            Self::Wii => &["wbfs", "wia"],
             Self::Ps2 => &["cso", "zso"],
             Self::Switch => &["nsp", "xci"],
+            // Only homebrew has an extension of its own; discs and `.cso`
+            // files are listed under PS1 and PS2, `.pbp` under PS1.
+            Self::Psp => &[],
         }
     }
 
@@ -244,12 +330,15 @@ impl Console {
             // their own save. DS: each player runs their own console and the
             // core's wireless goes over the game room (link mode).
             Self::Nes | Self::Snes | Self::Gba | Self::Ds => Together::Rollback,
+            // Every PSP runs its own game; PPSSPP's ad hoc server (run by the
+            // host) lets them find each other over the room's network.
+            Self::Psp => Together::Adhoc,
             // Their emulators do not replay a frame exactly (Mupen64Plus-Next
             // loads a state a frame late; Genesis Plus GX and PCSX ReARMed
             // keep timing out of their states), so rollback would desync;
             // PCSX2 is far too heavy to rewind.
             // Dolphin: far too heavy to rewind.
-            Self::Genesis | Self::Ps1 | Self::N64 | Self::GameCube | Self::Ps2 => Together::Share,
+            Self::Genesis | Self::Ps1 | Self::N64 | Self::GameCube | Self::Wii | Self::Ps2 => Together::Share,
             // Ryubing takes the games' own local wireless play over the
             // Overlan network (its "ldn_mitm" LAN mode).
             Self::Switch => Together::Lan,
@@ -261,7 +350,7 @@ impl Console {
     /// controllers on one screen (a handheld is one player's screen). The
     /// Switch's screen is Ryubing's window, which only Windows can capture.
     pub(crate) const fn can_share(self) -> bool {
-        let handheld = matches!(self, Self::GameBoy | Self::Gba | Self::Ds);
+        let handheld = matches!(self, Self::GameBoy | Self::Gba | Self::Ds | Self::Psp);
         !handheld && (cfg!(windows) || !matches!(self, Self::Switch))
     }
 
@@ -279,11 +368,19 @@ impl Console {
     pub(crate) const fn max_players(self) -> u8 {
         match self {
             // Eight consoles in one local wireless game.
-            Self::Switch => 8,
+            Self::Switch | Self::Psp => 8,
             Self::Snes => 5,
-            // One link connection: the host and one friend.
-            Self::Ds => 2,
-            Self::Nes | Self::Genesis | Self::Ps1 | Self::N64 | Self::GameCube | Self::Ps2 | Self::Gba => 4,
+            // Four controllers, or four consoles linked (the DS plays four in
+            // one local wireless game, each running on every PC).
+            Self::Nes
+            | Self::Genesis
+            | Self::Ps1
+            | Self::N64
+            | Self::GameCube
+            | Self::Wii
+            | Self::Ps2
+            | Self::Gba
+            | Self::Ds => 4,
             Self::GameBoy => 1,
         }
     }
@@ -469,32 +566,8 @@ impl Console {
                     ("melonds_homebrew_sdcard", "disabled"),
                 ],
             },
-            Self::GameCube => Core {
-                name: "Dolphin",
-                license: "GPL-2.0-or-later",
-                packaging: Packaging::Core,
-                windows: Pinned {
-                    file: "dolphin_libretro.dll",
-                    size: 18_736_060,
-                    sha256: "7b25a5417a2a33e6e2feea373a601af0295b409433b0998719d6d18f07701710",
-                },
-                linux: Pinned {
-                    file: "dolphin_libretro.so",
-                    size: 15_615_208,
-                    sha256: "5b57b03eaefd1d69ca28fa35e3cf3971d96bfb67cc25f207e5ccc206e4531a34",
-                },
-                // Dolphin's `Sys` folder (fonts, game settings, shaders).
-                system: Some(Pinned {
-                    file: "dolphin-sys.zip",
-                    size: 3_199_886,
-                    sha256: "8e6a2b1f8aa41eb050fc57e4c675714f54a52930fbd478f9035e8784a5ee1fcb",
-                }),
-                // Shaders compiled while playing stall the game for a moment
-                // whenever something new appears (Dolphin's background
-                // compiling needs contexts Overlan Play does not share);
-                // ubershaders never stall.
-                options: &[("dolphin_shader_compilation_mode", "1")],
-            },
+            Self::GameCube | Self::Wii => DOLPHIN,
+            Self::Psp => PPSSPP,
             // Ryubing 1.4.0 with Overlan's patch (`third_party/ryubing`):
             // remote controls for screen sharing. Linux keeps the archive
             // Ryubing publishes (no screen sharing there).
@@ -568,12 +641,26 @@ mod tests {
         assert_eq!(Console::Snes.share_players(), 5);
         assert_eq!(Console::Switch.together(), Together::Lan);
         assert!(!Console::Ds.can_share());
-        assert_eq!(Console::Ds.max_players(), 2);
+        assert_eq!(Console::Ds.max_players(), 4);
         assert_eq!(Console::for_extension("NDS"), Some(Console::Ds));
         for console in Console::ALL {
             let together = console.together() != Together::Alone;
             assert_eq!(together, console.max_players() > 1, "{console:?}");
         }
+    }
+
+    #[test]
+    fn the_psp_plays_ad_hoc_and_the_wii_on_a_shared_screen() {
+        assert_eq!(Console::Psp.together(), Together::Adhoc);
+        assert!(!Console::Psp.can_share());
+        assert_eq!(Console::Psp.max_players(), 8);
+        assert_eq!(Console::Wii.together(), Together::Share);
+        assert!(Console::Wii.can_share());
+        assert_eq!(Console::Wii.share_players(), 4);
+        assert_eq!(Console::for_extension("WBFS"), Some(Console::Wii));
+        // The Wii and the GameCube are one emulator: one download.
+        assert_eq!(Console::Wii.core().file(), Console::GameCube.core().file());
+        assert_eq!(Console::Wii.core().system, Console::GameCube.core().system);
     }
 
     #[test]

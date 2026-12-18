@@ -8,6 +8,7 @@ use overlan_crypto::{PublicKey, StaticKey};
 use overlan_proto::NodeId;
 use overlan_proto::control::{AdminRequest, AdminResponse, ChatEntry, PeerInfo, SignedMoveNotice};
 use overlan_proto::handshake::{ServerHello, TOKEN_LEN};
+use overlan_proto::report::{ReportReply, ReportRequest};
 use overlan_proto::types::Hosting;
 
 use crate::stats::LinkQuality;
@@ -176,6 +177,8 @@ pub enum Event {
     Removed,
     /// The owner renamed the network.
     NetworkRenamed(String),
+    /// The server answered about diagnostic reports (see [`crate::report`]).
+    Report(ReportReply),
 }
 
 /// Something the engine asks its host to do.
@@ -222,6 +225,8 @@ pub enum Command {
     /// Apply the user's connection choices (at once, without dropping the
     /// connection where possible).
     SetPreferences(Preferences),
+    /// Send a diagnostic report request (see [`crate::report`]).
+    Report(ReportRequest),
 }
 
 /// A member as seen by this device.

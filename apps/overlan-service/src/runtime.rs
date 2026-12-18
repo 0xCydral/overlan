@@ -42,6 +42,7 @@ use overlan_core::priority;
 use crate::convert::{self, failure};
 use crate::lanes;
 use crate::platform::{Interface, Platform};
+use crate::reports::{self, Out as ReportOut, Reports};
 use crate::store::{Profile, Store, encode_hex};
 use crate::updater::{self, UpdateSetup};
 
@@ -71,6 +72,9 @@ pub struct Config {
     /// Automatic updates; `None` turns them off (tests, development runs,
     /// systems without an installer).
     pub updates: Option<UpdateSetup>,
+    /// Tells whether a game is open on this PC: updates and diagnostic
+    /// reports wait for it to end. Tests replace it.
+    pub game_open: fn() -> bool,
 }
 
 impl Default for Config {
@@ -80,6 +84,7 @@ impl Default for Config {
             join_timeout: Duration::from_secs(25),
             admin_timeout: Duration::from_secs(10),
             updates: None,
+            game_open,
         }
     }
 }
@@ -247,6 +252,8 @@ pub(crate) struct Service<P: Platform> {
     channel_changed: bool,
     meter: ActivityMeter,
     sleep: SleepDetector,
+    /// Diagnostic reports to and from the server.
+    reports: Reports,
 }
 
 /// Runs the service until `shutdown` resolves.
@@ -335,6 +342,7 @@ impl<P: Platform> Service<P> {
             channel_changed: false,
             meter: ActivityMeter::new(Instant::now()),
             sleep: SleepDetector::new(Instant::now(), SystemTime::now()),
+            reports: Reports::new(Instant::now()),
         })
     }
 
@@ -561,7 +569,12 @@ impl<P: Platform> Service<P> {
                     self.save_profile(&profile);
                 }
             }
-            Event::Disconnected | Event::PeersChanged => {}
+            Event::Report(reply) => {
+                let out = self.reports.on_reply(reply, Instant::now());
+                self.run_reports(out);
+            }
+            Event::Disconnected => self.reports.connection_lost(),
+            Event::PeersChanged => {}
         }
         self.dirty = true;
     }
@@ -768,6 +781,7 @@ impl<P: Platform> Service<P> {
         }) {
             self.open_adapter();
         }
+        self.tick_reports(now);
         self.pump();
         self.expire(now);
         self.apply_update_when_idle(now);
@@ -855,6 +869,7 @@ impl<P: Platform> Service<P> {
                 self.apply_update(client, id, Some((channel, version)))
             }
             RequestKind::SetConnection { connection } => Some(self.set_connection(connection, now)),
+            RequestKind::SubmitReport { report } => self.submit_report(client, id, &report, now),
         }
     }
 
@@ -1077,6 +1092,12 @@ impl<P: Platform> Service<P> {
     }
 
     fn admin(&mut self, client: ClientId, id: u64, command: AdminCommand, now: Instant) -> Option<Response> {
+        if matches!(
+            command,
+            AdminCommand::ListReports { .. } | AdminCommand::GetReport { .. }
+        ) {
+            return self.owner_reports(client, id, command, now);
+        }
         let Some(profile) = self.profile.as_ref() else {
             return Some(failure(FailureCode::NotJoined, "not in a network"));
         };
@@ -1097,6 +1118,9 @@ impl<P: Platform> Service<P> {
                 node_id: overlan_proto::NodeId(node_id),
             },
             AdminCommand::Stats => AdminRequest::Stats,
+            AdminCommand::ListReports { .. } | AdminCommand::GetReport { .. } => {
+                unreachable!("answered by `owner_reports` above")
+            }
             AdminCommand::RenameNetwork { name } => {
                 let name = name.trim().to_owned();
                 if overlan_proto::control::validate_network_name(&name).is_err() {
@@ -1142,6 +1166,119 @@ impl<P: Platform> Service<P> {
                 deadline: now + self.config.admin_timeout,
             },
         );
+        None
+    }
+
+    // ------------------------------------------------------------------ reports
+
+    /// Does what the reports ask: requests for the server, answers for the
+    /// app.
+    fn run_reports(&mut self, out: Vec<ReportOut>) {
+        let now = Instant::now();
+        for item in out {
+            match item {
+                ReportOut::Send(request) => {
+                    if let Some(link) = self.link.as_mut() {
+                        link.engine.command(Command::Report(request), now);
+                    }
+                }
+                ReportOut::Respond {
+                    client,
+                    request,
+                    response,
+                } => self.respond(client, request, response),
+            }
+        }
+    }
+
+    fn tick_reports(&mut self, now: Instant) {
+        if !self.reports.busy() {
+            return;
+        }
+        let connected = self.link.as_ref().is_some_and(|l| l.engine.server().connected);
+        let out = self.reports.tick(now, connected, self.config.game_open);
+        self.run_reports(out);
+    }
+
+    /// The app hands over a report to send.
+    fn submit_report(
+        &mut self,
+        client: ClientId,
+        id: u64,
+        report: &ipc::ReportUpload,
+        now: Instant,
+    ) -> Option<Response> {
+        let Some(link) = self.link.as_ref().filter(|l| l.engine.server().connected) else {
+            return Some(failure(FailureCode::Offline, "not connected"));
+        };
+        if !self.reports.enabled() {
+            return Some(failure(
+                FailureCode::Unsupported,
+                "the server does not take reports",
+            ));
+        }
+        // Reports wait for the game to end: they must not cost it a frame.
+        if self.reports.sending() || (self.config.game_open)() {
+            return Some(failure(FailureCode::Busy, "not now"));
+        }
+        let server = link.engine.server();
+        let facts = overlan_diag::ServiceFacts {
+            version: self.config.app_version.clone(),
+            nat_strict: server.nat_hard,
+            transport: Some(
+                match server.transport {
+                    overlan_core::ServerTransport::Udp(_) => "udp",
+                    overlan_core::ServerTransport::Tcp(_) => "tcp",
+                }
+                .to_owned(),
+            ),
+            // Only a report about a problem carries the service's log.
+            log_tail: (report.kind != ipc::ReportKind::Session)
+                .then(|| reports::log_tail(&self.store.dir().join("logs").join("service.log")))
+                .flatten(),
+        };
+        let (summary, dump) = match reports::package(report, facts) {
+            Ok(packed) => packed,
+            Err(response) => return Some(response),
+        };
+        let game = report
+            .game
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(overlan_proto::limits::MAX_GAME_CHARS)
+            .collect();
+        let header = (report.id, reports::kind_from_ipc(report.kind), game);
+        let out = self.reports.submit(client, id, header, (&summary, &dump), now);
+        self.run_reports(out);
+        None
+    }
+
+    /// The owner lists or reads the reports on the server.
+    fn owner_reports(
+        &mut self,
+        client: ClientId,
+        id: u64,
+        command: AdminCommand,
+        now: Instant,
+    ) -> Option<Response> {
+        let Some(link) = self.link.as_ref().filter(|l| l.engine.server().connected) else {
+            return Some(failure(FailureCode::Offline, "not connected"));
+        };
+        if link.engine.me().is_none_or(|me| me.role != Role::Owner) {
+            return Some(failure(FailureCode::Forbidden, "only the owner can do this"));
+        }
+        if !self.reports.enabled() {
+            return Some(failure(
+                FailureCode::Unsupported,
+                "the server does not take reports",
+            ));
+        }
+        let out = match command {
+            AdminCommand::ListReports { skip } => self.reports.list(client, id, skip, now),
+            AdminCommand::GetReport { id: report } => self.reports.get(client, id, report, now),
+            _ => return Some(failure(FailureCode::Internal, "not a report command")),
+        };
+        self.run_reports(out);
         None
     }
 
@@ -1310,7 +1447,7 @@ impl<P: Platform> Service<P> {
             return;
         }
         // Listing the running programs only once the rest says yes.
-        context.game_open = game_open();
+        context.game_open = (self.config.game_open)();
         if should_apply(&context) {
             info!(
                 idle_secs = context.idle_for.as_secs(),
@@ -1443,6 +1580,7 @@ impl<P: Platform> Service<P> {
                 .as_ref()
                 .and_then(|s| s.udp_retry_in)
                 .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX)),
+            reports: self.reports.enabled(),
         }
     }
 }

@@ -11,9 +11,11 @@ service, server and protocol do not change for it.
 | --- | --- | --- | --- |
 | Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5) |
 | Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
-| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
+| Linked DSs | Every player runs every DS of the game | Buttons and touches (lockstep) | DS wireless play for up to 4: Skyjo, Mario Kart DS… each PC shows its own console |
+| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube, Wii and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
 | Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
 | Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles) |
+| Ad hoc | Every player, in PPSSPP | The PSP's own ad hoc wireless traffic, through the host's built-in ad hoc server, over the Overlan network | PSP games with ad hoc multiplayer (up to 8 consoles) |
 
 A handheld (Game Boy, GBA) is one player's screen, so it is never shared;
 its multiplayer is the link cable. Consoles whose emulator cannot replay a
@@ -26,7 +28,7 @@ Racing); PCSX2 is far too heavy to rewind.
 ### Waiting room
 
 A rollback game starts from a waiting room: the host's room takes up to the
-console's number of players (`--players`), every guest keeps its seat
+game's number of players (`--players`, see "Players per game" below), every guest keeps its seat
 connection open, and the host's game shows who is in. The host presses
 Start (Enter) to begin, or the game begins by itself once the room is full.
 Nobody has run a frame until then, so every PC starts the same. A guest who
@@ -122,6 +124,57 @@ identical runs.
 seven frames later with random buttons, and the replay must match. Cores
 that pass play rollback without desyncs.
 
+#### Dropped players and late arrivals
+
+When a peer stops answering, GGRS is given a long disconnect timeout (150 s)
+instead of dropping it, so every PC stalls inside its prediction window and
+the overlay says "Waiting for Akira..." with a countdown. The host decides:
+Start (or two minutes without them) goes on without the player, whose seat
+then gets neutral input (a `Left` notice, as before); otherwise the game keeps
+waiting. A room in a game that can go on from a state keeps the leaver's seat
+for five minutes for the same player (see "A viewer's connection drops" for how players are told apart) and accepts joiners while it runs.
+
+When somebody comes back (the app joins again, or their own window retries
+every 2 s for 150 s after losing the game) the host saves a state, zlib
+(fastest level) packs it on a thread of its own, and it travels in the seats'
+TCP connections as hex `state` notices of at most 128 KB of packed data after
+a `resume` notice (epoch, roster, controller of each player, frame, sizes).
+TCP gives the reliability and order; the other seats get the pieces in the
+same connection the game is paused on, so nothing stalls longer than the
+transfer. Every PC (host included) loads the same bytes and starts a fresh
+GGRS session at frame 0 on the same UDP socket, with the new roster. A
+newcomer fills a free seat, so this also lets a friend arrive late. Rollback
+games only; not in lockstep or linked-GBA games.
+
+Old versions would read a notice they do not know as a broken connection, so
+`resume`, `state` and `seats` are only sent to peers that announced
+`CAP_REJOIN` (bit 1 of `Join.caps`), and a game only goes on this way when
+every guest announced it (`StartData.rejoin`).
+
+A PSP room (`Mode::Lan`) is unknown to v0.16.0 and older, which could not read
+its answers and would leave a guest with a seat it cannot use. Every query and
+join therefore announces `CAP_LAN` (bit 2; `Query` has a `caps` field since
+then), and a room of that mode refuses whoever does not as a different
+version: an older Overlan says so and offers to update (the player exits with
+code 13, the app's "check for updates" message), and the host keeps no seat for
+them.
+
+#### Who plays where
+
+The host's menu has a page that moves each player to another controller or
+to watching. In rollback the change is a `seats` notice with the frame it
+takes effect at (twice the slowest ping, plus 30 frames, ahead); every PC
+keeps the history of controller assignments (`Ports`), maps the inputs through
+it, and rewinds it with the game on a rollback. In screen share the host maps
+each viewer's pad to the port it was given (a viewer is only told, with
+`seats` at frame 0, if it announced `CAP_REJOIN`). A viewer that leaves has
+its seat and controller kept for five minutes for that player.
+
+Measured on one PC (release build, zlib fast level, state half random bytes):
+1 MB packs in 5 ms (to 312 KB), 4 MB in 18 ms, 16 MB in 73 ms, 64 MB in 280 ms;
+unpacking takes about half that. A real SNES state is 823 KB raw and a piece
+or two.
+
 ### Screen share
 
 Only the host runs the game (`--host --mode share`); up to the console's
@@ -203,12 +256,44 @@ Controller ports follow the highest seat taken (multitaps plug in when a
 third player joins). Viewers leave as soon as their seat connection
 closes.
 
+#### A viewer's connection drops
+
+A dropped connection is not the end of the game. The host drops a viewer
+that sent nothing for 10 s (and closes its seat connection), but keeps the
+seat and the controller for five minutes, and its buttons read as released
+after 2 s of silence. The seat is kept for the player, not for an address:
+`Join` carries a random token that a player's Overlan Play makes up when it
+starts (older versions send none), and the room gives a returning player the
+seat kept for their token, else the one kept for their address and name, so
+friends who reach the host from one address (a shared connection, two copies
+on one PC) never take each other's seats. A viewer whose old connection the
+host has not noticed losing yet is handed its own seat again by token.
+
+A viewer that is not heard from for 10 s, or whose seat connection closes,
+shows "Reconnecting..." instead of "the host left" and tries to take its
+seat again every half second for 150 s (a room that refuses the connection
+three times in a row has no host any more, which ends it). When the host is
+heard again after 2 s or more of silence, the viewer drops what it was
+assembling and asks for a key picture at once, and its sound queue starts
+over by itself (a push after a pause of 250 ms does). A host that ends the
+game sends `End` over every seat before closing it, which a viewer reads as
+the real end; a viewer that closes its window says `Bye` and closes its
+seat, which the host takes as leaving at once. Older viewers read `End` as
+the connection closing, as they always did, and older hosts end with no `End`
+(a viewer then finds the room refusing connections for about 6 s).
+
+The test hook `OVERLAN_PLAY_TEST_NET=delay_ms[,jitter_ms[,loss_percent[,outage_from_s,outage_for_s]]]`
+covers the shared screen's sockets as well as the rollback game's. The outage
+cuts everything the PC sends or receives over UDP, and its seat reconnection
+attempts, from that second (counting from the first use of the hook) for that
+long.
+
 Packets (version 3): `"OS" | version | kind`, then per kind: video (frame,
 index, count, parity group, flags: key, resent, recovery and lower stream, width, height, aspect
 x1000, send stamp, frame size, data; indexes past `count` are parity),
 audio (seq, sample rate, ADPCM block), Opus audio (seq, send stamp, the newest
 Opus frame and the one before it), input (seq, buttons, send stamp),
-key request, recover (the newest frame seen), long-term reference mark (frame, key period, frame_num), hello (every second; capabilities, one byte: Opus 1, recover 2, lower stream 4), bye, ping and pong (a stamp echoed back:
+key request, recover (the newest frame seen), long-term reference mark (frame, key period, frame_num), hello (every second; capabilities, one byte: Opus 1, recover 2, lower stream 4, quality 16, Wii remote 32), the viewer's choice of how its Wii remote is held and the host's answer (style byte, number), bye, ping and pong (a stamp echoed back:
 both sides show their ping), NACK (frame, missing indexes) and report
 (loss per mille, queueing in ms). The
 host only listens to the addresses that took a seat in its room.
@@ -276,11 +361,27 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | Genesis / Mega Drive | Genesis Plus GX | Screen share | 4 (Team Player) |
 | Game Boy / Color | Gambatte | Alone (link play later) | 1 |
 | Game Boy Advance | mGBA, built in (together); gpSP (alone) | Linked GBAs | 4 |
+| Nintendo DS | melonDS, built in | Linked DSs; alone | 4 |
 | PlayStation | PCSX ReARMed | Screen share (`.cue`, `.chd`, `.pbp`, `.iso`) | 4 (multitap) |
 | Nintendo 64 | Mupen64Plus-Next (OpenGL) | Screen share | 4 |
 | GameCube | Dolphin (`.rvz`, `.gcz`, `.ciso`, `.gcm`, `.iso`) | Screen share | 4 |
 | PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share | 4 (multitap) |
+| Wii | Dolphin (`.wbfs`, `.rvz`, `.wia`, `.gcz`, `.iso`) | Screen share | 4 (Wii remotes) |
+| PlayStation Portable | PPSSPP (OpenGL) | Ad hoc over the Overlan network (`.iso`, `.cso`, `.chd`, `.pbp`) | 8 |
 | Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`) | Local network | 8 consoles |
+
+The Players column is the console's top. The library shows each game's own
+number when it knows it: the app compiles in libretro-database's max-users
+lists for the NES, SNES, Genesis, Game Boy, GBA and N64
+(`third_party/libretro_maxusers`, regenerated with `tools/overlan-players`) and
+a short hand-made list (`apps/overlan/src/play/players/curated.txt`) for the
+PlayStation, GameCube, PS2 and popular Switch games, looked up by the name
+without tags (and a Switch title id in the file name). Games in neither show
+"up to" the console's top. The user can set a number for any game (game page,
+kept as `game_players` in `play-settings.json`). `--players` is that number
+(at least 2: a room always has a seat for a friend), so a two player game's
+room takes nobody else; on a shared Switch screen it is also capped by what
+the game shows on one screen and by Ryubing's four remote controllers.
 
 Every console can also be played alone.
 
@@ -297,7 +398,76 @@ in the background only with contexts shared by the frontend, which Overlan
 Play does not create, so specialized shaders would stall the game whenever
 something new appears. Dolphin keeps a whole `User` folder (memory cards,
 its settings, caches) in the saves folder, which for the other consoles is
-the game's own folder; GameCube games get `<data>/saves/gc` instead.
+the game's own folder; GameCube games get `<data>/saves/gc` instead. (Wii games get `<data>/saves/wii`, PSP games `<data>/saves/psp`.)
+
+### PSP and Wii
+
+Both consoles share extensions with others, so the library looks at the
+content. A Nintendo disc image (`.iso`, `.gcm`, `.rvz`, `.wia`, `.wbfs`,
+`.gcz`, `.ciso`) says whether it is a Wii or a GameCube game in its header:
+the Wii magic `5D1C9EA3` at byte 0x18, or the GameCube one at 0x1C (compressed
+containers keep a copy of the header, `.gcz` stores it in its first block).
+A Wii game's title is the one in the header when the file is named after the
+six-character game id. A PSP `.iso`/`.cso` has a `PSP_GAME` folder (or a
+`UMD_DATA.BIN`) in its ISO 9660 tree and takes its title from the
+`PARAM.SFO` inside; a `.pbp` is PSP unless its data starts with the PS1
+signature. Limits: a PSP `.chd` cannot be told from a PS2 one without
+unpacking it, so it is only found when the library already places it with
+PSP; `.zso` stays PS2; images inside `.zip`/`.7z` are not looked into.
+Covers come from libretro-thumbnails ("Nintendo - Wii", "Sony - PlayStation
+Portable").
+
+**Wii** uses the same Dolphin core (and `Sys` folder) as GameCube, so one
+install serves both, and plays on a shared screen. The Wii's own NAND is
+made by Dolphin in the saves folder on first start; nothing but the shipped
+`Sys` is needed. Each player's gamepad is one of the four Wii remotes. The
+menu has one "Wii remote" row per player to hold it another way: pointer
+(upright, the right stick aims), sideways (for D-pad games), with a Nunchuk
+(left stick walks) or as a Classic Controller. The choice is applied with
+`retro_set_controller_port_device`, and the local player's is remembered
+(`wiimote_style` in the settings file). The core's own default mapping does
+the rest: the right stick aims, R2 shakes, L3 toggles sideways. On the host's PC the
+mouse aims too: the cursor's place over the picture is read in place of the
+right stick (whichever moved last aims), left, right and middle buttons are
+the core's own default mouse bindings (A, B, shake), and the cursor is hidden
+over the game while the mouse aims. Viewers aim with their right stick: the
+mouse is never sent. A viewer chooses how its own remote is held from its menu
+(a "Wii remote" row, when the host announces `CAP_REMOTE`): it asks the host
+until it answers, the host plugs that device on the viewer's port (also after
+a seat swap) and the host's own menu shows it; the host can change a viewer's
+remote too, and the viewer's menu follows. Dolphin
+reports 119.88 fps and mixes sound for half of it; the pacing watch that
+already follows the sound for GameCube applies unchanged.
+
+**PSP** plays together through PPSSPP's ad hoc mode, which is made for a
+local network: its consoles find each other through a "PRO ad hoc server".
+Overlan keeps that on the Overlan network only:
+
+- The host's room (mode `lan`, a presence list; the game starts at once and
+  friends may join while it runs) runs PPSSPP's built-in ad hoc server, on
+  TCP 27312 (the server) and 27313 (its relay). The fixed port is the
+  core's own and does not move with the room port.
+- Every player's core is set (core options, see `adhoc.rs`) to use that
+  server at the host's Overlan address, to have a MAC address of its own
+  (`0c:4f:56:4c:00:<player>`) and, as nickname, the player's Overlan name.
+  UPnP is always off; the core's default server (`socom.cc`) is never used.
+- The player is started with `--address <this PC's Overlan address>` and
+  redirects the core's `bind` import (ws2_32 ordinal 2, `libretro/sockets.rs`)
+  so that every socket the core would open on all addresses, or on loopback,
+  is opened on that address instead: neither the server nor the games'
+  sockets are reachable from the LAN or the internet. This is Windows x64 only
+  (the other platforms are not confined yet).
+- Defaults chosen for low latency: OpenGL, 2x resolution, no frame skip, and
+  "Low-Latency CPU Timing" on.
+
+Two PSP players on one PC (tests) need two loopback addresses: the host runs
+with `--address 127.0.0.1` and the guest with `--address 127.0.0.2`. PPSSPP
+numbers the copies that run on one PC and gives the second a MAC address of
+its own making (`00:02:02:02:02:02`) and silences its sound; on two PCs every
+copy is the first and takes the MAC address and nickname Overlan sets.
+`OVERLAN_PLAY_TEST_NET` (`delay_ms[,jitter_ms[,loss_percent]]`) also holds back, delays and drops the
+UDP datagrams of the core's own sockets (its `sendto` import is redirected, like
+`bind`), which is how ad hoc play was tried over a slow link.
 
 ### BIOS files
 
@@ -398,10 +568,50 @@ writes back only its own GBA's save (through the usual one-time backup and
 temporary file). Cartridge clocks (Pokémon's RTC) start at the host's time
 and then follow emulated time, so they match everywhere.
 
+## Linked DSs
+
+DS wireless play (Skyjo, Mario Kart DS, Pokémon…) works the same way as
+linked GBAs: every PC runs every player's melonDS console, each in its own
+copy of the core on its own thread, and only buttons and touches travel, in
+lockstep. Two to four players; each PC shows its own console.
+
+- **Turns.** Consoles never run at the same time. A fixed rule (the console
+  waiting for a wireless packet first, then the idle console that is
+  furthest behind) decides who runs next, so every PC makes the same
+  choices and the emulated wireless is identical everywhere. The rule is
+  part of the protocol: changing it breaks play with older builds.
+- **Handover.** Console threads sleep on their own condition variable and
+  run at a raised priority. Spinning waiters starved their own hyperthread
+  siblings and, under load, a wake-up took hundreds of microseconds; a
+  sleeping, high-priority thread is woken in about ten.
+- **Compatibility.** A two-player room keeps the identity `:ds-link-1`; three
+  or four players use `:ds-link-2`. A build that only knows the first is
+  refused by the host of a bigger room, and a new build that is refused with
+  the second identity tries the first, so old and new players keep sharing
+  two-player rooms.
+- **Latency.** The input delay adapts to the slowest peer's ping and jitter,
+  like the other lockstep modes.
+- **A player who leaves.** The others wait a short while (a little over
+  twice the worst ping, between 0.3 and 1.5 s, after the seat closes; five
+  seconds if the connection just goes quiet), with a banner that says who
+  and for how long. Then every PC drops the player at the same moment and
+  their console carries on with neutral input, so nobody freezes. A toast
+  tells who left.
+- **Stats for nerds** show a Consoles row: milliseconds each console held
+  the turn per frame, and microseconds per handover. It turns yellow when
+  the sum no longer fits the frame.
+
+Every console costs about 2 to 3 ms a frame in Skyjo's wireless lobby, and
+the consoles run one after the other, so four DSs need roughly four times
+what two do. A fast 6 to 8 core PC holds 60 fps; slower ones may not.
+
 ## Graphics and controls
 
-Most cores hand over plain pixels, drawn in software (softbuffer). Cores that
-draw with the GPU (`RETRO_ENVIRONMENT_SET_HW_RENDER`, OpenGL or OpenGL core
+Most cores hand over plain pixels. They are uploaded to a texture and shown
+through OpenGL like the rest (so the picture filters below work for every
+console and for viewers of a shared screen); only where no OpenGL context can
+be made does a software presenter (softbuffer) show them, without filters.
+Cores that draw with the GPU (`RETRO_ENVIRONMENT_SET_HW_RENDER`, OpenGL or OpenGL core
 profile) get a window with an OpenGL context of the requested kind
 (glutin), an offscreen framebuffer (colour texture plus depth/stencil when
 asked) whose name they draw into, and a function lookup for their OpenGL
@@ -490,8 +700,31 @@ a virtual controller of that kind (SDL virtual joystick; `none` attaches
 nothing), `OVERLAN_PLAY_FAKE_PAD_SCRIPT` makes it press by itself
 (`start_ms:b3|h0.1|a2=-30000:hold_ms;…`, `OVERLAN_PLAY_FAKE_PAD_LOOP` repeats it),
 and with either set every change of the local buttons and of what the core is
-handed, per player, is logged (`local pad changed`, `game input changed`). F11 toggles full screen; Esc (or
+handed, per player, is logged (`local pad changed`, `game input changed`). `OVERLAN_PLAY_TEST_NO_GL=1` acts as if no OpenGL window could be made, to run the software presenter (no filters). F11 toggles full screen; Esc (or
 a gamepad's Guide button, or Select and Start together) opens the menu.
+
+### Picture filters
+
+How the picture is scaled to the window is a local choice (nothing is sent
+over the network, so every player and every viewer of a shared screen picks
+their own): *Original* (nearest-neighbour, sharp pixels), *Smooth*
+(sharp-bilinear: whole-pixel steps with a one-pixel soft edge, no blur and
+no shimmer at fractional sizes), *CRT* (scanlines that fade in as the
+picture is scaled up, a faint aperture-grille mask, a little glow on bright
+lines) and *LCD grid* (the dark gaps between a handheld's pixels; GB, GBA,
+DS). *Original* is a plain `glBlitFramebuffer`; the others are one shader
+pass, drawn straight from the picture's texture to the window in the same
+step as the blit (no extra copy), with the viewport set to the picture's
+rectangle so the DS's two screens and the window's bars are untouched. The
+shader keeps and restores the OpenGL state it touches, like the blit.
+
+The choice is kept per console id in the settings (`filters`, e.g.
+`{"nes":"crt"}`; a viewer of a shared screen, who does not know the console,
+uses the key `viewer`). Defaults keep the look each console always had:
+Smooth for N64, GameCube, PS2 and viewers, Original for the rest. It is
+changed from the game menu (Esc, *Picture filter*, left/right, with an
+instant preview) or in the app's Games settings. Switch games shared from
+the Ryubing window have no Overlan presenter and so no filter.
 
 ## In the game
 
@@ -506,7 +739,7 @@ alone. It shows:
 - the waiting room, connection messages (for a few seconds when everyone
   left) and short notices (who joined or left);
 - the menu: resume, volume, sound on or off, shared picture quality (when
-  sharing), show players, advanced statistics, run-ahead, full screen, the
+  sharing), picture filter, show players, advanced statistics, run-ahead, full screen, the
   keyboard controls and quit.
   Playing alone the menu pauses the game; playing together it cannot (the
   others go on), so it only takes this player's controls while open.

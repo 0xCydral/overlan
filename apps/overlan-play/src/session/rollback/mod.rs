@@ -9,7 +9,7 @@
 //! the host tells everyone else, instead of everybody waiting for the
 //! network timeout.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -20,6 +20,7 @@ use ggrs::{
 
 use overlan_lobby::{FrameRate, Heard, Listener, Notice, Room};
 
+use super::rejoin::Ports;
 use super::speed::{self, Rates, SpeedView};
 use super::timing::{self, Ahead, Debt, DelayControl};
 use super::{News, PlayerView, Signal, Status, netsim};
@@ -35,12 +36,29 @@ const NOTIFY_AFTER: Duration = Duration::from_secs(1);
 /// Quitting is noticed at once through the room, so this only covers a
 /// network that broke.
 const DROP_AFTER: Duration = Duration::from_secs(8);
+/// In a DS game of three or more the others stand still while someone's
+/// connection is down, so a player silent this long is dropped sooner.
+const LOCKSTEP_DROP_AFTER: Duration = Duration::from_secs(5);
+/// A player who quit is dropped after this long at least, and at most the
+/// next one: the last buttons they sent may still be on their way, and
+/// every PC must drop them at the same frame (see `Rollback::drop_player`).
+const SETTLE_MIN: Duration = Duration::from_millis(300);
+const SETTLE_MAX: Duration = Duration::from_millis(1500);
 /// Every this many frames the games compare fingerprints of their state
 /// (desync detection).
 const CHECK_EVERY: i32 = 60;
 /// Players still not reached after this long are dropped so the others
 /// can play.
 const CONNECT_PATIENCE: Duration = Duration::from_secs(25);
+/// A game that can go on from a saved state waits this long for a player who
+/// stopped answering (they may come back), then the host goes on without
+/// them.
+const WAIT_LIMIT: Duration = Duration::from_secs(120);
+/// How long GGRS itself waits in such a game: the host's decision (or its
+/// limit) always comes first.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(150);
+
+mod resume;
 
 /// GGRS types: the input is a player's pad, the state the core's save
 /// state.
@@ -58,6 +76,9 @@ impl Config for Netplay {
 #[derive(Debug, Clone)]
 pub(crate) struct Player {
     pub(crate) name: String,
+    /// The number of their seat in the room (the host is 1): who they are
+    /// to the room, whatever their place in the session.
+    pub(crate) seat: u8,
     /// Where their game listens; `None` for this PC's player.
     pub(crate) address: Option<SocketAddr>,
 }
@@ -68,6 +89,9 @@ enum Reach {
     Connecting,
     Playing,
     Unstable,
+    /// Their seat in the room closed: they quit or crashed, and may come
+    /// back until the host gives up on them.
+    Away,
     Left,
 }
 
@@ -79,8 +103,8 @@ pub(crate) struct Rollback {
     players: Vec<Player>,
     reach: Vec<Reach>,
     /// The seats in the room: the host holds one per guest, a guest the one
-    /// to the host. Keyed by player handle.
-    seats: Vec<(usize, Listener)>,
+    /// to the host. Keyed by the seat's number in the room.
+    seats: Vec<(u8, Listener)>,
     hosting: bool,
     desynced: bool,
     started: Instant,
@@ -110,6 +134,20 @@ pub(crate) struct Rollback {
     rates: Rates,
     /// How fast this PC's game runs.
     own_rate: Option<FrameRate>,
+    /// The controller port of each player (by handle), changing at agreed
+    /// frames (see [`Ports`]).
+    ports: Ports,
+    /// What a game that can go on from a saved state needs (none: when
+    /// someone stops answering, the others are dropped after
+    /// [`DROP_AFTER`], as ever).
+    rejoin: Option<Box<resume::Rejoin>>,
+    /// The game's UDP socket (a clone of the one under the session), kept so
+    /// that a session that starts again uses the same port.
+    udp: Option<UdpSocket>,
+    /// Players who quit and wait to be dropped (see `drop_player`).
+    leaving: Vec<(usize, Instant)>,
+    /// When the game gives up on each player whose connection is down.
+    deadlines: Vec<Option<Instant>>,
 }
 
 /// A game that cannot rewind (every player's DS runs on every PC, see
@@ -148,6 +186,13 @@ const LOCKSTEP_CHECK_EVERY: u32 = 60;
 const LOCKSTEP_CALM_CHECKS: u32 = 5;
 /// Ping (ms) to spare before a lockstep delay shrinks.
 const LOCKSTEP_SHRINK_ROOM_MS: u32 = 10;
+
+/// How long a player who quit is waited for (see `Rollback::drop_player`):
+/// the longest trip a packet of theirs may still be on, there and back,
+/// plus a little.
+fn settle_time(worst_ping_ms: u32) -> Duration {
+    Duration::from_millis(u64::from(worst_ping_ms) * 2 + 200).clamp(SETTLE_MIN, SETTLE_MAX)
+}
 
 /// Frames of input delay a lockstep game needs at `ping_ms`: the trip one
 /// way, plus a frame of slack for jitter.
@@ -208,12 +253,15 @@ impl Rollback {
     /// Starts a session with `players` (index = player handle; exactly one
     /// has no address: this PC's).
     /// `lockstep` for games that cannot rewind (see [`Lockstep`]).
+    /// `patient` for games that can go on from a saved state: the host
+    /// decides when to stop waiting for someone who stopped answering.
     pub(crate) fn start(
         players: Vec<Player>,
         socket: UdpNonBlockingSocket,
         delay: usize,
         fps: f64,
         lockstep: bool,
+        patient: bool,
     ) -> Result<Self> {
         let local = players
             .iter()
@@ -227,32 +275,14 @@ impl Rollback {
         } else {
             delay
         };
-        let mut builder = SessionBuilder::<Netplay>::new()
-            .with_num_players(players.len())?
-            .with_fps(fps)?
-            .with_input_delay(delay)
-            .with_disconnect_notify_delay(NOTIFY_AFTER)
-            .with_disconnect_timeout(DROP_AFTER)
-            // Lockstep saves no states, but fingerprints all the same (see
-            // `run_in_lockstep`).
-            .with_desync_detection_mode(DesyncDetection::On {
-                interval: CHECK_EVERY.unsigned_abs(),
-            });
-        // Lockstep keeps GGRS's prediction window and simply never runs a
-        // frame early (see `advance`): GGRS's own lockstep (a window of 0)
-        // keeps only the newest received input, so it cannot read packets
-        // that repeat unacknowledged ones, and buttons get through once a
-        // round trip, in bursts (about 30 fps at 150 ms of ping).
-        for (handle, player) in players.iter().enumerate() {
-            let kind = player.address.map_or(PlayerType::Local, PlayerType::Remote);
-            builder = builder.add_player(kind, handle)?;
-        }
-        let session = builder.start_p2p_session(netsim::Socket::new(socket))?;
+        let udp = socket.socket().try_clone().ok();
+        let session = Self::build_session(&players, socket, delay, fps, patient, lockstep)?;
         tracing::info!(
             players = players.len(),
             player = local + 1,
             delay,
             lockstep,
+            patient,
             "rollback session started"
         );
         let reach = players
@@ -297,12 +327,55 @@ impl Rollback {
             frame_rate,
             rates: Rates::default(),
             own_rate: None,
+            ports: Ports::straight(count),
+            rejoin: None,
+            udp,
+            leaving: Vec::new(),
+            deadlines: vec![None; count],
         })
+    }
+
+    /// A GGRS session for `players`.
+    fn build_session(
+        players: &[Player],
+        socket: UdpNonBlockingSocket,
+        delay: usize,
+        fps: usize,
+        patient: bool,
+        lockstep: bool,
+    ) -> Result<P2PSession<Netplay>> {
+        let mut builder = SessionBuilder::<Netplay>::new()
+            .with_num_players(players.len())?
+            .with_fps(fps)?
+            .with_input_delay(delay)
+            .with_disconnect_notify_delay(NOTIFY_AFTER)
+            .with_disconnect_timeout(if patient {
+                WAIT_TIMEOUT
+            } else if lockstep && players.len() > 2 {
+                LOCKSTEP_DROP_AFTER
+            } else {
+                DROP_AFTER
+            })
+            // Lockstep saves no states, but fingerprints all the same (see
+            // `run_in_lockstep`).
+            .with_desync_detection_mode(DesyncDetection::On {
+                interval: CHECK_EVERY.unsigned_abs(),
+            });
+        // Lockstep keeps GGRS's prediction window and simply never runs a
+        // frame early (see `advance`): GGRS's own lockstep (a window of 0)
+        // keeps only the newest received input, so it cannot read packets
+        // that repeat unacknowledged ones, and buttons get through once a
+        // round trip, in bursts (about 30 fps at 150 ms of ping).
+        for (handle, player) in players.iter().enumerate() {
+            let kind = player.address.map_or(PlayerType::Local, PlayerType::Remote);
+            builder = builder.add_player(kind, handle)?;
+        }
+        Ok(builder.start_p2p_session(netsim::Socket::new(socket))?)
     }
 
     /// The room seats to watch (see the module docs); `hosting` when this PC
     /// holds the room.
-    pub(crate) fn with_seats(mut self, seats: Vec<(usize, Listener)>, hosting: bool) -> Self {
+    pub(crate) fn with_seats(mut self, seats: Vec<(u8, Listener)>, hosting: bool) -> Self {
         self.seats = seats;
         self.hosting = hosting;
         self
@@ -364,11 +437,13 @@ impl Rollback {
     pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<u32> {
         self.rewound = false;
         self.watch_seats();
+        self.follow_rejoin(core, local)?;
+        self.settle_drops();
         self.session.poll_remote_clients();
         self.handle_events();
         self.check_patience();
         self.measure();
-        if self.session.current_state() != SessionState::Running || self.desynced {
+        if self.session.current_state() != SessionState::Running || self.desynced || self.holding() {
             return Ok(0);
         }
         let pace = self.pace();
@@ -424,7 +499,7 @@ impl Rollback {
                     }
                     let saving = matches!(request, GgrsRequest::SaveGameState { .. });
                     let begun = Instant::now();
-                    run(core, request, CHECK_EVERY);
+                    run(core, request, CHECK_EVERY, &mut self.ports);
                     if saving {
                         self.stats.saves += 1;
                         self.stats.saving += begun.elapsed();
@@ -469,7 +544,7 @@ impl Rollback {
                 tracing::error!(frame, "lockstep asked to rewind");
                 self.desynced = true;
             }
-            advance @ GgrsRequest::AdvanceFrame { .. } => run(core, advance, CHECK_EVERY),
+            advance @ GgrsRequest::AdvanceFrame { .. } => run(core, advance, CHECK_EVERY, &mut self.ports),
         }
     }
 
@@ -532,45 +607,160 @@ impl Rollback {
         self.lockstep = Some(lockstep);
     }
 
-    /// Players whose seat closed (or whom the host says left) are dropped.
+    /// Players whose seat closed (or whom the host says left) are dropped,
+    /// or, in a game that can go on from a saved state, waited for.
     fn watch_seats(&mut self) {
         let mut gone = Vec::new();
+        let mut told = Vec::new();
+        let mut rejoin_notices = Vec::new();
         let me = speed::wire_number(self.local + 1);
         let now = Instant::now();
-        for (handle, seat) in &self.seats {
+        for (seat_number, seat) in &self.seats {
             while let Some(heard) = seat.next() {
                 match heard {
                     Heard::Gone => {
-                        gone.push(*handle);
+                        gone.push(*seat_number);
                         break;
                     }
                     Heard::Notice(Notice::Left { player }) => {
-                        gone.push(usize::from(player).saturating_sub(1));
+                        told.push(usize::from(player).saturating_sub(1));
                     }
                     // A guest tells its own; the host everyone's.
                     Heard::Rates(rates) => self.rates.hear(&rates, me, now),
+                    Heard::Notice(
+                        notice @ (Notice::Resume(_) | Notice::State { .. } | Notice::Seats { .. }),
+                    ) => rejoin_notices.push(notice),
                     Heard::Notice(_) => {}
                 }
             }
         }
-        for handle in gone {
-            self.drop_player(handle);
+        for notice in rejoin_notices {
+            self.hear_rejoin(notice);
         }
+        for seat in gone {
+            self.seat_closed(seat);
+        }
+        for handle in told {
+            if handle == self.local {
+                // The host went on without this PC: the way back is a new seat.
+                self.lost_the_game();
+            } else {
+                self.drop_player(handle);
+            }
+        }
+    }
+
+    /// The handle of the player in room seat `seat`.
+    fn handle_of(&self, seat: u8) -> Option<usize> {
+        self.players.iter().position(|p| p.seat == seat)
+    }
+
+    /// Room seat `seat` closed: its player quit or crashed.
+    fn seat_closed(&mut self, seat: u8) {
+        let Some(handle) = self.handle_of(seat) else {
+            self.seats.retain(|(s, _)| *s != seat);
+            return;
+        };
+        if self.rejoin.is_none() {
+            self.drop_player(handle);
+        } else if self.hosting {
+            self.player_away(handle);
+        } else if handle == self.host_handle() {
+            self.lost_the_game();
+        }
+    }
+
+    /// The handle of the host (the room's first seat).
+    fn host_handle(&self) -> usize {
+        self.handle_of(1).unwrap_or(0)
+    }
+
+    /// Whether every PC must drop a player at the same frame: in a DS game
+    /// of three or more, each PC runs every console, and none can rewind to
+    /// undo a frame run with buttons that not everyone got.
+    fn agrees_on_drops(&self) -> bool {
+        self.lockstep.is_some() && self.players.len() > 2
     }
 
     /// Player `handle` is out of the game: their character stands still and
     /// the others play on.
+    ///
+    /// When they quit, their last buttons may still be on the way to some
+    /// PCs and not to others, and a PC that drops them early replaces those
+    /// with blanks the others did not use. So a DS game of three or more
+    /// first waits until the network has delivered what it will (see
+    /// [`Self::settle_drops`]); the game stands still meanwhile, as it does
+    /// for any missing button.
     fn drop_player(&mut self, handle: usize) {
-        self.seats.retain(|(h, _)| *h != handle);
+        let Some(seat) = self.players.get(handle).map(|p| p.seat) else {
+            return;
+        };
+        self.seats.retain(|(s, _)| *s != seat);
         if handle == self.local || self.reach.get(handle).is_none_or(|r| *r == Reach::Left) {
             return;
         }
+        if self.agrees_on_drops() {
+            if self.leaving.iter().all(|(h, _)| *h != handle) {
+                let worst = (0..self.players.len())
+                    .filter_map(|h| self.ping(h))
+                    .max()
+                    .unwrap_or(0);
+                let settle = settle_time(worst);
+                let at = Instant::now() + settle;
+                self.leaving.push((handle, at));
+                self.deadlines[handle] = Some(at);
+                self.reach[handle] = Reach::Unstable;
+                tracing::info!(
+                    player = handle + 1,
+                    ?settle,
+                    "a player quit: waiting for their last buttons"
+                );
+            }
+            return;
+        }
+        self.finish_drop(handle);
+    }
+
+    /// Drops the players whose wait is over.
+    fn settle_drops(&mut self) {
+        let now = Instant::now();
+        let due: Vec<usize> = self
+            .leaving
+            .iter()
+            .filter(|(_, at)| *at <= now)
+            .map(|(handle, _)| *handle)
+            .collect();
+        self.leaving.retain(|(_, at)| *at > now);
+        for handle in due {
+            self.finish_drop(handle);
+        }
+    }
+
+    /// Takes player `handle` out of the game for good.
+    fn finish_drop(&mut self, handle: usize) {
+        if let Some(seat) = self.players.get(handle).map(|p| p.seat) {
+            self.seats.retain(|(s, _)| *s != seat);
+        }
+        if handle == self.local || self.reach.get(handle).is_none_or(|r| *r == Reach::Left) {
+            return;
+        }
+        self.leaving.retain(|(h, _)| *h != handle);
+        self.deadlines[handle] = None;
         // Already dropped by GGRS itself when it timed out: nothing to do.
         let _ = self.session.disconnect_player(handle);
+        let was_away = self.reach[handle] == Reach::Away;
         self.reach[handle] = Reach::Left;
         self.rates.forget(speed::wire_number(handle + 1));
         tracing::info!(player = handle + 1, "a player left");
-        self.news.push(News::Left(self.players[handle].name.clone()));
+        if !was_away {
+            let name = self.players[handle].name.clone();
+            self.news.push(if self.agrees_on_drops() {
+                News::LeftIdle(name)
+            } else {
+                News::Left(name)
+            });
+            self.keep_seat_for(handle);
+        }
         if self.hosting {
             #[allow(clippy::cast_possible_truncation)] // at most a handful of players
             let notice = Notice::Left {
@@ -594,6 +784,7 @@ impl Rollback {
                 GgrsEvent::NetworkResumed { addr } => {
                     tracing::info!(%addr, "connection back");
                     self.set_reach(addr, Reach::Playing);
+                    self.set_deadline(addr, None);
                 }
                 GgrsEvent::NetworkInterrupted {
                     addr,
@@ -601,21 +792,40 @@ impl Rollback {
                 } => {
                     tracing::warn!(%addr, disconnect_timeout, "no packets from a player");
                     self.set_reach(addr, Reach::Unstable);
+                    let left = Duration::from_millis(u64::try_from(disconnect_timeout).unwrap_or(0));
+                    self.set_deadline(addr, Some(Instant::now() + left));
                 }
                 GgrsEvent::Disconnected { addr } => {
                     tracing::info!(%addr, "a player stopped answering");
                     for handle in self.session.handles_by_address(addr) {
-                        self.drop_player(handle);
+                        self.finish_drop(handle);
                     }
                 }
                 GgrsEvent::WaitRecommendation { skip_frames } => {
                     self.debt.owe(skip_frames);
                     self.stats.waited += skip_frames;
                 }
-                GgrsEvent::DesyncDetected { frame, addr, .. } => {
+                GgrsEvent::DesyncDetected {
+                    frame,
+                    addr,
+                    local_checksum,
+                    remote_checksum,
+                } => {
                     tracing::error!(frame, %addr, "the games no longer match");
+                    crate::diag::note_desync(frame, Some(local_checksum), Some(remote_checksum));
                     self.desynced = true;
                 }
+            }
+        }
+    }
+
+    /// Remembers when the game gives up on the players at `addr`.
+    fn set_deadline(&mut self, addr: SocketAddr, at: Option<Instant>) {
+        for handle in self.session.handles_by_address(addr) {
+            if self.leaving.iter().all(|(h, _)| *h != handle)
+                && let Some(deadline) = self.deadlines.get_mut(handle)
+            {
+                *deadline = at;
             }
         }
     }
@@ -623,7 +833,7 @@ impl Rollback {
     fn set_reach(&mut self, addr: SocketAddr, reach: Reach) {
         for handle in self.session.handles_by_address(addr) {
             if let Some(current) = self.reach.get_mut(handle)
-                && *current != Reach::Left
+                && !matches!(*current, Reach::Left | Reach::Away)
             {
                 *current = reach;
             }
@@ -641,7 +851,7 @@ impl Rollback {
             .collect();
         for handle in stuck {
             tracing::warn!(player = handle + 1, "never reached: playing without them");
-            self.drop_player(handle);
+            self.finish_drop(handle);
         }
     }
 
@@ -650,11 +860,28 @@ impl Rollback {
             return Status::Desynced;
         }
         let remotes = || (0..self.players.len()).filter(|&h| h != self.local);
+        if let Some(status) = self.rejoin_status() {
+            return status;
+        }
         if self.session.current_state() != SessionState::Running {
             return Status::Connecting;
         }
         if remotes().all(|h| self.reach[h] == Reach::Left) {
             return Status::Left;
+        }
+        if self.agrees_on_drops()
+            && let Some((handle, deadline)) = remotes()
+                .filter(|&h| self.reach[h] == Reach::Unstable)
+                .filter_map(|h| self.deadlines[h].map(|at| (h, at)))
+                .min_by_key(|&(_, at)| at)
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // Rounded up, so the count ends at 1 and not at 0.
+            let seconds = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+            return Status::Stalled {
+                name: self.players[handle].name.clone(),
+                seconds: Some(seconds).filter(|s| *s > 0),
+            };
         }
         if remotes().any(|h| self.reach[h] == Reach::Unstable) {
             return Status::Unstable;
@@ -665,7 +892,7 @@ impl Rollback {
     }
 
     fn ping(&self, handle: usize) -> Option<u32> {
-        if self.reach[handle] == Reach::Left {
+        if matches!(self.reach[handle], Reach::Left | Reach::Away) {
             return None;
         }
         self.session
@@ -680,7 +907,7 @@ impl Rollback {
             .iter()
             .enumerate()
             .map(|(handle, player)| PlayerView {
-                number: handle + 1,
+                number: self.number(handle),
                 name: player.name.clone(),
                 me: handle == self.local,
                 signal: match self.reach[handle] {
@@ -689,7 +916,7 @@ impl Rollback {
                     Reach::Playing => Signal::Good {
                         ping_ms: self.ping(handle),
                     },
-                    Reach::Unstable => Signal::Unstable,
+                    Reach::Unstable | Reach::Away => Signal::Unstable,
                     Reach::Left => Signal::Left,
                 },
             })
@@ -724,10 +951,10 @@ impl Rollback {
             .filter(|&(handle, _)| self.reach[handle] != Reach::Left)
             .map(|(handle, player)| {
                 if handle == self.local {
-                    SpeedView::own(handle + 1, &player.name, self.own_rate)
+                    SpeedView::own(self.number(handle), &player.name, self.own_rate)
                 } else {
                     let rate = self.rates.get(speed::wire_number(handle + 1), now);
-                    SpeedView::heard(handle + 1, &player.name, rate, self.own_rate)
+                    SpeedView::heard(self.number(handle), &player.name, rate, self.own_rate)
                 }
             })
             .collect()
@@ -736,6 +963,16 @@ impl Rollback {
     /// This PC's player (0-based).
     pub(crate) fn local(&self) -> usize {
         self.local
+    }
+
+    /// The number shown for player `handle`: the controller they play on
+    /// (1-based), or 0 when they only watch.
+    fn number(&self, handle: usize) -> usize {
+        match self.ports.at(self.ports.frame()).get(handle) {
+            Some(Some(port)) => usize::from(*port) + 1,
+            Some(None) => 0,
+            None => handle + 1,
+        }
     }
 
     pub(crate) fn take_news(&mut self) -> Vec<News> {
@@ -861,6 +1098,8 @@ pub(crate) struct SyncTest {
     failed: bool,
     /// Frames still to run before checking (see [`WARM_UP_FRAMES`]).
     warm_up: u32,
+    /// Every player on the port of their number.
+    ports: Ports,
 }
 
 impl std::fmt::Debug for SyncTest {
@@ -906,6 +1145,7 @@ impl SyncTest {
             seed: 0x2545_F491_4F6C_DD1D,
             failed: false,
             warm_up: WARM_UP_FRAMES,
+            ports: Ports::straight(players),
         })
     }
 
@@ -939,7 +1179,7 @@ impl SyncTest {
         match self.session.advance_frame() {
             Ok(requests) => {
                 for request in requests {
-                    run(core, request, 1);
+                    run(core, request, 1, &mut self.ports);
                 }
                 if self.session.current_frame() % 600 == 0 {
                     tracing::info!(
@@ -990,7 +1230,7 @@ impl SyncTest {
 }
 
 /// Carries out one request of the session.
-fn run(core: &mut Core, request: GgrsRequest<Netplay>, check_every: i32) {
+fn run(core: &mut Core, request: GgrsRequest<Netplay>, check_every: i32, ports: &mut Ports) {
     match request {
         GgrsRequest::SaveGameState { cell, frame } => {
             // The cell holds an old state GGRS no longer needs: its buffer
@@ -1018,12 +1258,16 @@ fn run(core: &mut Core, request: GgrsRequest<Netplay>, check_every: i32) {
             if !loaded {
                 tracing::warn!(frame, "could not rewind");
             }
+            ports.rewind(frame);
         }
         GgrsRequest::AdvanceFrame { inputs } => {
+            let seats = ports.next();
             host::with(|h| {
                 h.inputs = [Pad::default(); host::MAX_PORTS];
-                for (port, (pad, _)) in inputs.iter().enumerate().take(host::MAX_PORTS) {
-                    h.inputs[port] = *pad;
+                for ((pad, _), port) in inputs.iter().zip(seats) {
+                    if let Some(slot) = port.and_then(|port| h.inputs.get_mut(usize::from(port))) {
+                        *slot = *pad;
+                    }
                 }
                 // Only the newest frame is heard: replayed frames are silent.
                 h.audio.clear();
@@ -1052,6 +1296,14 @@ pub(crate) fn checksum(state: &[u8]) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_player_who_quit_is_waited_for_as_long_as_their_buttons_may_travel() {
+        assert_eq!(settle_time(0), Duration::from_millis(300));
+        assert_eq!(settle_time(60), Duration::from_millis(320));
+        assert_eq!(settle_time(150), Duration::from_millis(500));
+        assert_eq!(settle_time(5_000), SETTLE_MAX);
+    }
 
     #[test]
     fn lockstep_delay_covers_the_trip_one_way() {

@@ -23,6 +23,7 @@ use crate::play::components::{self, InstallError};
 use crate::play::covers;
 use crate::play::launch::{self, Stopped, Way};
 use crate::play::library::{self, Game};
+use crate::play::settings::PlaySettings;
 use crate::play::switch;
 use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event, Request};
@@ -227,6 +228,10 @@ impl App {
                 reveal(&path);
                 Task::none()
             }
+            Request::Players { key, players } => {
+                self.set_players(key, players);
+                Task::none()
+            }
             Request::FinishSetup => {
                 self.prefs.play_picked = true;
                 self.save_prefs();
@@ -244,12 +249,31 @@ impl App {
         self.scan_games()
     }
 
+    /// Keeps the number of players the user set for a game (or takes it
+    /// back). The file is read again first: the player may have changed
+    /// its own settings since this app loaded them.
+    fn set_players(&mut self, key: String, players: Option<u8>) {
+        let Some(data) = &self.play_data else {
+            return;
+        };
+        let mut settings = PlaySettings::load(data);
+        match players {
+            Some(n) => settings.game_players.insert(key, n),
+            None => settings.game_players.remove(&key),
+        };
+        if let Err(error) = settings.store(data) {
+            tracing::warn!(%error, "cannot save the number of players");
+        }
+        self.play_settings.game_players = settings.game_players;
+    }
+
     pub(super) fn scan_games(&mut self) -> Task<Message> {
         let Some(folder) = self.prefs.games_dir.clone() else {
             return Task::none();
         };
         self.play.update(screen::Msg::Event(Event::Scanning));
-        Task::perform(blocking(move || library::scan(&folder)), |games| {
+        let choices = self.play_settings.game_players.clone();
+        Task::perform(blocking(move || library::scan(&folder, &choices)), |games| {
             Message::LibraryScanned(games.unwrap_or_default())
         })
     }
@@ -517,6 +541,8 @@ impl App {
             launch::Player {
                 name: &me,
                 lang: self.lang,
+                diagnostics: self.prefs.diagnostics,
+                address: self.player_address(),
             },
         ) {
             Ok(child) => child,
@@ -546,13 +572,9 @@ impl App {
             .and_then(|s| s.hosting.clone())
             .filter(|h| h.port != Some(overlan_lobby::ROOM_PORT));
         self.running = Some(Running {
-            child,
-            title: title.to_owned(),
             hosting: true,
             previous,
-            stopped: false,
-            players: Vec::new(),
-            querying: false,
+            ..Running::new(child, title.to_owned())
         });
         let room = Hosting {
             game: title.chars().take(MAX_GAME_CHARS).collect(),
@@ -581,6 +603,8 @@ impl App {
             launch::Player {
                 name: &me,
                 lang: self.lang,
+                diagnostics: self.prefs.diagnostics,
+                address: None,
             },
         ) {
             Ok(child) => {
@@ -736,6 +760,14 @@ impl App {
         }
     }
 
+    /// This PC's address in the Overlan network, while connected.
+    pub(super) fn player_address(&self) -> Option<IpAddr> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.me.as_ref())
+            .map(|me| IpAddr::V4(me.address))
+    }
+
     /// This user's name in the network, shown to the other players.
     pub(super) fn player_name(&self) -> String {
         self.snapshot
@@ -788,7 +820,8 @@ fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Joinable, J
             friend_newer: Some(offer.version > overlan_lobby::VERSION),
         });
     }
-    if offer.started {
+    // A started game that goes on from a saved state takes players back.
+    if offer.started && !offer.rejoin {
         return Err(JoinError::Started);
     }
     if !offer.open {
@@ -966,7 +999,7 @@ mod tests {
         }
         assert_eq!(running.players, [member("Lena")], "a short silence keeps it");
         running.heard(game, None);
-        assert!(running.players.is_empty());
+        assert!(running.players.is_empty(), "a silent room has no players");
         let _ = running.child.wait();
     }
 
@@ -1002,6 +1035,7 @@ mod tests {
             size: 4,
             together: Console::Snes.together(),
             archive: None,
+            players: crate::play::players::Players::default(),
         }
     }
 
@@ -1048,7 +1082,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("Kart.sfc"), b"kart")?;
         std::fs::write(dir.join("Other.sfc"), b"else")?;
-        let games = library::scan(&dir);
+        let games = library::scan(&dir, &BTreeMap::new());
         let table = Table {
             title: "Super Mario Kart".into(),
             console: Some("snes".into()),

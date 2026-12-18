@@ -25,7 +25,8 @@ use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::tooltip::{Position, tip};
 
 use super::{
-    Msg, Setup, Sort, State, View, badge, drop_zone, has_room, import_card, megabytes, mode_mark, readiness,
+    Msg, Setup, Sort, State, View, badge, drop_zone, has_room, import_card, megabytes, mode_mark,
+    players_long, readiness,
 };
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
@@ -346,16 +347,13 @@ fn compact<'a>(state: &'a State, lang: Lang, shown: &[usize]) -> Element<'a, Msg
             tip(
                 row![
                     Icon::Users.view(15.0, color::TEXT_2),
-                    text(game.console.max_players().to_string())
+                    text(game.max_players().to_string())
                         .size(TEXT_BASE)
                         .color(color::TEXT_2)
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                lang.tf(
-                    Key::PlayersUpToLong,
-                    &[("n", &game.console.max_players().to_string())]
-                ),
+                players_long(lang, game),
                 Position::Top,
             ),
             container(status_pill(state, lang, game))
@@ -396,7 +394,7 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
     let final_index = shown.last().copied();
     for &index in shown {
         let game = &state.games[index];
-        let max = game.console.max_players();
+        let max = game.max_players();
         let mut line = row![
             thumb(state, game, 30.0, 38.0),
             container(
@@ -496,7 +494,7 @@ fn card_view<'a>(state: &'a State, lang: Lang, index: usize, game: &'a Game, wid
             space::horizontal(),
             mode_mark(lang, game.console, false),
             Icon::Users.view(14.0, color::TEXT_2),
-            text(game.console.max_players().to_string())
+            text(game.max_players().to_string())
                 .size(TEXT_SMALL)
                 .color(color::TEXT_2),
         ]

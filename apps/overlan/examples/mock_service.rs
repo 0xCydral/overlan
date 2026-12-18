@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use overlan_ipc::{
     AdminCommand, ChatMessage, ConnectionPrefs, DirectState, Endpoint, Event, Failure, FailureCode, Hosting,
     InviteInfo, IpcError, Listener, Member, PathChoice, PathInfo, PathKind, PathNote, PathRole, Quality,
-    Reader, Request, RequestKind, Response, Role, RouteInfo, RouteReason, SelfInfo, ServerStats,
-    ServiceMessage, Snapshot, Status, Transport, TransportChoice, UpdateInfo, Writer,
+    Reader, ReportInfo, ReportKind, Request, RequestKind, Response, Role, RouteInfo, RouteReason, SelfInfo,
+    ServerStats, ServiceMessage, Snapshot, Status, Transport, TransportChoice, UpdateInfo, Writer,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -204,6 +204,8 @@ impl Mock {
     async fn handle(self: &Arc<Self>, command: RequestKind) -> Response {
         match command {
             RequestKind::GetState => Response::State(Box::new(self.snapshot())),
+            // The mock keeps no reports of its own.
+            RequestKind::SubmitReport { .. } => Response::Ok,
             RequestKind::Join { code, name, as_owner } => self.join(&code, name, as_owner).await,
             RequestKind::Connect => self.connect(),
             RequestKind::Disconnect => {
@@ -408,6 +410,8 @@ impl Mock {
                     failure(FailureCode::NotFound, "no such member")
                 }
             }
+            AdminCommand::ListReports { skip } => sample_reports(skip),
+            AdminCommand::GetReport { id } => sample_report(&id),
             AdminCommand::Stats => {
                 let model = self.lock();
                 Response::Stats(ServerStats {
@@ -440,6 +444,7 @@ fn empty_snapshot() -> Snapshot {
         network_name: None,
         me: None,
         transport: None,
+        reports: true,
         server_quality: Quality::default(),
         server_address: None,
         public_address: None,
@@ -848,6 +853,48 @@ fn apply_connection(snapshot: &mut Snapshot, connection: ConnectionPrefs) {
             }
             _ => None,
         };
+    }
+}
+
+/// Two reports to look at in the owner's list.
+fn sample_reports(skip: u32) -> Response {
+    let now = now_secs();
+    let all = [
+        ReportInfo {
+            id: "3-luis/20261218T101500_crash".into(),
+            node_id: 3,
+            member: "Luis".into(),
+            at: now - 3600,
+            kind: ReportKind::Crash,
+            game: "Mario Kart DS".into(),
+            dump_bytes: 170_000,
+        },
+        ReportInfo {
+            id: "4-ana/20261218T093000_session".into(),
+            node_id: 4,
+            member: "Ana".into(),
+            at: now - 9000,
+            kind: ReportKind::Session,
+            game: "Contra".into(),
+            dump_bytes: 0,
+        },
+    ];
+    Response::Reports {
+        total: 2,
+        entries: all.into_iter().skip(skip as usize).collect(),
+    }
+}
+
+fn sample_report(id: &str) -> Response {
+    let json = if id.ends_with("_crash") {
+        r#"{"kind":"crash","game":"Mario Kart DS","console":"nds","versions":{"play":"0.16.0","core":"melonDS 0.9"},"machine":{"os":"Windows 10.0.26300","gpus":[{"name":"AMD Radeon RX 7800 XT","driver":"32.0.32031.5009"}],"pads":["Xbox Controller"],"failed_encoders":[]},"crash":{"cause":"access violation","code":"0xc0000005","at":"melonDS.dll+0x12a4f0","uptime_secs":640,"last_fps":59.9},"log_tail":"INFO overlan_play::app: speed fps=\"59.9\"\nERROR the game stopped"}"#
+    } else {
+        r#"{"kind":"session","game":"Contra","console":"nes","versions":{"play":"0.16.0","core":"FCEUmm"},"machine":{"os":"Windows 10.0.26300"},"session":{"mode":"rollback","secs":1260,"frames":75600,"target_fps":60.1,"fps_median":60.0,"fps_low1":57.4,"peers":[{"name":"Luis","ping_ms":[38,95],"jitter_ms":2.1,"loss_permille":2,"route":"direct"}],"rollback":{"rewinds":412,"deepest":5,"stalled":3,"delay":2},"audio":{"underruns":0,"breaks":0}}}"#
+    };
+    Response::Report {
+        id: id.to_owned(),
+        json: json.to_owned(),
+        dump: Vec::new(),
     }
 }
 

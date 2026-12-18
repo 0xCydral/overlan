@@ -1,0 +1,607 @@
+//! The owner's view of the diagnostic reports their members sent (a view of
+//! the owner tools, see [`super::admin`]): a list by member and date, and a
+//! page that reads one report in plain words.
+//!
+//! The server keeps the reports; this screen asks for a page of the list
+//! and for one report at a time.
+
+use iced::widget::{column, container, row, space, text};
+use iced::{Alignment, Element, Length};
+use overlan_diag::{Kind, Report};
+use overlan_ipc::{AdminCommand, ReportInfo, ReportKind, RequestKind};
+use overlan_ui::icon::Icon;
+use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
+use overlan_ui::theme::{color, font};
+use overlan_ui::widget::button::{Size, Variant, button as ui_button};
+use overlan_ui::widget::property::{label, property, setting, settings_group, value};
+use overlan_ui::widget::skeleton::skeleton;
+
+use super::Ctx;
+use crate::action::{Action, Purpose};
+use crate::format;
+use crate::i18n::{Key, Lang};
+
+/// The newest lines of a log shown on the page (the saved file has all).
+const LOG_LINES: usize = 30;
+
+/// A report opened for reading.
+#[derive(Debug, Clone, PartialEq)]
+struct Open {
+    id: String,
+    member: String,
+    at: u64,
+    json: String,
+    dump: Vec<u8>,
+    /// The document, when this version of the app can read it.
+    report: Option<Report>,
+}
+
+/// The reports on the server, as far as they were fetched.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct State {
+    listing: Option<Listing>,
+    open: Option<Open>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Listing {
+    total: u32,
+    entries: Vec<ReportInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Msg {
+    Refresh,
+    More,
+    Open(String),
+    Close,
+    Save,
+}
+
+impl State {
+    /// The command that fills the list.
+    pub(crate) fn refresh() -> Action {
+        list(0)
+    }
+
+    /// Whether the list was fetched already.
+    pub(crate) fn loaded(&self) -> bool {
+        self.listing.is_some()
+    }
+
+    /// A page of the list arrived (`skip` reports were skipped).
+    pub(crate) fn set_listing(&mut self, skip: u32, total: u32, entries: Vec<ReportInfo>) {
+        match (&mut self.listing, skip) {
+            (Some(listing), skip) if skip > 0 => {
+                listing.total = total;
+                listing.entries.truncate(skip as usize);
+                listing.entries.extend(entries);
+            }
+            _ => self.listing = Some(Listing { total, entries }),
+        }
+    }
+
+    /// A report arrived to be read.
+    pub(crate) fn opened(&mut self, id: String, json: String, dump: Vec<u8>) {
+        let info = self
+            .listing
+            .as_ref()
+            .and_then(|l| l.entries.iter().find(|e| e.id == id));
+        self.open = Some(Open {
+            member: info.map(|e| e.member.clone()).unwrap_or_default(),
+            at: info.map_or(0, |e| e.at),
+            report: serde_json::from_str(&json).ok(),
+            id,
+            json,
+            dump,
+        });
+    }
+
+    pub(crate) fn update(&mut self, msg: Msg) -> Option<Action> {
+        match msg {
+            Msg::Refresh => Some(list(0)),
+            Msg::More => {
+                let shown = u32::try_from(self.listing.as_ref()?.entries.len()).ok()?;
+                Some(list(shown))
+            }
+            Msg::Open(id) => Some(Action::Send(
+                RequestKind::Admin {
+                    request: AdminCommand::GetReport { id: id.clone() },
+                },
+                Purpose::GetReport(id),
+            )),
+            Msg::Close => {
+                self.open = None;
+                None
+            }
+            Msg::Save => {
+                let open = self.open.as_ref()?;
+                Some(Action::SaveReport {
+                    id: open.id.clone(),
+                    json: open.json.clone(),
+                    dump: open.dump.clone(),
+                })
+            }
+        }
+    }
+}
+
+fn list(skip: u32) -> Action {
+    Action::Send(
+        RequestKind::Admin {
+            request: AdminCommand::ListReports { skip },
+        },
+        Purpose::ListReports(skip),
+    )
+}
+
+fn kind_name(lang: Lang, kind: ReportKind) -> &'static str {
+    lang.t(match kind {
+        ReportKind::Session => Key::ReportKindSession,
+        ReportKind::Crash => Key::ReportKindCrash,
+        ReportKind::Problem => Key::ReportKindProblem,
+    })
+}
+
+/// The view's content.
+pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    if let Some(open) = &state.open {
+        return detail(open, lang);
+    }
+    let loading = ctx.loading(|p| matches!(p, Purpose::ListReports(_)));
+    let refresh = ui_button(lang.t(Key::Refresh))
+        .size(Size::Small)
+        .icon(Icon::Refresh)
+        .loading_maybe(loading)
+        .on_press_maybe(loading.is_none().then_some(Msg::Refresh));
+    let intro = text(lang.t(Key::AdminReportsText))
+        .size(TEXT_BASE)
+        .color(color::TEXT_2)
+        .wrapping(text::Wrapping::WordOrGlyph);
+    let now = format::unix_now();
+    let body: Element<'a, Msg> = match &state.listing {
+        None if loading.is_some() => settings_group(vec![
+            container(column![skeleton(160, 12, ctx.seconds), skeleton(100, 10, ctx.seconds)].spacing(6))
+                .padding([SPACE_MD, 14.0])
+                .into(),
+        ]),
+        None => settings_group(vec![setting(lang.t(Key::NoData), "", space())]),
+        Some(listing) if listing.entries.is_empty() => settings_group(vec![setting(
+            lang.t(Key::ReportsEmpty),
+            lang.t(Key::ReportsEmptyText),
+            space(),
+        )]),
+        Some(listing) => {
+            let mut rows: Vec<Element<'a, Msg>> = listing
+                .entries
+                .iter()
+                .map(|entry| entry_row(entry, lang, now))
+                .collect();
+            if listing.entries.len() < listing.total as usize {
+                rows.push(
+                    container(
+                        ui_button(lang.t(Key::ReportsMore))
+                            .size(Size::Small)
+                            .loading_maybe(loading)
+                            .on_press_maybe(loading.is_none().then_some(Msg::More)),
+                    )
+                    .padding([SPACE_SM, 14.0])
+                    .into(),
+                );
+            }
+            settings_group(rows)
+        }
+    };
+    column![
+        intro,
+        row![space::horizontal(), refresh].align_y(Alignment::Center),
+        body
+    ]
+    .spacing(SPACE_MD)
+    .into()
+}
+
+fn entry_row(entry: &ReportInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
+    let what = if entry.game.is_empty() {
+        entry.member.clone()
+    } else {
+        format!("{} \u{b7} {}", entry.member, entry.game)
+    };
+    let when = format!(
+        "{} \u{b7} {}",
+        kind_name(lang, entry.kind),
+        format::ago(lang, now, entry.at)
+    );
+    setting(
+        what,
+        when,
+        ui_button(lang.t(Key::ReportsOpen))
+            .size(Size::Small)
+            .on_press(Msg::Open(entry.id.clone())),
+    )
+}
+
+fn detail(open: &Open, lang: Lang) -> Element<'_, Msg> {
+    let bar = row![
+        ui_button(lang.t(Key::ReportsBack))
+            .size(Size::Small)
+            .icon(Icon::Back)
+            .on_press(Msg::Close),
+        space::horizontal(),
+        ui_button(lang.t(Key::ReportsSave))
+            .size(Size::Small)
+            .variant(Variant::Primary)
+            .on_press(Msg::Save),
+    ]
+    .align_y(Alignment::Center);
+    let mut blocks = column![bar].spacing(SPACE_MD);
+    match &open.report {
+        Some(report) => {
+            blocks = blocks.push(facts(sections(lang, open, report)));
+            if let Some(log) = report.log_tail.as_deref().filter(|l| !l.is_empty()) {
+                blocks = blocks.push(log_block(lang, log));
+            }
+        }
+        None => {
+            blocks = blocks.push(
+                text(lang.t(Key::ReportUnreadable))
+                    .size(TEXT_BASE)
+                    .color(color::TEXT_2)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
+    }
+    blocks.into()
+}
+
+/// Label and value lines, in the order they are read.
+type Lines = Vec<(String, String)>;
+
+fn facts<'a>(lines: Lines) -> Element<'a, Msg> {
+    container(
+        column(
+            lines
+                .into_iter()
+                .map(|(name, text)| property(label(name), value(text)))
+                .collect::<Vec<_>>(),
+        )
+        .spacing(SPACE_SM),
+    )
+    .padding([SPACE_SM, 14.0])
+    .width(Length::Fill)
+    .style(overlan_ui::style::container::panel)
+    .into()
+}
+
+fn log_block(lang: Lang, log: &str) -> Element<'_, Msg> {
+    let lines: Vec<&str> = log.lines().collect();
+    let shown = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
+    column![
+        text(lang.t(Key::RdLog))
+            .size(TEXT_BASE)
+            .font(font::MEDIUM)
+            .color(color::TEXT),
+        container(
+            text(shown)
+                .size(TEXT_SMALL)
+                .font(font::MONO)
+                .color(color::TEXT_2)
+                .wrapping(text::Wrapping::WordOrGlyph)
+        )
+        .padding([SPACE_SM, 14.0])
+        .width(Length::Fill)
+        .style(overlan_ui::style::container::panel),
+    ]
+    .spacing(SPACE_SM)
+    .into()
+}
+/// The lines being gathered for a report's page: empty ones are left out.
+struct Gather {
+    lang: Lang,
+    lines: Lines,
+}
+
+impl Gather {
+    fn add(&mut self, key: Key, text: String) {
+        if !text.is_empty() {
+            self.lines.push((self.lang.t(key).to_owned(), text));
+        }
+    }
+}
+
+/// What a report says, in words.
+fn sections(lang: Lang, open: &Open, report: &Report) -> Lines {
+    let mut out = Gather {
+        lang,
+        lines: Vec::new(),
+    };
+    out.add(Key::RdMember, open.member.clone());
+    if open.at > 0 {
+        out.add(Key::RdWhen, format::ago(lang, format::unix_now(), open.at));
+    }
+    let kind = match report.kind {
+        Kind::Session => ReportKind::Session,
+        Kind::Crash => ReportKind::Crash,
+        Kind::Problem => ReportKind::Problem,
+    };
+    out.add(Key::RdKind, kind_name(lang, kind).to_owned());
+    out.add(Key::RdGame, report.game.clone());
+    out.add(Key::RdConsole, report.console.clone().unwrap_or_default());
+    if let Some(problem) = &report.problem {
+        out.add(Key::RdProblem, problem.clone());
+    }
+    if let Some(crash) = &report.crash {
+        crash_lines(&mut out, crash);
+    }
+    if let Some(session) = &report.session {
+        session_lines(&mut out, session);
+    }
+    for desync in &report.desyncs {
+        let (frame, sums) = (desync.frame.to_string(), desync.checksums.join(", "));
+        out.add(
+            Key::RdDesync,
+            lang.tf(Key::RdDesyncValue, &[("frame", &frame), ("sums", &sums)]),
+        );
+    }
+    machine_lines(&mut out, report);
+    out.lines
+}
+
+fn crash_lines(out: &mut Gather, crash: &overlan_diag::Crash) {
+    let lang = out.lang;
+    let mut what = crash.cause.clone();
+    if let Some(code) = &crash.code {
+        what = format!("{what} ({code})");
+    }
+    if let Some(at) = &crash.at {
+        what = lang.tf(Key::RdCrashAt, &[("what", &what), ("at", at)]);
+    }
+    out.add(Key::RdCrash, what);
+    out.add(Key::RdMessage, crash.message.clone().unwrap_or_default());
+    out.add(Key::RdRan, format::span(crash.uptime_secs));
+    out.add(Key::RdInDriver, crash.in_driver.clone().unwrap_or_default());
+    if let Some(fps) = crash.last_fps {
+        out.add(Key::RdLastFps, format!("{fps:.0}"));
+    }
+    if let Some(backtrace) = &crash.backtrace {
+        out.add(
+            Key::RdBacktrace,
+            backtrace.lines().take(12).collect::<Vec<_>>().join("\n"),
+        );
+    }
+}
+
+fn session_lines(out: &mut Gather, session: &overlan_diag::Session) {
+    let lang = out.lang;
+    out.add(Key::RdMode, session.mode.clone());
+    out.add(Key::RdLength, format::span(u64::from(session.secs)));
+    let (median, low, target) = (
+        format!("{:.1}", session.fps_median),
+        format!("{:.1}", session.fps_low1),
+        format!("{:.1}", session.target_fps),
+    );
+    out.add(
+        Key::RdFps,
+        lang.tf(
+            Key::RdFpsValue,
+            &[("median", &median), ("low", &low), ("target", &target)],
+        ),
+    );
+    for peer in &session.peers {
+        out.add(Key::RdPlayer, format!("{}: {}", peer.name, peer_line(lang, peer)));
+    }
+    if let Some(rollback) = &session.rollback {
+        let (rewinds, deepest) = (rollback.rewinds.to_string(), rollback.deepest.to_string());
+        let (stalled, delay) = (rollback.stalled.to_string(), rollback.delay.to_string());
+        out.add(
+            Key::RdRollback,
+            lang.tf(
+                Key::RdRollbackValue,
+                &[
+                    ("rewinds", &rewinds),
+                    ("deepest", &deepest),
+                    ("stalled", &stalled),
+                    ("delay", &delay),
+                ],
+            ),
+        );
+    }
+    let (underruns, breaks) = (
+        session.audio.underruns.to_string(),
+        session.audio.breaks.to_string(),
+    );
+    out.add(
+        Key::RdAudio,
+        lang.tf(
+            Key::RdAudioValue,
+            &[("underruns", &underruns), ("breaks", &breaks)],
+        ),
+    );
+    out.add(Key::RdEncoder, session.encoder.clone().unwrap_or_default());
+    out.add(Key::RdDecoder, session.decoder.clone().unwrap_or_default());
+    out.add(Key::RdFallbacks, session.fallbacks.join("; "));
+}
+
+fn machine_lines(out: &mut Gather, report: &Report) {
+    let lang = out.lang;
+    out.add(Key::RdOs, report.machine.os.clone());
+    let gpus: Vec<String> = report
+        .machine
+        .gpus
+        .iter()
+        .map(|g| match &g.driver {
+            Some(driver) => format!("{} ({driver})", g.name),
+            None => g.name.clone(),
+        })
+        .collect();
+    out.add(Key::RdGpu, gpus.join("; "));
+    out.add(
+        Key::RdRenderer,
+        report.machine.renderer.clone().unwrap_or_default(),
+    );
+    out.add(Key::RdPads, report.machine.pads.join("; "));
+    out.add(Key::RdFailedEncoders, report.machine.failed_encoders.join("; "));
+    let versions = &report.versions;
+    out.add(
+        Key::RdVersions,
+        lang.tf(
+            Key::RdVersionsValue,
+            &[
+                ("play", &versions.play),
+                ("app", versions.app.as_deref().unwrap_or("-")),
+                ("core", versions.core.as_deref().unwrap_or("-")),
+            ],
+        ),
+    );
+    if let Some(service) = &report.service {
+        let mut what = service.version.clone();
+        if let Some(transport) = &service.transport {
+            what = format!("{what}, {transport}");
+        }
+        if let Some(strict) = service.nat_strict {
+            what = format!(
+                "{what}, {}",
+                lang.t(if strict { Key::RdNatStrict } else { Key::RdNatOpen })
+            );
+        }
+        out.add(Key::RdService, what);
+    }
+}
+
+fn peer_line(lang: Lang, peer: &overlan_diag::PeerStats) -> String {
+    let mut parts = Vec::new();
+    if let Some((median, worst)) = peer.ping_ms {
+        parts.push(lang.tf(
+            Key::RdPing,
+            &[("median", &median.to_string()), ("worst", &worst.to_string())],
+        ));
+    }
+    if let Some(jitter) = peer.jitter_ms {
+        parts.push(lang.tf(Key::RdJitter, &[("ms", &format!("{jitter:.1}"))]));
+    }
+    if let Some(loss) = peer.loss_permille {
+        parts.push(lang.tf(Key::RdLoss, &[("permille", &loss.to_string())]));
+    }
+    if let Some(route) = &peer.route {
+        parts.push(route.clone());
+    }
+    parts.join(" \u{b7} ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(id: &str) -> ReportInfo {
+        ReportInfo {
+            id: id.into(),
+            node_id: 3,
+            member: "Ana".into(),
+            at: 100,
+            kind: ReportKind::Crash,
+            game: "Contra".into(),
+            dump_bytes: 10,
+        }
+    }
+
+    #[test]
+    fn pages_of_the_list_add_up_and_a_refresh_starts_over() {
+        let mut state = State::default();
+        state.set_listing(0, 3, vec![info("a"), info("b")]);
+        state.set_listing(2, 3, vec![info("c")]);
+        assert_eq!(state.listing.as_ref().map(|l| l.entries.len()), Some(3));
+        state.set_listing(0, 1, vec![info("z")]);
+        assert_eq!(state.listing.as_ref().map(|l| l.entries.len()), Some(1));
+    }
+
+    #[test]
+    fn asking_for_more_skips_what_is_shown() {
+        let mut state = State::default();
+        assert!(state.update(Msg::More).is_none());
+        state.set_listing(0, 5, vec![info("a"), info("b")]);
+        assert_eq!(state.update(Msg::More), Some(list(2)));
+    }
+
+    #[test]
+    fn a_report_is_opened_saved_and_closed() {
+        let mut state = State::default();
+        state.set_listing(0, 1, vec![info("3-ana/x_crash")]);
+        assert!(matches!(
+            state.update(Msg::Open("3-ana/x_crash".into())),
+            Some(Action::Send(_, Purpose::GetReport(_)))
+        ));
+        let mut crash = Report::new(Kind::Crash);
+        crash.game = "Contra".into();
+        crash.crash = Some(overlan_diag::Crash {
+            cause: "access violation".into(),
+            code: Some("0xc0000005".into()),
+            at: Some("core.dll+0x10".into()),
+            ..overlan_diag::Crash::default()
+        });
+        let json = serde_json::to_string(&crash).unwrap_or_default();
+        state.opened("3-ana/x_crash".into(), json.clone(), vec![1, 2, 3]);
+        let Some(Action::SaveReport {
+            id,
+            json: saved,
+            dump,
+        }) = state.update(Msg::Save)
+        else {
+            panic!("expected a save");
+        };
+        assert_eq!((id.as_str(), saved, dump), ("3-ana/x_crash", json, vec![1, 2, 3]));
+        let Some(open) = state.open.as_ref() else {
+            panic!("open");
+        };
+        let Some(report) = open.report.as_ref() else {
+            panic!("readable");
+        };
+        let lines = sections(Lang::En, open, report);
+        let text = lines
+            .iter()
+            .fold(String::new(), |all, (a, b)| all + &format!("{a}: {b}\n"));
+        assert!(text.contains("Ana"), "{text}");
+        assert!(
+            text.contains("access violation (0xc0000005) at core.dll+0x10"),
+            "{text}"
+        );
+        state.update(Msg::Close);
+        assert!(state.open.is_none());
+    }
+
+    #[test]
+    fn every_kind_of_report_reads_in_both_languages() {
+        let mut session = Report::new(Kind::Session);
+        session.session = Some(overlan_diag::Session {
+            mode: "rollback".into(),
+            secs: 600,
+            fps_median: 60.0,
+            fps_low1: 48.0,
+            target_fps: 60.1,
+            peers: vec![overlan_diag::PeerStats {
+                name: "Luis".into(),
+                ping_ms: Some((40, 90)),
+                jitter_ms: Some(2.5),
+                loss_permille: Some(3),
+                route: Some("direct".into()),
+            }],
+            rollback: Some(overlan_diag::Rollback::default()),
+            ..overlan_diag::Session::default()
+        });
+        for lang in Lang::ALL {
+            let open = Open {
+                id: "x".into(),
+                member: "Ana".into(),
+                at: 0,
+                json: String::new(),
+                dump: Vec::new(),
+                report: Some(session.clone()),
+            };
+            let lines = sections(lang, &open, &session);
+            assert!(
+                lines.iter().any(|(_, v)| v.contains("Luis") && v.contains("90")),
+                "{lang:?}"
+            );
+        }
+    }
+}

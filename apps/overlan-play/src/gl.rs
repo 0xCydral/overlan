@@ -12,6 +12,8 @@
 
 #![allow(unsafe_code)]
 
+mod shader;
+
 use std::ffi::CStr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -28,6 +30,8 @@ use raw_window_handle::HasWindowHandle;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+use self::shader::{Job, Program};
+use crate::filter::Filter;
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{HwRenderCallback, hw_kind};
 use crate::overlay::Layer;
@@ -66,8 +70,13 @@ pub(crate) struct GlPresenter {
     readback: Vec<u8>,
     /// The overlay's own framebuffer, its size and the layer version in it.
     overlay: Option<(glow::Framebuffer, glow::Texture, (i32, i32), u64)>,
-    /// A viewer's presenter: the picture's texture grows with the pictures.
-    viewer: bool,
+    /// The picture's texture grows with the pictures (a viewer's, or a core
+    /// that draws in software).
+    grows: bool,
+    /// How the picture is scaled to the window.
+    filter: Filter,
+    /// The filters' shader, when the graphics card took it.
+    shader: Option<Program>,
     /// Shows the card's decoder pictures without a copy (see `decoder::interop`).
     #[cfg(windows)]
     link: Link,
@@ -141,6 +150,13 @@ impl GlPresenter {
         // SAFETY: the context is current on this thread.
         let gl =
             unsafe { glow::Context::from_loader_function_cstr(|name| loader.get_proc_address(name).cast()) };
+        // SAFETY: the context is current on this thread; two string queries.
+        unsafe {
+            crate::diag::note_renderer(
+                &gl.get_parameter_string(glow::RENDERER),
+                &gl.get_parameter_string(glow::VENDOR),
+            );
+        }
         let lookup = display.clone();
         host::set_gl_loader(Box::new(move |name: &CStr| lookup.get_proc_address(name).cast()));
 
@@ -149,6 +165,13 @@ impl GlPresenter {
             i32::try_from(max.1.max(1)).unwrap_or(1024),
         );
         let (framebuffer, texture) = create_framebuffer(&gl, size, request.depth, request.stencil)?;
+        let shader = match Program::new(&gl) {
+            Ok(program) => Some(program),
+            Err(error) => {
+                tracing::info!("no picture filters: {error:#}");
+                None
+            }
+        };
         host::with(|h| h.hw_framebuffer = framebuffer.0.get());
         Ok((
             window,
@@ -162,7 +185,9 @@ impl GlPresenter {
                 bottom_left: request.bottom_left_origin,
                 readback: Vec::new(),
                 overlay: None,
-                viewer: false,
+                grows: false,
+                filter: Filter::Original,
+                shader,
                 #[cfg(windows)]
                 link: Link::Unknown,
                 #[cfg(windows)]
@@ -171,9 +196,10 @@ impl GlPresenter {
         ))
     }
 
-    /// Opens the window of a viewer, who has no core: plain OpenGL, with a
-    /// framebuffer of `max` pixels (it grows if a picture is bigger).
-    pub(crate) fn open_viewer(
+    /// Opens the window of a viewer, who has no core, or of a core that draws
+    /// in software: plain OpenGL, with a framebuffer of `max` pixels (it
+    /// grows if a picture is bigger).
+    pub(crate) fn open_plain(
         event_loop: &ActiveEventLoop,
         attributes: WindowAttributes,
         max: (u32, u32),
@@ -193,7 +219,7 @@ impl GlPresenter {
             debug_context: false,
         };
         let (window, mut presenter) = Self::open(event_loop, attributes, &request, max)?;
-        presenter.viewer = true;
+        presenter.grows = true;
         Ok((window, presenter))
     }
 
@@ -202,6 +228,17 @@ impl GlPresenter {
         if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
             self.surface.resize(&self.context, w, h);
         }
+    }
+
+    /// Whether picture filters can be used (the graphics card took the
+    /// filters' shader).
+    pub(crate) fn filters(&self) -> bool {
+        self.shader.is_some()
+    }
+
+    /// Chooses how the picture is scaled from the next one on.
+    pub(crate) fn set_filter(&mut self, filter: Filter) {
+        self.filter = filter;
     }
 
     /// Shows the core's last picture at `aspect`: the framebuffer, or the
@@ -239,10 +276,10 @@ impl GlPresenter {
         #[cfg(not(windows))]
         let card = {
             let _ = surface;
-            None::<(glow::Framebuffer, (i32, i32))>
+            None::<(glow::Framebuffer, glow::Texture, (i32, i32))>
         };
-        let (src_w, src_h) = card.map_or_else(|| self.picture_size(frame), |(_, size)| size);
-        let read_from = card.map_or(self.framebuffer, |(framebuffer, _)| framebuffer);
+        let (src_w, src_h) = card.map_or_else(|| self.picture_size(frame), |(_, _, size)| size);
+        let read_from = card.map_or(self.framebuffer, |(framebuffer, _, _)| framebuffer);
         let gl = &self.gl;
         let saved = Saved::capture(gl);
         // SAFETY: the context is current; names are this module's own.
@@ -254,23 +291,44 @@ impl GlPresenter {
             gl.clear(glow::COLOR_BUFFER_BIT);
             if src_w > 0 && src_h > 0 {
                 let (x, y, w, h) = fit(out_w, out_h, aspect);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read_from));
                 // Window coordinates grow upwards: a top-left picture is flipped.
                 let upright = self.bottom_left && !software && card.is_none();
-                let (dst_y0, dst_y1) = if upright { (y, y + h) } else { (y + h, y) };
-                gl.blit_framebuffer(
-                    0,
-                    0,
-                    src_w,
-                    src_h,
-                    x,
-                    dst_y0,
-                    x + w,
-                    dst_y1,
-                    glow::COLOR_BUFFER_BIT,
-                    glow::LINEAR,
-                );
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                let program = self.shader.as_ref().filter(|_| self.filter != Filter::Original);
+                if let Some(program) = program {
+                    let job = Job {
+                        filter: self.filter,
+                        texture: card.map_or(self.texture, |(_, texture, _)| texture),
+                        src: (src_w, src_h),
+                        tex: if card.is_some() { (src_w, src_h) } else { self.size },
+                        rect: (x, y, w, h),
+                        top_first: !upright,
+                        cell: window_cell(window),
+                    };
+                    let state = shader::Saved::capture(gl);
+                    state.free_unit(gl);
+                    program.draw(gl, &job);
+                    state.restore(gl);
+                } else {
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read_from));
+                    let (dst_y0, dst_y1) = if upright { (y, y + h) } else { (y + h, y) };
+                    gl.blit_framebuffer(
+                        0,
+                        0,
+                        src_w,
+                        src_h,
+                        x,
+                        dst_y0,
+                        x + w,
+                        dst_y1,
+                        glow::COLOR_BUFFER_BIT,
+                        if self.filter == Filter::Original {
+                            glow::NEAREST
+                        } else {
+                            glow::LINEAR
+                        },
+                    );
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                }
             }
         }
         self.draw_overlay(layer, out_w, out_h);
@@ -290,10 +348,13 @@ impl GlPresenter {
     }
 
     /// Locks `surface` for OpenGL and attaches it to a framebuffer to read
-    /// from, with its size; `None` when this graphics card cannot (then the
+    /// from (and the texture itself, for sampling), with its size; `None` when this graphics card cannot (then the
     /// decoder reads its pictures back instead).
     #[cfg(windows)]
-    fn lock_surface(&mut self, surface: &GpuPicture) -> Option<(glow::Framebuffer, (i32, i32))> {
+    fn lock_surface(
+        &mut self,
+        surface: &GpuPicture,
+    ) -> Option<(glow::Framebuffer, glow::Texture, (i32, i32))> {
         if matches!(self.link, Link::Unknown) {
             let display = self.display.clone();
             let loader = move |name: &CStr| display.get_proc_address(name).cast();
@@ -344,6 +405,7 @@ impl GlPresenter {
         }
         Some((
             framebuffer,
+            texture,
             (
                 i32::try_from(width).unwrap_or(0),
                 i32::try_from(height).unwrap_or(0),
@@ -449,7 +511,7 @@ impl GlPresenter {
 
     /// Puts a software picture (top row first) into the texture.
     fn upload(&mut self, frame: &Frame) {
-        if self.viewer {
+        if self.grows {
             self.grow(frame.width, frame.height);
         }
         let (w, h) = self.picture_size(frame);
@@ -736,6 +798,13 @@ fn fit(out_w: i32, out_h: i32, aspect: f32) -> (i32, i32, i32, i32) {
         (out_w, h.clamp(1, out_h))
     };
     ((out_w - w) / 2, (out_h - h) / 2, w, h)
+}
+
+/// Window pixels per cell of the CRT mask: one per physical pixel of a
+/// 1x screen, growing with a sharper one.
+#[allow(clippy::cast_possible_truncation)] // a scale factor is a small number
+fn window_cell(window: &Window) -> f32 {
+    window.scale_factor().round().max(1.0) as f32
 }
 
 #[cfg(test)]

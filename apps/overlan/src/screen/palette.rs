@@ -387,6 +387,7 @@ mod tests {
             size: 1,
             together: Console::Snes.together(),
             archive: None,
+            players: crate::play::players::Players::default(),
         }
     }
 

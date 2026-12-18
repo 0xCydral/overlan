@@ -65,7 +65,13 @@ pub(crate) mod input {
     use std::ffi::c_uint;
 
     pub(crate) const DEVICE_JOYPAD: c_uint = 1;
+    pub(crate) const DEVICE_MOUSE: c_uint = 2;
+    pub(crate) const MOUSE_LEFT: c_uint = 2;
+    pub(crate) const MOUSE_RIGHT: c_uint = 3;
+    pub(crate) const MOUSE_MIDDLE: c_uint = 6;
     pub(crate) const DEVICE_ANALOG: c_uint = 5;
+    /// The analog index of the right stick.
+    pub(crate) const STICK_RIGHT: c_uint = 1;
     /// A touch screen or mouse pointer (the DS touch screen).
     pub(crate) const DEVICE_POINTER: c_uint = 6;
     pub(crate) const POINTER_X: c_uint = 0;

@@ -3676,6 +3676,7 @@ dependencies = [
  "iced",
  "iced_runtime",
  "image",
+ "overlan-diag",
  "overlan-ipc",
  "overlan-lobby",
  "overlan-ui",
@@ -3771,6 +3772,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "overlan-diag"
+version = "0.16.0"
+dependencies = [
+ "flate2",
+ "overlan-proto",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "overlan-icon"
 version = "0.16.0"
 dependencies = [
@@ -3782,6 +3795,7 @@ dependencies = [
 name = "overlan-ipc"
 version = "0.16.0"
 dependencies = [
+ "base64 0.22.1",
  "overlan-update",
  "serde",
  "serde_json",
@@ -3821,6 +3835,7 @@ dependencies = [
  "clap",
  "cmake",
  "cpal",
+ "flate2",
  "fontdue",
  "ggrs",
  "glow",
@@ -3830,6 +3845,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "opus",
+ "overlan-diag",
  "overlan-ipc",
  "overlan-lobby",
  "png 0.18.1",
@@ -3847,6 +3863,13 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "winit",
+]
+
+[[package]]
+name = "overlan-players"
+version = "0.16.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
@@ -3909,6 +3932,7 @@ dependencies = [
  "if-addrs",
  "overlan-core",
  "overlan-crypto",
+ "overlan-diag",
  "overlan-ipc",
  "overlan-proto",
  "overlan-server",

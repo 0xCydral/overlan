@@ -953,6 +953,7 @@ impl Engine {
                 self.link.next_attempt = now;
             }
             Command::SetPreferences(prefs) => self.set_preferences(prefs, now),
+            Command::Report(request) => self.send_server(&ClientMessage::Report(request), now),
         }
     }
 
@@ -1682,6 +1683,7 @@ impl Engine {
                 self.out.push_back(Output::Event(Event::Removed));
             }
             ServerMessage::Pong(id) => self.link.stats.answered(id, now),
+            ServerMessage::Report(reply) => self.out.push_back(Output::Event(Event::Report(reply))),
             ServerMessage::NetworkRenamed(name) => {
                 if let Some(me) = self.me.as_mut() {
                     me.network_name.clone_from(&name);

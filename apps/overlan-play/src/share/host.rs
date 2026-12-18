@@ -10,7 +10,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{FrameRate, Heard, Listener, Member, Notice, Room};
+use overlan_lobby::{CAP_REJOIN, FrameRate, Heard, Listener, Member, NO_PORT, Notice, Room};
 
 use super::adpcm;
 use super::encoder::{Request, VideoEncoder};
@@ -28,8 +28,9 @@ use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
 use crate::nerd::{Hosting, Insight, Kind, Peer};
 use crate::pad::Pad;
+use crate::session::netsim::Udp;
 use crate::session::speed::{self, Rates, SpeedView};
-use crate::session::{News, PlayerView, Signal, Status};
+use crate::session::{News, PlayerView, SeatRow, Signal, Status};
 
 /// A viewer silent for this long has left (their seat in the room usually
 /// says so much sooner).
@@ -77,7 +78,12 @@ struct Viewer {
     /// Where their UDP packets come from (the room tells; they may first
     /// show up from elsewhere, see [`ShareHost::receive`]).
     addr: SocketAddr,
+    /// Their seat in the room (their number for the stream and the speeds).
     player: u8,
+    /// The controller port their buttons go to (`None`: just watching).
+    port: Option<u8>,
+    /// They can be told of controller changes ([`overlan_lobby::CAP_REJOIN`]).
+    rejoin: bool,
     name: String,
     /// Their accepted controls between emulator samples.
     input: SeatInput,
@@ -116,6 +122,10 @@ struct Viewer {
     pref: Preference,
     pref_seq: u8,
     told: Option<State>,
+    /// How they hold their Wii remote (a style byte, see [`wire::Packet::Remote`])
+    /// and the number of that choice; `None` until they or the host say.
+    remote: Option<u8>,
+    remote_seq: u8,
 }
 
 /// What a viewer asked for and gets, for the host's menu.
@@ -133,8 +143,10 @@ pub(crate) struct ViewerQuality {
 #[derive(Debug)]
 pub(crate) struct ShareHost {
     room: Room,
-    socket: UdpSocket,
+    socket: Udp,
     viewers: Vec<Viewer>,
+    /// The game plays Wii remotes and each viewer may choose how theirs is held.
+    remotes: bool,
     /// The main stream and the lighter one (see [`Which`]).
     streams: [Stream; 2],
     /// Whether the lighter stream is in use, and since when it has had no
@@ -162,6 +174,9 @@ pub(crate) struct ShareHost {
     /// Controller ports the game is set up for.
     ports: usize,
     name: String,
+    /// The controller port of each viewer that left a moment ago, for when
+    /// they come back to the seat held for them (by seat number).
+    kept: Vec<(u8, Option<u8>)>,
     news: Vec<News>,
     figures: Figures,
     /// The same counts since the start (the advanced panel).
@@ -313,6 +328,7 @@ impl ShareHost {
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
         super::roomy(&socket);
         socket.set_nonblocking(true)?;
+        let socket = Udp::new(socket);
         tracing::info!(port, ?quality, "sharing the screen");
         Ok(Self {
             room,
@@ -322,6 +338,7 @@ impl ShareHost {
             low_empty: None,
             low_banned: None,
             last_balance: None,
+            remotes: false,
             pixels: 0,
             frame: 0,
             shown: 0,
@@ -333,6 +350,7 @@ impl ShareHost {
             last_ping: None,
             epoch: Instant::now(),
             ports: 0,
+            kept: Vec::new(),
             name: name.to_owned(),
             news: Vec::new(),
             figures: Figures::new(Instant::now()),
@@ -365,6 +383,39 @@ impl ShareHost {
     #[allow(dead_code)]
     pub(crate) fn set_probe_limit(&mut self, limit: Duration) {
         self.probe_limit = limit;
+    }
+
+    /// The game plays Wii remotes: tells viewers they may choose how theirs
+    /// is held.
+    pub(crate) fn offer_remotes(&mut self) {
+        self.remotes = true;
+    }
+
+    /// The Wii remote style (a byte) each viewer holds on its controller port,
+    /// for the viewers that chose one.
+    pub(crate) fn viewer_remotes(&self) -> Vec<(u8, u8)> {
+        self.viewers
+            .iter()
+            .filter_map(|v| Some((v.port?, v.remote?)))
+            .collect()
+    }
+
+    /// The host holds the remote of the viewer on `port` another way: the
+    /// viewer is told, and its menu follows.
+    pub(crate) fn set_viewer_remote(&mut self, port: u8, style: u8) {
+        let Some(viewer) = self.viewers.iter_mut().find(|v| v.port == Some(port)) else {
+            return;
+        };
+        if viewer.remote == Some(style) {
+            return;
+        }
+        viewer.remote = Some(style);
+        viewer.remote_seq = viewer.remote_seq.wrapping_add(1);
+        let answer = Packet::Remote {
+            style,
+            seq: viewer.remote_seq,
+        };
+        let _ = self.socket.send_to(&answer.encode(), viewer.addr);
     }
 
     /// What each viewer gets, for the host's menu (by player number).
@@ -415,6 +466,24 @@ impl ShareHost {
     fn tell_all(&mut self, force: bool) {
         for index in 0..self.viewers.len() {
             self.tell(index, force);
+            if force {
+                self.remind_remote(index);
+            }
+        }
+    }
+
+    /// Says again how viewer `index`'s Wii remote is held (a viewer that
+    /// joined, or missed an answer, learns it here).
+    fn remind_remote(&self, index: usize) {
+        let viewer = &self.viewers[index];
+        if let Some(style) = viewer.remote
+            && viewer.caps & wire::CAP_REMOTE != 0
+        {
+            let packet = Packet::Remote {
+                style,
+                seq: viewer.remote_seq,
+            };
+            let _ = self.socket.send_to(&packet.encode(), viewer.addr);
         }
     }
 
@@ -475,7 +544,7 @@ impl ShareHost {
         self.relay_speeds(now);
         self.viewers
             .iter()
-            .map(|v| usize::from(v.player))
+            .filter_map(|v| v.port.map(|port| usize::from(port) + 1))
             .max()
             .unwrap_or(1)
             .max(2)
@@ -497,16 +566,21 @@ impl ShareHost {
     /// Supply the publication instant there to hold brief digital pulses.
     pub(crate) fn sample_pads(&mut self, external: Option<Instant>) -> Vec<(u8, Pad)> {
         let played = wire::wall_ms();
+        let now = Instant::now();
         let mut pads = Vec::with_capacity(self.viewers.len());
         for viewer in &mut self.viewers {
             let (pad, stamp) = match external {
-                Some(now) => viewer.input.external(now),
+                Some(at) => viewer.input.external(at),
                 None => viewer.input.sample(),
             };
             if let Some(stamp) = stamp {
                 self.figures.input.add(f64::from(played.wrapping_sub(stamp)));
             }
-            pads.push((viewer.player, pad));
+            // A viewer out of reach is not holding its last buttons down.
+            let silent = now.duration_since(viewer.seen) >= VIEWER_UNSTABLE;
+            if let Some(port) = viewer.port {
+                pads.push((port + 1, if silent { Pad::default() } else { pad }));
+            }
         }
         pads
     }
@@ -522,6 +596,13 @@ impl ShareHost {
             let seat = Listener::new(guest.stream)
                 .map_err(|error| tracing::warn!(%error, "cannot keep the viewer's seat"))
                 .ok();
+            // A viewer whose connection dropped and came back before the host
+            // noticed (the room hands it its own seat again) keeps its controller.
+            let carried = self
+                .viewers
+                .iter()
+                .find(|v| v.player == guest.player)
+                .map(|v| v.port);
             self.viewers.retain(|v| v.player != guest.player);
             // A viewer's port is fixed, so one that reconnects before its old
             // seat closed has the same address: the old seat must not catch
@@ -530,9 +611,16 @@ impl ShareHost {
                 stale.left = true;
             }
             self.news.push(News::Joined(name.clone()));
+            let port = match self.kept.iter().position(|(player, _)| *player == guest.player) {
+                Some(at) => self.kept.swap_remove(at).1,
+                None => carried.unwrap_or(Some(guest.player - 1)),
+            };
+            let rejoin = guest.caps & CAP_REJOIN != 0;
             self.viewers.push(Viewer {
                 addr: guest.udp,
                 player: guest.player,
+                port,
+                rejoin,
                 name,
                 input: SeatInput::default(),
                 challenge: rand::random(),
@@ -553,10 +641,15 @@ impl ShareHost {
                 pref: Preference::Auto,
                 pref_seq: 0,
                 told: None,
+                remote: None,
+                remote_seq: 0,
             });
             // A newcomer starts on the main stream, from a key picture.
             self.streams[0].key = true;
             self.roster_dirty = true;
+            // Everyone learns the newcomer's controller, so nobody keeps the
+            // one the seat's previous player had.
+            self.tell_ports();
         }
     }
 
@@ -585,13 +678,20 @@ impl ShareHost {
             let silent = now.duration_since(v.seen) >= VIEWER_TIMEOUT;
             if quit || silent {
                 tracing::info!(viewer = %v.addr, quit, "a viewer left");
-                left.push((v.player, v.name.clone()));
+                left.push((v.player, v.port, v.name.clone(), v.addr));
                 return false;
             }
             true
         });
-        for (player, name) in left {
-            self.room.release(player);
+        for (player, port, name, addr) in left {
+            self.kept.retain(|(seat, _)| *seat != player);
+            if self.viewers.iter().any(|v| v.addr == addr) {
+                // They are back in another seat: nobody to keep this one for.
+                self.room.release(player);
+            } else {
+                self.room.release_held(player);
+                self.kept.push((player, port));
+            }
             self.rates.forget(player);
             self.news.push(News::Left(name));
             self.roster_dirty = true;
@@ -945,6 +1045,24 @@ impl ShareHost {
                     viewer.pref = pref;
                     viewer.pref_seq = seq;
                 }
+                Some(Packet::Remote { style, seq }) if self.remotes => {
+                    viewer.caps |= wire::CAP_REMOTE;
+                    // A number already heard is a repeat, not a new choice.
+                    if viewer.remote.is_none() || viewer.remote_seq != seq {
+                        viewer.remote = Some(style);
+                        viewer.remote_seq = seq;
+                        tracing::info!(
+                            player = viewer.player,
+                            style,
+                            "a viewer chose how to hold its Wii remote"
+                        );
+                    }
+                    let answer = Packet::Remote {
+                        style: viewer.remote.unwrap_or(style),
+                        seq: viewer.remote_seq,
+                    };
+                    let _ = self.socket.send_to(&answer.encode(), viewer.addr);
+                }
                 Some(Packet::Pong { stamp }) => {
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
                 }
@@ -1149,7 +1267,9 @@ impl ShareHost {
                 .encoder
                 .as_ref()
                 .is_some_and(VideoEncoder::recovers);
-        (if recovers { wire::CAP_RECOVER } else { 0 }) | wire::CAP_QUALITY
+        (if recovers { wire::CAP_RECOVER } else { 0 })
+            | wire::CAP_QUALITY
+            | if self.remotes { wire::CAP_REMOTE } else { 0 }
     }
 
     /// Whether a viewer's reports speak for the stream it follows: not when
@@ -1629,6 +1749,90 @@ impl ShareHost {
         }
     }
 
+    /// Tells every viewer that can understand it where each of them plays.
+    fn tell_ports(&mut self) {
+        let top = self
+            .viewers
+            .iter()
+            .map(|v| usize::from(v.player))
+            .max()
+            .unwrap_or(1);
+        let mut ports = vec![NO_PORT; top];
+        ports[0] = 0;
+        for viewer in &self.viewers {
+            ports[usize::from(viewer.player) - 1] = viewer.port.unwrap_or(NO_PORT);
+        }
+        let notice = Notice::Seats { frame: 0, ports };
+        for viewer in self.viewers.iter_mut().filter(|v| v.rejoin) {
+            if let Some(seat) = &mut viewer.seat {
+                let _ = seat.send(&notice);
+            }
+        }
+    }
+
+    /// Each viewer and the controller they play on, for the host's menu
+    /// (the host always plays on the first).
+    pub(crate) fn seat_rows(&self) -> Vec<SeatRow> {
+        self.seated()
+            .into_iter()
+            .map(|index| SeatRow {
+                name: self.viewers[index].name.clone(),
+                me: false,
+                port: self.viewers[index].port,
+            })
+            .collect()
+    }
+
+    /// Viewers in the order of their seats.
+    fn seated(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.viewers.len()).collect();
+        order.sort_by_key(|&i| self.viewers[i].player);
+        order
+    }
+
+    /// Moves the `row`th viewer of [`seat_rows`](Self::seat_rows) to the next
+    /// (or previous) controller after the host's, watching being the one
+    /// after the last. A viewer already there takes the one left.
+    pub(crate) fn move_seat(&mut self, row: usize, forward: bool) {
+        let Some(&index) = self.seated().get(row) else {
+            return;
+        };
+        let capacity = (self.viewers.len() + 1).clamp(2, host::MAX_PORTS);
+        let ring: Vec<Option<u8>> = std::iter::once(None)
+            .chain((1..capacity).filter_map(|p| u8::try_from(p).ok()).map(Some))
+            .collect();
+        let at = ring
+            .iter()
+            .position(|p| *p == self.viewers[index].port)
+            .unwrap_or(0);
+        let next = if forward {
+            (at + 1) % ring.len()
+        } else {
+            (at + ring.len() - 1) % ring.len()
+        };
+        let target = ring[next];
+        let left = self.viewers[index].port;
+        if let Some(target) = target
+            && let Some(other) = self.viewers.iter().position(|v| v.port == Some(target))
+        {
+            self.viewers[other].port = left;
+            self.announce_port(other);
+        }
+        self.viewers[index].port = target;
+        self.announce_port(index);
+        self.tell_ports();
+    }
+
+    /// Tells the host's own screen that viewer `index` plays elsewhere now.
+    fn announce_port(&mut self, index: usize) {
+        let viewer = &self.viewers[index];
+        self.news.push(News::Seat {
+            name: viewer.name.clone(),
+            me: false,
+            port: viewer.port,
+        });
+    }
+
     /// The host and every viewer.
     pub(crate) fn players(&self) -> Vec<PlayerView> {
         let now = Instant::now();
@@ -1641,7 +1845,7 @@ impl ShareHost {
         let mut viewers: Vec<&Viewer> = self.viewers.iter().collect();
         viewers.sort_by_key(|v| v.player);
         players.extend(viewers.into_iter().map(|v| PlayerView {
-            number: usize::from(v.player),
+            number: v.port.map_or(0, |port| usize::from(port) + 1),
             name: v.name.clone(),
             me: false,
             signal: if now.duration_since(v.seen) >= VIEWER_UNSTABLE {
@@ -1679,6 +1883,18 @@ impl ShareHost {
                 .collect(),
             hosting: Some(hosting),
             ..Insight::default()
+        }
+    }
+}
+
+/// Ending the game tells the viewers it is over, so they do not wait for it
+/// to come back the way they would after a dropped connection.
+impl Drop for ShareHost {
+    fn drop(&mut self) {
+        for viewer in &mut self.viewers {
+            if let Some(seat) = &mut viewer.seat {
+                let _ = seat.send(&Notice::End);
+            }
         }
     }
 }

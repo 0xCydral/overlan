@@ -9,6 +9,7 @@
 
 pub(crate) mod nerd;
 mod pads;
+mod seats;
 #[cfg(test)]
 mod snapshots;
 mod text;
@@ -17,9 +18,10 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use self::text::{Fonts, Weight};
+use crate::filter::Filter;
 use crate::i18n::{Key, t, tf, tn};
 use crate::session::speed::{Pace, SpeedView};
-use crate::session::{PlayerView, Signal, Status};
+use crate::session::{PlayerView, SeatRow, Signal, Status};
 use crate::settings::Settings;
 use crate::share::preference::Preference;
 use crate::share::quality::Quality;
@@ -76,14 +78,22 @@ pub(crate) enum Item {
     Quality,
     /// The quality a viewer gets from the host.
     WatchQuality,
+    /// How the picture is scaled to the window.
+    Filter,
     ShowPlayers,
     ShowFps,
     Nerd,
     RunAhead,
     Fullscreen,
     Controls,
+    /// "Report a problem" (only when diagnostics are on).
+    Report,
     /// "Configurar mando".
     PadSetup,
+    /// Who plays on which controller (the host's).
+    Seats,
+    /// How the Wii remote of port `.0` (0-based) is held.
+    Wiimote(u8),
     Quit,
 }
 
@@ -98,6 +108,10 @@ pub(crate) enum Page {
     Pads,
     /// Asking a controller for its buttons.
     Learn,
+    /// Who plays on which controller.
+    Seats,
+    /// One line about a problem, to send to the network's owner.
+    Report,
 }
 
 /// The open menu.
@@ -127,6 +141,8 @@ pub(crate) struct Facts {
     /// How fast each player's game runs (empty when playing alone).
     pub(crate) speeds: Vec<SpeedView>,
     pub(crate) settings: Settings,
+    /// The picture filter in use.
+    pub(crate) filter: Filter,
     /// The menu's entries (they depend on the session).
     pub(crate) items: Vec<Item>,
     pub(crate) menu: Option<Menu>,
@@ -141,12 +157,18 @@ pub(crate) struct Facts {
     pub(crate) controllers: Option<Vec<String>>,
     /// The controllers, for the page that sets them up.
     pub(crate) pads: Vec<PadRow>,
+    /// Who plays on which controller (the host's menu).
+    pub(crate) seats: Vec<SeatRow>,
     /// "Configurar mando" asking for a button, when it does.
     pub(crate) wizard: Option<crate::gamepad::wizard::View>,
     /// The advanced panel, when it is on (refreshed a few times a second).
     pub(crate) nerd: Option<std::sync::Arc<nerd::View>>,
     /// What the menu says about the picture quality (only while it is open).
     pub(crate) quality: QualityNote,
+    /// What the player has written on the report page.
+    pub(crate) report: String,
+    /// How each player holds the Wii remote (empty unless this is a Wii game).
+    pub(crate) styles: Vec<crate::wiimote::Style>,
 }
 
 /// The lines under the menu's entries about the shared picture: what a
@@ -240,10 +262,10 @@ impl Overlay {
             painter.menu(facts, menu, scene.toasts.last().map(String::as_str));
         } else if lobby {
             painter.lobby(facts);
-        } else if let Some((title, message, tone)) = banner(&facts.status)
+        } else if let Some((title, lines, tone)) = banner(&facts.status)
             && (facts.fresh || !matches!(facts.status, Status::Left))
         {
-            painter.banner(title, message, tone);
+            painter.banner(&title, &lines, tone);
         }
         if !lobby && facts.menu.is_none() && facts.settings.show_players && facts.players.len() > 1 {
             painter.players(&facts.players);
@@ -265,18 +287,50 @@ impl Overlay {
     }
 }
 
-/// The message for a status that needs one: title, text and colour.
-fn banner(status: &Status) -> Option<(&'static str, &'static str, u32)> {
-    Some(match status {
-        Status::Connecting => (t(Key::ConnectingTitle), t(Key::ConnectingBody), color::ACCENT),
-        Status::Waiting => (t(Key::WaitingTitle), t(Key::WaitingBody), color::ACCENT),
-        Status::Unstable => (t(Key::UnstableTitle), t(Key::UnstableBody), color::WARN),
-        Status::Left => (t(Key::LeftTitle), t(Key::LeftBody), color::MUTED),
-        Status::Closed => (t(Key::ClosedTitle), t(Key::ClosedBody), color::DANGER),
-        Status::HostLeft => (t(Key::HostLeftTitle), t(Key::HostLeftBody), color::MUTED),
-        Status::Desynced => (t(Key::DesyncedTitle), t(Key::DesyncedBody), color::DANGER),
-        _ => return None,
-    })
+/// The message for a status that needs one: title, lines of text and colour.
+fn banner(status: &Status) -> Option<(String, Vec<String>, u32)> {
+    let plain = |title: Key, body: Key, tone| Some((t(title).to_owned(), vec![t(body).to_owned()], tone));
+    match status {
+        Status::Connecting => plain(Key::ConnectingTitle, Key::ConnectingBody, color::ACCENT),
+        Status::Waiting => plain(Key::WaitingTitle, Key::WaitingBody, color::ACCENT),
+        Status::Unstable => plain(Key::UnstableTitle, Key::UnstableBody, color::WARN),
+        Status::Stalled { name, seconds } => Some((
+            tf(Key::StalledTitle, &[("name", name)]),
+            vec![seconds.map_or_else(|| t(Key::StalledBodySoon).to_owned(), |n| tn(Key::StalledBody, n))],
+            color::WARN,
+        )),
+        Status::Left => plain(Key::LeftTitle, Key::LeftBody, color::MUTED),
+        Status::Closed => plain(Key::ClosedTitle, Key::ClosedBody, color::DANGER),
+        Status::HostLeft => plain(Key::HostLeftTitle, Key::HostLeftBody, color::MUTED),
+        Status::Desynced => plain(Key::DesyncedTitle, Key::DesyncedBody, color::DANGER),
+        Status::Resuming => plain(Key::ResumingTitle, Key::ResumingBody, color::ACCENT),
+        Status::Reconnecting { secs } => Some((
+            t(Key::ReconnectingTitle).to_owned(),
+            vec![tf(Key::ReconnectingBody, &[("secs", &secs.to_string())])],
+            color::WARN,
+        )),
+        Status::Paused {
+            waiting,
+            secs,
+            decides,
+        } => Some((
+            tf(Key::PausedTitle, &[("names", &elide(&waiting.join(", "), 40))]),
+            vec![
+                t(if *decides {
+                    Key::PausedBodyHost
+                } else {
+                    Key::PausedBodyGuest
+                })
+                .to_owned(),
+                tf(
+                    Key::PausedCountdown,
+                    &[("time", &format!("{}:{:02}", secs / 60, secs % 60))],
+                ),
+            ],
+            color::WARN,
+        )),
+        _ => None,
+    }
 }
 
 /// "Yes" or "No".
@@ -310,6 +364,10 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
             t(Key::MenuPictureQuality),
             format!("‹  {}  ›", settings.quality.label()),
         ),
+        Item::Filter => (
+            t(Key::MenuPictureFilter),
+            format!("‹  {}  ›", facts.filter.label()),
+        ),
         Item::WatchQuality => (
             t(Key::MenuPictureQuality),
             if facts.quality.unavailable {
@@ -342,6 +400,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
         ),
         Item::Fullscreen => (t(Key::MenuFullscreen), yes_no(facts.fullscreen).to_owned()),
         Item::Controls => (t(Key::MenuControls), String::new()),
+        Item::Report => (t(Key::MenuReport), String::new()),
         Item::PadSetup => (
             t(Key::MenuPadSetup),
             match facts.pads.len() {
@@ -350,6 +409,21 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
                 n => tn(Key::PadsMany, n),
             },
         ),
+        Item::Seats => (t(Key::MenuSeats), tn(Key::SeatsCount, facts.seats.len())),
+        Item::Wiimote(port) => {
+            let style = facts.styles.get(usize::from(port)).copied().unwrap_or_default();
+            let value = format!("‹  {}  ›", t(style.key()));
+            // Everyone at a shared screen has a remote: say whose it is.
+            let value = if facts.styles.len() > 1 {
+                format!(
+                    "{} \u{b7} {value}",
+                    tn(Key::DefaultPlayerName, u32::from(port) + 1)
+                )
+            } else {
+                value
+            };
+            (t(Key::MenuWiimote), value)
+        }
         Item::Quit => (t(Key::MenuQuit), String::new()),
     }
 }
@@ -608,17 +682,21 @@ impl Painter<'_> {
         }
     }
 
-    /// A centred message.
-    fn banner(&mut self, title: &str, message: &str, tone: u32) {
+    /// A centred message: a title and lines of text.
+    fn banner(&mut self, title: &str, lines: &[String], tone: u32) {
         let (w, h) = self.window();
-        let text_w = self
-            .width(title, 17.0, Weight::Bold)
-            .max(self.width(message, 14.0, Weight::Regular));
+        let mut text_w = self.width(title, 17.0, Weight::Bold);
+        for line in lines {
+            text_w = text_w.max(self.width(line, 14.0, Weight::Regular));
+        }
+        let text_w = text_w.min(w - self.px(72.0));
+        let rows = i32::try_from(lines.len()).unwrap_or(1).max(1);
+        let height = self.px(60.0) + self.px(28.0) * rows;
         let rect = Rect {
             x: (w - text_w) / 2 - self.px(24.0),
-            y: h / 2 - self.px(44.0),
+            y: h / 2 - height / 2,
             w: text_w + self.px(48.0),
-            h: self.px(88.0),
+            h: height,
         };
         self.panel(rect);
         self.fill(
@@ -638,14 +716,17 @@ impl Painter<'_> {
             Weight::Bold,
             color::TEXT,
         );
-        self.text(
-            rect.x + self.px(24.0),
-            rect.y + self.px(64.0),
-            message,
-            14.0,
-            Weight::Regular,
-            color::TEXT_2,
-        );
+        for (index, line) in lines.iter().enumerate() {
+            let baseline = rect.y + self.px(64.0) + self.px(26.0) * i32::try_from(index).unwrap_or(0);
+            self.text(
+                rect.x + self.px(24.0),
+                baseline,
+                line,
+                14.0,
+                Weight::Regular,
+                color::TEXT_2,
+            );
+        }
     }
 
     /// The waiting room.
@@ -782,18 +863,89 @@ impl Painter<'_> {
         self.text(left, top + self.px(24.0), &hint, 14.0, Weight::Bold, colour);
     }
 
+    /// "Report a problem": one line of the player's words, sent with the
+    /// numbers of this game to the network's owner.
+    fn report_page(&mut self, facts: &Facts) {
+        let (w, h) = self.window();
+        let width = self.px(480.0).min(w - self.px(24.0));
+        let height = self.px(216.0);
+        let rect = Rect {
+            x: (w - width) / 2,
+            y: ((h - height) / 2).max(0),
+            w: width,
+            h: height,
+        };
+        self.panel(rect);
+        let left = rect.x + self.px(24.0);
+        let inner = rect.w - self.px(48.0);
+        self.text(
+            left,
+            rect.y + self.px(38.0),
+            t(Key::MenuReport),
+            18.0,
+            Weight::Bold,
+            color::TEXT,
+        );
+        self.text(
+            left,
+            rect.y + self.px(62.0),
+            t(Key::ReportHelp),
+            13.0,
+            Weight::Regular,
+            color::TEXT_2,
+        );
+        self.text(
+            left,
+            rect.y + self.px(80.0),
+            t(Key::ReportHelpMore),
+            13.0,
+            Weight::Regular,
+            color::TEXT_2,
+        );
+        let field = Rect {
+            x: left,
+            y: rect.y + self.px(100.0),
+            w: inner,
+            h: self.px(40.0),
+        };
+        self.fill(field, color::RAISED);
+        // The end of what was written is what shows, with a caret.
+        let mut shown = format!("{}|", facts.report);
+        while self.width(&shown, 14.0, Weight::Regular) > field.w - self.px(24.0) {
+            shown.remove(0);
+        }
+        self.text(
+            field.x + self.px(12.0),
+            field.y + self.px(25.0),
+            &shown,
+            14.0,
+            Weight::Regular,
+            color::TEXT,
+        );
+        self.text(
+            left,
+            rect.y + rect.h - self.px(18.0),
+            t(Key::ReportHint),
+            13.0,
+            Weight::Regular,
+            color::MUTED,
+        );
+    }
+
     /// The menu (or its controls page).
     #[allow(clippy::too_many_lines)] // one panel, drawn top to bottom
     fn menu(&mut self, facts: &Facts, menu: Menu, notice: Option<&str>) {
         let (w, h) = self.window();
         match menu.page {
             Page::Pads => return self.pads_page(facts, menu),
+            Page::Seats => return self.seats_page(facts, menu),
             Page::Learn => {
                 if let Some(view) = &facts.wizard {
                     self.learn_page(view);
                 }
                 return;
             }
+            Page::Report => return self.report_page(facts),
             Page::Entries | Page::Controls => {}
         }
         let items = i32::try_from(facts.items.len()).unwrap_or(0);
@@ -977,7 +1129,13 @@ impl Painter<'_> {
 
 /// A player's line: name, ping text and the colour of their dot.
 fn player_line(player: &PlayerView) -> (String, String, u32) {
-    let mut name = format!("{}  {}", player.number, elide(&player.name, 20));
+    // A player who only watches has no number.
+    let number = if player.number == 0 {
+        "\u{2013}".to_owned()
+    } else {
+        player.number.to_string()
+    };
+    let mut name = format!("{number}  {}", elide(&player.name, 20));
     if player.me {
         name = format!("{name} {}", t(Key::YouTag));
     }
@@ -996,7 +1154,12 @@ fn player_line(player: &PlayerView) -> (String, String, u32) {
 /// A line of the speeds panel: who, their frames per second and its colour
 /// (plain at full speed, amber when clearly behind, red when far behind).
 fn speed_line(speed: &SpeedView) -> (String, String, u32) {
-    let mut name = format!("{}  {}", speed.number, elide(&speed.name, 16));
+    let number = if speed.number == 0 {
+        "\u{2013}".to_owned()
+    } else {
+        speed.number.to_string()
+    };
+    let mut name = format!("{number}  {}", elide(&speed.name, 16));
     if speed.me {
         name = format!("{name} {}", t(Key::YouTag));
     }
@@ -1030,14 +1193,56 @@ fn elide(text: &str, max: usize) -> String {
     cut
 }
 
-/// The menu entries for a session: the picture quality only when sharing or
-/// watching a shared screen.
-pub(crate) fn items(sharing: bool, watching: bool) -> Vec<Item> {
+/// Where this PC's picture comes from, which decides the quality entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Screen {
+    /// The game runs here and nobody watches it: no quality entry.
+    #[default]
+    Own,
+    /// This PC shares its screen: the picture quality it sends.
+    Sharing,
+    /// This PC watches a shared screen: the picture quality it asks for.
+    Watching,
+}
+
+/// What a session adds to the menu beyond the entries every game has.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Offers {
+    pub(crate) screen: Screen,
+    /// The host can move players between controllers.
+    pub(crate) seats: bool,
+    /// The picture filter can be chosen (OpenGL draws the picture).
+    pub(crate) filters: bool,
+    /// Problems can be reported to the network's owner.
+    pub(crate) reporting: bool,
+    /// Players holding a Wii remote, one menu row each to choose how.
+    pub(crate) wiimotes: usize,
+    /// A viewer's own controller port, when the host lets it choose how its
+    /// Wii remote is held.
+    pub(crate) my_remote: Option<u8>,
+}
+
+/// The menu entries for a session.
+pub(crate) fn items(offers: Offers) -> Vec<Item> {
+    let Offers {
+        screen,
+        seats,
+        filters,
+        reporting,
+        wiimotes,
+        my_remote,
+    } = offers;
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
-    if sharing {
-        items.push(Item::Quality);
-    } else if watching {
-        items.push(Item::WatchQuality);
+    match screen {
+        Screen::Sharing => items.push(Item::Quality),
+        Screen::Watching => items.push(Item::WatchQuality),
+        Screen::Own => {}
+    }
+    if seats {
+        items.push(Item::Seats);
+    }
+    if filters {
+        items.push(Item::Filter);
     }
     items.extend([
         Item::ShowPlayers,
@@ -1046,9 +1251,18 @@ pub(crate) fn items(sharing: bool, watching: bool) -> Vec<Item> {
         Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
-        Item::PadSetup,
-        Item::Quit,
     ]);
+    if reporting {
+        items.push(Item::Report);
+    }
+    items.push(Item::PadSetup);
+    items.extend(
+        (0..wiimotes)
+            .filter_map(|port| u8::try_from(port).ok())
+            .map(Item::Wiimote),
+    );
+    items.extend(my_remote.map(Item::Wiimote));
+    items.push(Item::Quit);
     items
 }
 
@@ -1147,9 +1361,14 @@ mod tests {
             ],
             speeds: Vec::new(),
             settings: Settings::default(),
-            items: items(false, false),
+            items: items(Offers {
+                filters: true,
+                ..Offers::default()
+            }),
+            filter: Filter::Original,
             menu: None,
             fullscreen: false,
+            seats: Vec::new(),
             paused: false,
             fresh: true,
             controllers: Some(vec!["DualSense".into()]),
@@ -1160,6 +1379,8 @@ mod tests {
             wizard: None,
             nerd: None,
             quality: QualityNote::default(),
+            report: String::new(),
+            styles: Vec::new(),
         }
     }
 
@@ -1237,9 +1458,39 @@ mod tests {
             viewer_note(&QualityView::default()).lines[0],
             "Recibes esperando la imagen…"
         );
-        assert_eq!(items(false, true)[3], Item::WatchQuality);
-        assert_eq!(items(true, false)[3], Item::Quality);
-        assert!(!items(false, false).contains(&Item::WatchQuality));
+        assert_eq!(
+            items(Offers {
+                screen: Screen::Watching,
+                ..Offers::default()
+            })[3],
+            Item::WatchQuality
+        );
+        assert_eq!(
+            items(Offers {
+                screen: Screen::Sharing,
+                ..Offers::default()
+            })[3],
+            Item::Quality
+        );
+        assert!(!items(Offers::default()).contains(&Item::WatchQuality));
+        let wii = items(Offers {
+            wiimotes: 2,
+            ..Offers::default()
+        });
+        assert_eq!(
+            wii[wii.len() - 3..],
+            [Item::Wiimote(0), Item::Wiimote(1), Item::Quit]
+        );
+        assert!(
+            !items(Offers::default())
+                .iter()
+                .any(|i| matches!(i, Item::Wiimote(_)))
+        );
+        let viewer = items(Offers {
+            my_remote: Some(2),
+            ..Offers::default()
+        });
+        assert_eq!(viewer[viewer.len() - 2..], [Item::Wiimote(2), Item::Quit]);
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 

@@ -468,6 +468,7 @@ mod tests {
             me: None,
             transport: Some(transport),
             server_quality: ipc::Quality::default(),
+            reports: false,
             server_address: None,
             public_address: None,
             nat_strict: None,

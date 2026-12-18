@@ -161,6 +161,41 @@ pub(crate) fn set_data_dir(dir: &std::path::Path) {
     let _ = dir;
 }
 
+/// The graphics cards and their drivers (dotted version), for diagnostic
+/// reports.
+pub(crate) fn graphics_cards() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        gpu::cards()
+            .into_iter()
+            .map(|card| (card.name, gpu::dotted(&card.driver)))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// What the encoder test notes say, for diagnostic reports: the encoders
+/// an earlier run died in, and the one this program is inside right now.
+pub(crate) fn encoder_notes() -> (Vec<String>, Option<String>) {
+    #[cfg(windows)]
+    {
+        let me = std::process::id();
+        let mut dead = Vec::new();
+        let mut here = None;
+        for (name, pid) in probe::notes(&probe::dir()) {
+            if pid == Some(me) {
+                here = Some(name);
+            } else {
+                dead.push(name);
+            }
+        }
+        (dead, here)
+    }
+    #[cfg(not(windows))]
+    (Vec::new(), None)
+}
+
 enum Backend {
     Cpu(Box<Cpu>),
     #[cfg(windows)]
@@ -654,6 +689,7 @@ mod hardware {
                 Err(error) => {
                     let reason = format!("{error:#}");
                     tracing::info!(width, height, encoder = %kind, %reason, "video encoder: unsuitable");
+                    crate::diag::note_fallback(&kind.to_string(), &reason);
                     rule_out(kind, &reason);
                 }
             }

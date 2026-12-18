@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 use overlan_crypto::session::random_index;
 use overlan_crypto::token::Token;
 use overlan_ipc::{
-    AdminCommand, ConnectionPrefs, Endpoint, Event, FailureCode, PathChoice, Reader, Request, RequestKind,
-    Response, ServiceMessage, Snapshot, Status, Transport, TransportChoice, Writer,
+    AdminCommand, ConnectionPrefs, Endpoint, Event, FailureCode, PathChoice, Reader, ReportKind,
+    ReportUpload, Request, RequestKind, Response, ServiceMessage, Snapshot, Status, Transport,
+    TransportChoice, Writer,
 };
 use overlan_proto::invite::Invite;
 use overlan_proto::ipv4::Ipv4Net;
 use overlan_server::net::{self, ListenConfig};
+use overlan_server::reports::ReportConfig;
 use overlan_server::{ServerCore, State, StateStore};
 use overlan_service::updater::{Launcher, Source};
 use overlan_service::{Config, Interface, Options, Platform, Protection, UpdateSetup};
@@ -94,6 +96,12 @@ struct Server {
 }
 
 async fn start_server() -> Server {
+    start_server_with(false).await
+}
+
+/// A server that takes diagnostic reports when `reports` (into `reports` in
+/// its folder).
+async fn start_server_with(reports: bool) -> Server {
     let dir = std::env::temp_dir().join(unique("server"));
     let probe = ok(UdpSocket::bind("127.0.0.1:0").await);
     let addr = ok(probe.local_addr());
@@ -108,7 +116,10 @@ async fn start_server() -> Server {
         network_name: "Friday LAN".into(),
     };
     let bootstrap_code = ok(bootstrap_invite.to_code());
-    let core = ServerCore::new(state, Instant::now());
+    let mut core = ServerCore::new(state, Instant::now());
+    if reports {
+        core.enable_reports(ReportConfig::new(dir.join("reports")));
+    }
     let (stop, stopped) = oneshot::channel::<()>();
     let config = ListenConfig {
         udp: addr,
@@ -159,6 +170,15 @@ async fn start_device_with(updates: Option<UpdateSetup>) -> Device {
 }
 
 async fn start_device_on(updates: Option<UpdateSetup>, platform: MemoryPlatform) -> Device {
+    // Other programs' games must not hold the tests back.
+    start_device_full(updates, platform, || false).await
+}
+
+async fn start_device_full(
+    updates: Option<UpdateSetup>,
+    platform: MemoryPlatform,
+    game_open: fn() -> bool,
+) -> Device {
     let dir = std::env::temp_dir().join(unique("service"));
     #[cfg(windows)]
     let endpoint = Endpoint::at(format!(r"\\.\pipe\{}", unique("ipc")));
@@ -175,6 +195,7 @@ async fn start_device_on(updates: Option<UpdateSetup>, platform: MemoryPlatform)
         config: Config {
             join_timeout: Duration::from_secs(10),
             updates,
+            game_open,
             ..Config::default()
         },
     };
@@ -407,7 +428,7 @@ async fn an_update_is_found_downloaded_and_installed_on_request() {
     // Nothing is offered, so nothing can be installed yet.
     assert!(device.state().await.update.is_none());
     let early = device.request(RequestKind::ApplyUpdate).await;
-    assert!(matches!(early, Response::Error(f) if f.code == FailureCode::NoUpdate));
+    assert!(matches!(early, Response::Error(ref f) if f.code == FailureCode::NoUpdate));
 
     // The GUI asks; the answer names the release before it is downloaded.
     let found = device.request(RequestKind::CheckForUpdates).await;
@@ -434,7 +455,7 @@ async fn an_update_is_found_downloaded_and_installed_on_request() {
     );
     // No second installer while the first is starting.
     let again = device.request(RequestKind::ApplyUpdate).await;
-    assert!(matches!(again, Response::Error(f) if f.code == FailureCode::Busy));
+    assert!(matches!(again, Response::Error(ref f) if f.code == FailureCode::Busy));
     device.stop().await;
 }
 
@@ -481,9 +502,9 @@ async fn a_slow_failing_adapter_never_stalls_the_service() {
 async fn without_updates_configured_a_check_fails_cleanly() {
     let mut device = start_device().await;
     let answer = device.request(RequestKind::CheckForUpdates).await;
-    assert!(matches!(answer, Response::Error(f) if f.code == FailureCode::UpdateCheckFailed));
+    assert!(matches!(answer, Response::Error(ref f) if f.code == FailureCode::UpdateCheckFailed));
     let answer = device.request(RequestKind::ApplyUpdate).await;
-    assert!(matches!(answer, Response::Error(f) if f.code == FailureCode::NoUpdate));
+    assert!(matches!(answer, Response::Error(ref f) if f.code == FailureCode::NoUpdate));
     device.stop().await;
 }
 
@@ -502,7 +523,7 @@ async fn owner_invites_a_friend_and_traffic_flows() {
             as_owner: true,
         })
         .await;
-    assert!(matches!(bad, Response::Error(f) if f.code == FailureCode::InvalidCode));
+    assert!(matches!(bad, Response::Error(ref f) if f.code == FailureCode::InvalidCode));
 
     // The owner claims the network with the bootstrap code.
     let joined = owner
@@ -550,7 +571,7 @@ async fn owner_invites_a_friend_and_traffic_flows() {
             request: AdminCommand::Stats,
         })
         .await;
-    assert!(matches!(refused, Response::Error(f) if f.code == FailureCode::Forbidden));
+    assert!(matches!(refused, Response::Error(ref f) if f.code == FailureCode::Forbidden));
 
     // Both see each other with an established path.
     owner
@@ -697,4 +718,340 @@ async fn owner_invites_a_friend_and_traffic_flows() {
     owner.stop().await;
     friend.stop().await;
     server.stop().await;
+}
+
+// ---------------------------------------------------------------- reports
+
+/// Two devices on `server`: the owner and a member called Luis.
+async fn owner_and_member(server: &Server) -> (Device, Device) {
+    let mut owner = start_device().await;
+    let mut member = start_device().await;
+    assert_eq!(
+        owner
+            .request(RequestKind::Join {
+                code: server.bootstrap_code.clone(),
+                name: "Ana".into(),
+                as_owner: true,
+            })
+            .await,
+        Response::Ok
+    );
+    owner
+        .wait_for("owner connected", |s| s.status == Status::Connected)
+        .await;
+    let Response::Invite { code, .. } = owner
+        .request(RequestKind::Admin {
+            request: AdminCommand::CreateInvite { label: "Luis".into() },
+        })
+        .await
+    else {
+        panic!("no invite");
+    };
+    assert_eq!(
+        member
+            .request(RequestKind::Join {
+                code,
+                name: "Luis".into(),
+                as_owner: false,
+            })
+            .await,
+        Response::Ok
+    );
+    member
+        .wait_for("member connected", |s| s.status == Status::Connected)
+        .await;
+    (owner, member)
+}
+
+fn report(kind: ReportKind, text: &str, dump: usize) -> ReportUpload {
+    let mut report = overlan_diag::Report::new(match kind {
+        ReportKind::Session => overlan_proto::report::ReportKind::Session,
+        ReportKind::Crash => overlan_proto::report::ReportKind::Crash,
+        ReportKind::Problem => overlan_proto::report::ReportKind::Problem,
+    });
+    report.game = "Mario Kart DS".into();
+    report.problem = Some(text.into());
+    ReportUpload {
+        id: report.id,
+        kind,
+        game: report.game.clone(),
+        json: ok(serde_json::to_string(&report)),
+        dump: (0..dump).map(|n| u8::try_from(n % 251).unwrap_or(0)).collect(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_reports_land_on_the_server_and_only_the_owner_reads_them() {
+    let server = start_server_with(true).await;
+    let (mut owner, mut member) = owner_and_member(&server).await;
+    member.wait_for("the server takes reports", |s| s.reports).await;
+    owner.wait_for("the server takes reports", |s| s.reports).await;
+
+    // A crash report with a dump big enough for hundreds of chunks.
+    let crash = report(ReportKind::Crash, "it froze", 300_000);
+    assert_eq!(
+        member
+            .request(RequestKind::SubmitReport {
+                report: crash.clone()
+            })
+            .await,
+        Response::Ok
+    );
+    // It is in the member's folder, complete, with the service's facts.
+    let member_node = member.state().await.me.map_or(0, |me| me.node_id);
+    let folder = server.dir.join("reports").join(format!("{member_node}-Luis"));
+    let files: Vec<String> = ok(std::fs::read_dir(&folder))
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(files.iter().any(|f| f.ends_with("_crash.json.gz")), "{files:?}");
+    let dump = files
+        .iter()
+        .find(|f| f.ends_with("_crash.dmp"))
+        .unwrap_or_else(|| panic!("no dump in {files:?}"));
+    assert_eq!(ok(std::fs::read(folder.join(dump))), crash.dump);
+
+    // Sending the same report again stores nothing new.
+    assert_eq!(
+        member
+            .request(RequestKind::SubmitReport {
+                report: crash.clone()
+            })
+            .await,
+        Response::Ok
+    );
+    let Response::Reports { total, entries } = owner
+        .request(RequestKind::Admin {
+            request: AdminCommand::ListReports { skip: 0 },
+        })
+        .await
+    else {
+        panic!("no list");
+    };
+    assert_eq!(total, 1);
+    assert_eq!(
+        (
+            entries[0].member.as_str(),
+            entries[0].game.as_str(),
+            entries[0].kind,
+            entries[0].dump_bytes
+        ),
+        ("Luis", "Mario Kart DS", ReportKind::Crash, 300_000)
+    );
+
+    // The owner reads it back whole: the document with what the service
+    // added, and the dump.
+    let Response::Report { json, dump, .. } = owner
+        .request(RequestKind::Admin {
+            request: AdminCommand::GetReport {
+                id: entries[0].id.clone(),
+            },
+        })
+        .await
+    else {
+        panic!("no report");
+    };
+    assert_eq!(dump, crash.dump);
+    let read: overlan_diag::Report = ok(serde_json::from_str(&json));
+    assert_eq!(read.problem.as_deref(), Some("it froze"));
+    assert_eq!(read.service.map(|s| s.transport), Some(Some("udp".to_owned())));
+
+    // A member can neither list nor read.
+    for command in [
+        AdminCommand::ListReports { skip: 0 },
+        AdminCommand::GetReport {
+            id: entries[0].id.clone(),
+        },
+    ] {
+        let denied = member.request(RequestKind::Admin { request: command }).await;
+        assert!(
+            matches!(denied, Response::Error(ref f) if f.code == FailureCode::Forbidden),
+            "{denied:?}"
+        );
+    }
+    // A report that is not there is not found.
+    let missing = owner
+        .request(RequestKind::Admin {
+            request: AdminCommand::GetReport {
+                id: "99/20250101T000000Z_crash".into(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(missing, Response::Error(ref f) if f.code == FailureCode::NotFound),
+        "{missing:?}"
+    );
+
+    // Too much for one report is refused before anything is sent.
+    let mut huge = report(ReportKind::Crash, "x", 0);
+    huge.dump = vec![0; overlan_proto::report::MAX_DUMP_LEN + 1];
+    let refused = member.request(RequestKind::SubmitReport { report: huge }).await;
+    assert!(
+        matches!(refused, Response::Error(ref f) if f.code == FailureCode::InvalidInput),
+        "{refused:?}"
+    );
+
+    // Too many reports in a short time are turned away: the server allows a
+    // burst of six, and the first was one.
+    let (mut stored, mut busy) = (1, 0);
+    for n in 0..8 {
+        let upload = report(ReportKind::Session, &format!("session {n}"), 0);
+        match member.request(RequestKind::SubmitReport { report: upload }).await {
+            Response::Ok => stored += 1,
+            Response::Error(f) if f.code == FailureCode::Busy => busy += 1,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!((stored, busy), (6, 3));
+
+    owner.stop().await;
+    member.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_without_reports_makes_the_member_keep_them() {
+    let server = start_server().await;
+    let (owner, mut member) = owner_and_member(&server).await;
+    assert!(!member.state().await.reports);
+    let answer = member
+        .request(RequestKind::SubmitReport {
+            report: report(ReportKind::Problem, "hello", 0),
+        })
+        .await;
+    assert!(
+        matches!(answer, Response::Error(ref f) if f.code == FailureCode::Unsupported),
+        "{answer:?}"
+    );
+    // The network keeps working as before.
+    member
+        .wait_for("the owner online", |s| {
+            s.members.iter().any(|m| m.name == "Ana" && m.online)
+        })
+        .await;
+    owner.stop().await;
+    member.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_waits_while_a_game_is_open() {
+    let server = start_server_with(true).await;
+    let (mut owner, member) = owner_and_member(&server).await;
+    let Response::Invite { code, .. } = owner
+        .request(RequestKind::Admin {
+            request: AdminCommand::CreateInvite { label: "Eva".into() },
+        })
+        .await
+    else {
+        panic!("no invite");
+    };
+    // Eva's PC has a game open.
+    let mut eva = start_device_full(None, MemoryPlatform::default(), || true).await;
+    assert_eq!(
+        eva.request(RequestKind::Join {
+            code,
+            name: "Eva".into(),
+            as_owner: false,
+        })
+        .await,
+        Response::Ok
+    );
+    eva.wait_for("connected", |s| s.status == Status::Connected && s.reports)
+        .await;
+    let answer = eva
+        .request(RequestKind::SubmitReport {
+            report: report(ReportKind::Session, "during a game", 0),
+        })
+        .await;
+    assert!(
+        matches!(answer, Response::Error(ref f) if f.code == FailureCode::Busy),
+        "{answer:?}"
+    );
+    eva.stop().await;
+    owner.stop().await;
+    member.stop().await;
+    server.stop().await;
+}
+
+/// What Overlan Play really writes reaches the owner. Run by hand with the
+/// queue of a real run: `OVERLAN_TEST_OUTBOX=<folder> cargo test -p
+/// overlan-service --test service -- --ignored a_real_queue`. It sends every
+/// report in the folder the way the app does (read, hand to the service) and
+/// checks the owner reads back the same documents and dumps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the queue of a real run"]
+async fn a_real_queue_reaches_the_owner() {
+    let Some(folder) = std::env::var_os("OVERLAN_TEST_OUTBOX") else {
+        panic!("OVERLAN_TEST_OUTBOX names the queue folder");
+    };
+    let outbox = overlan_diag::Outbox::new(folder.into());
+    let entries = outbox.entries();
+    assert!(!entries.is_empty(), "the queue is empty");
+    let server = start_server_with(true).await;
+    let (mut owner, mut member) = owner_and_member(&server).await;
+    member.wait_for("the server takes reports", |s| s.reports).await;
+    let mut sent = Vec::new();
+    for entry in &entries {
+        let loaded = ok(outbox.load(entry));
+        let game = loaded.report.as_ref().map(|r| r.game.clone()).unwrap_or_default();
+        let upload = ReportUpload {
+            id: entry.id,
+            kind: match entry.kind {
+                overlan_proto::report::ReportKind::Session => ReportKind::Session,
+                overlan_proto::report::ReportKind::Crash => ReportKind::Crash,
+                overlan_proto::report::ReportKind::Problem => ReportKind::Problem,
+            },
+            game,
+            json: ok(String::from_utf8(loaded.json)),
+            dump: loaded.dump.unwrap_or_default(),
+        };
+        assert_eq!(
+            member
+                .request(RequestKind::SubmitReport {
+                    report: upload.clone()
+                })
+                .await,
+            Response::Ok
+        );
+        sent.push(upload);
+    }
+    let Response::Reports {
+        total,
+        entries: listed,
+    } = owner
+        .request(RequestKind::Admin {
+            request: AdminCommand::ListReports { skip: 0 },
+        })
+        .await
+    else {
+        panic!("no list");
+    };
+    assert_eq!(total as usize, sent.len());
+    for info in &listed {
+        let Response::Report { json, dump, .. } = owner
+            .request(RequestKind::Admin {
+                request: AdminCommand::GetReport { id: info.id.clone() },
+            })
+            .await
+        else {
+            panic!("no report");
+        };
+        let parsed: overlan_diag::Report = ok(serde_json::from_str(&json));
+        eprintln!(
+            "stored {} ({:?}) game {:?}: {} bytes of document, {} of dump, service facts: {}",
+            info.id,
+            info.kind,
+            parsed.game,
+            json.len(),
+            dump.len(),
+            parsed.service.is_some()
+        );
+        let original = sent
+            .iter()
+            .find(|u| u.kind == info.kind && u.game == info.game && u.dump.len() == info.dump_bytes as usize)
+            .unwrap_or_else(|| panic!("{} was not sent", info.id));
+        assert!(dump == original.dump, "the dump comes back whole");
+    }
 }

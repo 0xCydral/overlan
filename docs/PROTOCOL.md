@@ -256,6 +256,50 @@ Peer ↔ peer:
 | `OpenDoors` | the sender starts a "many doors" attempt now |
 | `MtuAck(u32)` | answer to a kind `0x04` probe with this id |
 
+## Diagnostic reports
+
+Members send the owner of the network diagnostics (a summary of each game, a
+crash report, a described problem) over the same encrypted session. They are
+control messages, `ClientMessage::Report(ReportRequest)` and
+`ServerMessage::Report(ReportReply)`, appended after every older variant, so
+older peers ignore them. The server stores them; only the owner can read them.
+
+A server that takes reports says so once per session with
+`Report(Enabled { max_bytes })` right after the welcome. A client never sends a
+report before that: an older server stays silent and the client keeps its
+queue.
+
+A report is one blob: the gzip-compressed JSON summary, followed by the
+optional Windows minidump. Its header says the report's `id` (chosen by the
+sender, the same for every attempt), the `kind` (`session`, `crash`,
+`problem`), the game title and the two lengths. The summary is at most
+128 KiB compressed, the dump at most 512 KiB, both together at most 640 KiB.
+
+| Request | Purpose |
+|---|---|
+| `Begin(ReportHeader)` | starts (or resumes) an upload; answered with `Ack { id, next }` (the offset to continue from) or `Stored { id }` when the server has it already (remembered for an hour; the report's id is also kept beside the file, so a repeat after a server restart is sent again but stores nothing new) |
+| `Chunk { id, offset, data }` | up to 1000 bytes at `offset`; the sender keeps 8 chunks in flight; chunks may be resent and nothing is stored twice |
+| `List { skip }` | owner only: a page of the stored reports, newest first |
+| `Fetch { id, offset, count }` | owner only: up to 16 chunks of a stored report |
+
+| Reply | Purpose |
+|---|---|
+| `Enabled { max_bytes }` | the server takes reports |
+| `Ack { id, next }` | the bytes before `next` are in |
+| `Stored { id }` | the report is on disk |
+| `Rejected { id, reason }` | `Invalid` (malformed, over a limit, or a summary that is not gzip), `RateLimited`, `Busy` (too many uploads) or `Failed` (disk) |
+| `Listing { skip, total, entries }` | answer to `List` |
+| `Data { id, offset, total, summary_len, data }` | answer to `Fetch` |
+| `NotFound { id }` / `Denied` | unknown report / the asker is not the owner |
+
+Per member the server allows a burst of 6 uploads and then one every
+5 minutes, 2 MiB of reports and then 2 MiB an hour, and 16 uploads in flight
+in all; an upload that sends nothing for 2 minutes is dropped. The owner may
+read in a burst of 40 requests and then 20 a second. Reports are kept in
+a folder per member (`<node>-<name>/<UTC time>_<kind>.json.gz` and `.dmp`),
+20 MiB per member (the oldest go first, the newest always stays) and 1 GiB for all members together, for 30 days.
+The server does not interpret the JSON: it is for people.
+
 ## Liveness
 
 - Clients send a keepalive to the server every 15 s when idle and a `Ping`

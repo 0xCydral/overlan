@@ -24,6 +24,7 @@ overlan-ipc = { path = "crates/overlan-ipc" }
 overlan-ui = { path = "crates/overlan-ui" }
 overlan-update = { path = "crates/overlan-update" }
 overlan-lobby = { path = "crates/overlan-lobby" }
+overlan-diag = { path = "crates/overlan-diag" }
 
 # async and runtime
 tokio = { version = "1.54", default-features = false }
@@ -46,6 +47,7 @@ argon2 = "0.5"
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 sha2 = "0.10"
+base64 = "0.22"
 subtle = "2.6"
 
 # platform

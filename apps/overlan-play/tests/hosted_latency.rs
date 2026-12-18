@@ -89,6 +89,7 @@ impl Desk {
                 player,
                 name: format!("P{player}"),
                 stream: Ok(stream),
+                caps: 0,
             })
             .map_err(|_| anyhow::anyhow!("test lobby closed"))
     }
@@ -722,7 +723,10 @@ struct Guest {
     player: u8,
     name: String,
     stream: Result<mpsc::Receiver<Heard>>,
+    caps: u32,
 }
+const CAP_REJOIN: u32 = 1;
+const NO_PORT: u8 = u8::MAX;
 #[derive(Debug)]
 struct Room(mpsc::Receiver<Guest>, Cell<Option<u8>>);
 impl Room {
@@ -731,6 +735,9 @@ impl Room {
     }
     fn release(&self, player: u8) {
         self.1.set(Some(player));
+    }
+    fn release_held(&self, player: u8) {
+        self.release(player);
     }
 }
 
@@ -760,6 +767,8 @@ impl Listener {
 #[derive(Debug)]
 enum Notice {
     Roster { players: Vec<Member>, max_players: u8 },
+    Seats { frame: i32, ports: Vec<u8> },
+    End,
 }
 #[derive(Debug, Clone)]
 struct Member {
@@ -860,6 +869,33 @@ mod session {
     pub(crate) enum News {
         Joined(String),
         Left(String),
+        Seat {
+            name: String,
+            me: bool,
+            port: Option<u8>,
+        },
+    }
+    pub(crate) struct SeatRow {
+        pub name: String,
+        pub me: bool,
+        pub port: Option<u8>,
+    }
+    pub(crate) mod netsim {
+        use std::io;
+        use std::net::{SocketAddr, UdpSocket};
+        #[derive(Debug)]
+        pub(crate) struct Udp(UdpSocket);
+        impl Udp {
+            pub(crate) fn new(socket: UdpSocket) -> Self {
+                Self(socket)
+            }
+            pub(crate) fn send_to(&self, packet: &[u8], to: SocketAddr) -> io::Result<usize> {
+                self.0.send_to(packet, to)
+            }
+            pub(crate) fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                self.0.recv_from(buffer)
+            }
+        }
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Signal {

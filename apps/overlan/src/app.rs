@@ -3,6 +3,7 @@
 mod importing;
 mod menus;
 mod playing;
+mod reporting;
 #[cfg(test)]
 mod snapshots;
 mod switching;
@@ -42,6 +43,7 @@ use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, 
 
 use self::importing::ImportUpdate;
 use self::playing::{JoinError, Joinable, PlayFound, Running};
+pub(crate) use self::reporting::MAX_PROBLEM_CHARS;
 use self::switching::{SwitchFile, SwitchStartError};
 
 /// How long a short toast stays visible.
@@ -134,6 +136,8 @@ pub(crate) enum Message {
     /// The room of the game with this process id answered who is in it (or
     /// could not be reached).
     RoomMembers(u32, Option<Vec<overlan_lobby::Member>>),
+    /// Time to look for a diagnostic report to hand to the service.
+    ReportTick,
     Navigate(Tab),
     /// Open a member's details in Members.
     ShowMember(u32),
@@ -161,6 +165,12 @@ pub(crate) enum Message {
     ToastExpired(u64),
     /// A request got no answer in time.
     RequestTimedOut(u64),
+    /// A queued report was read from disk, ready to hand to the service.
+    ReportRead(overlan_diag::Entry, Result<overlan_ipc::ReportUpload, String>),
+    /// The folder for a saved report was picked (or the dialog closed).
+    ReportFolder(Option<PathBuf>, String, String, Vec<u8>),
+    /// The one-time notice about diagnostics was read; `true` turns them off.
+    DiagnosticsNotice(bool),
 }
 
 /// State of the connection to the service.
@@ -259,6 +269,8 @@ pub(crate) struct App {
     dismissed_problem: Option<FailureCode>,
     /// The version whose notice the user sent away with "Later".
     dismissed_update: Option<String>,
+    /// Diagnostic reports waiting for the service (see `reporting.rs`).
+    reports: reporting::Queue,
 }
 
 impl App {
@@ -280,6 +292,7 @@ impl App {
         play_data: Option<PathBuf>,
         play_settings: PlaySettings,
     ) -> Self {
+        let reports = reporting::Queue::new(play_data.as_deref());
         Self {
             lang: prefs.language.unwrap_or_else(Lang::detect),
             prefs,
@@ -319,6 +332,7 @@ impl App {
             unread_chat: 0,
             dismissed_problem: None,
             dismissed_update: None,
+            reports,
         }
     }
 
@@ -344,6 +358,9 @@ impl App {
         if self.animating() {
             subscriptions.push(anim::frames().map(Message::Frame));
         }
+        // Reports wait for the end of a game, so their clock runs when none
+        // does as well: a slow one, which costs nothing.
+        subscriptions.push(iced::time::every(reporting::LOOK_EVERY).map(|_| Message::ReportTick));
         if self.running.is_some() {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PlayTick));
         }
@@ -420,6 +437,7 @@ impl App {
                 | Message::Ipc(_)
                 | Message::PlayTick
                 | Message::RoomMembers(..)
+                | Message::ReportTick
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
@@ -487,6 +505,18 @@ impl App {
             }
             Message::PlayTick => self.play_tick(),
             Message::RoomMembers(game, members) => self.room_members(game, members),
+            Message::ReportTick => self.report_tick(),
+            Message::ReportRead(entry, read) => self.report_read(&entry, read),
+            Message::ReportFolder(folder, id, json, dump) => self.write_report(folder, &id, &json, &dump),
+            Message::DiagnosticsNotice(off) => {
+                self.prefs.diagnostics_noticed = true;
+                if off {
+                    self.prefs.diagnostics = false;
+                    self.diagnostics_off();
+                }
+                self.save_prefs();
+                Task::none()
+            }
             Message::FilesHovered(on) => self.files_hovered(on),
             Message::FileDropped(path) => {
                 if self.route() == Route::Main {
@@ -767,6 +797,17 @@ impl App {
                 let actions = self.chat.update(chat::Msg::Mention(name));
                 self.perform_all(actions)
             }
+            Action::ReportProblem(description) => self.report_problem(&description),
+            Action::SaveReport { id, json, dump } => Self::save_report(id, json, dump),
+            Action::SetDiagnostics(on) => {
+                self.prefs.diagnostics = on;
+                self.prefs.diagnostics_noticed = true;
+                if !on {
+                    self.diagnostics_off();
+                }
+                self.save_prefs();
+                Task::none()
+            }
             Action::SetCovers(on) => {
                 self.prefs.covers = on;
                 self.save_prefs();
@@ -858,6 +899,10 @@ impl App {
             return Task::none();
         };
         tracing::warn!(?purpose, "request timed out");
+        if purpose == Purpose::SubmitReport {
+            self.report_answered(reporting::Outcome::Later);
+            return Task::none();
+        }
         if purpose == Purpose::Join {
             self.onboarding.join_failed(FailureCode::Unreachable);
             return Task::none();
@@ -911,6 +956,16 @@ impl App {
             }
             Response::Invites { invites } => self.set_invites(invites),
             Response::Stats(stats) => self.set_stats(stats),
+            Response::Reports { total, entries } => {
+                if let Some(Purpose::ListReports(skip)) = purpose {
+                    self.admin.set_reports(skip, total, entries);
+                }
+                Task::none()
+            }
+            Response::Report { id, json, dump } => {
+                self.admin.report_opened(id, json, dump);
+                Task::none()
+            }
             Response::Update { update } => self.on_update_checked(purpose.as_ref(), update.as_ref()),
             Response::Error(failure) => self.on_failure(purpose.as_ref(), &failure),
         }
@@ -941,6 +996,10 @@ impl App {
 
     fn on_ok(&mut self, purpose: Option<Purpose>) -> Task<Message> {
         match purpose {
+            Some(Purpose::SubmitReport) => {
+                self.report_answered(reporting::Outcome::Sent);
+                Task::none()
+            }
             Some(Purpose::ApplyUpdate) => self.show_toast(toast::Kind::Ok, Key::UpdateStarting),
             Some(Purpose::SetName) => self.show_toast(toast::Kind::Ok, Key::SettingsNameSaved),
             Some(Purpose::RenameNetwork) => self.show_toast(toast::Kind::Ok, Key::NetworkRenamed),
@@ -964,6 +1023,15 @@ impl App {
         tracing::warn!(code = ?failure.code, detail = %failure.detail, ?purpose, "request failed");
         if purpose == Some(&Purpose::SetUpdateChannel) {
             return self.show_toast(toast::Kind::Err, Key::ChannelFailed);
+        }
+        if purpose == Some(&Purpose::SubmitReport) {
+            // Nothing for the user to do: it is sent again later (or never, if refused).
+            self.report_answered(match failure.code {
+                FailureCode::InvalidInput => reporting::Outcome::Refused,
+                FailureCode::Busy => reporting::Outcome::Soon,
+                _ => reporting::Outcome::Later,
+            });
+            return Task::none();
         }
         if purpose == Some(&Purpose::Join) {
             self.onboarding.join_failed(failure.code);
@@ -1156,8 +1224,7 @@ impl App {
                 snapshot,
                 &self.play,
                 &self.play_settings,
-                self.prefs.games_dir.as_deref(),
-                self.prefs.covers,
+                &self.prefs,
             )
             .map(Message::Settings),
         };
@@ -1195,6 +1262,9 @@ impl App {
                     }),
                 );
             }
+        }
+        if !self.prefs.diagnostics_noticed {
+            banners.push(screen::shell::diagnostics_notice(ctx));
         }
         let header = screen::shell::header(
             ctx,

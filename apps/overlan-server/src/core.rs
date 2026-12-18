@@ -24,11 +24,13 @@ use overlan_proto::handshake::{ClientHello, ServerHello};
 use overlan_proto::invite::Invite;
 use overlan_proto::limits::{MAX_CANDIDATES, MAX_CHAT_HISTORY, MAX_DATAGRAM_LEN};
 use overlan_proto::payload::{KIND_CONTROL, Payload};
+use overlan_proto::report::{MAX_REPORT_BYTES, ReportReply, ReportRequest};
 use overlan_proto::types::{Hosting, Role};
 use overlan_proto::{Datagram, NodeId, PROTOCOL_VERSION, SessionIndex};
 use tracing::{debug, info, warn};
 
 use crate::limiter::{KeyedLimiter, TokenBucket};
+use crate::reports::{ReportConfig, ReportHub, ReportJob, ReportOutcome, ReportStore, Sender};
 use crate::state::{State, StoredInvite};
 
 /// A member is considered offline after this long without traffic.
@@ -130,6 +132,8 @@ pub struct ServerCore {
     scratch: Vec<u8>,
     /// The NAT probe port, announced to clients when set.
     probe_port: Option<u16>,
+    /// Diagnostic reports, when the server takes them.
+    reports: Option<ReportHub>,
 }
 
 impl fmt::Debug for ServerCore {
@@ -201,6 +205,39 @@ impl ServerCore {
             clock,
             scratch: vec![0; MAX_DATAGRAM_LEN],
             probe_port: None,
+            reports: None,
+        }
+    }
+
+    /// Starts taking diagnostic reports from the members (see
+    /// [`crate::reports`]); the host runs the disk work from
+    /// [`ServerCore::take_report_jobs`].
+    pub fn enable_reports(&mut self, config: ReportConfig) {
+        self.reports = Some(ReportHub::new(config));
+    }
+
+    /// The disk side of the reports, when they are enabled.
+    pub fn report_store(&self) -> Option<ReportStore> {
+        self.reports.as_ref().map(ReportHub::store)
+    }
+
+    /// Disk work for reports that the host must run off the packet path and
+    /// answer with [`ServerCore::report_finished`].
+    pub fn take_report_jobs(&mut self) -> Vec<ReportJob> {
+        self.reports
+            .as_mut()
+            .map(ReportHub::take_jobs)
+            .unwrap_or_default()
+    }
+
+    /// A report job finished: tells the member.
+    pub fn report_finished(&mut self, outcome: ReportOutcome, now: Instant, out: &mut Vec<Outgoing>) {
+        let Some(hub) = self.reports.as_mut() else {
+            return;
+        };
+        let (node, replies) = hub.finished(outcome, now);
+        for reply in replies {
+            self.send(node, &ServerMessage::Report(reply), now, out);
         }
     }
 
@@ -549,6 +586,7 @@ impl ServerCore {
                     info!(%node, name, nat = if hard { "hard" } else { "easy" }, "NAT check");
                 }
             }
+            ClientMessage::Report(request) => self.on_report(node, request, now, out),
             ClientMessage::Admin { id, request } => {
                 let publishes_move = matches!(request, AdminRequest::PublishMove(_));
                 let renames = matches!(request, AdminRequest::RenameNetwork { .. });
@@ -571,7 +609,34 @@ impl ServerCore {
         }
     }
 
+    fn on_report(&mut self, node: NodeId, request: ReportRequest, now: Instant, out: &mut Vec<Outgoing>) {
+        let unix = self.unix_secs();
+        let Some(member) = self.state.members.get(&node.0) else {
+            return;
+        };
+        let sender = Sender {
+            node,
+            name: &member.name,
+            owner: member.role == Role::Owner,
+        };
+        let Some(hub) = self.reports.as_mut() else {
+            return;
+        };
+        for reply in hub.handle(sender, request, now, unix) {
+            self.send(node, &ServerMessage::Report(reply), now, out);
+        }
+    }
+
     fn welcome(&mut self, node: NodeId, now: Instant, out: &mut Vec<Outgoing>) {
+        if self.reports.is_some() {
+            let max_bytes = u32::try_from(MAX_REPORT_BYTES).unwrap_or(u32::MAX);
+            self.send(
+                node,
+                &ServerMessage::Report(ReportReply::Enabled { max_bytes }),
+                now,
+                out,
+            );
+        }
         if let Some(addr) = self.clients.get(&node).and_then(|c| c.endpoint.udp()) {
             self.send(node, &ServerMessage::Reflexive(addr), now, out);
             if let Some(port) = self.probe_port {
@@ -855,6 +920,9 @@ impl ServerCore {
             self.dirty = true;
         }
         self.handshakes.prune(now);
+        if let Some(hub) = self.reports.as_mut() {
+            hub.tick(now);
+        }
     }
 
     fn go_offline(&mut self, node: NodeId, now: Instant, out: &mut Vec<Outgoing>) {

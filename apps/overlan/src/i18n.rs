@@ -117,6 +117,7 @@ pub(crate) const fn failure_key(code: FailureCode) -> Key {
         FailureCode::NoUpdate => Key::FailNoUpdate,
         FailureCode::UpdateFailed => Key::FailUpdateFailed,
         FailureCode::Busy => Key::FailBusy,
+        FailureCode::Unsupported => Key::FailUnsupported,
         FailureCode::Internal => Key::FailInternal,
     }
 }
@@ -345,7 +346,7 @@ catalog! {
     PlayPickerSkip => ("Not now", "Ahora no"),
     PlayTogetherRollback => ("Up to {n} players. Your friends join from Overlan and each plays on their own PC, as if in the same room.", "Hasta {n} jugadores. Tus amigos se unen desde Overlan y cada uno juega en su PC, como en la misma sala."),
     PlayTogetherGba => ("Up to {n} linked GBAs. Each player brings their own save, for trades and battles too.", "Hasta {n} GBA enlazadas. Cada jugador usa su propia partida guardada, tambi\u{e9}n para intercambios y combates."),
-    PlayTogetherDs => ("Two DS consoles in local wireless play. Each player brings their own save. Works over the internet: both consoles run on every PC and only the controls travel.", "Dos DS en juego inal\u{e1}mbrico local. Cada jugador usa su propia partida guardada. Funciona por internet: las dos consolas corren en cada PC y solo viajan los controles."),
+    PlayTogetherDs => ("Up to {n} DS consoles in local wireless play. Each player brings their own save. Works over the internet: every console runs on every PC and only the controls travel.", "Hasta {n} DS en juego inal\u{e1}mbrico local. Cada jugador usa su propia partida guardada. Funciona por internet: todas las consolas corren en cada PC y solo viajan los controles."),
     PlayTogetherShare => ("Up to {n} players on your screen, each with their own controller. Your friends do not need the game.", "Hasta {n} jugadores en tu pantalla, cada uno con su mando. Tus amigos no necesitan el juego."),
     PlayChoiceShare => ("Share screen", "Compartir pantalla"),
     PlayChoiceShareText => ("Up to {n} friends see your screen and play with their own controller. They do not need the game.", "Hasta {n} amigos ven tu pantalla y juegan con su propio mando. No necesitan el juego."),
@@ -738,7 +739,7 @@ catalog! {
     ModeLink => ("Link cable", "Cable link"),
     ModeLinkHelp => ("Every player has their own Game Boy Advance, linked by an emulated cable.\n+ **Multiplayer, trades and battles**.\n+ Each player keeps **their own save**.\n! Each friend needs **their own copy** of the game.", "Cada jugador tiene su propia Game Boy Advance, unidas por un cable emulado.\n+ **Multijugador, intercambios y combates**.\n+ Cada jugador conserva **su propia partida guardada**.\n! Cada amigo necesita **su propia copia** del juego."),
     ModeDsWireless => ("Local wireless", "Inal\u{e1}mbrico local"),
-    ModeDsWirelessHelp => ("Two players, each with their own Nintendo DS, joined as if they were in the same room.\n+ Use the game's **DS Wireless Play** menu.\n+ Each player keeps **their own save**.\n+ Smooth **over the internet**: both consoles run on every PC and only buttons and touches travel. With a high ping the controls respond a little later (about 0.1 s at 150 ms of ping).\n! Each friend needs **their own copy** of the game.", "Dos jugadores, cada uno con su Nintendo DS, unidas como si estuvieran en la misma sala.\n+ Usa el men\u{fa} **Juego inal\u{e1}mbrico DS** del juego.\n+ Cada jugador conserva **su propia partida guardada**.\n+ Fluido **por internet**: las dos consolas corren en cada PC y solo viajan los botones y los toques. Con mucho ping los controles responden un poco despu\u{e9}s (unos 0,1 s con 150 ms de ping).\n! Cada amigo necesita **su propia copia** del juego."),
+    ModeDsWirelessHelp => ("Two to four players, each with their own Nintendo DS, joined as if they were in the same room.\n+ Use the game's **DS Wireless Play** menu.\n+ Each player keeps **their own save**.\n+ Smooth **over the internet**: every console runs on every PC and only buttons and touches travel. With a high ping the controls respond a little later (about 0.1 s at 150 ms of ping).\n! Each friend needs **their own copy** of the game.", "De dos a cuatro jugadores, cada uno con su Nintendo DS, unidas como si estuvieran en la misma sala.\n+ Usa el men\u{fa} **Juego inal\u{e1}mbrico DS** del juego.\n+ Cada jugador conserva **su propia partida guardada**.\n+ Fluido **por internet**: todas las consolas corren en cada PC y solo viajan los botones y los toques. Con mucho ping los controles responden un poco despu\u{e9}s (unos 0,1 s con 150 ms de ping).\n! Cada amigo necesita **su propia copia** del juego."),
     ModeAlone => ("One player", "Un jugador"),
     ModeAloneHelp => ("This console's games are played alone for now.\n> Online play for it is on the way.", "Por ahora los juegos de esta consola se juegan solo.\n> El juego en l\u{ed}nea para ella est\u{e1} en camino."),
     ChatWhoReads => ("{n} online now", "{n} en l\u{ed}nea ahora"),
@@ -781,6 +782,13 @@ catalog! {
     QualityHigh => ("High", "Alta"),
     QualityMedium => ("Medium", "Media"),
     QualityLow => ("Low", "Baja"),
+    FilterTitle => ("Picture filter", "Filtro de imagen"),
+    FilterViewerText => ("What you see when a friend shares their screen. All filters are also in the game menu (Esc) and only change your own screen.", "Lo que ves cuando un amigo comparte su pantalla. Todos los filtros tambi\u{e9}n est\u{e1}n en el men\u{fa} del juego (Esc) y solo cambian tu pantalla."),
+    FilterViewer => ("Shared screen", "Pantalla compartida"),
+    FilterOriginal => ("Original", "Original"),
+    FilterSmooth => ("Smooth", "Suave"),
+    FilterCrt => ("CRT", "CRT"),
+    FilterLcd => ("LCD grid", "Rejilla LCD"),
     ShowPlayersTitle => ("Show players and ping", "Mostrar jugadores y ping"),
     ShowPlayersText => ("A small panel in a corner of the game with who is playing and their ping.", "Un panel peque\u{f1}o en una esquina del juego con qui\u{e9}n juega y su ping."),
     ConsoleInstalled => ("Installed", "Instalada"),
@@ -834,6 +842,9 @@ catalog! {
     ModeLanHelp => ("Each player opens the game on their own PC.\n+ The game finds the others **as on one local network**: use its **local wireless** play.\n+ Works with every game that has it (Mario Kart 8 Deluxe, Smash, Splatoon\u{2026}).\n! Each friend needs **their own copy** of the game and Switch set up.", "Cada jugador abre el juego en su PC.\n+ El juego encuentra a los dem\u{e1}s **como en una red local**: usa su modo **inal\u{e1}mbrico local**.\n+ Funciona con cualquier juego que lo tenga (Mario Kart 8 Deluxe, Smash, Splatoon\u{2026}).\n! Cada amigo necesita **su propia copia** del juego y Switch configurado."),
     WayLocalWireless => ("Local wireless play", "Juego local inal\u{e1}mbrico"),
     PlayTogetherLan => ("Up to {n} consoles. Each friend opens the same game on their PC with Overlan and everyone enters the game's local wireless mode: you find each other as in the same room.", "Hasta {n} consolas. Cada amigo abre el mismo juego en su PC con Overlan y todos entran al modo inal\u{e1}mbrico local del juego: se encuentran como en la misma sala."),
+    ModeAdhoc => ("Ad hoc wireless", "Inal\u{e1}mbrico Ad Hoc"),
+    ModeAdhocHelp => ("Each player runs the game on their own PC.\n+ The PSP's **Ad Hoc** play works over Overlan, as if you were in the same room.\n+ The game's host runs the **ad hoc server** for everyone: nothing to set up, and it only uses the Overlan network.\n+ Each player keeps **their own save**.\n! Each friend needs **their own copy** of the game.", "Cada jugador ejecuta el juego en su propia PC.\n+ El modo **Ad Hoc** de la PSP funciona por Overlan, como si estuvieran en la misma sala.\n+ El anfitri\u{f3}n de la partida ejecuta el **servidor ad hoc** para todos: no hay nada que configurar y solo usa la red de Overlan.\n+ Cada jugador conserva **su propia partida guardada**.\n! Cada amigo necesita **su propia copia** del juego."),
+    PlayTogetherAdhoc => ("Up to {n} players. Create the game, your friends join from Overlan, and everyone picks the game's **Ad Hoc** mode: you find each other as on real PSPs.", "Hasta {n} jugadores. Crea la partida, tus amigos se unen desde Overlan y todos eligen el modo **Ad Hoc** del juego: se encuentran como en una PSP de verdad."),
     StatusNeedsSwitchFiles => ("Needs setting up", "Falta configurar"),
     StatusNeedsNewerKeys => ("Needs newer keys", "Faltan claves m\u{e1}s nuevas"),
     SwitchSetUp => ("Set up Switch", "Configurar Switch"),
@@ -896,10 +907,115 @@ catalog! {
     // States the UI audit found unclear
     MembersSummaryAlone => ("Only you for now", "Por ahora solo est\u{e1}s t\u{fa}"),
     PlayersOne => ("1 player", "1 jugador"),
+    PlayersExact => ("{n} players", "{n} jugadores"),
+    PlayersAuto => ("Auto", "Autom\u{e1}tico"),
+    MenuPlayers => ("Players\u{2026}", "Jugadores\u{2026}"),
+    PlayersPickHelp => ("Overlan knows how many players most games take. If this one takes a different number, set it here: its room waits for that many players and no more.", "Overlan sabe cu\u{e1}ntos jugadores admiten la mayor\u{ed}a de los juegos. Si este admite otra cantidad, ind\u{ed}cala aqu\u{ed}: su sala espera a esa cantidad de jugadores y no m\u{e1}s."),
     StatusInstalling => ("Installing\u{2026}", "Instalando\u{2026}"),
     LibraryScanning => ("Looking for games\u{2026}", "Buscando juegos\u{2026}"),
     PlayNeedsConnection => ("Connect to play with friends.", "Con\u{e9}ctate para jugar con amigos."),
     UpdatesNotes => ("What's new in {version}", "Novedades de {version}"),
+
+    // Diagnostic reports
+    FailUnsupported => (
+        "Your network's server can't take reports yet. Ask its owner to update it.",
+        "El servidor de tu red todav\u{ed}a no recibe informes. P\u{ed}dele al due\u{f1}o que lo actualice."
+    ),
+    DiagSection => ("Diagnostics", "Diagn\u{f3}sticos"),
+    DiagToggle => ("Send diagnostics to the network's owner", "Enviar diagn\u{f3}sticos al due\u{f1}o de la red"),
+    DiagToggleHelp => (
+        "Overlan Play sends your network's owner a summary of each game and, if it crashes, a crash report, so they can fix problems. They hold numbers and errors, never your game, screen, voice or chats. They are sent when no game is running.",
+        "Overlan Play env\u{ed}a al due\u{f1}o de tu red un resumen de cada partida y, si falla, un informe del fallo, para que pueda arreglar problemas. Solo llevan n\u{fa}meros y errores, nunca tu juego, tu pantalla, tu voz ni tus chats. Se env\u{ed}an cuando no hay ninguna partida en curso."
+    ),
+    DiagNotice => (
+        "Diagnostics are sent to your network's owner to fix problems.",
+        "Los diagn\u{f3}sticos se env\u{ed}an al due\u{f1}o de tu red para arreglar problemas."
+    ),
+    DiagNoticeOk => ("Got it", "Entendido"),
+    DiagNoticeOff => ("Turn off", "Desactivar"),
+    ReportProblem => ("Report a problem", "Reportar problema"),
+    ReportProblemHelp => (
+        "Say in one line what went wrong. The summary of your last game and the end of the log go with it, to your network's owner.",
+        "Cuenta en una l\u{ed}nea qu\u{e9} fall\u{f3}. Se adjuntan el resumen de tu \u{fa}ltima partida y el final del registro, y le llegan al due\u{f1}o de tu red."
+    ),
+    ReportProblemPlaceholder => ("What went wrong?", "\u{bf}Qu\u{e9} fall\u{f3}?"),
+    ReportProblemSend => ("Send report", "Enviar informe"),
+    ReportQueued => (
+        "Report ready. It reaches your network's owner shortly.",
+        "Informe listo. Le llega al due\u{f1}o de tu red en breve."
+    ),
+    AdminReports => ("Reports", "Informes"),
+    AdminReportsText => (
+        "What your members' computers sent to help fix problems. Only you can read them; the server keeps them for 30 days.",
+        "Lo que enviaron los equipos de tus miembros para ayudar a arreglar problemas. Solo t\u{fa} puedes leerlos; el servidor los guarda 30 d\u{ed}as."
+    ),
+    ReportsEmpty => ("No reports yet", "Todav\u{ed}a no hay informes"),
+    ReportsEmptyText => (
+        "Game summaries and crash reports from your members show up here.",
+        "Aqu\u{ed} aparecen los res\u{fa}menes de partidas y los informes de fallos de tus miembros."
+    ),
+    ReportsMore => ("Show more", "Mostrar m\u{e1}s"),
+    ReportsOpen => ("Open", "Abrir"),
+    ReportsBack => ("All reports", "Todos los informes"),
+    ReportsSave => ("Save to a folder", "Guardar en una carpeta"),
+    ReportSaved => ("Report saved", "Informe guardado"),
+    ReportUnreadable => (
+        "This report is from a newer version of Overlan and can't be shown here. Save it to read it.",
+        "Este informe es de una versi\u{f3}n m\u{e1}s nueva de Overlan y no se puede mostrar aqu\u{ed}. Gu\u{e1}rdalo para leerlo."
+    ),
+    ReportKindSession => ("Game", "Partida"),
+    ReportKindCrash => ("Crash", "Fallo"),
+    ReportKindProblem => ("Problem", "Problema"),
+    RdMember => ("Member", "Miembro"),
+    RdWhen => ("Received", "Recibido"),
+    RdKind => ("Kind", "Tipo"),
+    RdGame => ("Game", "Juego"),
+    RdConsole => ("Console", "Consola"),
+    RdProblem => ("Described", "Descripci\u{f3}n"),
+    RdCrash => ("Crash", "Fallo"),
+    RdCrashAt => ("{what} at {at}", "{what} en {at}"),
+    RdMessage => ("Message", "Mensaje"),
+    RdRan => ("Ran for", "Funcion\u{f3} durante"),
+    RdInDriver => ("Inside a video driver", "Dentro de un controlador de v\u{ed}deo"),
+    RdLastFps => ("Frame rate before", "Fotogramas por segundo antes"),
+    RdBacktrace => ("Backtrace", "Traza"),
+    RdMode => ("Played as", "Modo"),
+    RdLength => ("Length", "Duraci\u{f3}n"),
+    RdFps => ("Frame rate", "Fotogramas por segundo"),
+    RdFpsValue => (
+        "median {median}, slowest 1%: {low} (aimed at {target})",
+        "mediana {median}, el 1% m\u{e1}s lento: {low} (objetivo {target})"
+    ),
+    RdPlayer => ("Player", "Jugador"),
+    RdPing => ("ping {median} ms (worst {worst})", "ping {median} ms (peor {worst})"),
+    RdJitter => ("jitter {ms} ms", "variaci\u{f3}n {ms} ms"),
+    RdLoss => ("loss {permille} per thousand", "p\u{e9}rdida {permille} por mil"),
+    RdRollback => ("Rollback", "Rollback"),
+    RdRollbackValue => (
+        "{rewinds} rewinds, deepest {deepest} frames, {stalled} stalls, input delay {delay}",
+        "{rewinds} retrocesos, el m\u{e1}s hondo de {deepest} fotogramas, {stalled} esperas, retraso de entrada {delay}"
+    ),
+    RdAudio => ("Sound", "Sonido"),
+    RdAudioValue => ("{underruns} underruns, {breaks} breaks", "{underruns} cortes, {breaks} pausas"),
+    RdEncoder => ("Encoder", "Codificador"),
+    RdDecoder => ("Decoder", "Decodificador"),
+    RdFallbacks => ("Encoders that failed", "Codificadores que fallaron"),
+    RdDesync => ("Desync", "Desincronizaci\u{f3}n"),
+    RdDesyncValue => ("frame {frame} ({sums})", "fotograma {frame} ({sums})"),
+    RdOs => ("System", "Sistema"),
+    RdGpu => ("Graphics", "Gr\u{e1}ficos"),
+    RdRenderer => ("OpenGL", "OpenGL"),
+    RdPads => ("Controllers", "Mandos"),
+    RdFailedEncoders => ("Encoders that crashed", "Codificadores que se cayeron"),
+    RdVersions => ("Versions", "Versiones"),
+    RdVersionsValue => (
+        "player {play}, app {app}, core {core}",
+        "reproductor {play}, app {app}, n\u{fa}cleo {core}"
+    ),
+    RdService => ("Service", "Servicio"),
+    RdNatStrict => ("strict NAT", "NAT estricto"),
+    RdNatOpen => ("open NAT", "NAT abierto"),
+    RdLog => ("End of the log", "Final del registro"),
 }
 
 #[cfg(test)]
@@ -908,7 +1024,7 @@ mod tests {
 
     use super::*;
 
-    const FAILURES: [FailureCode; 14] = [
+    const FAILURES: [FailureCode; 15] = [
         FailureCode::InvalidCode,
         FailureCode::CodeRejected,
         FailureCode::Unreachable,
@@ -922,6 +1038,7 @@ mod tests {
         FailureCode::NoUpdate,
         FailureCode::UpdateFailed,
         FailureCode::Busy,
+        FailureCode::Unsupported,
         FailureCode::Internal,
     ];
 
@@ -967,6 +1084,10 @@ mod tests {
             Key::ColumnPing,
             Key::NatEasy,
             Key::Seconds,
+            Key::RdRollback,
+            Key::FilterOriginal,
+            Key::FilterCrt,
+            Key::RdRenderer,
         ];
         for &key in Key::ALL {
             if !shared.contains(&key) {

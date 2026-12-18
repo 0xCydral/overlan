@@ -76,6 +76,12 @@ pub(crate) struct Player<'a> {
     pub(crate) name: &'a str,
     /// The app's language: the player shows its overlay in it.
     pub(crate) lang: Lang,
+    /// The member lets Overlan Play queue diagnostic reports for the
+    /// network's owner.
+    pub(crate) diagnostics: bool,
+    /// This PC's address in the Overlan network, when it is connected: the
+    /// host of a PSP game runs the ad hoc server there.
+    pub(crate) address: Option<IpAddr>,
 }
 
 /// The environment variable that tells Overlan Play which language to use.
@@ -125,7 +131,7 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
         "--settings".into(),
         settings_file(data).into(),
         "--players".into(),
-        game.console.max_players().max(2).to_string().into(),
+        game.max_players().max(2).to_string().into(),
     ];
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
@@ -133,10 +139,14 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     for (key, value) in game.console.core().options {
         args.extend(["--option".into(), format!("{key}={value}").into()]);
     }
-    // Dolphin keeps a whole folder (memory cards, its settings, caches) in
-    // the saves folder, which is otherwise the game's own folder; melonDS DS
-    // would put a "melonDS DS" folder there.
-    if matches!(game.console, Console::GameCube | Console::Ds) {
+    // Dolphin keeps a whole folder (memory cards, its settings, the Wii's
+    // storage, caches) in the saves folder, which is otherwise the game's own
+    // folder; melonDS DS would put a "melonDS DS" folder there and PPSSPP its
+    // memory stick.
+    if matches!(
+        game.console,
+        Console::GameCube | Console::Wii | Console::Ds | Console::Psp
+    ) {
         args.extend([
             "--save-dir".into(),
             data.join("saves").join(game.console.id()).into(),
@@ -146,6 +156,9 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     let sav = game.path.with_extension("sav");
     if sav.is_file() {
         args.extend(["--save".into(), sav.into()]);
+    }
+    if let (Console::Psp, Some(address)) = (game.console, player.address) {
+        args.extend(["--address".into(), address.to_string().into()]);
     }
     match way {
         Way::Alone => {}
@@ -162,13 +175,14 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     args
 }
 
-/// How a hosted room plays: rollback, or the core's own link (the DS's
-/// wireless; each console runs on its own PC).
+/// How a hosted room plays: rollback, the core's own link (the DS's
+/// wireless; each console runs on its own PC) or the game's own network play
+/// (the PSP's ad hoc mode).
 fn host_mode(console: Console) -> &'static str {
-    if console == Console::Ds {
-        "link"
-    } else {
-        "rollback"
+    match console {
+        Console::Ds => "link",
+        Console::Psp => "lan",
+        _ => "rollback",
     }
 }
 
@@ -182,7 +196,7 @@ pub(crate) fn start(
 ) -> io::Result<Child> {
     fs::create_dir_all(data.join("system"))?;
     tracing::info!(game = %game.title, ?way, "starting Overlan Play");
-    spawn(program, data, arguments(data, game, way, player), player.lang)
+    spawn(program, data, arguments(data, game, way, player), player)
 }
 
 /// Starts the player to watch the screen shared from `address` (no game
@@ -206,7 +220,7 @@ pub(crate) fn watch(
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
-    spawn(program, data, args, player.lang)
+    spawn(program, data, args, player)
 }
 
 /// The arguments to share the window of `program` (an emulator of its own,
@@ -231,7 +245,7 @@ pub(crate) fn share_program_arguments(
         "--settings".into(),
         settings_file(data).into(),
         "--players".into(),
-        game.console.share_players().max(2).to_string().into(),
+        game.share_players().max(2).to_string().into(),
     ];
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
@@ -256,23 +270,33 @@ pub(crate) fn share_program(
         player,
         data,
         share_program_arguments(data, game, program, program_args, me),
-        me.lang,
+        me,
     )
 }
 
-fn spawn(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang) -> io::Result<Child> {
+fn spawn(program: &Path, data: &Path, args: Vec<OsString>, me: Player<'_>) -> io::Result<Child> {
     let logs = data.join("logs");
     fs::create_dir_all(&logs)?;
     let log = File::create(logs.join("overlan-play.log"))?;
-    command(player, data, args, lang).stderr(log).spawn()
+    command(program, data, args, me.lang, me.diagnostics)
+        .stderr(log)
+        .spawn()
 }
 
 /// The player's command line and environment.
-fn command(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang) -> Command {
+fn command(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang, diagnostics: bool) -> Command {
     let mut command = Command::new(player);
+    command.args(args).env(LANGUAGE_VARIABLE, lang.code());
+    if diagnostics {
+        // Variables, like the language: an older player ignores them.
+        command
+            .env(
+                overlan_diag::ENV_DIR,
+                overlan_diag::Outbox::in_data_dir(data).dir(),
+            )
+            .env(overlan_diag::ENV_LOG, data.join("logs").join("overlan-play.log"));
+    }
     command
-        .args(args)
-        .env(LANGUAGE_VARIABLE, lang.code())
         // A folder of the user's, never Overlan's own under Program Files:
         // cores that write next to the working directory would fail there.
         .current_dir(data)
@@ -284,6 +308,7 @@ fn command(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang) -> Comma
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::play::players::Players;
 
     fn game() -> Game {
         Game {
@@ -293,6 +318,7 @@ mod tests {
             size: 1,
             together: Together::Rollback,
             archive: None,
+            players: crate::play::players::Players::default(),
         }
     }
 
@@ -303,12 +329,20 @@ mod tests {
     const ME: Player<'static> = Player {
         name: "Jean",
         lang: Lang::En,
+        diagnostics: false,
+        address: None,
     };
 
     #[test]
     fn the_player_is_told_the_apps_language_in_its_environment() {
         for lang in Lang::ALL {
-            let command = command(Path::new("overlan-play"), Path::new("data"), Vec::new(), lang);
+            let command = command(
+                Path::new("overlan-play"),
+                Path::new("data"),
+                Vec::new(),
+                lang,
+                false,
+            );
             let value = command
                 .get_envs()
                 .find(|(name, _)| *name == "OVERLAN_LANG")
@@ -319,6 +353,34 @@ mod tests {
         // Never as an option: an older player rejects options it does not know.
         let args = text(&arguments(Path::new("data"), &game(), Way::Alone, ME));
         assert!(!args.iter().any(|a| a == "--lang"));
+    }
+
+    #[test]
+    fn the_player_queues_reports_only_when_the_member_allows_it() {
+        let var = |command: &Command, name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        let off = command(
+            Path::new("overlan-play"),
+            Path::new("data"),
+            Vec::new(),
+            Lang::En,
+            false,
+        );
+        assert_eq!(var(&off, "OVERLAN_DIAG_DIR"), None);
+        let on = command(
+            Path::new("overlan-play"),
+            Path::new("data"),
+            Vec::new(),
+            Lang::En,
+            true,
+        );
+        assert!(var(&on, "OVERLAN_DIAG_DIR").is_some_and(|dir| dir.ends_with("outbox")));
+        assert!(var(&on, "OVERLAN_DIAG_LOG").is_some_and(|log| log.ends_with("overlan-play.log")));
     }
 
     #[test]
@@ -380,6 +442,43 @@ mod tests {
     }
 
     #[test]
+    fn a_psp_game_hosts_its_ad_hoc_room_at_this_pcs_address() {
+        let data = Path::new("data");
+        let psp = Game {
+            console: Console::Psp,
+            ..game()
+        };
+        let me = Player {
+            address: Some([10, 88, 0, 5].into()),
+            ..ME
+        };
+        let host = text(&arguments(data, &psp, Way::Host, me));
+        assert!(host.windows(2).any(|w| w == ["--mode", "lan"]));
+        assert!(host.windows(2).any(|w| w == ["--address", "10.88.0.5"]));
+        assert!(host.windows(2).any(|w| w == ["--console", "psp"]));
+        assert!(host.iter().any(|a| a == "--save-dir"));
+        assert!(
+            host.windows(2)
+                .any(|w| w == ["--option", "ppsspp_enable_upnp=disabled"])
+        );
+        let alone = text(&arguments(data, &psp, Way::Alone, me));
+        assert!(!alone.iter().any(|a| a == "--host"));
+    }
+
+    #[test]
+    fn a_wii_game_shares_the_screen_with_its_own_saves() {
+        let wii = Game {
+            console: Console::Wii,
+            ..game()
+        };
+        let args = text(&arguments(Path::new("data"), &wii, Way::Share, ME));
+        assert!(args.windows(2).any(|w| w == ["--mode", "share"]));
+        assert!(args.windows(2).any(|w| w == ["--console", "wii"]));
+        assert!(args.iter().any(|a| a == "--save-dir"));
+        assert!(!args.iter().any(|a| a == "--address"));
+    }
+
+    #[test]
     fn ds_hosts_a_wireless_link_with_its_own_saves() {
         let data = Path::new("data");
         let ds = Game {
@@ -397,7 +496,7 @@ mod tests {
             .iter()
             .position(|a| a == "--players")
             .map(|i| host[i + 1].clone());
-        assert_eq!(players.as_deref(), Some("2"));
+        assert_eq!(players.as_deref(), Some("4"));
     }
 
     #[test]
@@ -430,6 +529,36 @@ mod tests {
         let tail = ["--external", program.as_str(), "--", "--root-data-dir", "switch"];
         assert_eq!(&args[args.len() - 6..args.len() - 1], tail);
         assert!(args[args.len() - 1].ends_with("Kart.nsp"));
+    }
+
+    #[test]
+    fn a_room_takes_the_games_players_not_the_consoles() {
+        let data = Path::new("data");
+        let players = |game: &Game, way| {
+            let args = text(&arguments(data, game, way, ME));
+            args.iter()
+                .position(|a| a == "--players")
+                .map(|i| args[i + 1].clone())
+        };
+        let contra = Game {
+            title: "Contra".into(),
+            players: Players::of(Console::Nes, "Contra (USA)", None),
+            console: Console::Nes,
+            ..game()
+        };
+        assert_eq!(players(&contra, Way::Host).as_deref(), Some("2"));
+        assert_eq!(players(&contra, Way::Share).as_deref(), Some("2"));
+        // A game for one still opens a room with a seat for a friend to watch.
+        let one = Game {
+            players: Players::of(Console::Nes, "Duck Hunt (World)", None),
+            ..contra.clone()
+        };
+        assert_eq!(one.max_players(), 1);
+        assert_eq!(players(&one, Way::Share).as_deref(), Some("2"));
+        // What the user set wins.
+        let mut chosen = contra;
+        chosen.players.choose(Some(4), Console::Nes);
+        assert_eq!(players(&chosen, Way::Host).as_deref(), Some("4"));
     }
 
     #[test]

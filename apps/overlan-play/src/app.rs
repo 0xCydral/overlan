@@ -20,16 +20,18 @@ use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 use crate::audio::Audio;
 use crate::bot::Bot;
 use crate::clock::{self, Percentiles, Spread, Waiter};
+use crate::diag;
+use crate::filter::{self, Filter};
 use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
-use crate::i18n::{Key, t, tf};
+use crate::i18n::{Key, t, tf, tn};
 use crate::input::Input;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::nerd::{self, Nerd};
 use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page, QualityNote};
 use crate::pad::Pad;
-use crate::pointer::{Mouse, Touch};
+use crate::pointer::{Aim, Buttons, Mouse, Touch};
 use crate::route::Watcher;
 use crate::runahead::{Ran, RunAhead};
 use crate::save;
@@ -39,6 +41,7 @@ use crate::settings::Settings;
 use crate::share::preference::Preference;
 use crate::share::quality::Quality;
 use crate::video::Presenter;
+use crate::wiimote::Style;
 
 /// How the picture reaches the window.
 #[derive(Debug)]
@@ -66,6 +69,8 @@ const ICON: &[u8] = include_bytes!("../../../assets/icon/overlan-64.rgba");
 /// Falling this many frames behind (a stall, a dragged window) resets the
 /// clock instead of fast-forwarding to catch up.
 const MAX_BEHIND: u32 = 5;
+/// The most characters of a report of a problem.
+const MAX_REPORT_CHARS: usize = 200;
 /// Initial window scale of the game's native resolution.
 const INITIAL_SCALE: f64 = 3.0;
 /// The first window fits common screens (logical pixels).
@@ -97,8 +102,12 @@ pub(crate) struct App {
     /// Timing and picture shape: the core's, or the shared screen's.
     av: SystemAvInfo,
     input: Input,
-    /// The mouse, a touch screen for the DS.
+    /// The mouse: the DS touch screen, and the Wii remote's pointer.
     mouse: Mouse,
+    /// Whether the mouse or the right stick aims the Wii remote.
+    aim: Aim,
+    /// The cursor is hidden over the picture (the game draws its own).
+    cursor_hidden: bool,
     audio: Audio,
     game: String,
     save: Option<PathBuf>,
@@ -138,6 +147,8 @@ pub(crate) struct App {
     /// How Overlan carries the traffic to each player (see `route.rs`); it
     /// only runs while the advanced panel is shown.
     routes: Watcher,
+    /// How each of the four Wii remotes is held.
+    wiimotes: [Style; 4],
     /// The console's short id.
     console: Option<String>,
     /// Control is held (Ctrl+F3 is the advanced panel, F3 alone the speeds).
@@ -147,6 +158,11 @@ pub(crate) struct App {
     /// (`OVERLAN_PLAY_TEST_QUALITY=8:max,16:saver,24:auto`), the time since
     /// the window opened, and how many were made.
     quality_script: (Vec<(Duration, Step)>, Instant, usize),
+    /// Measures the session for its diagnostic report; none unless the
+    /// member allows diagnostics (see `diag.rs`).
+    diag: Option<diag::Recorder>,
+    /// What the player is writing on the report page.
+    report_text: String,
 }
 
 /// Frames run and the time they took, logged every few seconds; and this
@@ -272,6 +288,23 @@ impl App {
         }
         if let Some(viewer) = session.share_viewer() {
             viewer.set_preference(window.settings.watch_quality);
+            // Asked of the host once it says it plays Wii remotes.
+            if window.settings.wiimote_style != Style::default() {
+                viewer.set_remote(window.settings.wiimote_style.byte());
+            }
+        }
+        if window.console.as_deref() == Some("wii")
+            && let Some(share) = session.share_host()
+        {
+            share.offer_remotes();
+        }
+        let mut wiimotes = [Style::default(); 4];
+        wiimotes[0] = window.settings.wiimote_style;
+        if window.console.as_deref() == Some("wii")
+            && let Some(core) = &mut core
+            && wiimotes[0] != Style::default()
+        {
+            core.plug_wiimote(0, wiimotes[0]);
         }
         tracing::debug!(console = ?window.console, "window ready");
         Self {
@@ -280,6 +313,8 @@ impl App {
             av,
             input: Input::new(&window.settings.pad_mappings),
             mouse: Mouse::default(),
+            aim: Aim::default(),
+            cursor_hidden: false,
             audio,
             game: window.title,
             save,
@@ -305,10 +340,13 @@ impl App {
             waiter: Waiter::new(),
             nerd: Nerd::new(),
             routes: Watcher::new(),
+            wiimotes,
             console: window.console,
             ctrl: false,
             error: None,
             quality_script: (quality_script(), Instant::now(), 0),
+            diag: diag::Recorder::from_env(),
+            report_text: String::new(),
         }
     }
 
@@ -318,7 +356,42 @@ impl App {
         self.error.take()
     }
 
+    /// Looks at the slow numbers for the diagnostic report, now and then.
+    fn look_for_report(&mut self, now: Instant) {
+        if !self.diag.as_ref().is_some_and(|diag| diag.due(now)) {
+            return;
+        }
+        let insight = self.session.insight();
+        if insight.peers.iter().any(|p| p.addr.is_some()) {
+            self.routes.want();
+        }
+        let routes = self.routes.current();
+        let look = self.report_look();
+        if let Some(diag) = &mut self.diag {
+            diag.look(now, &look, insight, routes.as_deref());
+        }
+    }
+
+    /// What the diagnostic report needs from the player.
+    fn report_look(&self) -> diag::Look {
+        diag::Look {
+            game: self.game.clone(),
+            console: self.console.clone(),
+            core: self
+                .core
+                .as_ref()
+                .map(|c| format!("{} {}", c.info.name, c.info.version)),
+            pads: self
+                .input
+                .controllers()
+                .map(|pads| pads.iter().map(|p| p.name.clone()).collect())
+                .unwrap_or_default(),
+            target_fps: 1.0 / self.frame_time.as_secs_f64(),
+        }
+    }
+
     fn finish(&mut self) {
+        self.write_report();
         if matches!(self.screen, Some(Screen::Gl(_))) {
             hw::context_destroy();
         }
@@ -348,19 +421,14 @@ impl App {
         }
     }
 
-    /// The size of the OpenGL framebuffer when this viewer is to be drawn
-    /// by OpenGL.
-    fn viewer_gl(&self) -> Option<(u32, u32)> {
-        let Session::View(viewer) = &self.session else {
-            return None;
+    /// Queues the session's summary for the network's owner.
+    fn write_report(&mut self) {
+        let Some(diag) = self.diag.take() else {
+            return;
         };
-        let geometry = self.av.geometry;
-        viewer.wants_gl().then(|| {
-            (
-                geometry.max_width.max(geometry.base_width),
-                geometry.max_height.max(geometry.base_height),
-            )
-        })
+        let stats = self.audio.stats();
+        let look = self.report_look();
+        diag.finish(&look, &self.session.insight(), (stats.underruns, stats.breaks));
     }
 
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
@@ -394,28 +462,34 @@ impl App {
             self.window = Some(window);
             // The context exists: the core may set up its graphics now.
             hw::context_reset();
-        } else if let Some(max) = self.viewer_gl() {
-            // A viewer with the graphics card's video decoder: its pictures
-            // are shown by OpenGL, without a copy. Without OpenGL it goes on
-            // with the plain window and the card's pictures are read back.
-            match GlPresenter::open_viewer(event_loop, attributes.clone(), max) {
+        } else {
+            // A core that draws in software, or a viewer: OpenGL too, so the
+            // picture filters work and a viewer with the graphics card's video
+            // decoder shows its pictures without a copy. Without OpenGL it
+            // goes on with the plain window (no filters; the card's pictures
+            // are read back).
+            let max = (
+                geometry.max_width.max(geometry.base_width),
+                geometry.max_height.max(geometry.base_height),
+            );
+            let plain = if no_gl() {
+                Err(anyhow::anyhow!("OVERLAN_PLAY_TEST_NO_GL is set"))
+            } else {
+                GlPresenter::open_plain(event_loop, attributes.clone(), max)
+            };
+            match plain {
                 Ok((window, presenter)) => {
                     self.screen = Some(Screen::Gl(Box::new(presenter)));
                     self.window = Some(window);
                 }
                 Err(error) => {
-                    tracing::info!("no OpenGL window for the viewer: {error:#}");
+                    tracing::info!("no OpenGL window: {error:#}");
                     crate::share::decoder::set_interop(false);
                     let window = Arc::new(event_loop.create_window(attributes)?);
                     self.screen = Some(Screen::Soft(Presenter::new(&window)?));
                     self.window = Some(window);
                 }
             }
-        } else {
-            crate::share::decoder::set_interop(false);
-            let window = Arc::new(event_loop.create_window(attributes)?);
-            self.screen = Some(Screen::Soft(Presenter::new(&window)?));
-            self.window = Some(window);
         }
         self.next_frame = Instant::now();
         Ok(())
@@ -448,11 +522,13 @@ impl App {
             for nav in self.pad_navigation(pad) {
                 self.navigate(nav, event_loop);
             }
+            self.sync_cursor();
+            self.follow_viewers();
             // The menu takes the controls; alone, it also pauses the game.
             let paused = self.menu.is_some() && self.session.can_pause();
             let mut counted = None;
             if !paused {
-                self.update_touch();
+                self.update_pointing(pad);
                 // The buttons are read as late as possible: right before
                 // the frame, not at the start of the tick.
                 let pad = if precise {
@@ -475,6 +551,9 @@ impl App {
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
                 let started = Instant::now();
                 self.speed.age.add(started - polled);
+                if let Some(diag) = &mut self.diag {
+                    diag.frame(started);
+                }
                 let frames_run = match self.session.step(self.core.as_mut(), local) {
                     Ok(count) => count,
                     Err(error) => {
@@ -487,6 +566,9 @@ impl App {
                 let real = started.elapsed();
                 let ahead = frames_run > 0 && self.run_ahead(real, frames_run);
                 if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio, ahead) {
+                    if let Some(diag) = &mut self.diag {
+                        diag.speed(fps);
+                    }
                     self.warn_if_slow(fps, now);
                 }
                 let sound = self.after_frame();
@@ -514,6 +596,9 @@ impl App {
             if paused {
                 // A pause is not slowness.
                 self.speed = Speed::new();
+                if let Some(diag) = &mut self.diag {
+                    diag.pause();
+                }
             }
             let pace = self.session.pace();
             self.audio.set_pace(pace);
@@ -525,6 +610,7 @@ impl App {
             self.next_frame += slot;
             frames += 1;
         }
+        self.look_for_report(now);
         if let Some(fps) = self.speed.meter.sample(now) {
             let nominal = 1.0 / self.frame_time.as_secs_f64();
             tracing::debug!(fps = ?fps.map(|f| format!("{f:.1}")), "own speed");
@@ -620,8 +706,18 @@ impl App {
             let text = match news {
                 News::Joined(name) => tf(Key::ToastJoined, &[("name", &name)]),
                 News::Left(name) => tf(Key::ToastLeft, &[("name", &name)]),
+                News::LeftIdle(name) => tf(Key::ToastLeftIdle, &[("name", &name)]),
                 News::HostClosed => t(Key::ToastHostClosed).to_owned(),
                 News::Quality(text) => text,
+                News::Seat { name, me, port } => match (me, port) {
+                    (true, Some(port)) => tn(Key::ToastSeatPlaysYou, port + 1),
+                    (true, None) => t(Key::ToastSeatWatchesYou).to_owned(),
+                    (false, Some(port)) => tf(
+                        Key::ToastSeatPlays,
+                        &[("name", &name), ("n", &(port + 1).to_string())],
+                    ),
+                    (false, None) => tf(Key::ToastSeatWatches, &[("name", &name)]),
+                },
             };
             self.overlay.toast(text);
         }
@@ -639,13 +735,17 @@ impl App {
 
     fn update_overlay(&mut self, window: &OsWindow, now: Instant) -> bool {
         let size = window.inner_size();
-        let sharing = self.session.shares();
-        let watching = self.session.watches();
+        let wiimote_count = self.wiimote_count();
         let nerd = if self.settings.nerd {
             if self.nerd.due(now) {
                 let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
                 let speeds = self.session.speeds();
-                let insight = self.session.insight();
+                let mut insight = self.session.insight();
+                insight.consoles = self
+                    .core
+                    .as_ref()
+                    .and_then(Core::link_cost)
+                    .map(|(ms, handover_us)| nerd::ConsoleCost { ms, handover_us });
                 // Ask the service for routes only while the panel shows
                 // them and there is somebody to ask about.
                 let ask_routes =
@@ -675,13 +775,16 @@ impl App {
         } else {
             None
         };
+        let seats = self.session.seat_rows();
         let facts = Facts {
             title: self.game.clone(),
             status: self.session.status(),
             players: self.session.players(),
             speeds: self.session.speeds(),
             settings: self.settings.clone(),
-            items: overlay::items(sharing, watching),
+            items: self.menu_items(),
+            seats,
+            filter: self.picture_filter(),
             menu: self.menu,
             fullscreen: window.fullscreen().is_some(),
             paused: self.menu.is_some() && self.session.can_pause(),
@@ -707,6 +810,15 @@ impl App {
             } else {
                 QualityNote::default()
             },
+            report: self.report_text.clone(),
+            styles: self.viewer_remote().map_or_else(
+                || self.wiimotes[..wiimote_count].to_vec(),
+                |(port, style)| {
+                    let mut styles = vec![Style::default(); usize::from(port)];
+                    styles.push(style);
+                    styles
+                },
+            ),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -747,9 +859,88 @@ impl App {
         navs
     }
 
+    /// What the settings key of the picture filter is: the console, or the
+    /// viewer's own for a shared screen.
+    fn filter_key(&self) -> &str {
+        if self.session.watches() {
+            filter::VIEWER
+        } else {
+            self.console.as_deref().unwrap_or_default()
+        }
+    }
+
+    /// The picture filter in use.
+    fn picture_filter(&self) -> Filter {
+        self.settings.filter(self.filter_key())
+    }
+
+    /// Whether the window can filter the picture (OpenGL took the shader).
+    fn filters_available(&self) -> bool {
+        matches!(&self.screen, Some(Screen::Gl(presenter)) if presenter.filters())
+    }
+
+    /// The menu's entries for this session: "Report a problem" only when
+    /// diagnostics are on.
+    fn menu_items(&self) -> Vec<Item> {
+        let screen = if self.session.shares() {
+            overlay::Screen::Sharing
+        } else if self.session.watches() {
+            overlay::Screen::Watching
+        } else {
+            overlay::Screen::Own
+        };
+        overlay::items(overlay::Offers {
+            screen,
+            seats: !self.session.seat_rows().is_empty(),
+            filters: self.filters_available(),
+            reporting: self.diag.is_some(),
+            wiimotes: self.wiimote_count(),
+            my_remote: self.viewer_remote().map(|(port, _)| port),
+        })
+    }
+
+    /// Queues what the player wrote on the report page and leaves it.
+    fn send_report(&mut self) {
+        let text = std::mem::take(&mut self.report_text);
+        if let Some(menu) = &mut self.menu {
+            menu.page = Page::Entries;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        let look = self.report_look();
+        let stats = self.audio.stats();
+        let insight = self.session.insight();
+        let Some(diag) = &mut self.diag else {
+            return;
+        };
+        match diag.problem(&text, &look, &insight, (stats.underruns, stats.breaks)) {
+            Ok(()) => self.overlay.toast(t(Key::ToastReportSent).to_owned()),
+            Err(error) => tracing::warn!(%error, "the report of a problem could not be queued"),
+        }
+    }
+
+    /// A key on the report page: letters are typed, Enter sends it.
+    fn type_report(&mut self, event: &KeyEvent) {
+        match event.physical_key {
+            PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => self.send_report(),
+            PhysicalKey::Code(KeyCode::Backspace) => {
+                self.report_text.pop();
+            }
+            _ => {
+                let typed = event.text.iter().flat_map(|text| text.chars());
+                for c in typed.filter(|c| !c.is_control()) {
+                    if self.report_text.chars().count() < MAX_REPORT_CHARS {
+                        self.report_text.push(c);
+                    }
+                }
+            }
+        }
+    }
+
     /// Carries out a menu command.
     fn navigate(&mut self, nav: Nav, event_loop: &ActiveEventLoop) {
-        let items = overlay::items(self.session.shares(), self.session.watches());
+        let items = self.menu_items();
         let Some(menu) = &mut self.menu else {
             if nav == Nav::Toggle {
                 self.input.release_keys();
@@ -772,6 +963,10 @@ impl App {
                 self.navigate_pads(nav, &items);
                 return;
             }
+            Page::Seats => {
+                self.navigate_seats(nav, &items);
+                return;
+            }
             Page::Learn => {
                 match nav {
                     Nav::Left => self.input.wizard_select(false),
@@ -779,6 +974,14 @@ impl App {
                     Nav::Accept => self.input.wizard_accept(),
                     Nav::Back | Nav::Toggle => self.input.wizard_cancel(),
                     Nav::Up | Nav::Down => {}
+                }
+                return;
+            }
+            Page::Report => {
+                match nav {
+                    Nav::Accept => self.send_report(),
+                    Nav::Back | Nav::Toggle => menu.page = Page::Entries,
+                    Nav::Up | Nav::Down | Nav::Left | Nav::Right => {}
                 }
                 return;
             }
@@ -831,6 +1034,27 @@ impl App {
                 } else if self.input.start_wizard(index) {
                     menu.page = Page::Learn;
                 }
+            }
+        }
+    }
+
+    /// Commands on the seats page: pick a player, then change the
+    /// controller they play on.
+    fn navigate_seats(&mut self, nav: Nav, items: &[Item]) {
+        let rows = self.session.seat_rows().len() + 1;
+        let Some(menu) = &mut self.menu else { return };
+        let leave = |menu: &mut Menu| {
+            menu.page = Page::Entries;
+            menu.selected = items.iter().position(|item| *item == Item::Seats).unwrap_or(0);
+        };
+        match nav {
+            Nav::Toggle | Nav::Back => leave(menu),
+            Nav::Up => menu.selected = (menu.selected + rows - 1) % rows,
+            Nav::Down => menu.selected = (menu.selected + 1) % rows,
+            Nav::Accept if menu.selected + 1 >= rows => leave(menu),
+            Nav::Left | Nav::Right | Nav::Accept => {
+                let row = menu.selected;
+                self.session.move_seat(row, nav != Nav::Left);
             }
         }
     }
@@ -891,6 +1115,14 @@ impl App {
                 ));
                 self.settings_changed();
             }
+            Item::Filter => {
+                let key = self.filter_key().to_owned();
+                let next = self.picture_filter().step(&key, forward);
+                self.settings.filters.insert(key, next);
+                self.overlay
+                    .toast(tf(Key::ToastFilter, &[("filter", next.label())]));
+                self.settings_changed();
+            }
             Item::WatchQuality => {
                 let unavailable = self
                     .session
@@ -924,6 +1156,12 @@ impl App {
                     menu.page = Page::Controls;
                 }
             }
+            Item::Report if nav == Nav::Accept => {
+                self.report_text.clear();
+                if let Some(menu) = &mut self.menu {
+                    menu.page = Page::Report;
+                }
+            }
             Item::PadSetup if nav == Nav::Accept => {
                 if let Some(menu) = &mut self.menu {
                     menu.page = Page::Pads;
@@ -931,8 +1169,85 @@ impl App {
                     menu.action = 0;
                 }
             }
+            Item::Seats if nav == Nav::Accept => {
+                if let Some(menu) = &mut self.menu {
+                    menu.page = Page::Seats;
+                    menu.selected = 0;
+                    menu.action = 0;
+                }
+            }
+            Item::Wiimote(port) => self.change_wiimote(usize::from(port), forward),
             Item::Quit if nav == Nav::Accept => event_loop.exit(),
-            Item::Resume | Item::Controls | Item::PadSetup | Item::Quit => {}
+            Item::Resume | Item::Controls | Item::Report | Item::PadSetup | Item::Seats | Item::Quit => {}
+        }
+    }
+
+    /// How many Wii remotes the menu lists: one for each player of a Wii
+    /// game (none for any other game).
+    fn wiimote_count(&self) -> usize {
+        if self.console.as_deref() != Some("wii") || self.core.is_none() {
+            return 0;
+        }
+        let last = self.session.players().iter().map(|p| p.number).max().unwrap_or(1);
+        last.clamp(1, self.wiimotes.len())
+    }
+
+    /// The controller port and the Wii remote style of this PC's player when
+    /// it watches a Wii game on the host's screen and the host lets it choose.
+    fn viewer_remote(&self) -> Option<(u8, Style)> {
+        let viewer = self.session.share_viewer()?;
+        let port = viewer.port()?;
+        Some((port, Style::from_byte(viewer.remote()?)))
+    }
+
+    /// Holds the Wii remote of `port` another way: the host's own, a
+    /// viewer's (the host plugs it) or, for a viewer, this PC's.
+    fn change_wiimote(&mut self, port: usize, forward: bool) {
+        if self.core.is_none() {
+            if let Some((_, style)) = self.viewer_remote()
+                && let Some(viewer) = self.session.share_viewer()
+            {
+                let style = style.step(forward);
+                viewer.set_remote(style.byte());
+                self.settings.wiimote_style = style;
+                self.settings_changed();
+            }
+            return;
+        }
+        let Some(style) = self.wiimotes.get(port).map(|s| s.step(forward)) else {
+            return;
+        };
+        self.hold_wiimote(port, style);
+        if let (Some(share), Ok(port)) = (self.session.share_host(), u8::try_from(port)) {
+            share.set_viewer_remote(port, style.byte());
+        }
+        if port == 0 {
+            self.settings.wiimote_style = style;
+            self.settings_changed();
+        }
+    }
+
+    /// Plugs the Wii remote of `port` as `style` says.
+    fn hold_wiimote(&mut self, port: usize, style: Style) {
+        if let Some(core) = &mut self.core {
+            core.plug_wiimote(port, style);
+            self.wiimotes[port] = style;
+        }
+    }
+
+    /// Holds each viewer's remote the way the viewer chose.
+    fn follow_viewers(&mut self) {
+        if self.wiimote_count() == 0 {
+            return;
+        }
+        let Some(share) = self.session.share_host() else {
+            return;
+        };
+        for (port, byte) in share.viewer_remotes() {
+            let (port, style) = (usize::from(port), Style::from_byte(byte));
+            if port > 0 && self.wiimotes.get(port).is_some_and(|held| *held != style) {
+                self.hold_wiimote(port, style);
+            }
         }
     }
 
@@ -987,7 +1302,7 @@ impl App {
                 self.settings_changed();
             }
             Step::Menu => {
-                let items = overlay::items(self.session.shares(), self.session.watches());
+                let items = self.menu_items();
                 let selected = items
                     .iter()
                     .position(|i| matches!(i, Item::Quality | Item::WatchQuality))
@@ -1039,21 +1354,50 @@ impl App {
         }
     }
 
-    /// Hands the core this PC's touch for the coming frame (nothing while
-    /// the menu is open).
-    fn update_touch(&self) {
+    /// Hands the core this PC's mouse for the coming frame (nothing while
+    /// the menu is open): the touch on a DS, where the pointer aims and
+    /// which buttons are held on a Wii.
+    fn update_pointing(&mut self, pad: Pad) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
         let geometry = self.av.geometry;
         let open = self.menu.is_some();
+        let motion = self.mouse.take_motion();
+        let wii = self.wii_pointer();
+        let mouse = &self.mouse;
+        let aim = &mut self.aim;
         host::with(|h| {
-            h.touch = if open {
+            let aspect = shown_aspect(geometry, &h.frame);
+            h.touch = if open || wii {
                 Touch::default()
             } else {
-                self.mouse
-                    .touch(size.width, size.height, shown_aspect(geometry, &h.frame))
+                mouse.touch(size.width, size.height, aspect)
+            };
+            (h.aim, h.mouse) = if wii && !open {
+                let cursor = mouse.position(size.width, size.height, aspect);
+                let stick = (pad.sticks[2], pad.sticks[3]);
+                (aim.follow(motion, cursor, stick), mouse.buttons())
+            } else {
+                (None, Buttons::default())
             };
         });
+    }
+
+    /// The mouse points the Wii remote of this PC's player.
+    fn wii_pointer(&self) -> bool {
+        self.console.as_deref() == Some("wii") && self.core.is_some()
+    }
+
+    /// Hides the cursor while the mouse aims in the game (which draws its
+    /// own pointer); shows it again for the menu and when the stick aims.
+    fn sync_cursor(&mut self) {
+        let hide = self.wii_pointer() && self.menu.is_none() && self.aim.mouse_aims();
+        if hide != self.cursor_hidden
+            && let Some(window) = &self.window
+        {
+            window.set_cursor_visible(!hide);
+            self.cursor_hidden = hide;
+        }
     }
 
     /// Picks up what the core produced during a frame and plays its sound;
@@ -1134,6 +1478,11 @@ impl App {
         let geometry = self.av.geometry;
         let layer = self.overlay.layer();
         let watching = matches!(self.session, Session::View(_));
+        let filter = self.settings.filter(if watching {
+            filter::VIEWER
+        } else {
+            self.console.as_deref().unwrap_or_default()
+        });
         let mut fresh = false;
         let result = host::with(|h| {
             fresh = h.frame_ready;
@@ -1142,6 +1491,7 @@ impl App {
             match screen {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
                 Screen::Gl(presenter) => {
+                    presenter.set_filter(filter);
                     presenter.present(window, &h.frame, h.surface.as_ref(), aspect, layer)
                 }
             }
@@ -1188,6 +1538,12 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if self.menu.as_ref().is_some_and(|menu| menu.page == Page::Report) {
+            if pressed {
+                self.type_report(event);
+            }
+            return;
         }
         if self.menu.is_some() {
             if pressed {
@@ -1237,7 +1593,7 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(modifiers) => self.ctrl = modifiers.state().control_key(),
             WindowEvent::Focused(false) => {
                 self.input.release_keys();
-                self.mouse.button(false);
+                self.mouse.release();
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse.moved(position.x, position.y),
             WindowEvent::CursorLeft { .. } => self.mouse.left(),
@@ -1246,6 +1602,16 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => self.mouse.button(state == ElementState::Pressed),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => self.mouse.right_button(state == ElementState::Pressed),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Middle,
+                ..
+            } => self.mouse.middle_button(state == ElementState::Pressed),
             WindowEvent::KeyboardInput { event, .. } => self.key(&event, event_loop),
             _ => {}
         }
@@ -1283,6 +1649,12 @@ fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
         let ratio = frame.width as f32 / frame.height.max(1) as f32;
         ratio
     }
+}
+
+/// Test knob `OVERLAN_PLAY_TEST_NO_GL=1`: act as if no OpenGL window could be made, to
+/// run the software presenter.
+fn no_gl() -> bool {
+    std::env::var_os("OVERLAN_PLAY_TEST_NO_GL").is_some_and(|v| v == "1")
 }
 
 /// Test knob `OVERLAN_PLAY_RATE_WATCH=off`: pace by what the core reports.
@@ -1369,6 +1741,13 @@ fn title(game: &str, status: &Status) -> String {
             &[("game", game), ("n", &viewers.to_string())],
         ),
         Status::Unstable => with_game(Key::TitleUnstable),
+        Status::Paused { waiting, .. } => tf(
+            Key::TitlePaused,
+            &[("game", game), ("names", &waiting.join(", "))],
+        ),
+        Status::Reconnecting { .. } => with_game(Key::TitleReconnecting),
+        Status::Resuming => with_game(Key::TitleResuming),
+        Status::Stalled { name, .. } => tf(Key::TitleStalled, &[("game", game), ("name", name)]),
         Status::Left => with_game(Key::TitleLeft),
         Status::Closed => with_game(Key::TitleClosed),
         Status::HostLeft => with_game(Key::TitleHostLeft),

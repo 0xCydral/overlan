@@ -2,11 +2,13 @@
 //! same way the GUI does. Useful on machines without a desktop.
 
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use overlan_ipc::{AdminCommand, Endpoint, Request, RequestKind, Response, ServiceMessage, Snapshot};
+use overlan_proto::report::Utc;
 
 /// How long to wait for an answer (joining can take a while).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
@@ -53,10 +55,29 @@ pub(crate) enum Action {
         #[arg(required = true)]
         endpoints: Vec<std::net::SocketAddr>,
     },
+    /// Owner: the diagnostic reports the members sent (default: the list).
+    Reports {
+        #[command(subcommand)]
+        action: Option<ReportsAction>,
+    },
     /// Look for a new release now and print it (`null` when up to date).
     CheckUpdate,
     /// Install the downloaded update now (the service restarts).
     Update,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ReportsAction {
+    /// List the reports, newest first.
+    List,
+    /// Print a report's document.
+    Get {
+        /// The report's id, as `list` shows it.
+        id: String,
+        /// Also save the document and the crash dump (if any) in this folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
@@ -64,6 +85,9 @@ pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        if let Action::Reports { action } = action {
+            return reports(endpoint, action.unwrap_or(ReportsAction::List)).await;
+        }
         let command = match action {
             Action::Status => RequestKind::GetState,
             Action::Join { code, name, owner } => RequestKind::Join {
@@ -86,6 +110,7 @@ pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
             Action::Move { endpoints } => RequestKind::Admin {
                 request: AdminCommand::PublishMove { endpoints },
             },
+            Action::Reports { .. } => unreachable!("handled above"),
             Action::CheckUpdate => RequestKind::CheckForUpdates,
             Action::Update => match request(endpoint, RequestKind::GetState).await? {
                 Response::State(snapshot) => snapshot
@@ -98,6 +123,76 @@ pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
         let response = request(endpoint, command).await?;
         print(response)
     })
+}
+
+/// The most reports `reports list` shows.
+const MAX_LISTED: usize = 500;
+
+async fn reports(endpoint: &Endpoint, action: ReportsAction) -> Result<()> {
+    match action {
+        ReportsAction::List => {
+            let mut shown = 0;
+            loop {
+                let command = AdminCommand::ListReports {
+                    skip: u32::try_from(shown)?,
+                };
+                let Response::Reports { total, entries } = admin(endpoint, command).await? else {
+                    bail!("an unexpected answer");
+                };
+                for entry in &entries {
+                    let at = Utc::from_unix(entry.at);
+                    let kind = serde_json::to_value(entry.kind)?;
+                    line(&format!(
+                        "{}  {at}  {:<8}  {}  {}",
+                        entry.id,
+                        kind.as_str().unwrap_or(""),
+                        entry.member,
+                        entry.game
+                    ))?;
+                }
+                shown += entries.len();
+                if entries.is_empty() || shown >= usize::try_from(total)? || shown >= MAX_LISTED {
+                    if total == 0 {
+                        line("no reports")?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        ReportsAction::Get { id, out } => {
+            let Response::Report { id, json, dump } = admin(endpoint, AdminCommand::GetReport { id }).await?
+            else {
+                bail!("an unexpected answer");
+            };
+            let pretty = serde_json::from_str::<serde_json::Value>(&json)
+                .and_then(|value| serde_json::to_string_pretty(&value))
+                .unwrap_or(json);
+            if let Some(dir) = out {
+                std::fs::create_dir_all(&dir)?;
+                let name = id.replace('/', "_");
+                std::fs::write(dir.join(format!("{name}.json")), &pretty)?;
+                if !dump.is_empty() {
+                    std::fs::write(dir.join(format!("{name}.dmp")), &dump)?;
+                }
+            }
+            line(&pretty)
+        }
+    }
+}
+
+async fn admin(endpoint: &Endpoint, command: AdminCommand) -> Result<Response> {
+    match request(endpoint, RequestKind::Admin { request: command }).await? {
+        Response::Error(failure) => bail!("{:?}: {}", failure.code, failure.detail),
+        response => Ok(response),
+    }
+}
+
+fn line(text: &str) -> Result<()> {
+    match writeln!(std::io::stdout().lock(), "{text}") {
+        // The reader went away (`ctl reports list | head`): not an error.
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 async fn request(endpoint: &Endpoint, command: RequestKind) -> Result<Response> {
@@ -126,6 +221,7 @@ fn print(response: Response) -> Result<()> {
         Response::Invites { invites } => serde_json::to_string_pretty(&invites)?,
         Response::Stats(stats) => serde_json::to_string_pretty(&stats)?,
         Response::Update { update } => serde_json::to_string_pretty(&update)?,
+        Response::Reports { .. } | Response::Report { .. } => bail!("an unexpected answer"),
         Response::Error(failure) => bail!("{:?}: {}", failure.code, failure.detail),
     };
     match writeln!(std::io::stdout().lock(), "{text}") {

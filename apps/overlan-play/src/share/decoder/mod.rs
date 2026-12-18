@@ -148,6 +148,8 @@ impl Default for Compared {
 /// The viewer's decoder.
 pub(crate) struct ViewerDecoder {
     cpu: VideoDecoder,
+    // Only the card decoders (Windows) are chosen between.
+    #[cfg_attr(not(windows), allow(dead_code))]
     choice: Choice,
     stage: Stage,
     #[cfg(windows)]
@@ -179,11 +181,6 @@ impl ViewerDecoder {
             #[cfg(windows)]
             hardware: None,
         })
-    }
-
-    /// Whether the window should be one that can show the card's textures.
-    pub(crate) fn wants_gl(&self) -> bool {
-        cfg!(windows) && self.choice != Choice::Cpu
     }
 
     /// Starts the card's decoder, on the thread that decodes with it.

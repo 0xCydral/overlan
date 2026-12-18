@@ -1,9 +1,12 @@
 //! Overlan Play's own settings, edited from the app: the same file the
 //! player reads and writes from its in-game menu (`play-settings.json`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use super::catalog::Console;
 
 /// How the shared picture is encoded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,6 +25,39 @@ impl Quality {
     pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::High, Self::Medium, Self::Low];
 }
 
+/// How the picture is scaled to the window (see the player's `filter.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Filter {
+    Original,
+    Smooth,
+    Crt,
+    Lcd,
+}
+
+impl Filter {
+    /// Where a viewer of a shared screen keeps its choice.
+    pub(crate) const VIEWER: &'static str = "viewer";
+
+    /// What a console's menu offers: the LCD grid only on handhelds.
+    pub(crate) fn choices(console: Console) -> &'static [Self] {
+        if matches!(console, Console::GameBoy | Console::Gba | Console::Ds) {
+            &[Self::Original, Self::Smooth, Self::Crt, Self::Lcd]
+        } else {
+            &[Self::Original, Self::Smooth, Self::Crt]
+        }
+    }
+
+    /// The filter a console (or the viewer, `None`) starts with: the look it
+    /// always had.
+    pub(crate) fn default_for(console: Option<Console>) -> Self {
+        match console {
+            Some(Console::N64 | Console::GameCube | Console::Ps2) | None => Self::Smooth,
+            Some(_) => Self::Original,
+        }
+    }
+}
+
 /// The player's settings. Missing fields take their defaults, as in the
 /// player; fields only the player knows (controller mappings, a viewer's
 /// stream choice, the advanced panel...) are kept as they are on save.
@@ -34,6 +70,12 @@ pub(crate) struct PlaySettings {
     pub(crate) quality: Quality,
     /// The players and their ping stay on screen while playing.
     pub(crate) show_players: bool,
+    /// The number of players the user set for a game (see
+    /// `Game::choice_key`), where it differs from what the app knows.
+    pub(crate) game_players: BTreeMap<String, u8>,
+    /// The picture filter chosen per console id (and `"viewer"` for a shared
+    /// screen), where it differs from the console's default.
+    pub(crate) filters: BTreeMap<String, Filter>,
     /// Everything else in the file, written back untouched.
     #[serde(flatten)]
     pub(crate) others: serde_json::Map<String, serde_json::Value>,
@@ -46,12 +88,34 @@ impl Default for PlaySettings {
             muted: false,
             quality: Quality::Auto,
             show_players: true,
+            game_players: BTreeMap::new(),
+            filters: BTreeMap::new(),
             others: serde_json::Map::new(),
         }
     }
 }
 
 impl PlaySettings {
+    /// The filter in use for `console` (`None`: a shared screen's viewer).
+    pub(crate) fn filter(&self, console: Option<Console>) -> Filter {
+        let key = console.map_or(Filter::VIEWER, Console::id);
+        self.filters
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| Filter::default_for(console))
+    }
+
+    /// Chooses the filter for `console`; the console's default is not stored,
+    /// so a later change of default reaches whoever never picked one.
+    pub(crate) fn set_filter(&mut self, console: Option<Console>, filter: Filter) {
+        let key = console.map_or(Filter::VIEWER, Console::id).to_owned();
+        if filter == Filter::default_for(console) {
+            self.filters.remove(&key);
+        } else {
+            self.filters.insert(key, filter);
+        }
+    }
+
     /// Reads the settings; anything missing or damaged gives the defaults.
     pub(crate) fn load(data: &Path) -> Self {
         std::fs::read(super::launch::settings_file(data))
@@ -120,12 +184,42 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_is_kept_only_where_it_differs_from_the_default() {
+        let mut settings = PlaySettings::default();
+        assert_eq!(settings.filter(Some(Console::Nes)), Filter::Original);
+        assert_eq!(settings.filter(None), Filter::Smooth);
+        settings.set_filter(Some(Console::Nes), Filter::Crt);
+        settings.set_filter(Some(Console::N64), Filter::Smooth);
+        assert_eq!(settings.filter(Some(Console::Nes)), Filter::Crt);
+        assert_eq!(settings.filters.len(), 1);
+        settings.set_filter(Some(Console::Nes), Filter::Original);
+        assert!(settings.filters.is_empty());
+    }
+
+    #[test]
     fn the_file_matches_the_players_format() {
         let text = serde_json::to_string(&PlaySettings::default()).unwrap_or_default();
         assert_eq!(
             text,
-            r#"{"volume":100,"muted":false,"quality":"auto","show_players":true}"#
+            r#"{"volume":100,"muted":false,"quality":"auto","show_players":true,"game_players":{},"filters":{}}"#
         );
+    }
+
+    #[test]
+    fn games_players_are_kept_with_the_settings() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("overlan-play-settings-games-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = PlaySettings::default();
+        settings.game_players.insert("nes/contra".into(), 3);
+        settings.store(&dir)?;
+        assert_eq!(PlaySettings::load(&dir).game_players.get("nes/contra"), Some(&3));
+        settings.game_players.clear();
+        settings.store(&dir)?;
+        assert!(
+            PlaySettings::load(&dir).game_players.is_empty(),
+            "a choice taken back is gone"
+        );
+        std::fs::remove_dir_all(&dir)
     }
 
     #[test]

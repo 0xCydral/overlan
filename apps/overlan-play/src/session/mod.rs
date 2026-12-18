@@ -1,9 +1,11 @@
 //! How a game is played: alone, with rollback netplay (after a waiting
 //! room), over an emulated link cable, or on a shared screen.
 
+mod lan;
 mod link;
 mod lobby;
-mod netsim;
+pub(crate) mod netsim;
+mod rejoin;
 mod rollback;
 pub(crate) mod speed;
 mod timing;
@@ -15,8 +17,10 @@ use crate::nerd::Insight;
 use crate::pad::Pad;
 use crate::share::{ShareHost, ShareViewer};
 
+pub(crate) use self::lan::Lan;
 pub(crate) use self::link::Link;
 pub(crate) use self::lobby::Lobby;
+pub(crate) use self::rejoin::{RECONNECT_FOR, Reconnect, Rejoiner};
 pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest, checksum};
 
 /// How the session is going, in a word.
@@ -42,6 +46,21 @@ pub(crate) enum Status {
     Watching { ping_ms: Option<u32> },
     /// Someone's connection is shaky.
     Unstable,
+    /// The game stands still: these players stopped answering. The host
+    /// decides (`decides`) whether to go on without them, or after `secs`
+    /// more seconds it does by itself.
+    Paused {
+        waiting: Vec<String>,
+        secs: u32,
+        decides: bool,
+    },
+    /// This PC lost the game and is trying to take its seat again.
+    Reconnecting { secs: u32 },
+    /// The game goes on from a saved state: players came back or joined.
+    Resuming,
+    /// A DS game of three or more waits for `name`, whose connection
+    /// dropped; the game goes on without them in `seconds` (when known).
+    Stalled { name: String, seconds: Option<u32> },
     /// Every other player left.
     Left,
     /// The host closed the room before the game started.
@@ -57,9 +76,27 @@ pub(crate) enum Status {
 pub(crate) enum News {
     Joined(String),
     Left(String),
+    /// A player left a game whose consoles all run here: theirs stays idle.
+    LeftIdle(String),
     HostClosed,
     /// A notice about the picture quality, already worded.
     Quality(String),
+    /// A player's controller changed (`port` 0-based; `None`: they only
+    /// watch now).
+    Seat {
+        name: String,
+        me: bool,
+        port: Option<u8>,
+    },
+}
+
+/// A player and the controller they play on, for the host's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatRow {
+    pub(crate) name: String,
+    pub(crate) me: bool,
+    /// 0-based controller port; `None`: only watching.
+    pub(crate) port: Option<u8>,
 }
 
 /// One player, as the overlay shows them.
@@ -96,6 +133,8 @@ pub(crate) enum Session {
     Lobby(Box<Lobby>),
     Rollback(Box<Rollback>),
     Link(Link),
+    /// Ad hoc play: every PC runs its own console, the core talks to the others.
+    Lan(Lan),
     /// Determinism self-check of the core (no network).
     SyncTest(Box<SyncTest>),
     /// Sharing the screen.
@@ -135,7 +174,14 @@ impl Session {
                     // Every PC sets the consoles up the same way before the
                     // first frame.
                     core.prepare_players(started.players);
-                    core.start_link(&started.names, &started.saves, started.clock_ms);
+                    match &started.state {
+                        // A game already running: go on from the others' state.
+                        Some(state) if !core.load_state(state) => {
+                            bail!("the game does not load the state of the others");
+                        }
+                        Some(_) => {}
+                        None => core.start_link(&started.names, &started.saves, started.clock_ms),
+                    }
                     core.set_view(started.local);
                     *self = Self::Rollback(Box::new(started.rollback));
                 }
@@ -145,6 +191,15 @@ impl Session {
             Self::SyncTest(test) => test.step(core, local).map(|()| 1),
             Self::Link(link) => {
                 link.step(core, local);
+                Ok(1)
+            }
+            Self::Lan(lan) => {
+                lan.step();
+                host::with(|h| {
+                    h.inputs = [Pad::default(); host::MAX_PORTS];
+                    h.inputs[0] = local;
+                });
+                core.run();
                 Ok(1)
             }
         }
@@ -179,7 +234,7 @@ impl Session {
             Self::Link(link) => link.report_speed(fps, nominal),
             Self::Share(share) => share.report_speed(fps, nominal),
             Self::View(viewer) => viewer.report_speed(fps),
-            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => {}
+            Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => {}
         }
     }
 
@@ -190,7 +245,7 @@ impl Session {
             Self::Link(link) => link.speeds(),
             Self::Share(share) => share.speeds(),
             Self::View(viewer) => viewer.speeds(),
-            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Vec::new(),
+            Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => Vec::new(),
         }
     }
 
@@ -201,7 +256,7 @@ impl Session {
             Self::Link(link) => link.insight(),
             Self::Share(share) => share.insight(),
             Self::View(viewer) => viewer.insight(),
-            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Insight::default(),
+            Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => Insight::default(),
         }
     }
 
@@ -211,6 +266,7 @@ impl Session {
             Self::Lobby(lobby) => lobby.status(),
             Self::Rollback(rollback) => rollback.status(),
             Self::Link(link) => link.status(),
+            Self::Lan(lan) => lan.status(),
             Self::SyncTest(test) => test.status(),
             Self::Share(share) => share.status(),
             Self::View(viewer) => viewer.status(),
@@ -221,6 +277,7 @@ impl Session {
     pub(crate) fn players(&self) -> Vec<PlayerView> {
         match self {
             Self::Lobby(lobby) => lobby.players(),
+            Self::Lan(lan) => lan.players(),
             Self::Rollback(rollback) => rollback.players(),
             Self::Share(share) => share.players(),
             Self::View(viewer) => viewer.players(),
@@ -232,6 +289,7 @@ impl Session {
     pub(crate) fn take_news(&mut self) -> Vec<News> {
         match self {
             Self::Lobby(lobby) => lobby.take_news(),
+            Self::Lan(lan) => lan.take_news(),
             Self::Rollback(rollback) => rollback.take_news(),
             Self::Share(share) => share.take_news(),
             Self::View(viewer) => viewer.take_news(),
@@ -244,6 +302,27 @@ impl Session {
         match self {
             Self::Rollback(rollback) => Some(rollback.local()),
             _ => None,
+        }
+    }
+
+    /// Who plays on which controller, when the host may change it (a
+    /// rollback game that can go on from a saved state, or a shared screen);
+    /// empty otherwise.
+    pub(crate) fn seat_rows(&self) -> Vec<SeatRow> {
+        match self {
+            Self::Rollback(rollback) if rollback.can_rejoin() && rollback.hosts() => rollback.seat_rows(),
+            Self::Share(share) => share.seat_rows(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The host moves the `row`th player of [`seat_rows`](Self::seat_rows)
+    /// to the next or previous controller.
+    pub(crate) fn move_seat(&mut self, row: usize, forward: bool) {
+        match self {
+            Self::Rollback(rollback) => rollback.move_seat(row, forward),
+            Self::Share(share) => share.move_seat(row, forward),
+            _ => {}
         }
     }
 
@@ -260,6 +339,7 @@ impl Session {
             Self::Solo
             | Self::Lobby(_)
             | Self::Link(_)
+            | Self::Lan(_)
             | Self::SyncTest(_)
             | Self::Share(_)
             | Self::View(_) => 1.0,

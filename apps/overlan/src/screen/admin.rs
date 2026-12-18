@@ -2,7 +2,7 @@
 
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length, Rectangle};
-use overlan_ipc::{AdminCommand, InviteInfo, Member, RequestKind, Role, ServerStats, Snapshot};
+use overlan_ipc::{AdminCommand, InviteInfo, Member, ReportInfo, RequestKind, Role, ServerStats, Snapshot};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
 use overlan_ui::theme::{color, font};
@@ -17,6 +17,7 @@ use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::tooltip::{Position, tip};
 
 use super::Ctx;
+use super::reports;
 use super::shell::centered_page;
 use crate::action::{Action, Dialog, MenuTarget, Purpose};
 use crate::format;
@@ -30,6 +31,7 @@ pub(crate) enum View {
     Invites,
     Members,
     Server,
+    Reports,
 }
 
 /// The invite that was just created, kept so its code can be copied.
@@ -42,7 +44,7 @@ struct Created {
 
 /// Owner tools state: the open view, the invite form and the data last
 /// fetched.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct State {
     view: View,
     label: String,
@@ -50,6 +52,7 @@ pub(crate) struct State {
     invites: Option<Vec<InviteInfo>>,
     stats: Option<ServerStats>,
     move_to: String,
+    reports: reports::State,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +69,7 @@ pub(crate) enum Msg {
     RefreshInvites,
     MoveTo(String),
     Move,
+    Reports(reports::Msg),
     Noop,
 }
 
@@ -89,6 +93,16 @@ impl State {
 
     pub(crate) fn set_stats(&mut self, stats: ServerStats) {
         self.stats = Some(stats);
+    }
+
+    /// A page of the reports on the server arrived.
+    pub(crate) fn set_reports(&mut self, skip: u32, total: u32, entries: Vec<ReportInfo>) {
+        self.reports.set_listing(skip, total, entries);
+    }
+
+    /// A report to read arrived.
+    pub(crate) fn report_opened(&mut self, id: String, json: String, dump: Vec<u8>) {
+        self.reports.opened(id, json, dump);
     }
 
     /// Clears the move form after the notice went out.
@@ -118,7 +132,8 @@ impl State {
         match msg {
             Msg::Show(view) => {
                 self.view = view;
-                None
+                // Only here: a server that takes no reports would answer an error.
+                (view == View::Reports && !self.reports.loaded()).then(reports::State::refresh)
             }
             Msg::Label(label) => {
                 self.label = validate::limit(&label, validate::MAX_NAME_CHARS);
@@ -152,6 +167,7 @@ impl State {
                 let endpoints = parse_endpoints(&self.move_to)?;
                 Some(Action::Ask(Dialog::MoveServer { endpoints }))
             }
+            Msg::Reports(msg) => self.reports.update(msg),
             Msg::Noop => None,
         }
     }
@@ -209,11 +225,18 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
             selected: state.view == View::Server,
             on_press: Msg::Show(View::Server),
         },
+        KitTab {
+            label: lang.t(Key::AdminReports).to_owned(),
+            badge: 0,
+            selected: state.view == View::Reports,
+            on_press: Msg::Show(View::Reports),
+        },
     ]);
     let page = match state.view {
         View::Invites => invites_view(state, ctx),
         View::Members => members_view(lang, snapshot),
         View::Server => server_view(state, ctx),
+        View::Reports => reports::view(&state.reports, ctx).map(Msg::Reports),
     };
     centered_page(vec![
         page_header(lang.t(Key::NavManage), lang.t(Key::AdminLead), Vec::new()),

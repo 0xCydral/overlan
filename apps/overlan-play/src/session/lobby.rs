@@ -7,9 +7,10 @@ use std::net::SocketAddr;
 
 use anyhow::Result;
 use ggrs::UdpNonBlockingSocket;
-use overlan_lobby::{Heard, Listener, Member, Notice, Peer, Room};
+use overlan_lobby::{CAP_REJOIN, Heard, Listener, Member, Notice, Peer, Room};
 use serde::{Deserialize, Serialize};
 
+use super::rejoin::{Incoming, Rejoiner};
 use super::rollback::{Player, Rollback};
 use super::{News, PlayerView, Signal, Status};
 use crate::libretro::button;
@@ -45,6 +46,8 @@ struct Seated {
     /// Their game save, once they sent it (empty: none). A guest counts as
     /// ready from then on.
     save: Option<Vec<u8>>,
+    /// What their Overlan Play can do ([`CAP_REJOIN`]...).
+    caps: u32,
 }
 
 /// What every PC needs to start the game the same way, sent by the host
@@ -55,9 +58,17 @@ struct StartData {
     clock_ms: i64,
     /// Every player's game save, as hex, by player; empty when none.
     saves: Vec<String>,
+    /// The game can go on from a saved state when a player comes back: every
+    /// player in it can (see [`CAP_REJOIN`]) and so can the game.
+    #[serde(default)]
+    rejoin: bool,
+    /// Controller ports the console has.
+    #[serde(default)]
+    capacity: u8,
 }
 
 /// A game that starts once everyone is in.
+#[allow(clippy::struct_excessive_bools)] // independent flags of one waiting room
 pub(crate) struct Lobby {
     /// Taken out when the game starts.
     role: Option<Role>,
@@ -74,6 +85,15 @@ pub(crate) struct Lobby {
     save: Option<Vec<u8>>,
     /// The game runs in lockstep (it cannot rewind).
     lockstep: bool,
+    /// The game can go on from a saved state (see [`Lobby::with_rejoin`]).
+    rejoin: bool,
+    /// A guest: how to take a seat again after losing the game.
+    who: Option<Rejoiner>,
+    /// A guest who joined a game that already runs: the state comes instead
+    /// of the start.
+    late: bool,
+    /// The state on its way (late guests).
+    incoming: Option<Incoming>,
     news: Vec<News>,
 }
 
@@ -96,6 +116,8 @@ pub(crate) struct Started {
     pub(crate) names: Vec<String>,
     pub(crate) saves: Vec<Option<Vec<u8>>>,
     pub(crate) clock_ms: i64,
+    /// The game's state to go on from (a game that already runs).
+    pub(crate) state: Option<Vec<u8>>,
 }
 
 impl Lobby {
@@ -125,6 +147,10 @@ impl Lobby {
             closed: false,
             save,
             lockstep: false,
+            rejoin: false,
+            who: None,
+            late: false,
+            incoming: None,
             news: Vec::new(),
         }
     }
@@ -154,8 +180,22 @@ impl Lobby {
             closed: false,
             save: None,
             lockstep: false,
+            rejoin: false,
+            who: None,
+            late: false,
+            incoming: None,
             news: Vec::new(),
         }
+    }
+
+    /// The game can go on from a saved state when a player comes back, if
+    /// every player in it can too. A guest also says how to take a seat
+    /// again (`who`) and whether it joined a game that already runs (`late`).
+    pub(crate) fn with_rejoin(mut self, who: Option<Rejoiner>, late: bool) -> Self {
+        self.rejoin = true;
+        self.who = who;
+        self.late = late;
+        self
     }
 
     /// Plays the game in lockstep: for games that cannot rewind, such as
@@ -200,6 +240,7 @@ impl Lobby {
                         address: guest.udp,
                         seat,
                         save: None,
+                        caps: guest.caps,
                     });
                     changed = true;
                 }
@@ -275,12 +316,24 @@ impl Lobby {
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
         let mut saves = vec![self.save.take().filter(|s| !s.is_empty())];
         saves.extend(guests.iter_mut().map(|g| g.save.take().filter(|s| !s.is_empty())));
+        // Going on from a saved state needs every player to understand it.
+        let rejoin = self.rejoin && guests.iter().all(|g| g.caps & CAP_REJOIN != 0);
+        let count = self.members.len();
+        // Multitaps are plugged for more than two players, and then any of the
+        // room's seats has a controller.
+        let capacity = if count > 2 {
+            self.max_players.max(count)
+        } else {
+            count
+        };
         let data = StartData {
             clock_ms,
             saves: saves
                 .iter()
                 .map(|s| s.as_deref().map(overlan_lobby::to_hex).unwrap_or_default())
                 .collect(),
+            rejoin,
+            capacity: u8::try_from(capacity).unwrap_or(u8::MAX),
         };
         let start = Notice::Start {
             players: self.members.clone(),
@@ -294,13 +347,15 @@ impl Lobby {
         }
         let mut players = vec![Player {
             name: self.members[0].name.clone(),
+            seat: 1,
             address: None,
         }];
         let mut seats = Vec::new();
         for guest in guests {
-            seats.push((players.len(), guest.seat));
+            seats.push((guest.member.player, guest.seat));
             players.push(Player {
                 name: guest.member.name,
+                seat: guest.member.player,
                 address: Some(guest.address),
             });
         }
@@ -311,9 +366,14 @@ impl Lobby {
             .socket
             .take()
             .ok_or_else(|| anyhow::anyhow!("the game already started"))?;
-        let rollback = Rollback::start(players, socket, self.delay, fps, self.lockstep)?
+        let rollback = Rollback::start(players, socket, self.delay, fps, self.lockstep, rejoin)?
             .with_seats(seats, true)
             .with_room(room);
+        let rollback = if rejoin {
+            rollback.with_rejoin(capacity, count, None, None)
+        } else {
+            rollback
+        };
         Ok(Started {
             rollback,
             players: count,
@@ -321,6 +381,7 @@ impl Lobby {
             names,
             saves,
             clock_ms,
+            state: None,
         })
     }
 
@@ -351,9 +412,21 @@ impl Lobby {
                     let data: StartData = serde_json::from_str(&extra).unwrap_or_default();
                     return self.guest_start(players, &peers, &data, fps).map(Some);
                 }
+                // A game that already runs: its state comes instead.
+                Heard::Notice(Notice::Resume(resume)) => self.incoming = Some(Incoming::new(*resume)),
+                Heard::Notice(Notice::State { epoch, index, data }) => {
+                    if let Some(incoming) = &mut self.incoming {
+                        incoming.add(epoch, index, &data);
+                    }
+                }
                 // Nobody plays yet: no speeds to show.
                 Heard::Notice(_) | Heard::Rates(_) => {}
             }
+        }
+        if self.incoming.as_ref().is_some_and(Incoming::complete)
+            && let Some(incoming) = self.incoming.take()
+        {
+            return self.guest_resume(incoming, fps).map(Some);
         }
         Ok(None)
     }
@@ -402,6 +475,7 @@ impl Lobby {
             };
             players.push(Player {
                 name: member.name.clone(),
+                seat: member.player,
                 address,
             });
         }
@@ -413,8 +487,13 @@ impl Lobby {
             .take()
             .ok_or_else(|| anyhow::anyhow!("the game already started"))?;
         // The host is always the first player.
-        let rollback = Rollback::start(players, socket, self.delay, fps, self.lockstep)?
-            .with_seats(vec![(0, seat)], false);
+        let rollback = Rollback::start(players, socket, self.delay, fps, self.lockstep, data.rejoin)?
+            .with_seats(vec![(1, seat)], false);
+        let rollback = if data.rejoin {
+            rollback.with_rejoin(usize::from(data.capacity), count, Some(host), self.who.take())
+        } else {
+            rollback
+        };
         let saves = data
             .saves
             .iter()
@@ -427,12 +506,78 @@ impl Lobby {
             names,
             saves,
             clock_ms: data.clock_ms,
+            state: None,
+        })
+    }
+
+    /// A game that already runs sent its state: this PC joins from it.
+    fn guest_resume(&mut self, incoming: Incoming, fps: f64) -> Result<Started> {
+        let Some(Role::Guest { seat, host, number }) = self.role.take() else {
+            anyhow::bail!("only a guest is sent a state");
+        };
+        let epoch = incoming.epoch();
+        let (resume, state, took) = incoming
+            .finish()
+            .ok_or_else(|| anyhow::anyhow!("the state of the running game did not arrive whole"))?;
+        let mut local = None;
+        let mut players = Vec::new();
+        for (handle, member) in resume.players.iter().enumerate() {
+            let address = if member.player == number {
+                local = Some(handle);
+                None
+            } else if member.player == 1 {
+                Some(host)
+            } else {
+                let peer = resume
+                    .peers
+                    .iter()
+                    .find(|p| p.player == member.player)
+                    .ok_or_else(|| anyhow::anyhow!("nobody says where player {} is", member.player))?;
+                Some(peer.address)
+            };
+            players.push(Player {
+                name: member.name.clone(),
+                seat: member.player,
+                address,
+            });
+        }
+        let local = local.ok_or_else(|| anyhow::anyhow!("this PC is not among the players"))?;
+        let names = players.iter().map(|p| p.name.clone()).collect();
+        let count = players.len();
+        tracing::info!(
+            epoch,
+            players = count,
+            player = local + 1,
+            raw = state.len(),
+            took_ms = took.as_millis(),
+            "joining a game that already runs"
+        );
+        let socket = self
+            .socket
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("the game already started"))?;
+        let setup = usize::from(resume.setup);
+        let rollback = Rollback::start(players, socket, self.delay, fps, false, true)?
+            .with_seats(vec![(1, seat)], false)
+            .with_rejoin(setup.max(count), setup, Some(host), self.who.take())
+            .with_ports(&resume.ports, epoch);
+        Ok(Started {
+            rollback,
+            players: setup,
+            local,
+            names,
+            saves: Vec::new(),
+            clock_ms: 0,
+            state: Some(state),
         })
     }
 
     pub(crate) fn status(&self) -> Status {
         if self.closed {
             return Status::Closed;
+        }
+        if self.late {
+            return Status::Resuming;
         }
         Status::Lobby {
             players: self.members.len(),

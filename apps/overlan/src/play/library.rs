@@ -3,12 +3,14 @@
 //! A game is any file with a known extension (see [`Console`]). Titles come
 //! from the file name without the usual dump tags ("(USA)", "[!]"…).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::archive::{self, Inside};
 use super::catalog::{Console, Together};
 use super::disc;
+use super::players::{self, Players};
 
 /// How deep the scan goes into sub-folders.
 const MAX_DEPTH: usize = 4;
@@ -27,9 +29,26 @@ pub(crate) struct Game {
     /// The game inside, when `path` is a `.zip` or `.7z` archive (unpacked
     /// before playing, see [`archive`]).
     pub(crate) archive: Option<Inside>,
+    /// How many players it takes.
+    pub(crate) players: Players,
 }
 
 impl Game {
+    /// The most players the game takes (what its room waits for).
+    pub(crate) fn max_players(&self) -> u8 {
+        self.players.max(self.console)
+    }
+
+    /// The most players on one shared screen, the host included.
+    pub(crate) fn share_players(&self) -> u8 {
+        self.players.screen(self.console)
+    }
+
+    /// The key the user's own number of players for this game is kept under.
+    pub(crate) fn choice_key(&self) -> String {
+        players::choice_key(self.console, &self.title)
+    }
+
     /// The file to start: the game itself, or the one unpacked from its
     /// archive (`None` until it is unpacked).
     pub(crate) fn playable(&self, data: &Path) -> Option<PathBuf> {
@@ -41,10 +60,16 @@ impl Game {
 }
 
 /// Finds the games under `root` (blocking: run it off the UI thread),
-/// sorted by console and title.
-pub(crate) fn scan(root: &Path) -> Vec<Game> {
+/// sorted by console and title. `choices` are the numbers of players the
+/// user set, by [`Game::choice_key`].
+pub(crate) fn scan(root: &Path, choices: &BTreeMap<String, u8>) -> Vec<Game> {
     let mut games = Vec::new();
     visit(root, 0, &mut games);
+    for game in &mut games {
+        let stem = game.path.file_stem().unwrap_or_default().to_string_lossy();
+        let chosen = choices.get(&game.choice_key()).copied();
+        game.players = Players::of(game.console, &stem, chosen);
+    }
     games.sort_by_key(|g| (g.console, g.title.to_lowercase()));
     games
 }
@@ -79,6 +104,7 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
                     size: inside.size,
                     together: inside.console.together(),
                     archive: Some(inside),
+                    players: Players::default(),
                     path,
                 });
             }
@@ -91,12 +117,13 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             .map(|m| m.len())
             .unwrap_or_default();
         games.push(Game {
-            title: clean_title(&stem),
+            title: title_of(&path, console, &stem),
             path,
             console,
             size,
             together: console.together(),
             archive: None,
+            players: Players::default(),
         });
     }
 }
@@ -105,15 +132,30 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
 /// inside the disc images several consoles share (blocking: it may read
 /// the disc's header).
 pub(crate) fn console_of(path: &Path) -> Option<Console> {
-    match path
+    let by_extension = path
         .extension()
         .and_then(|e| e.to_str())
-        .and_then(Console::for_extension)?
-    {
-        Console::Ps1 if disc::is_gamecube(path) => Some(Console::GameCube),
-        Console::Ps1 if disc::is_ps2(path) => Some(Console::Ps2),
-        console => Some(console),
-    }
+        .and_then(Console::for_extension)?;
+    Some(disc::console(path, by_extension))
+}
+
+/// The title to show for a game file: its name without dump tags, or, for
+/// the consoles whose games say their own name (a PSP's `PARAM.SFO`, a Wii
+/// disc's header), that name when the file's is no help (`EBOOT`, or only
+/// the game's ID).
+fn title_of(path: &Path, console: Console, stem: &str) -> String {
+    let named = clean_title(stem);
+    let own = match console {
+        Console::Psp => disc::psp_title(path),
+        Console::Wii if is_game_id(stem) => disc::nintendo_title(path),
+        _ => None,
+    };
+    own.unwrap_or(named)
+}
+
+/// Whether a file name is only a Wii game's ID (`RMCE01`).
+fn is_game_id(stem: &str) -> bool {
+    stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 /// A game's name from its file name: no bracketed tags, no underscores.
@@ -170,6 +212,31 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_knows_each_games_players_and_the_users_choices() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("overlan-library-players-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("Contra (USA).nes"), b"a")?;
+        fs::write(root.join("Gauntlet II (USA).nes"), b"b")?;
+        fs::write(root.join("Homebrew Thing.nes"), b"c")?;
+        let choices = BTreeMap::from([("nes/gauntletii".to_owned(), 3)]);
+        let games = scan(&root, &choices);
+        let players: Vec<_> = games
+            .iter()
+            .map(|g| (g.title.as_str(), g.max_players(), g.players.is_exact()))
+            .collect();
+        assert_eq!(
+            players,
+            [
+                ("Contra", 2, true),
+                ("Gauntlet II", 3, true),
+                ("Homebrew Thing", 4, false)
+            ]
+        );
+        fs::remove_dir_all(&root)
+    }
+
+    #[test]
     fn scanning_finds_known_games_in_sub_folders() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("overlan-library-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -179,7 +246,7 @@ mod tests {
         fs::write(root.join("Emerald.gba"), b"emerald")?;
         fs::write(root.join("notes.txt"), b"x")?;
         fs::write(root.join(".hidden").join("Secret.nes"), b"x")?;
-        let games = scan(&root);
+        let games = scan(&root, &BTreeMap::new());
         let found: Vec<_> = games.iter().map(|g| (g.title.as_str(), g.console)).collect();
         assert_eq!(found, vec![("Zelda", Console::Snes), ("Emerald", Console::Gba)]);
 

@@ -13,7 +13,7 @@ use overlan_ipc::{
 };
 use overlan_ui::icon::Icon;
 use overlan_ui::style::button as button_style;
-use overlan_ui::theme::metrics::{ITEM_HEIGHT, RADIUS, SPACE_SM, TEXT_BASE, TEXT_SMALL};
+use overlan_ui::theme::metrics::{ITEM_HEIGHT, RADIUS, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::button::{Size, Variant, button as ui_button};
 use overlan_ui::widget::field::{select, selectable, slider};
@@ -26,9 +26,11 @@ use overlan_ui::widget::toggle::toggle;
 use super::shell::centered_page;
 use super::{Ctx, play};
 use crate::action::{Action, Dialog, Purpose, Tab};
+use crate::app::MAX_PROBLEM_CHARS;
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
-use crate::play::settings::{PlaySettings, Quality};
+use crate::play::settings::{Filter, PlaySettings, Quality};
+use crate::prefs::Prefs;
 use crate::screen::play::Request;
 use crate::validate;
 
@@ -90,6 +92,8 @@ pub(crate) struct State {
     /// The connection choices just asked for, shown at once while the
     /// service applies them (the service's answer wins afterwards).
     asked: Option<ConnectionPrefs>,
+    /// What the member wrote about a problem, not yet sent.
+    problem: String,
 }
 
 /// A labelled quality, for the drop-down.
@@ -100,6 +104,19 @@ struct QualityChoice {
 }
 
 impl std::fmt::Display for QualityChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// A labelled filter, for the drop-down.
+#[derive(Debug, Clone, PartialEq)]
+struct FilterChoice {
+    value: Filter,
+    label: String,
+}
+
+impl std::fmt::Display for FilterChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.label)
     }
@@ -135,9 +152,13 @@ pub(crate) enum Msg {
     PickBios(Console),
     SetUpSwitch,
     Covers(bool),
+    Diagnostics(bool),
+    ProblemText(String),
+    SendProblem,
     Volume(f32),
     Muted(bool),
     Quality(Quality),
+    Filter(Option<Console>, Filter),
     ShowPlayers(bool),
     Transport(TransportChoice),
     Path(PathChoice),
@@ -230,6 +251,15 @@ impl State {
             Msg::PickBios(console) => Some(Action::Play(vec![Request::PickBios(console)])),
             Msg::SetUpSwitch => Some(Action::Play(vec![Request::SetUpSwitch])),
             Msg::Covers(on) => Some(Action::SetCovers(on)),
+            Msg::Diagnostics(on) => Some(Action::SetDiagnostics(on)),
+            Msg::ProblemText(text) => {
+                self.problem = text.chars().take(MAX_PROBLEM_CHARS).collect();
+                None
+            }
+            Msg::SendProblem => {
+                let description = std::mem::take(&mut self.problem);
+                (!description.trim().is_empty()).then_some(Action::ReportProblem(description))
+            }
             Msg::Volume(volume) => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let volume = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
@@ -246,6 +276,11 @@ impl State {
             }
             Msg::Quality(quality) => {
                 game.quality = quality;
+                self.play_changed = true;
+                None
+            }
+            Msg::Filter(console, filter) => {
+                game.set_filter(console, filter);
                 self.play_changed = true;
                 None
             }
@@ -290,18 +325,17 @@ pub(crate) fn view<'a>(
     snapshot: &'a Snapshot,
     play: &'a play::State,
     game: &'a PlaySettings,
-    folder: Option<&'a Path>,
-    covers: bool,
+    prefs: &'a Prefs,
 ) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let content = match state.page {
         Page::Profile => profile_page(state, ctx, snapshot),
         Page::Network => network_page(state, ctx, snapshot),
         Page::General => general_page(ctx),
-        Page::Games => games_page(lang, game, folder, covers),
+        Page::Games => games_page(lang, game, prefs.games_dir.as_deref(), prefs.covers),
         Page::Consoles => consoles_page(ctx, play),
         Page::Updates => updates_page(ctx, snapshot),
-        Page::Diagnostics => diagnostics_page(ctx),
+        Page::Diagnostics => diagnostics_page(state, ctx, prefs.diagnostics),
         Page::About => about_page(lang, snapshot),
     };
     let nav = nav(state.page, lang);
@@ -739,7 +773,49 @@ fn games_page<'a>(
                 ),
             ],
         ),
+        settings_section(
+            lang.t(Key::FilterTitle),
+            Console::ALL
+                .into_iter()
+                .filter(|console| *console != Console::Switch)
+                .map(|console| setting(console.name(), "", filter_select(lang, game, Some(console))))
+                .chain([setting(
+                    lang.t(Key::FilterViewer),
+                    lang.t(Key::FilterViewerText),
+                    filter_select(lang, game, None),
+                )])
+                .collect(),
+        ),
     ])
+}
+
+/// A drop-down of the filters `console` offers (`None`: a shared screen's
+/// viewer, which cannot know the console).
+fn filter_select<'a>(lang: Lang, game: &PlaySettings, console: Option<Console>) -> Element<'a, Msg> {
+    let choices: Vec<FilterChoice> = console
+        .map_or(
+            &[Filter::Original, Filter::Smooth, Filter::Crt][..],
+            Filter::choices,
+        )
+        .iter()
+        .map(|&value| FilterChoice {
+            value,
+            label: lang.t(filter_key(value)).to_owned(),
+        })
+        .collect();
+    let current = choices.iter().find(|c| c.value == game.filter(console)).cloned();
+    select(choices, current, move |choice: FilterChoice| {
+        Msg::Filter(console, choice.value)
+    })
+}
+
+const fn filter_key(filter: Filter) -> Key {
+    match filter {
+        Filter::Original => Key::FilterOriginal,
+        Filter::Smooth => Key::FilterSmooth,
+        Filter::Crt => Key::FilterCrt,
+        Filter::Lcd => Key::FilterLcd,
+    }
 }
 
 const fn quality_key(quality: Quality) -> Key {
@@ -933,9 +1009,31 @@ fn updates_page<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Msg> {
     ])
 }
 
-fn diagnostics_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+fn diagnostics_page<'a>(state: &'a State, ctx: &Ctx<'_>, diagnostics: bool) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let repairing = ctx.loading(|p| *p == Purpose::Repair);
+    let can_send = !state.problem.trim().is_empty();
+    let problem = column![
+        text(lang.t(Key::ReportProblem))
+            .size(TEXT_BASE)
+            .font(font::MEDIUM)
+            .color(color::TEXT),
+        text(lang.t(Key::ReportProblemHelp))
+            .size(TEXT_SMALL)
+            .color(color::MUTED)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        row![
+            field(lang.t(Key::ReportProblemPlaceholder), &state.problem)
+                .on_input(Msg::ProblemText)
+                .on_submit_maybe(can_send.then_some(Msg::SendProblem)),
+            ui_button(lang.t(Key::ReportProblemSend))
+                .variant(Variant::Primary)
+                .on_press_maybe(can_send.then_some(Msg::SendProblem)),
+        ]
+        .spacing(SPACE_SM)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(SPACE_SM);
     page_blocks(vec![
         section_head(
             lang.t(Key::SettingsTroubleshooting),
@@ -958,6 +1056,17 @@ fn diagnostics_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
                     .on_press_maybe(repairing.is_none().then_some(Msg::Repair)),
             ),
         ]),
+        settings_section(
+            lang.t(Key::DiagSection),
+            vec![
+                setting(
+                    lang.t(Key::DiagToggle),
+                    lang.t(Key::DiagToggleHelp),
+                    toggle(diagnostics, Msg::Diagnostics),
+                ),
+                container(problem).padding([SPACE_MD, 14.0]).into(),
+            ],
+        ),
     ])
 }
 
@@ -1039,6 +1148,7 @@ mod tests {
                 role,
             }),
             transport: None,
+            reports: false,
             server_quality: LinkQuality::default(),
             server_address: None,
             public_address: None,

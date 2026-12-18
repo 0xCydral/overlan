@@ -3,12 +3,16 @@
 #
 #   overlan-server.sh install --name NAME [--port 443] [--ip PUBLIC_IP] [--restore state.json]
 #                                         (run it again without --name to update the binary)
-#   overlan-server.sh status
+#   overlan-server.sh status                # also tells how many diagnostic reports are kept
 #   overlan-server.sh owner-code            # new owner code (only before the owner joined)
 #   overlan-server.sh set-address [--port P] [--ip IP]
 #   overlan-server.sh backup FILE           # copy of the network state (keep it secret)
 #   overlan-server.sh update                # install the latest public release
 #   overlan-server.sh uninstall [--purge]
+#
+# Extra flags of `overlan-server run` (diagnostic report limits, see
+# docs/OPERATIONS.md) go on one `OVERLAN_ARGS=` line in /etc/default/overlan-server;
+# updates keep it.
 #
 # Run as root, from the directory that contains the `overlan-server` binary
 # (for `install`). Commands that change the stored state stop the server
@@ -42,6 +46,17 @@ is_private() {
 current_port() {
     if [ -f "$DEFAULTS" ]; then
         sed -n 's/^OVERLAN_LISTEN=.*:\([0-9]*\)$/\1/p' "$DEFAULTS"
+    fi
+}
+
+# Writes the unit's settings file: the port, and the extra flags of
+# `overlan-server run` (`OVERLAN_ARGS`, e.g. `--report-quota-mib 50`) that
+# the operator put there, which an update must not lose.
+write_defaults() {
+    args=$(sed -n 's/^OVERLAN_ARGS=//p' "$DEFAULTS" 2>/dev/null || true)
+    printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$1" > "$DEFAULTS"
+    if [ -n "$args" ]; then
+        printf 'OVERLAN_ARGS=%s\n' "$args" >> "$DEFAULTS"
     fi
 }
 
@@ -105,7 +120,7 @@ cmd_install() {
     install -m 0755 "$SELF_DIR/overlan-server" "$BIN"
     id "$USER_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USER_NAME"
     install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA"
-    printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$PORT" > "$DEFAULTS"
+    write_defaults "$PORT"
     install -m 0644 "$SELF_DIR/overlan-server.service" "$UNIT"
 
     if [ -n "$RESTORE" ]; then
@@ -138,6 +153,10 @@ cmd_status() {
     need_root
     systemctl --no-pager --lines=0 status overlan-server || true
     as_user "$BIN" status --data-dir "$DATA"
+    reports_dir="$DATA/reports"
+    if [ -d "$reports_dir" ]; then
+        echo "reports: $(find "$reports_dir" -name '*.json.gz' | wc -l) kept, $(du -sh "$reports_dir" | cut -f1) in $reports_dir"
+    fi
 }
 
 with_server_stopped() {
@@ -163,7 +182,7 @@ cmd_set_address() {
     [ -n "$PORT" ] || PORT=$(current_port)
     [ -n "$PORT" ] || PORT=443
     [ -n "$IP" ] || IP=$(detect_ip)
-    printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$PORT" > "$DEFAULTS"
+    write_defaults "$PORT"
     with_server_stopped as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT"
     open_firewall "$PORT"
 }
@@ -213,7 +232,7 @@ cmd_uninstall() {
 }
 
 command=${1:-}
-[ -n "$command" ] || { sed -n '2,15p' "$0"; exit 1; }
+[ -n "$command" ] || { sed -n "2,19p" "$0"; exit 1; }
 shift
 case "$command" in
     install) cmd_install "$@" ;;

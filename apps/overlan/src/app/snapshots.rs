@@ -63,13 +63,14 @@ fn me() -> SelfInfo {
     }
 }
 
-fn snapshot(status: Status) -> Snapshot {
+pub(super) fn snapshot(status: Status) -> Snapshot {
     Snapshot {
         service_version: "0.13.0".into(),
         status,
         network_name: Some("Viernes de juegos".into()),
         me: Some(me()),
         transport: (status == Status::Connected).then_some(Transport::Udp),
+        reports: false,
         server_quality: Quality {
             rtt_ms: Some(38),
             loss_pct: Some(0),
@@ -181,6 +182,7 @@ fn game(title: &str, console: Console) -> Game {
         size: 64 * 1024 * 1024,
         together: console.together(),
         archive: None,
+        players: crate::play::players::Players::default(),
     }
 }
 
@@ -213,7 +215,7 @@ fn main_app(lang: Lang, members_count: usize) -> App {
     app_with(lang, Some(snapshot))
 }
 
-fn app_with(lang: Lang, snapshot: Option<Snapshot>) -> App {
+pub(super) fn app_with(lang: Lang, snapshot: Option<Snapshot>) -> App {
     let prefs = Prefs {
         language: Some(lang),
         ..Prefs::default()
