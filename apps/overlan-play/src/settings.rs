@@ -47,6 +47,8 @@ pub(crate) struct Settings {
     /// written back untouched.
     #[serde(flatten)]
     pub(crate) others: serde_json::Map<String, serde_json::Value>,
+    /// How this player holds the Wii remote.
+    pub(crate) wiimote_style: crate::wiimote::Style,
 }
 
 impl Default for Settings {
@@ -64,6 +66,7 @@ impl Default for Settings {
             pad_mappings: BTreeMap::new(),
             filters: BTreeMap::new(),
             others: serde_json::Map::new(),
+            wiimote_style: crate::wiimote::Style::default(),
         }
     }
 }
@@ -156,6 +159,7 @@ mod tests {
                 "game_players".to_owned(),
                 serde_json::json!({"nes/contra": 3}),
             )]),
+            wiimote_style: crate::wiimote::Style::Sideways,
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);

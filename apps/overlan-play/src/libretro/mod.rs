@@ -12,6 +12,7 @@ pub(crate) mod netpacket;
 pub(crate) mod pair;
 mod printf;
 pub(crate) mod shadow;
+mod sockets;
 
 pub(crate) use self::core::Core;
 pub(crate) use self::ffi::input as button;

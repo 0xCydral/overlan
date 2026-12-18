@@ -123,6 +123,15 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
                 });
             }
         }
+        Together::Adhoc => list.push(Option_ {
+            icon: Icon::Signal,
+            title: Key::ModeAdhoc,
+            body: lang.tf(Key::PlayTogetherAdhoc, &[("n", &players)]),
+            way: Way::Host,
+            button: Key::PlayCreate,
+            recommended: true,
+            flow: Flow::EachOwn,
+        }),
         Together::Alone => {}
     }
     list.push(Option_ {
@@ -150,7 +159,7 @@ const fn play_way(console: Console) -> Way {
 /// The room "Create a game" opens, for consoles that have one.
 const fn together_way(console: Console) -> Option<Way> {
     match console.together() {
-        Together::Rollback => Some(Way::Host),
+        Together::Rollback | Together::Adhoc => Some(Way::Host),
         Together::Share => Some(Way::Share),
         Together::Lan | Together::Alone => None,
     }

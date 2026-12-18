@@ -245,6 +245,11 @@ catalog! {
         "Report ready for your network's owner",
         "Informe listo para el due\u{f1}o de tu red"
     ),
+    MenuWiimote => ("Wii remote", "Control Wii"),
+    WiiPointer => ("Pointer", "Puntero"),
+    WiiSideways => ("Sideways", "De lado"),
+    WiiNunchuk => ("Nunchuk", "Nunchuk"),
+    WiiClassic => ("Classic Controller", "Control cl\u{e1}sico"),
     PadsNone => ("None connected", "Ninguno conectado"),
     PadsOne => ("1 connected", "1 conectado"),
     PadsMany => ("{n} connected", "{n} conectados"),

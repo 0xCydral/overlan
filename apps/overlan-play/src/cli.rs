@@ -57,7 +57,8 @@ pub(crate) struct Args {
     pub(crate) host: bool,
 
     /// How to play together when hosting. Default: the link cable when the
-    /// core has one (GBA), otherwise rollback.
+    /// core has one (GBA), otherwise rollback. `lan`: every player runs their
+    /// own game and the game's own network play goes over Overlan (PSP).
     #[arg(long, value_enum, requires = "host")]
     pub(crate) mode: Option<ModeArg>,
 
@@ -80,8 +81,14 @@ pub(crate) struct Args {
 
     /// Players a hosted game takes at most, the host included (the
     /// self-check plays this many).
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(2..=5))]
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(2..=8))]
     pub(crate) players: u8,
+
+    /// This PC's address in the Overlan network. A PSP game's ad hoc
+    /// sockets are kept to it (and the host's ad hoc server listens on it),
+    /// so nothing of the game's network play leaves the Overlan network.
+    #[arg(long)]
+    pub(crate) address: Option<IpAddr>,
 
     /// This player's name, shown to the others.
     #[arg(long, default_value = "")]
@@ -129,6 +136,7 @@ pub(crate) enum ModeArg {
     Rollback,
     Link,
     Share,
+    Lan,
 }
 
 impl From<ModeArg> for Mode {
@@ -137,6 +145,7 @@ impl From<ModeArg> for Mode {
             ModeArg::Rollback => Self::Rollback,
             ModeArg::Link => Self::Link,
             ModeArg::Share => Self::Share,
+            ModeArg::Lan => Self::Lan,
         }
     }
 }
@@ -161,6 +170,7 @@ impl Args {
             delay: DEFAULT_DELAY,
             players: 2,
             name: String::new(),
+            address: None,
             settings: None,
             synctest: false,
             external: None,

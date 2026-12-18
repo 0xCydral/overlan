@@ -597,6 +597,7 @@ pub(crate) const fn mode_look(console: Console) -> (Icon, Key, Key) {
         Together::Rollback => (Icon::Network, Key::ModeRollback, Key::ModeRollbackHelp),
         Together::Share => (Icon::Monitor, Key::ModeShare, Key::ModeShareHelp),
         Together::Lan => (Icon::Network, Key::ModeLan, Key::ModeLanHelp),
+        Together::Adhoc => (Icon::Signal, Key::ModeAdhoc, Key::ModeAdhocHelp),
         Together::Alone => (Icon::User, Key::ModeAlone, Key::ModeAloneHelp),
     }
 }

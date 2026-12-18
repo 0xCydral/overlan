@@ -16,6 +16,7 @@
     windows_subsystem = "windows"
 )]
 
+mod adhoc;
 mod app;
 mod audio;
 mod bot;
@@ -44,6 +45,7 @@ mod session;
 mod settings;
 mod share;
 mod video;
+mod wiimote;
 
 use std::path::{Path, PathBuf};
 
@@ -52,7 +54,7 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use winit::event_loop::EventLoop;
 
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -60,7 +62,7 @@ use overlan_lobby::{CAP_REJOIN, Joiner, Listener, Mode, Refusal, Room, Seat, Tab
 
 use crate::cli::Args;
 use crate::libretro::{Core, SystemAvInfo, host, netpacket, pair};
-use crate::session::{Link, Lobby, Rejoiner, Rollback, Session, SyncTest};
+use crate::session::{Lan, Link, Lobby, Rejoiner, Rollback, Session, SyncTest};
 use crate::settings::Settings;
 use crate::share::{ShareHost, ShareViewer};
 
@@ -214,19 +216,7 @@ fn run(args: &Args) -> Result<()> {
     };
     let joined = match joined {
         Some((room, (seat, stream, _))) if seat.mode == Mode::Share => {
-            let host = SocketAddr::new(room.ip(), seat.udp_port);
-            let viewer = ShareViewer::start(host, args.udp_port, stream)?.with_players(
-                &seat.host_name,
-                &player_name(args),
-                seat.player,
-            );
-            return play(
-                Session::View(Box::new(viewer)),
-                None,
-                ShareViewer::initial_av(),
-                window,
-                None,
-            );
+            return watch_shared(args, room, &seat, stream, window);
         }
         other => other,
     };
@@ -247,11 +237,21 @@ fn run(args: &Args) -> Result<()> {
             options.extend(seat.options.clone());
         }
     }
+    let network = ad_hoc_network(
+        args,
+        joined.as_ref().map(|(room, (seat, ..))| (*room, seat)),
+        &mut options,
+    );
     if let Some(script) = &args.pair_test {
         return pairtest::run(core_path, game, &system_dir, &save_dir, options, script);
     }
     host::reset(&system_dir, &save_dir, &player_name(args), options);
-    let mut core = Core::load(core_path, game, args.console.as_deref())?;
+    let mut core = Core::load(
+        core_path,
+        game,
+        args.console.as_deref(),
+        args.address.and_then(v4).filter(|_| network.is_some()),
+    )?;
     if let Some(script) = &args.lag_test {
         let label = game
             .file_stem()
@@ -288,6 +288,29 @@ fn run(args: &Args) -> Result<()> {
     let save = (session.keeps_saves() || core.links_consoles()).then_some(save_path);
     let av = core.av;
     play(session, Some(core), av, window, save)
+}
+
+/// Watches (and plays in) the friend's shared screen: no core runs here.
+fn watch_shared(
+    args: &Args,
+    room: SocketAddr,
+    seat: &Seat,
+    stream: TcpStream,
+    window: app::Window,
+) -> Result<()> {
+    let host = SocketAddr::new(room.ip(), seat.udp_port);
+    let viewer = ShareViewer::start(host, args.udp_port, stream)?.with_players(
+        &seat.host_name,
+        &player_name(args),
+        seat.player,
+    );
+    play(
+        Session::View(Box::new(viewer)),
+        None,
+        ShareViewer::initial_av(),
+        window,
+        None,
+    )
 }
 
 /// Opens the window and runs until it closes.
@@ -376,6 +399,7 @@ fn guest_session(
             bail!(overlan_lobby::Error::Refused(Refusal::Version))
         }
         Mode::Link => Session::Link(Link::join(stream, &player_name(args), &seat.host_name)?),
+        Mode::Lan => Session::Lan(Lan::guest(stream, seat.player)?),
         Mode::Share => bail!("a shared screen is watched without a core"),
     })
 }
@@ -421,7 +445,7 @@ fn host_session(
     let mode = if paired { Mode::Rollback } else { mode };
     let seats = match mode {
         Mode::Link => 1,
-        Mode::Rollback | Mode::Share => args.players.saturating_sub(1).max(1),
+        Mode::Rollback | Mode::Share | Mode::Lan => args.players.saturating_sub(1).max(1),
     };
     let table = Table {
         title,
@@ -453,6 +477,7 @@ fn host_session(
             }))
         }
         Mode::Link => Session::Link(Link::host(open(table)?, &name)?),
+        Mode::Lan => Session::Lan(Lan::host(open(table)?, &name)),
         Mode::Share => Session::Share(Box::new(ShareHost::start(
             open(table)?,
             args.udp_port,
@@ -460,4 +485,39 @@ fn host_session(
             &name,
         )?)),
     })
+}
+
+/// The address of the host's ad hoc server, when this game plays ad hoc:
+/// the friend's room for a guest, this PC's own address for the host (the
+/// PC itself, when it has none, so a test works without Overlan).
+fn ad_hoc_address(args: &Args, joined: Option<(SocketAddr, &Seat)>) -> Option<Ipv4Addr> {
+    match joined {
+        Some((room, seat)) if seat.mode == Mode::Lan => v4(room.ip()),
+        None if args.host && args.mode.map(Mode::from) == Some(Mode::Lan) => {
+            Some(args.address.and_then(v4).unwrap_or(Ipv4Addr::LOCALHOST))
+        }
+        _ => None,
+    }
+}
+
+/// Sets the core up to play ad hoc through the host's server when this game
+/// does: the options every player's core gets, and the address its sockets
+/// are kept to (see [`ad_hoc_address`]).
+fn ad_hoc_network(
+    args: &Args,
+    joined: Option<(SocketAddr, &Seat)>,
+    options: &mut std::collections::BTreeMap<String, String>,
+) -> Option<Ipv4Addr> {
+    let server = ad_hoc_address(args, joined)?;
+    let player = joined.map_or(1, |(_, seat)| seat.player);
+    options.extend(adhoc::options(server, player, joined.is_none()));
+    Some(server)
+}
+
+/// `ip` as an IPv4 address (the ad hoc network has no IPv6).
+fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
 }

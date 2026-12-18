@@ -92,6 +92,8 @@ pub(crate) enum Item {
     PadSetup,
     /// Who plays on which controller (the host's).
     Seats,
+    /// How the Wii remote of port `.0` (0-based) is held.
+    Wiimote(u8),
     Quit,
 }
 
@@ -165,6 +167,8 @@ pub(crate) struct Facts {
     pub(crate) quality: QualityNote,
     /// What the player has written on the report page.
     pub(crate) report: String,
+    /// How each player holds the Wii remote (empty unless this is a Wii game).
+    pub(crate) styles: Vec<crate::wiimote::Style>,
 }
 
 /// The lines under the menu's entries about the shared picture: what a
@@ -401,6 +405,20 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
             },
         ),
         Item::Seats => (t(Key::MenuSeats), tn(Key::SeatsCount, facts.seats.len())),
+        Item::Wiimote(port) => {
+            let style = facts.styles.get(usize::from(port)).copied().unwrap_or_default();
+            let value = format!("‹  {}  ›", t(style.key()));
+            // Everyone at a shared screen has a remote: say whose it is.
+            let value = if facts.styles.len() > 1 {
+                format!(
+                    "{} \u{b7} {value}",
+                    tn(Key::DefaultPlayerName, u32::from(port) + 1)
+                )
+            } else {
+                value
+            };
+            (t(Key::MenuWiimote), value)
+        }
         Item::Quit => (t(Key::MenuQuit), String::new()),
     }
 }
@@ -1192,6 +1210,8 @@ pub(crate) struct Offers {
     pub(crate) filters: bool,
     /// Problems can be reported to the network's owner.
     pub(crate) reporting: bool,
+    /// Players holding a Wii remote, one menu row each to choose how.
+    pub(crate) wiimotes: usize,
 }
 
 /// The menu entries for a session.
@@ -1201,6 +1221,7 @@ pub(crate) fn items(offers: Offers) -> Vec<Item> {
         seats,
         filters,
         reporting,
+        wiimotes,
     } = offers;
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
     match screen {
@@ -1225,7 +1246,13 @@ pub(crate) fn items(offers: Offers) -> Vec<Item> {
     if reporting {
         items.push(Item::Report);
     }
-    items.extend([Item::PadSetup, Item::Quit]);
+    items.push(Item::PadSetup);
+    items.extend(
+        (0..wiimotes)
+            .filter_map(|port| u8::try_from(port).ok())
+            .map(Item::Wiimote),
+    );
+    items.push(Item::Quit);
     items
 }
 
@@ -1343,6 +1370,7 @@ mod tests {
             nerd: None,
             quality: QualityNote::default(),
             report: String::new(),
+            styles: Vec::new(),
         }
     }
 
@@ -1435,6 +1463,19 @@ mod tests {
             Item::Quality
         );
         assert!(!items(Offers::default()).contains(&Item::WatchQuality));
+        let wii = items(Offers {
+            wiimotes: 2,
+            ..Offers::default()
+        });
+        assert_eq!(
+            wii[wii.len() - 3..],
+            [Item::Wiimote(0), Item::Wiimote(1), Item::Quit]
+        );
+        assert!(
+            !items(Offers::default())
+                .iter()
+                .any(|i| matches!(i, Item::Wiimote(_)))
+        );
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 

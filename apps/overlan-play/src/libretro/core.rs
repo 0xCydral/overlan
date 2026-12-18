@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_uint, c_void};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,6 +14,7 @@ use libloading::Library;
 use super::ffi::{self, GameInfo, SystemAvInfo, SystemInfo};
 use super::host::{self, MAX_PORTS};
 use super::pair::{self, DsPair};
+use super::sockets;
 use crate::gba::{self, GbaLink};
 use crate::pad::Pad;
 
@@ -101,15 +103,20 @@ impl Core {
     /// Loads the core at `core_path` and starts `game` of `console`.
     ///
     /// [`host::reset`] must have been called first.
-    pub(crate) fn load(core_path: &Path, game: &Path, console: Option<&str>) -> Result<Self> {
-        let mut core = Self::load_engine(core_path, game)?;
+    pub(crate) fn load(
+        core_path: &Path,
+        game: &Path,
+        console: Option<&str>,
+        network: Option<Ipv4Addr>,
+    ) -> Result<Self> {
+        let mut core = Self::load_engine(core_path, game, network)?;
         core.console = console.map(str::to_owned);
         core.game = game.to_path_buf();
         core.library = core_path.to_path_buf();
         Ok(core)
     }
 
-    fn load_engine(core_path: &Path, game: &Path) -> Result<Self> {
+    fn load_engine(core_path: &Path, game: &Path, network: Option<Ipv4Addr>) -> Result<Self> {
         if gba::is_builtin(core_path) {
             return Ok(Self {
                 engine: Engine::Gba(Box::new(GbaLink::new(game, gba::PLAYERS)?)),
@@ -127,7 +134,12 @@ impl Core {
         if LOADED.swap(true, Ordering::SeqCst) {
             bail!("a core is already loaded");
         }
-        match Libretro::open(core_path, game, |_| Ok(())) {
+        // A core that plays over the network is kept to the Overlan address.
+        let confine = |inside| match network {
+            Some(address) => sockets::confine(inside, address),
+            None => Ok(()),
+        };
+        match Libretro::open(core_path, game, confine) {
             Ok((mut core, info, av)) => {
                 core.exclusive = true;
                 Ok(Self {
@@ -260,6 +272,11 @@ impl Core {
         } else {
             pad
         }
+    }
+
+    /// Holds the Wii remote of `port` the way `style` says.
+    pub(crate) fn plug_wiimote(&mut self, port: usize, style: crate::wiimote::Style) {
+        self.plug(port, style.core_name());
     }
 
     /// Plugs the device whose name contains `name` (any case) into `port`;

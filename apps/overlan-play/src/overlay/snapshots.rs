@@ -83,6 +83,7 @@ fn facts(status: Status) -> Facts {
         nerd: None,
         quality: QualityNote::default(),
         report: String::new(),
+        styles: Vec::new(),
     }
 }
 

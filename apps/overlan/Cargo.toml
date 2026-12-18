@@ -40,10 +40,12 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 aes = "0.8"
 xts-mode = "0.5"
 
+# Reads compressed disc images (`.cso`, `.gcz`) to tell consoles apart.
+flate2 = "1"
+
 [target.'cfg(not(windows))'.dependencies]
 # The Linux build of the Switch emulator comes as a .tar.gz.
 tar = "0.4"
-flate2 = "1"
 
 [dev-dependencies]
 # The snapshot tests lay out and draw the views without a window.

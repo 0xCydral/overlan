@@ -11,9 +11,10 @@ service, server and protocol do not change for it.
 | --- | --- | --- | --- |
 | Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5) |
 | Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
-| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
+| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube, Wii and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
 | Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
 | Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles) |
+| Ad hoc | Every player, in PPSSPP | The PSP's own ad hoc wireless traffic, through the host's built-in ad hoc server, over the Overlan network | PSP games with ad hoc multiplayer (up to 8 consoles) |
 
 A handheld (Game Boy, GBA) is one player's screen, so it is never shared;
 its multiplayer is the link cable. Consoles whose emulator cannot replay a
@@ -323,6 +324,8 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | Nintendo 64 | Mupen64Plus-Next (OpenGL) | Screen share | 4 |
 | GameCube | Dolphin (`.rvz`, `.gcz`, `.ciso`, `.gcm`, `.iso`) | Screen share | 4 |
 | PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share | 4 (multitap) |
+| Wii | Dolphin (`.wbfs`, `.rvz`, `.wia`, `.gcz`, `.iso`) | Screen share | 4 (Wii remotes) |
+| PlayStation Portable | PPSSPP (OpenGL) | Ad hoc over the Overlan network (`.iso`, `.cso`, `.chd`, `.pbp`) | 8 |
 | Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`) | Local network | 8 consoles |
 
 The Players column is the console's top. The library shows each game's own
@@ -353,7 +356,62 @@ in the background only with contexts shared by the frontend, which Overlan
 Play does not create, so specialized shaders would stall the game whenever
 something new appears. Dolphin keeps a whole `User` folder (memory cards,
 its settings, caches) in the saves folder, which for the other consoles is
-the game's own folder; GameCube games get `<data>/saves/gc` instead.
+the game's own folder; GameCube games get `<data>/saves/gc` instead. (Wii games get `<data>/saves/wii`, PSP games `<data>/saves/psp`.)
+
+### PSP and Wii
+
+Both consoles share extensions with others, so the library looks at the
+content. A Nintendo disc image (`.iso`, `.gcm`, `.rvz`, `.wia`, `.wbfs`,
+`.gcz`, `.ciso`) says whether it is a Wii or a GameCube game in its header:
+the Wii magic `5D1C9EA3` at byte 0x18, or the GameCube one at 0x1C (compressed
+containers keep a copy of the header, `.gcz` stores it in its first block).
+A Wii game's title is the one in the header when the file is named after the
+six-character game id. A PSP `.iso`/`.cso` has a `PSP_GAME` folder (or a
+`UMD_DATA.BIN`) in its ISO 9660 tree and takes its title from the
+`PARAM.SFO` inside; a `.pbp` is PSP unless its data starts with the PS1
+signature. Limits: a PSP `.chd` cannot be told from a PS2 one without
+unpacking it, so it is only found when the library already places it with
+PSP; `.zso` stays PS2; images inside `.zip`/`.7z` are not looked into.
+Covers come from libretro-thumbnails ("Nintendo - Wii", "Sony - PlayStation
+Portable").
+
+**Wii** uses the same Dolphin core (and `Sys` folder) as GameCube, so one
+install serves both, and plays on a shared screen. The Wii's own NAND is
+made by Dolphin in the saves folder on first start; nothing but the shipped
+`Sys` is needed. Each player's gamepad is one of the four Wii remotes. The
+menu has one "Wii remote" row per player to hold it another way: pointer
+(upright, the right stick aims), sideways (for D-pad games), with a Nunchuk
+(left stick walks) or as a Classic Controller. The choice is applied with
+`retro_set_controller_port_device`, and the local player's is remembered
+(`wiimote_style` in the settings file). The core's own default mapping does
+the rest: the right stick aims, R2 shakes, L3 toggles sideways. Aiming with
+the mouse is not wired (the player does not hand mouse input to cores). Dolphin
+reports 119.88 fps and mixes sound for half of it; the pacing watch that
+already follows the sound for GameCube applies unchanged.
+
+**PSP** plays together through PPSSPP's ad hoc mode, which is made for a
+local network: its consoles find each other through a "PRO ad hoc server".
+Overlan keeps that on the Overlan network only:
+
+- The host's room (mode `lan`, a presence list; the game starts at once and
+  friends may join while it runs) runs PPSSPP's built-in ad hoc server, on
+  TCP 27312 (the server) and 27313 (its relay). The fixed port is the
+  core's own and does not move with the room port.
+- Every player's core is set (core options, see `adhoc.rs`) to use that
+  server at the host's Overlan address, to have a MAC address of its own
+  (`0c:4f:56:4c:00:<player>`) and, as nickname, the player's Overlan name.
+  UPnP is always off; the core's default server (`socom.cc`) is never used.
+- The player is started with `--address <this PC's Overlan address>` and
+  redirects the core's `bind` import (ws2_32 ordinal 2, `libretro/sockets.rs`)
+  so that every socket the core would open on all addresses, or on loopback,
+  is opened on that address instead: neither the server nor the games'
+  sockets are reachable from the LAN or the internet. This is Windows x64 only
+  (the other platforms are not confined yet).
+- Defaults chosen for low latency: OpenGL, 2x resolution, no frame skip, and
+  "Low-Latency CPU Timing" on.
+
+Two PSP players on one PC (tests) need two loopback addresses: the host runs
+with `--address 127.0.0.1` and the guest with `--address 127.0.0.2`.
 
 ### BIOS files
 
