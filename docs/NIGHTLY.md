@@ -1,7 +1,9 @@
 # Opt-in Nightly updates
 
-This branch adds the channel support. It does not publish a feed, sign a
-release or change any existing installation.
+Overlan has two update channels. **Stable** is built from `main` and is the
+default. **Nightly** is built from the `nightly` branch: experimental work
+lands there first and moves to `main` once it has proven itself. Only the
+owner of the signing key publishes either channel.
 
 ## Windows testers
 
@@ -71,7 +73,7 @@ tests do not measure WAN performance.
 Use the existing Windows signing environment, a clean source checkout
 synced with its matching origin branch, and authorized GitHub access.
 Choose a fresh numeric triple greater than both channels' tags and the
-workspace version (at least 0.16.1 after the v0.16.0 merge). Do not run
+workspace version. Do not run
 concurrent publishers. Example commands below use illustrative versions.
 
 ```powershell
@@ -83,8 +85,8 @@ concurrent publishers. Example commands below use illustrative versions.
 cargo run --locked -p overlan-sign -- --nightly verify latest.json --installer Overlan-Setup.exe
 ```
 
-The publisher requires a successful tag build
-at the release commit and an exact installer version. It creates the
+The publisher waits for the tag build at the release commit (or takes
+`-ArtifactsDir` after a CI failure) and requires an exact installer version. It creates the
 versioned prerelease `v0.16.1-nightly`, verifies its assets, then creates
 or updates only `latest.json` on the separate `nightly` prerelease. The
 release repository must allow asset updates on that rolling prerelease.
