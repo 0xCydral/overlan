@@ -290,6 +290,7 @@ impl Session {
     pub(crate) fn seat_rows(&self) -> Vec<SeatRow> {
         match self {
             Self::Rollback(rollback) if rollback.can_rejoin() && rollback.hosts() => rollback.seat_rows(),
+            Self::Share(share) => share.seat_rows(),
             _ => Vec::new(),
         }
     }
@@ -297,8 +298,10 @@ impl Session {
     /// The host moves the `row`th player of [`seat_rows`](Self::seat_rows)
     /// to the next or previous controller.
     pub(crate) fn move_seat(&mut self, row: usize, forward: bool) {
-        if let Self::Rollback(rollback) = self {
-            rollback.move_seat(row, forward);
+        match self {
+            Self::Rollback(rollback) => rollback.move_seat(row, forward),
+            Self::Share(share) => share.move_seat(row, forward),
+            _ => {}
         }
     }
 

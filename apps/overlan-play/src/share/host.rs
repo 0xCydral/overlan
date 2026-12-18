@@ -10,7 +10,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{FrameRate, Heard, Listener, Room};
+use overlan_lobby::{CAP_REJOIN, FrameRate, Heard, Listener, NO_PORT, Notice, Room};
 
 use super::adpcm;
 use super::encoder::{Request, VideoEncoder};
@@ -27,7 +27,7 @@ use crate::libretro::{Core, host};
 use crate::nerd::{Hosting, Insight, Kind, Peer};
 use crate::pad::Pad;
 use crate::session::speed::{self, Rates, SpeedView};
-use crate::session::{News, PlayerView, Signal, Status};
+use crate::session::{News, PlayerView, SeatRow, Signal, Status};
 
 /// A viewer silent for this long has left (their seat in the room usually
 /// says so much sooner).
@@ -71,7 +71,12 @@ struct Viewer {
     /// Where their UDP packets come from (the room tells; they may first
     /// show up from elsewhere, see [`ShareHost::receive`]).
     addr: SocketAddr,
+    /// Their seat in the room (their number for the stream and the speeds).
     player: u8,
+    /// The controller port their buttons go to (`None`: just watching).
+    port: Option<u8>,
+    /// They can be told of controller changes ([`overlan_lobby::CAP_REJOIN`]).
+    rejoin: bool,
     name: String,
     pad: Pad,
     seq: Option<u32>,
@@ -150,6 +155,9 @@ pub(crate) struct ShareHost {
     /// Controller ports the game is set up for.
     ports: usize,
     name: String,
+    /// The controller port of each viewer that left a moment ago, for when
+    /// they come back to the seat held for them (by seat number).
+    kept: Vec<(u8, Option<u8>)>,
     news: Vec<News>,
     figures: Figures,
     /// The same counts since the start (the advanced panel).
@@ -289,6 +297,7 @@ impl ShareHost {
             last_ping: None,
             epoch: Instant::now(),
             ports: 0,
+            kept: Vec::new(),
             name: name.to_owned(),
             news: Vec::new(),
             figures: Figures::new(Instant::now()),
@@ -415,7 +424,7 @@ impl ShareHost {
         self.relay_speeds(now);
         self.viewers
             .iter()
-            .map(|v| usize::from(v.player))
+            .filter_map(|v| v.port.map(|port| usize::from(port) + 1))
             .max()
             .unwrap_or(1)
             .max(2)
@@ -436,7 +445,10 @@ impl ShareHost {
                 self.figures.input.add(f64::from(played.wrapping_sub(stamp)));
             }
         }
-        self.viewers.iter().map(|v| (v.player, v.pad)).collect()
+        self.viewers
+            .iter()
+            .filter_map(|v| v.port.map(|port| (port + 1, v.pad)))
+            .collect()
     }
 
     fn seat_newcomers(&mut self, now: Instant) {
@@ -452,9 +464,16 @@ impl ShareHost {
                 .ok();
             self.viewers.retain(|v| v.player != guest.player);
             self.news.push(News::Joined(name.clone()));
+            let port = match self.kept.iter().position(|(player, _)| *player == guest.player) {
+                Some(at) => self.kept.swap_remove(at).1,
+                None => Some(guest.player - 1),
+            };
+            let rejoin = guest.caps & CAP_REJOIN != 0;
             self.viewers.push(Viewer {
                 addr: guest.udp,
                 player: guest.player,
+                port,
+                rejoin,
                 name,
                 pad: Pad::default(),
                 seq: None,
@@ -477,6 +496,9 @@ impl ShareHost {
             });
             // A newcomer starts on the main stream, from a key picture.
             self.streams[0].key = true;
+            if port != Some(guest.player - 1) {
+                self.tell_ports();
+            }
         }
     }
 
@@ -505,13 +527,15 @@ impl ShareHost {
             let silent = now.duration_since(v.seen) >= VIEWER_TIMEOUT;
             if quit || silent {
                 tracing::info!(viewer = %v.addr, quit, "a viewer left");
-                left.push((v.player, v.name.clone()));
+                left.push((v.player, v.addr.ip(), v.port, v.name.clone()));
                 return false;
             }
             true
         });
-        for (player, name) in left {
-            self.room.release(player);
+        for (player, ip, port, name) in left {
+            self.room.release_held(player, ip);
+            self.kept.retain(|(seat, _)| *seat != player);
+            self.kept.push((player, port));
             self.rates.forget(player);
             self.news.push(News::Left(name));
         }
@@ -1255,6 +1279,90 @@ impl ShareHost {
         }
     }
 
+    /// Tells every viewer that can understand it where each of them plays.
+    fn tell_ports(&mut self) {
+        let top = self
+            .viewers
+            .iter()
+            .map(|v| usize::from(v.player))
+            .max()
+            .unwrap_or(1);
+        let mut ports = vec![NO_PORT; top];
+        ports[0] = 0;
+        for viewer in &self.viewers {
+            ports[usize::from(viewer.player) - 1] = viewer.port.unwrap_or(NO_PORT);
+        }
+        let notice = Notice::Seats { frame: 0, ports };
+        for viewer in self.viewers.iter_mut().filter(|v| v.rejoin) {
+            if let Some(seat) = &mut viewer.seat {
+                let _ = seat.send(&notice);
+            }
+        }
+    }
+
+    /// Each viewer and the controller they play on, for the host's menu
+    /// (the host always plays on the first).
+    pub(crate) fn seat_rows(&self) -> Vec<SeatRow> {
+        self.seated()
+            .into_iter()
+            .map(|index| SeatRow {
+                name: self.viewers[index].name.clone(),
+                me: false,
+                port: self.viewers[index].port,
+            })
+            .collect()
+    }
+
+    /// Viewers in the order of their seats.
+    fn seated(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.viewers.len()).collect();
+        order.sort_by_key(|&i| self.viewers[i].player);
+        order
+    }
+
+    /// Moves the `row`th viewer of [`seat_rows`](Self::seat_rows) to the next
+    /// (or previous) controller after the host's, watching being the one
+    /// after the last. A viewer already there takes the one left.
+    pub(crate) fn move_seat(&mut self, row: usize, forward: bool) {
+        let Some(&index) = self.seated().get(row) else {
+            return;
+        };
+        let capacity = (self.viewers.len() + 1).clamp(2, host::MAX_PORTS);
+        let ring: Vec<Option<u8>> = std::iter::once(None)
+            .chain((1..capacity).filter_map(|p| u8::try_from(p).ok()).map(Some))
+            .collect();
+        let at = ring
+            .iter()
+            .position(|p| *p == self.viewers[index].port)
+            .unwrap_or(0);
+        let next = if forward {
+            (at + 1) % ring.len()
+        } else {
+            (at + ring.len() - 1) % ring.len()
+        };
+        let target = ring[next];
+        let left = self.viewers[index].port;
+        if let Some(target) = target
+            && let Some(other) = self.viewers.iter().position(|v| v.port == Some(target))
+        {
+            self.viewers[other].port = left;
+            self.announce_port(other);
+        }
+        self.viewers[index].port = target;
+        self.announce_port(index);
+        self.tell_ports();
+    }
+
+    /// Tells the host's own screen that viewer `index` plays elsewhere now.
+    fn announce_port(&mut self, index: usize) {
+        let viewer = &self.viewers[index];
+        self.news.push(News::Seat {
+            name: viewer.name.clone(),
+            me: false,
+            port: viewer.port,
+        });
+    }
+
     /// The host and every viewer.
     pub(crate) fn players(&self) -> Vec<PlayerView> {
         let now = Instant::now();
@@ -1267,7 +1375,7 @@ impl ShareHost {
         let mut viewers: Vec<&Viewer> = self.viewers.iter().collect();
         viewers.sort_by_key(|v| v.player);
         players.extend(viewers.into_iter().map(|v| PlayerView {
-            number: usize::from(v.player),
+            number: v.port.map_or(0, |port| usize::from(port) + 1),
             name: v.name.clone(),
             me: false,
             signal: if now.duration_since(v.seen) >= VIEWER_UNSTABLE {

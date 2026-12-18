@@ -122,6 +122,49 @@ identical runs.
 seven frames later with random buttons, and the replay must match. Cores
 that pass play rollback without desyncs.
 
+#### Dropped players and late arrivals
+
+When a peer stops answering, GGRS is given a long disconnect timeout (150 s)
+instead of dropping it, so every PC stalls inside its prediction window and
+the overlay says "Waiting for Akira..." with a countdown. The host decides:
+Start (or two minutes without them) goes on without the player, whose seat
+then gets neutral input (a `Left` notice, as before); otherwise the game keeps
+waiting. A room in a game that can go on from a state keeps the leaver's seat
+for five minutes for the same address and accepts joiners while it runs.
+
+When somebody comes back (the app joins again, or their own window retries
+every 2 s for 150 s after losing the game) the host saves a state, zlib
+(fastest level) packs it on a thread of its own, and it travels in the seats'
+TCP connections as hex `state` notices of at most 128 KB of packed data after
+a `resume` notice (epoch, roster, controller of each player, frame, sizes).
+TCP gives the reliability and order; the other seats get the pieces in the
+same connection the game is paused on, so nothing stalls longer than the
+transfer. Every PC (host included) loads the same bytes and starts a fresh
+GGRS session at frame 0 on the same UDP socket, with the new roster. A
+newcomer fills a free seat, so this also lets a friend arrive late. Rollback
+games only; not in lockstep or linked-GBA games.
+
+Old versions would read a notice they do not know as a broken connection, so
+`resume`, `state` and `seats` are only sent to peers that announced
+`CAP_REJOIN` (bit 1 of `Join.caps`), and a game only goes on this way when
+every guest announced it (`StartData.rejoin`).
+
+#### Who plays where
+
+The host's menu has a page that moves each player to another controller or
+to watching. In rollback the change is a `seats` notice with the frame it
+takes effect at (twice the slowest ping, plus 30 frames, ahead); every PC
+keeps the history of controller assignments (`Ports`), maps the inputs through
+it, and rewinds it with the game on a rollback. In screen share the host maps
+each viewer's pad to the port it was given (a viewer is only told, with
+`seats` at frame 0, if it announced `CAP_REJOIN`). A viewer that leaves has
+its seat and controller kept for five minutes for its address.
+
+Measured on one PC (release build, zlib fast level, state half random bytes):
+1 MB packs in 5 ms (to 312 KB), 4 MB in 18 ms, 16 MB in 73 ms, 64 MB in 280 ms;
+unpacking takes about half that. A real SNES state is 823 KB raw and a piece
+or two.
+
 ### Screen share
 
 Only the host runs the game (`--host --mode share`); up to the console's

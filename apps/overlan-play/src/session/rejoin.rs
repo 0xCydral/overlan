@@ -351,6 +351,28 @@ mod tests {
         assert!(incoming.finish().is_none());
     }
 
+    /// Prints how long packing and unpacking take for console-sized states:
+    /// `cargo test --release -p overlan-play pack_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    #[allow(clippy::print_stdout)] // the measurement is the output
+    fn pack_cost_by_state_size() {
+        for megabytes in [1usize, 4, 16, 64] {
+            let state = memory(megabytes << 20);
+            let begun = std::time::Instant::now();
+            let packed = pack(&state);
+            let packing = begun.elapsed();
+            let begun = std::time::Instant::now();
+            let back = unpack(&packed, state.len());
+            println!(
+                "{megabytes} MB: {} KB packed, pack {packing:?}, unpack {:?}",
+                packed.len() >> 10,
+                begun.elapsed()
+            );
+            assert_eq!(back.as_deref(), Some(state.as_slice()));
+        }
+    }
+
     #[test]
     fn a_state_of_the_wrong_size_does_not_unpack() {
         let packed = pack(&[7u8; 1000]);
