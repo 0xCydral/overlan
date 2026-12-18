@@ -109,6 +109,10 @@ struct Viewer {
     pref: Preference,
     pref_seq: u8,
     told: Option<State>,
+    /// How they hold their Wii remote (a style byte, see [`wire::Packet::Remote`])
+    /// and the number of that choice; `None` until they or the host say.
+    remote: Option<u8>,
+    remote_seq: u8,
 }
 
 /// What a viewer asked for and gets, for the host's menu.
@@ -128,6 +132,8 @@ pub(crate) struct ShareHost {
     room: Room,
     socket: UdpSocket,
     viewers: Vec<Viewer>,
+    /// The game plays Wii remotes and each viewer may choose how theirs is held.
+    remotes: bool,
     /// The main stream and the lighter one (see [`Which`]).
     streams: [Stream; 2],
     /// Whether the lighter stream is in use, and since when it has had no
@@ -286,6 +292,7 @@ impl ShareHost {
             low_empty: None,
             low_banned: None,
             last_balance: None,
+            remotes: false,
             pixels: 0,
             frame: 0,
             shown: 0,
@@ -318,6 +325,39 @@ impl ShareHost {
             self.last_balance = None;
             self.tell_all(true);
         }
+    }
+
+    /// The game plays Wii remotes: tells viewers they may choose how theirs
+    /// is held.
+    pub(crate) fn offer_remotes(&mut self) {
+        self.remotes = true;
+    }
+
+    /// The Wii remote style (a byte) each viewer holds on its controller port,
+    /// for the viewers that chose one.
+    pub(crate) fn viewer_remotes(&self) -> Vec<(u8, u8)> {
+        self.viewers
+            .iter()
+            .filter_map(|v| Some((v.port?, v.remote?)))
+            .collect()
+    }
+
+    /// The host holds the remote of the viewer on `port` another way: the
+    /// viewer is told, and its menu follows.
+    pub(crate) fn set_viewer_remote(&mut self, port: u8, style: u8) {
+        let Some(viewer) = self.viewers.iter_mut().find(|v| v.port == Some(port)) else {
+            return;
+        };
+        if viewer.remote == Some(style) {
+            return;
+        }
+        viewer.remote = Some(style);
+        viewer.remote_seq = viewer.remote_seq.wrapping_add(1);
+        let answer = Packet::Remote {
+            style,
+            seq: viewer.remote_seq,
+        };
+        let _ = self.socket.send_to(&answer.encode(), viewer.addr);
     }
 
     /// What each viewer gets, for the host's menu (by player number).
@@ -368,6 +408,24 @@ impl ShareHost {
     fn tell_all(&mut self, force: bool) {
         for index in 0..self.viewers.len() {
             self.tell(index, force);
+            if force {
+                self.remind_remote(index);
+            }
+        }
+    }
+
+    /// Says again how viewer `index`'s Wii remote is held (a viewer that
+    /// joined, or missed an answer, learns it here).
+    fn remind_remote(&self, index: usize) {
+        let viewer = &self.viewers[index];
+        if let Some(style) = viewer.remote
+            && viewer.caps & wire::CAP_REMOTE != 0
+        {
+            let packet = Packet::Remote {
+                style,
+                seq: viewer.remote_seq,
+            };
+            let _ = self.socket.send_to(&packet.encode(), viewer.addr);
         }
     }
 
@@ -493,6 +551,8 @@ impl ShareHost {
                 pref: Preference::Auto,
                 pref_seq: 0,
                 told: None,
+                remote: None,
+                remote_seq: 0,
             });
             // A newcomer starts on the main stream, from a key picture.
             self.streams[0].key = true;
@@ -810,6 +870,20 @@ impl ShareHost {
                     viewer.pref = pref;
                     viewer.pref_seq = seq;
                 }
+                Some(Packet::Remote { style, seq }) if self.remotes => {
+                    viewer.caps |= wire::CAP_REMOTE;
+                    // A number already heard is a repeat, not a new choice.
+                    if viewer.remote.is_none() || viewer.remote_seq != seq {
+                        viewer.remote = Some(style);
+                        viewer.remote_seq = seq;
+                        tracing::info!(player = viewer.player, style, "a viewer chose how to hold its Wii remote");
+                    }
+                    let answer = Packet::Remote {
+                        style: viewer.remote.unwrap_or(style),
+                        seq: viewer.remote_seq,
+                    };
+                    let _ = self.socket.send_to(&answer.encode(), viewer.addr);
+                }
                 Some(Packet::Pong { stamp }) => {
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
                 }
@@ -875,7 +949,9 @@ impl ShareHost {
                 .encoder
                 .as_ref()
                 .is_some_and(VideoEncoder::recovers);
-        (if recovers { wire::CAP_RECOVER } else { 0 }) | wire::CAP_QUALITY
+        (if recovers { wire::CAP_RECOVER } else { 0 })
+            | wire::CAP_QUALITY
+            | if self.remotes { wire::CAP_REMOTE } else { 0 }
     }
 
     /// Whether a viewer's reports speak for the stream it follows: not when

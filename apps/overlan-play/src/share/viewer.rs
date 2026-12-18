@@ -58,6 +58,8 @@ const MARK_GAP: Duration = Duration::from_millis(80);
 const RECOVER_TRIES: u32 = 1;
 
 /// The choice of quality is sent again this often until the host holds it.
+/// How often the way the Wii remote is held is asked of the host again.
+const REMOTE_EVERY: Duration = Duration::from_millis(250);
 const PREFER_EVERY: (Duration, Duration) = (Duration::from_millis(80), Duration::from_millis(300));
 /// Pictures a second and bit rate are measured over this long.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
@@ -97,8 +99,38 @@ struct Inbox {
     quality: QualityView,
     /// The choice this viewer wants the host to hold, and its number.
     want: (Preference, u8),
+    /// How its Wii remote is held.
+    remote: Remote,
     /// Notices about the quality, for the window to show.
     notes: Vec<String>,
+}
+
+/// How a viewer holds its Wii remote: its own choice until the host says it
+/// holds it, then what the host says (it may change it for the viewer).
+#[derive(Debug, Clone, Copy, Default)]
+struct Remote {
+    /// A style byte (see [`Packet::Remote`]) and the number of the choice.
+    style: u8,
+    seq: u8,
+    /// The host has not confirmed `style` yet.
+    pending: bool,
+    /// The host plays Wii remotes and takes a choice.
+    offered: bool,
+}
+
+impl Remote {
+    /// The host's word: it answers this viewer's choice (`seq` is the one
+    /// asked), or it changed the style itself.
+    fn hear(&mut self, style: u8, seq: u8) {
+        if !self.pending || seq == self.seq {
+            *self = Self {
+                style,
+                seq,
+                pending: false,
+                ..*self
+            };
+        }
+    }
 }
 
 /// What this viewer knows about the picture quality it gets.
@@ -213,6 +245,7 @@ impl ShareViewer {
         let stop = Arc::new(AtomicBool::new(false));
         let opus = new_opus();
         let caps = wire::CAP_QUALITY
+            | wire::CAP_REMOTE
             | (if opus.is_some() { wire::CAP_OPUS } else { 0 })
             | if super::keys_only() {
                 0
@@ -278,6 +311,32 @@ impl ShareViewer {
             inbox.want = (pref, inbox.want.1.wrapping_add(1));
             // Until the host says it holds this one, the last answer is stale.
             inbox.quality.acked = false;
+        }
+    }
+
+    /// The controller port this viewer plays on (`None`: only watching).
+    pub(crate) fn port(&self) -> Option<u8> {
+        self.port
+    }
+
+    /// How this viewer holds its Wii remote, when the host plays them and
+    /// takes the choice: a style byte.
+    pub(crate) fn remote(&self) -> Option<u8> {
+        let inbox = lock(&self.inbox);
+        inbox.remote.offered.then_some(inbox.remote.style)
+    }
+
+    /// Holds the Wii remote another way (the host is told until it confirms).
+    pub(crate) fn set_remote(&self, style: u8) {
+        let mut inbox = lock(&self.inbox);
+        let remote = &mut inbox.remote;
+        if remote.style != style || remote.pending {
+            *remote = Remote {
+                style,
+                seq: remote.seq.wrapping_add(1),
+                pending: true,
+                ..*remote
+            };
         }
     }
 
@@ -582,6 +641,8 @@ struct Receiver {
     published: Instant,
     /// The number of the choice sent to the host, and when it was last sent.
     prefer_sent: Option<Instant>,
+    /// When the way the Wii remote is held was last asked of the host.
+    remote_sent: Option<Instant>,
     /// The picture on screen and what the last second showed and received.
     live: Live,
     /// The change of quality being timed (for the log), and the number of the
@@ -800,6 +861,7 @@ impl Receiver {
             totals: Watching::default(),
             published: now,
             prefer_sent: None,
+            remote_sent: None,
             change: None,
             change_seq: 0,
             live: Live {
@@ -884,9 +946,11 @@ impl Receiver {
             Some(Packet::Hello { caps }) => {
                 // The host tells what it can do in its own hello.
                 self.host_caps = caps;
+                lock(&self.inbox).remote.offered = caps & wire::CAP_REMOTE != 0;
                 self.repair.set_recoverable(self.recovers());
                 lock(&self.inbox).quality.supported = Some(caps & wire::CAP_QUALITY != 0);
             }
+            Some(Packet::Remote { style, seq }) => lock(&self.inbox).remote.hear(style, seq),
             Some(Packet::StreamState {
                 pref,
                 seq,
@@ -1024,6 +1088,7 @@ impl Receiver {
         }
         self.repeat_mark(now);
         self.prefer(now);
+        self.ask_remote(now);
         self.measure(now);
         self.settle_change(now);
         if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
@@ -1107,6 +1172,24 @@ impl Receiver {
             longest_gap_ms = ms(Some(change.max_gap)),
             "quality change settled"
         );
+    }
+
+    /// Tells the host how this viewer holds its Wii remote until it says it
+    /// holds it so.
+    fn ask_remote(&mut self, now: Instant) {
+        let (style, seq, pending) = {
+            let inbox = lock(&self.inbox);
+            let remote = &inbox.remote;
+            (remote.style, remote.seq, remote.pending)
+        };
+        if !pending
+            || self.host_caps & wire::CAP_REMOTE == 0
+            || self.remote_sent.is_some_and(|t| now.duration_since(t) < REMOTE_EVERY)
+        {
+            return;
+        }
+        self.remote_sent = Some(now);
+        self.send(&Packet::Remote { style, seq });
     }
 
     /// Tells the host the choice of quality until it says it holds it.
@@ -1376,6 +1459,25 @@ impl Receiver {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_host_has_the_last_word_on_a_remote() {
+        let mut remote = Remote::default();
+        // The host changes it for the viewer: taken.
+        remote.hear(2, 5);
+        assert_eq!((remote.style, remote.seq, remote.pending), (2, 5, false));
+        // The viewer asks for another; answers about older choices are ignored.
+        remote = Remote {
+            style: 3,
+            seq: 6,
+            pending: true,
+            ..remote
+        };
+        remote.hear(2, 5);
+        assert_eq!((remote.style, remote.pending), (3, true));
+        remote.hear(3, 6);
+        assert!(!remote.pending);
+    }
+
     use super::*;
 
     #[test]

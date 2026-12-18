@@ -1217,6 +1217,9 @@ pub(crate) struct Offers {
     pub(crate) reporting: bool,
     /// Players holding a Wii remote, one menu row each to choose how.
     pub(crate) wiimotes: usize,
+    /// A viewer's own controller port, when the host lets it choose how its
+    /// Wii remote is held.
+    pub(crate) my_remote: Option<u8>,
 }
 
 /// The menu entries for a session.
@@ -1227,6 +1230,7 @@ pub(crate) fn items(offers: Offers) -> Vec<Item> {
         filters,
         reporting,
         wiimotes,
+        my_remote,
     } = offers;
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
     match screen {
@@ -1257,6 +1261,7 @@ pub(crate) fn items(offers: Offers) -> Vec<Item> {
             .filter_map(|port| u8::try_from(port).ok())
             .map(Item::Wiimote),
     );
+    items.extend(my_remote.map(Item::Wiimote));
     items.push(Item::Quit);
     items
 }
@@ -1481,6 +1486,11 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, Item::Wiimote(_)))
         );
+        let viewer = items(Offers {
+            my_remote: Some(2),
+            ..Offers::default()
+        });
+        assert_eq!(viewer[viewer.len() - 2..], [Item::Wiimote(2), Item::Quit]);
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 

@@ -46,6 +46,27 @@ impl Style {
         }
     }
 
+    /// The byte on the wire (a viewer tells the host how it holds its remote).
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            Self::Pointer => 0,
+            Self::Sideways => 1,
+            Self::Nunchuk => 2,
+            Self::Classic => 3,
+        }
+    }
+
+    /// The style a byte stands for (an unknown one, from a newer version, is
+    /// the plain pointer).
+    pub(crate) fn from_byte(byte: u8) -> Self {
+        match byte {
+            1 => Self::Sideways,
+            2 => Self::Nunchuk,
+            3 => Self::Classic,
+            _ => Self::Pointer,
+        }
+    }
+
     pub(crate) fn key(self) -> Key {
         match self {
             Self::Pointer => Key::WiiPointer,
@@ -68,5 +89,13 @@ mod tests {
         }
         assert_eq!(style, Style::Pointer);
         assert_eq!(Style::Pointer.step(false), Style::Classic);
+    }
+
+    #[test]
+    fn the_wire_byte_names_each_style() {
+        for style in Style::ALL {
+            assert_eq!(Style::from_byte(style.byte()), style);
+        }
+        assert_eq!(Style::from_byte(200), Style::Pointer);
     }
 }
