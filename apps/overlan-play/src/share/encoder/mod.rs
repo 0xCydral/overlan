@@ -1,34 +1,55 @@
-//! H.264 encoding of the shared screen: on the GPU where Windows has a
-//! hardware encoder that suits (see [`media_foundation`]), else `OpenH264`
-//! on the CPU ([`cpu`]). Either way the stream is Constrained Baseline, so
-//! every viewer's `OpenH264` decoder takes it.
+//! H.264 encoding of the shared screen: on the GPU where the PC has a
+//! hardware encoder that suits, else `OpenH264` on the CPU ([`cpu`]). Either
+//! way the stream is Constrained Baseline, so every viewer's `OpenH264`
+//! decoder takes it.
 //!
-//! The hardware encoder is only kept while it helps: if it cannot be set
-//! up, fails a picture, or turns out slower than the CPU in its first
-//! seconds ([`trial`]), the CPU encoder takes over at once with a key
-//! picture. After a failure the hardware encoder is not tried again while
-//! the program runs; after proving too slow, not for pictures up to that
-//! size.
+//! The hardware encoders, best first (see [`backend`]): the graphics card
+//! maker's own runtime (NVIDIA NVENC in [`nvenc`], AMD AMF in [`amf`],
+//! Intel oneVPL in [`vpl`]; each loads the driver's own DLL when needed and
+//! none is shipped), then the hardware encoder of Media Foundation
+//! ([`media_foundation`]). The native ones take the picture as a Direct3D 11
+//! texture converted to NV12 on the GPU ([`gpu`]), not as pixels in memory.
 //!
-//! `OVERLAN_PLAY_ENCODER=cpu|hardware|auto` (default `auto`) picks the
-//! encoder for tests; `hardware` skips the speed check. For fallback drills,
-//! `OVERLAN_PLAY_ENCODER_FAIL_AFTER=N` makes the hardware encoder fail after
-//! N pictures.
+//! A hardware encoder is only kept while it helps: if it cannot be set up,
+//! fails a picture, or turns out slower than the CPU in its first seconds
+//! ([`trial`]), the next one (or the CPU) takes over at once with a key
+//! picture. After a failure that encoder is not tried again while the
+//! program runs; after proving too slow, not for pictures up to that size.
+//!
+//! `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` (default `auto`)
+//! picks the encoder for tests; everything but `auto` skips the speed
+//! check, and a named encoder is the only hardware one tried. For fallback
+//! drills, `OVERLAN_PLAY_ENCODER_FAIL_AFTER=N` makes the hardware encoder
+//! fail after N pictures.
 
+#[cfg(windows)]
+mod amf;
+mod backend;
 mod cpu;
+#[cfg(windows)]
+mod gpu;
 #[cfg(any(windows, test))]
 mod h264;
 #[cfg(windows)]
 mod media_foundation;
+#[cfg(any(windows, test))]
+mod native;
+#[cfg(windows)]
+mod nvenc;
+#[cfg(any(windows, test))]
+mod nvenc_sys;
 mod slots;
 #[cfg(any(windows, test))]
 mod trial;
+#[cfg(windows)]
+mod vpl;
 mod yuv;
 
 use std::sync::OnceLock;
 
 use anyhow::Result;
 
+use self::backend::Choice;
 use self::cpu::Cpu;
 use super::quality::MAX_SCALE;
 use super::video::bits_per_second;
@@ -63,33 +84,14 @@ pub(crate) struct Encoded {
     pub(crate) recovery: bool,
 }
 
-/// The encoder the tester asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Choice {
-    /// The hardware encoder if it suits and keeps up, else the CPU.
-    Auto,
-    Cpu,
-    /// The hardware encoder whatever its speed (the CPU if it fails).
-    Hardware,
-}
-
 impl Choice {
-    fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => Some(Self::Auto),
-            "cpu" | "software" | "openh264" => Some(Self::Cpu),
-            "hardware" | "gpu" => Some(Self::Hardware),
-            _ => None,
-        }
-    }
-
     /// `OVERLAN_PLAY_ENCODER`, read once.
     fn get() -> Self {
         static CHOICE: OnceLock<Choice> = OnceLock::new();
         *CHOICE.get_or_init(|| {
             let text = std::env::var("OVERLAN_PLAY_ENCODER").unwrap_or_default();
             Self::parse(&text).unwrap_or_else(|| {
-                tracing::warn!(%text, "unknown OVERLAN_PLAY_ENCODER (cpu, hardware or auto): auto");
+                tracing::warn!(%text, "unknown OVERLAN_PLAY_ENCODER (cpu, hardware, auto, nvenc, amf, vpl or mf): auto");
                 Self::Auto
             })
         })
@@ -146,9 +148,9 @@ impl VideoEncoder {
                 None
             }
             #[cfg(windows)]
-            Choice::Auto | Choice::Hardware => hardware::start(size, bps, choice == Choice::Auto),
+            Choice::Auto | Choice::Hardware | Choice::Only(_) => hardware::start(size, bps, choice),
             #[cfg(not(windows))]
-            Choice::Auto | Choice::Hardware => {
+            Choice::Auto | Choice::Hardware | Choice::Only(_) => {
                 tracing::info!(
                     width = size.0,
                     height = size.1,
@@ -335,17 +337,20 @@ impl VideoEncoder {
             #[cfg(windows)]
             Backend::Hardware(run) => match run.encode(pixels, key, self.scale, step) {
                 hardware::Outcome::Encoded(encoded) => Ok(encoded),
-                hardware::Outcome::SwitchAfter(encoded, cpu) => {
-                    self.backend = Backend::Cpu(Box::new(cpu));
+                hardware::Outcome::SwitchAfter(encoded, next) => {
+                    self.backend = next;
                     self.key_next = true;
                     self.confirmed = None;
                     self.confirm_pending = None;
                     Ok(encoded)
                 }
-                hardware::Outcome::Failed(mut cpu) => {
-                    let encoded = cpu.encode(pixels, true);
-                    self.backend = Backend::Cpu(Box::new(cpu));
-                    encoded
+                hardware::Outcome::Failed(next) => {
+                    // The next encoder starts with this picture, as a key picture.
+                    self.backend = next;
+                    self.confirmed = None;
+                    self.confirm_pending = None;
+                    self.slots.plan(true, false, 0);
+                    self.encode_pixels(pixels, true, slots::Step::Nothing)
                 }
             },
         }
@@ -379,42 +384,57 @@ mod hardware {
 
     use anyhow::{Result, anyhow};
 
+    use super::amf::Amf;
+    use super::backend::{Choice, Kind};
     use super::cpu::Cpu;
     use super::media_foundation::Hardware;
+    use super::native::HardwareEncoder;
+    use super::nvenc::Nvenc;
     use super::slots::Step;
     use super::trial::{Trial, Verdict, Watch};
-    use super::{Backend, bits_per_second};
+    use super::vpl::Vpl;
+    use super::{Backend, bits_per_second, gpu};
 
-    /// Why the hardware encoder is not tried again while the program runs:
-    /// it failed.
-    static RULED_OUT: Mutex<Option<String>> = Mutex::new(None);
-    /// The largest picture (in pixels) the hardware encoder was too slow
-    /// for, and why: it is not tried again for pictures up to that size
-    /// (larger ones cost the CPU more, so it may well win there).
-    static TOO_SLOW: Mutex<Option<(u32, String)>> = Mutex::new(None);
+    /// The encoders that failed, and why: not tried again while the program
+    /// runs.
+    static RULED_OUT: Mutex<Vec<(Kind, String)>> = Mutex::new(Vec::new());
+    /// The largest picture (in pixels) each encoder was too slow for, and
+    /// why: it is not tried again for pictures up to that size (larger ones
+    /// cost the CPU more, so it may well win there).
+    static TOO_SLOW: Mutex<Vec<(Kind, u32, String)>> = Mutex::new(Vec::new());
 
-    fn rule_out(reason: &str) {
-        RULED_OUT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(|| reason.to_owned());
-    }
-
-    fn too_slow(size: (u32, u32), reason: &str) {
-        let mut slow = TOO_SLOW.lock().unwrap_or_else(PoisonError::into_inner);
-        if slow.as_ref().is_none_or(|(pixels, _)| *pixels < size.0 * size.1) {
-            *slow = Some((size.0 * size.1, format!("too slow: {reason}")));
+    fn rule_out(kind: Kind, reason: &str) {
+        let mut out = RULED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+        if !out.iter().any(|(k, _)| *k == kind) {
+            out.push((kind, reason.to_owned()));
         }
     }
 
-    /// Why the hardware encoder is not to be tried for `size` pictures.
-    fn ruled_out(size: (u32, u32)) -> Option<String> {
-        let failed = RULED_OUT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    fn too_slow(kind: Kind, size: (u32, u32), reason: &str) {
+        let pixels = size.0 * size.1;
+        let mut slow = TOO_SLOW.lock().unwrap_or_else(PoisonError::into_inner);
+        match slow.iter_mut().find(|(k, _, _)| *k == kind) {
+            Some(entry) if entry.1 < pixels => *entry = (kind, pixels, format!("too slow: {reason}")),
+            Some(_) => {}
+            None => slow.push((kind, pixels, format!("too slow: {reason}"))),
+        }
+    }
+
+    /// Why `kind` is not to be tried for `size` pictures.
+    fn ruled_out(kind: Kind, size: (u32, u32)) -> Option<String> {
+        let failed = RULED_OUT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, reason)| reason.clone());
         failed.or_else(|| {
-            let slow = TOO_SLOW.lock().unwrap_or_else(PoisonError::into_inner);
-            slow.as_ref()
-                .filter(|(pixels, _)| size.0 * size.1 <= *pixels)
-                .map(|(_, reason)| reason.clone())
+            TOO_SLOW
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|(k, pixels, _)| *k == kind && size.0 * size.1 <= *pixels)
+                .map(|(_, _, reason)| reason.clone())
         })
     }
 
@@ -428,40 +448,74 @@ mod hardware {
         })
     }
 
-    /// The hardware encoder for `size` pictures at `bps`, if one suits;
-    /// `timed`: dropped if it turns out slower than the CPU.
-    pub(super) fn start(size: (u32, u32), bps: u32, timed: bool) -> Option<Backend> {
+    /// The encoder of `kind` for `size` pictures at `bps`, tested.
+    pub(super) fn open(kind: Kind, size: (u32, u32), bps: u32) -> Result<Box<dyn HardwareEncoder>> {
+        Ok(match kind {
+            Kind::Nvenc => Box::new(Nvenc::new(size, bps)?),
+            Kind::Amf => Box::new(Amf::new(size, bps)?),
+            Kind::Vpl => Box::new(Vpl::new(size, bps)?),
+            Kind::MediaFoundation => Box::new(Hardware::new(size, bps)?),
+        })
+    }
+
+    /// The hardware encoders `choice` would try on this PC, best first.
+    fn plan(choice: Choice) -> Vec<Kind> {
+        let cards: Vec<_> = gpu::cards().iter().map(|card| card.vendor).collect();
+        choice.plan(&cards)
+    }
+
+    /// The first hardware encoder of `choice`'s plan for `size` pictures at
+    /// `bps` that opens (those after `after` only, when an encoder just
+    /// failed).
+    pub(super) fn start(size: (u32, u32), bps: u32, choice: Choice) -> Option<Backend> {
+        start_after(size, bps, choice, None).map(|run| Backend::Hardware(Box::new(run)))
+    }
+
+    fn start_after(size: (u32, u32), bps: u32, choice: Choice, after: Option<Kind>) -> Option<Run> {
         let (width, height) = size;
-        if let Some(reason) = ruled_out(size) {
-            tracing::info!(width, height, %reason, "video encoder: OpenH264 on the CPU (the hardware encoder was dropped)");
-            return None;
-        }
-        let begun = Instant::now();
-        match Hardware::new(size, bps) {
-            Ok(encoder) => {
-                tracing::info!(
-                    encoder = encoder.name(),
-                    width,
-                    height,
-                    bps,
-                    setup_ms = begun.elapsed().as_millis(),
-                    "video encoder: hardware"
-                );
-                Some(Backend::Hardware(Box::new(Run::new(encoder, timed))))
+        let plan = plan(choice);
+        let skip = after
+            .and_then(|kind| plan.iter().position(|k| *k == kind))
+            .map_or(0, |at| at + 1);
+        for kind in plan.into_iter().skip(skip) {
+            if let Some(reason) = ruled_out(kind, size) {
+                tracing::info!(width, height, encoder = %kind, %reason, "video encoder: skipped");
+                continue;
             }
-            Err(error) => {
-                let reason = format!("{error:#}");
-                tracing::info!(width, height, %reason, "video encoder: OpenH264 on the CPU (no suitable hardware encoder)");
-                rule_out(&reason);
-                None
+            let begun = Instant::now();
+            match open(kind, size, bps) {
+                Ok(encoder) => {
+                    tracing::info!(
+                        encoder = encoder.name(),
+                        backend = %kind,
+                        width,
+                        height,
+                        bps,
+                        setup_ms = begun.elapsed().as_millis(),
+                        "video encoder: hardware"
+                    );
+                    return Some(Run::new(encoder, choice));
+                }
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    tracing::info!(width, height, encoder = %kind, %reason, "video encoder: unsuitable");
+                    rule_out(kind, &reason);
+                }
             }
         }
+        tracing::info!(
+            width,
+            height,
+            "video encoder: OpenH264 on the CPU (no suitable hardware encoder)"
+        );
+        None
     }
 
     /// A hardware encoder at work.
-    #[derive(Debug)]
     pub(super) struct Run {
-        encoder: Hardware,
+        encoder: Box<dyn HardwareEncoder>,
+        /// What was asked for (what takes over when it fails).
+        choice: Choice,
         /// Its first seconds' timings.
         trial: Option<Trial>,
         /// The CPU encoder it is compared with.
@@ -474,20 +528,30 @@ mod hardware {
         pub(super) fail_after: Option<u64>,
     }
 
+    impl std::fmt::Debug for Run {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Run")
+                .field("encoder", &self.encoder.name())
+                .field("size", &self.encoder.size())
+                .finish_non_exhaustive()
+        }
+    }
+
     /// How a picture went.
     pub(super) enum Outcome {
         Encoded((Vec<u8>, bool)),
-        /// Encoded, but the CPU encoder takes over from the next picture.
-        SwitchAfter((Vec<u8>, bool), Cpu),
-        /// Not encoded: the CPU encoder takes over with this picture.
-        Failed(Cpu),
+        /// Encoded, but another encoder takes over from the next picture.
+        SwitchAfter((Vec<u8>, bool), Backend),
+        /// Not encoded: another encoder takes over with this picture.
+        Failed(Backend),
     }
 
     impl Run {
-        pub(super) fn new(encoder: Hardware, timed: bool) -> Self {
+        pub(super) fn new(encoder: Box<dyn HardwareEncoder>, choice: Choice) -> Self {
             Self {
                 encoder,
-                trial: timed.then(Trial::default),
+                choice,
+                trial: choice.timed().then(Trial::default),
                 rival: None,
                 watch: None,
                 pictures: 0,
@@ -511,9 +575,9 @@ mod hardware {
             self.encoder.set_bitrate(bps)
         }
 
-        /// Encodes `pixels`; on failure (or when the CPU proves quicker) a
-        /// CPU encoder for `scale` comes back to take over. Only when even
-        /// that cannot start is the picture lost (as an error).
+        /// Encodes `pixels`; on failure (or when the CPU proves quicker) the
+        /// encoder to take over comes back with the outcome. Only when even
+        /// the CPU cannot start is the picture lost (as an empty one).
         pub(super) fn encode(&mut self, pixels: &[u32], key: bool, scale: f64, step: Step) -> Outcome {
             let begun = Instant::now();
             let result = if self.fail_after.is_some_and(|after| self.pictures >= after) {
@@ -526,7 +590,7 @@ mod hardware {
                 Ok(encoded) => {
                     self.pictures += 1;
                     match self.judge(pixels, took, scale) {
-                        Some(cpu) => Outcome::SwitchAfter(encoded, cpu),
+                        Some(cpu) => Outcome::SwitchAfter(encoded, Backend::Cpu(Box::new(cpu))),
                         None => Outcome::Encoded(encoded),
                     }
                 }
@@ -536,11 +600,17 @@ mod hardware {
                         encoder = self.name(),
                         pictures = self.pictures,
                         %reason,
-                        "the hardware encoder failed: OpenH264 on the CPU takes over"
+                        "the hardware encoder failed: the next one takes over"
                     );
-                    rule_out(&reason);
+                    rule_out(self.encoder.kind(), &reason);
+                    let size = self.encoder.size();
+                    let bps = bits_per_second(size, scale);
+                    // The next encoder of the plan, or the CPU.
+                    if let Some(run) = start_after(size, bps, self.choice, Some(self.encoder.kind())) {
+                        return Outcome::Failed(Backend::Hardware(Box::new(run)));
+                    }
                     match self.cpu(scale) {
-                        Ok(cpu) => Outcome::Failed(cpu),
+                        Ok(cpu) => Outcome::Failed(Backend::Cpu(Box::new(cpu))),
                         Err(error) => {
                             tracing::error!("{error:#}");
                             // Nothing else to do: keep trying the hardware.
@@ -612,7 +682,7 @@ mod hardware {
                         %reason,
                         "the hardware encoder is too slow here: OpenH264 on the CPU takes over"
                     );
-                    too_slow(self.encoder.size(), &reason);
+                    too_slow(self.encoder.kind(), self.encoder.size(), &reason);
                     self.trial = None;
                     self.watch = None;
                     self.cpu(scale)
@@ -654,11 +724,10 @@ mod tests {
         frame
     }
 
-    /// Each test encoder: the CPU one, and the hardware one where this PC
-    /// has a suitable one.
+    /// Each test encoder: the CPU one, and every hardware one this PC has.
     fn encoders(frame: &Frame, scale: f64) -> Result<Vec<VideoEncoder>> {
-        let hardware = hardware_encoder(frame, scale);
-        if hardware.is_none() {
+        let hardware = hardware_encoders(frame, scale);
+        if hardware.is_empty() {
             eprintln!("no hardware encoder here: only the CPU one is tested");
         }
         Ok(std::iter::once(cpu_encoder(frame, scale)?)
@@ -681,21 +750,32 @@ mod tests {
     }
 
     #[cfg(not(windows))]
-    fn hardware_encoder(_: &Frame, _: f64) -> Option<VideoEncoder> {
-        None
+    fn hardware_encoders(_: &Frame, _: f64) -> Vec<VideoEncoder> {
+        Vec::new()
     }
 
-    /// The hardware encoder, untimed, if this PC has a suitable one.
+    /// Each hardware encoder this PC has, untimed and alone (a failure
+    /// goes to the CPU, not to another one).
     #[cfg(windows)]
-    fn hardware_encoder(frame: &Frame, scale: f64) -> Option<VideoEncoder> {
+    fn hardware_encoders(frame: &Frame, scale: f64) -> Vec<VideoEncoder> {
+        use self::backend::Kind;
+        [Kind::Nvenc, Kind::Amf, Kind::Vpl, Kind::MediaFoundation]
+            .into_iter()
+            .filter_map(|kind| hardware_encoder(kind, frame, scale))
+            .collect()
+    }
+
+    /// The hardware encoder of `kind`, untimed, if this PC has it.
+    #[cfg(windows)]
+    fn hardware_encoder(kind: backend::Kind, frame: &Frame, scale: f64) -> Option<VideoEncoder> {
         let size = (frame.width & !1, frame.height & !1);
         // Straight to the encoder: a drill elsewhere may have ruled the
         // hardware out for the rest of the program.
-        let encoder = media_foundation::Hardware::new(size, bits_per_second(size, scale))
-            .inspect_err(|error| eprintln!("no hardware encoder: {error:#}"))
+        let encoder = hardware::open(kind, size, bits_per_second(size, scale))
+            .inspect_err(|error| eprintln!("no {kind} encoder: {error:#}"))
             .ok()?;
         Some(VideoEncoder {
-            backend: Backend::Hardware(Box::new(hardware::Run::new(encoder, false))),
+            backend: Backend::Hardware(Box::new(hardware::Run::new(encoder, Choice::Only(kind)))),
             size,
             scale,
             cropped: Vec::new(),
@@ -704,14 +784,6 @@ mod tests {
             confirm_pending: None,
             slots: slots::Slots::default(),
         })
-    }
-
-    #[test]
-    fn choices_parse() {
-        assert_eq!(Choice::parse(""), Some(Choice::Auto));
-        assert_eq!(Choice::parse(" CPU "), Some(Choice::Cpu));
-        assert_eq!(Choice::parse("hardware"), Some(Choice::Hardware));
-        assert_eq!(Choice::parse("quantum"), None);
     }
 
     #[test]
@@ -814,20 +886,23 @@ mod tests {
     #[cfg(windows)]
     fn the_hardware_stream_decodes_with_openh264() -> Result<()> {
         let first = busy(1280, 720, 0);
-        let Some(mut encoder) = hardware_encoder(&first, 1.0) else {
+        let encoders = hardware_encoders(&first, 1.0);
+        if encoders.is_empty() {
             eprintln!("no hardware encoder here: skipped");
-            return Ok(());
-        };
-        let mut decoder = VideoDecoder::new()?;
-        let mut shown = Frame::default();
-        for i in 0..120 {
-            let (stream, key) = encoder.encode(&busy(1280, 720, i), i == 0)?;
-            assert!(!stream.is_empty(), "picture {i}");
-            if key {
-                assert_eq!(h264::profile(&stream), Some(h264::BASELINE));
+        }
+        for mut encoder in encoders {
+            let label = encoder.label().to_owned();
+            let mut decoder = VideoDecoder::new()?;
+            let mut shown = Frame::default();
+            for i in 0..120 {
+                let (stream, key) = encoder.encode(&busy(1280, 720, i), i == 0)?;
+                assert!(!stream.is_empty(), "{label}: picture {i}");
+                if key {
+                    assert_eq!(h264::profile(&stream), Some(h264::BASELINE), "{label}");
+                }
+                assert!(decoder.decode(&stream, &mut shown)?, "{label}: picture {i}");
+                assert_eq!((shown.width, shown.height), (1280, 720), "{label}");
             }
-            assert!(decoder.decode(&stream, &mut shown)?, "picture {i}");
-            assert_eq!((shown.width, shown.height), (1280, 720));
         }
         Ok(())
     }
@@ -838,32 +913,34 @@ mod tests {
     #[cfg(windows)]
     fn a_failing_hardware_encoder_hands_over_to_the_cpu() -> Result<()> {
         let first = picture(256, 224, 0);
-        let Some(mut encoder) = hardware_encoder(&first, 1.0) else {
+        let encoders = hardware_encoders(&first, 1.0);
+        if encoders.is_empty() {
             eprintln!("no hardware encoder here: skipped");
-            return Ok(());
-        };
-        let hardware_label = encoder.label().to_owned();
-        if let Backend::Hardware(run) = &mut encoder.backend {
-            run.fail_after = Some(3);
         }
-        let mut decoder = VideoDecoder::new()?;
-        let mut shown = Frame::default();
-        for i in 0..8 {
-            let (stream, key) = encoder.encode(&picture(256, 224, i * 9), i == 0)?;
-            // Not one picture lost, and the CPU's first one is a key one.
-            assert!(!stream.is_empty(), "picture {i}");
-            if i == 0 || i == 3 {
-                assert!(key, "picture {i}");
-            } else if i > 4 {
-                assert!(!key, "picture {i}");
+        for mut encoder in encoders {
+            let hardware_label = encoder.label().to_owned();
+            if let Backend::Hardware(run) = &mut encoder.backend {
+                run.fail_after = Some(3);
             }
-            assert!(decoder.decode(&stream, &mut shown)?, "picture {i}");
-            let expected = if i < 3 {
-                hardware_label.as_str()
-            } else {
-                "OpenH264 (CPU)"
-            };
-            assert_eq!(encoder.label(), expected, "picture {i}");
+            let mut decoder = VideoDecoder::new()?;
+            let mut shown = Frame::default();
+            for i in 0..8 {
+                let (stream, key) = encoder.encode(&picture(256, 224, i * 9), i == 0)?;
+                // Not one picture lost, and the CPU's first one is a key one.
+                assert!(!stream.is_empty(), "picture {i}");
+                if i == 0 || i == 3 {
+                    assert!(key, "picture {i}");
+                } else if i > 4 {
+                    assert!(!key, "picture {i}");
+                }
+                assert!(decoder.decode(&stream, &mut shown)?, "picture {i}");
+                let expected = if i < 3 {
+                    hardware_label.as_str()
+                } else {
+                    "OpenH264 (CPU)"
+                };
+                assert_eq!(encoder.label(), expected, "picture {i}");
+            }
         }
         Ok(())
     }
@@ -877,7 +954,7 @@ mod tests {
         for (width, height) in [(256u32, 224u32), (1280, 720)] {
             let first = picture(width, height, 0);
             let mut all = vec![cpu_encoder(&first, 1.0)?];
-            all.extend(hardware_encoder(&first, 1.0));
+            all.extend(hardware_encoders(&first, 1.0));
             for mut encoder in all {
                 // The same pictures for each encoder.
                 let mut seed = 0x2545_f491_u32;

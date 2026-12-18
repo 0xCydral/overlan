@@ -448,6 +448,32 @@ impl Hardware {
     }
 }
 
+impl super::native::HardwareEncoder for Hardware {
+    fn kind(&self) -> super::backend::Kind {
+        super::backend::Kind::MediaFoundation
+    }
+
+    fn name(&self) -> &str {
+        Hardware::name(self)
+    }
+
+    fn size(&self) -> (u32, u32) {
+        Hardware::size(self)
+    }
+
+    fn has_ltr(&self) -> bool {
+        Hardware::has_ltr(self)
+    }
+
+    fn set_bitrate(&mut self, bps: u32) -> bool {
+        Hardware::set_bitrate(self, bps)
+    }
+
+    fn encode_with(&mut self, pixels: &[u32], key: bool, step: Step) -> Result<(Vec<u8>, bool)> {
+        Hardware::encode_with(self, pixels, key, step)
+    }
+}
+
 impl Drop for Hardware {
     /// Shuts the encoder down on a thread of its own: that waits for the
     /// driver, which may be stuck or starved (often why the encoder is being

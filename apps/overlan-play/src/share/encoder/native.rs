@@ -1,0 +1,113 @@
+//! What every hardware encoder of the shared screen offers the encoder
+//! front end, whoever made it (Media Foundation or a graphics card maker's
+//! own runtime), and what the native ones have in common.
+
+use anyhow::Result;
+
+use super::backend::Kind;
+use super::slots::Step;
+
+/// Pictures a second the encoders are told to expect (their rate control
+/// spreads the bits over them).
+pub(super) const RATE: u32 = 60;
+/// How long the first pictures may take (the GPU wakes up and the driver
+/// sets up its session).
+pub(super) const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How long a picture may take once running: anything near this is far
+/// too slow anyway, and the next encoder takes over.
+pub(super) const WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Pictures that get the longer wait (the test pictures and the first real
+/// ones).
+pub(super) const FIRST_PICTURES: u64 = 3;
+
+/// A hardware H.264 encoder at one picture size.
+pub(super) trait HardwareEncoder {
+    fn kind(&self) -> Kind;
+    /// The encoder's name (vendor and model, as the driver tells).
+    fn name(&self) -> &str;
+    /// The picture size.
+    fn size(&self) -> (u32, u32);
+    /// Whether the encoder keeps long-term references.
+    fn has_ltr(&self) -> bool;
+    /// Changes the bitrate in place.
+    fn set_bitrate(&mut self, bps: u32) -> bool;
+    /// Encodes `pixels` (`0x00RRGGBB`, exactly the encoder's size); returns
+    /// the bitstream and whether it is a key picture.
+    fn encode_with(&mut self, pixels: &[u32], key: bool, step: Step) -> Result<(Vec<u8>, bool)>;
+}
+
+/// The bits per frame the encoder's rate control buffer holds: a key picture
+/// can be this much bigger than the average picture, which delays the
+/// picture after it, so it is small.
+pub(super) const VBV_FRAMES: f64 = 1.5;
+
+/// `OVERLAN_PLAY_VBV_FRAMES`, for experiments.
+fn vbv_frames() -> f64 {
+    static FRAMES: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("OVERLAN_PLAY_VBV_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(VBV_FRAMES)
+    })
+}
+
+/// The video buffer size (in bits) for `bps` bits per second.
+pub(super) fn vbv_bits(bps: u32) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few kilobits
+    let bits = (f64::from(bps) / f64::from(RATE) * vbv_frames()) as u32;
+    bits.max(8_000)
+}
+
+#[cfg(windows)]
+pub(super) use windows_only::{deferred, picture_time};
+
+#[cfg(windows)]
+mod windows_only {
+    use super::RATE;
+
+    /// A time stamp (100 ns units) for picture `number`.
+    pub(in crate::share::encoder) fn picture_time(number: u64) -> i64 {
+        i64::try_from(number).unwrap_or(i64::MAX / 10_000_000) * (10_000_000 / i64::from(RATE))
+    }
+
+    /// An object moved to another thread to be dropped there.
+    struct Free<T>(T);
+
+    // SAFETY: only used for encoder sessions and graphics objects (and
+    // groups of them), which are free-threaded and only touched by the
+    // thread that takes them.
+    #[allow(unsafe_code)]
+    unsafe impl<T> Send for Free<T> {}
+
+    /// Runs `work` on `object` on a thread of its own: shutting an encoder
+    /// down waits for the driver, which may be stuck or starved (often why
+    /// the encoder is being dropped), and must not hold up the game.
+    pub(in crate::share::encoder) fn deferred<T: 'static>(object: T, work: impl FnOnce(T) + 'static) {
+        let object = Free((object, work));
+        let spawned = std::thread::Builder::new()
+            .name("encoder teardown".to_owned())
+            .spawn(move || {
+                let object = object;
+                let (object, work) = object.0;
+                work(object);
+            });
+        if let Err(error) = spawned {
+            tracing::debug!(%error, "cannot start the encoder teardown thread");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_video_buffer_holds_a_picture_or_two() {
+        // 2.5 Mbit/s at 60 pictures a second: ~42 kbit a picture.
+        let bits = vbv_bits(2_500_000);
+        assert!((55_000..70_000).contains(&bits), "{bits}");
+        // Never so small that a key picture of a still screen cannot fit.
+        assert_eq!(vbv_bits(100_000), 8_000);
+    }
+}
