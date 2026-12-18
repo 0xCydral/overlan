@@ -75,6 +75,8 @@ struct Notes {
 }
 
 /// An encoder that could not be used, and why.
+// Only the Windows encoders report failures.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn note_fallback(encoder: &str, reason: &str) {
     if let Ok(mut notes) = NOTES.lock()
         && notes.fallbacks.len() < 8
