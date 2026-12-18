@@ -420,6 +420,9 @@ pub struct Guest {
     pub token: u64,
     /// They took the seat after the game started.
     pub late: bool,
+    /// The host's helper plays the seat for a friend who watches its
+    /// screen ([`JoinWay::Screen`]).
+    pub screen: bool,
 }
 
 /// A friend who joined by [`JoinWay::Screen`]: the host starts a helper
@@ -1015,6 +1018,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Found) -> Result<(), Er
                     caps,
                     token,
                     late: started,
+                    screen: proxy != 0,
                 });
                 return Ok(());
             }
