@@ -64,6 +64,7 @@ fn y_of(pixel: u32) -> u8 {
 /// Writes `pixels` (`width` x `height`, both even) to `out` as NV12: the
 /// luma plane, then the colour planes interleaved (what hardware encoders
 /// take).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn nv12(pixels: &[u32], width: usize, height: usize, out: &mut [u8]) {
     let (luma, colour) = out.split_at_mut(width * height);
     convert(pixels, width, luma, |block, u, v| {

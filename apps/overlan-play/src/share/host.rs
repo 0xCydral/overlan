@@ -326,6 +326,7 @@ impl ShareHost {
 
     /// Whether a viewer waits for a key frame (a picture source that only
     /// sends changes should then send its last picture again).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn wants_key(&self) -> bool {
         self.streams.iter().any(|s| s.key) && !self.viewers.is_empty()
     }

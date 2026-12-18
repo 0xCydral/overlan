@@ -54,11 +54,13 @@ impl Slots {
     }
 
     /// Whether a repair can refer to something every viewer holds.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn can_repair(&self) -> bool {
         self.confirmed.is_some()
     }
 
     /// Every viewer holds the picture `number`.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn confirm(&mut self, number: u32) {
         if let Some((slot, marked)) = self.marked
             && marked == number
@@ -69,6 +71,7 @@ impl Slots {
     }
 
     /// The picture `number` did not arrive everywhere: its slot is free again.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn fail(&mut self, number: u32) {
         if self.marked.is_some_and(|(_, marked)| marked == number) {
             self.marked = None;

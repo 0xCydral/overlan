@@ -27,6 +27,7 @@ impl std::fmt::Debug for Cpu {
 
 impl Cpu {
     /// An encoder for `size` (even) pictures at `bps` bits per second.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn new(size: (u32, u32), bps: u32) -> Result<Self> {
         Self::at(size, bps, 60.0)
     }

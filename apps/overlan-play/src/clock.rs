@@ -90,6 +90,7 @@ impl Waiter {
         }
     }
 
+    #[cfg_attr(not(windows), allow(clippy::unused_self))]
     fn sleep(&self, duration: Duration) {
         #[cfg(windows)]
         if let Some(timer) = &self.timer
