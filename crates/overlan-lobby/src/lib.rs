@@ -20,6 +20,13 @@
 //! While playing, `Alive` also carries how fast each game runs
 //! ([`FrameRate`]): older players read it as a plain `Alive`.
 //!
+//! A game that can go on from a saved state keeps its room open once it
+//! started: a player who dropped comes back to their seat, or a friend takes
+//! a free one, and the host sends everyone the state to resume from
+//! ([`Notice::Resume`]). Only players that announce [`CAP_REJOIN`] when they
+//! join are given such a seat or sent such notices: an older player takes a
+//! notice it does not know for a broken connection.
+//!
 //! Everything is plain blocking `std` networking with timeouts, so it works
 //! from the player's threads and from the app (through a blocking task).
 
@@ -29,7 +36,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -45,6 +52,15 @@ pub const ROOM_PORT: u16 = 7312;
 /// 2: rooms for more than two players, with a waiting room ([`Notice`]).
 /// 3: the shared screen repairs lost pictures (its packets changed).
 pub const VERSION: u32 = 3;
+
+/// What a player says it can do when joining (see [`Joiner::caps`]): come
+/// back to a game that started, and understand the notices that go with it
+/// ([`Notice::Resume`], [`Notice::State`], [`Notice::Seats`]).
+pub const CAP_REJOIN: u32 = 1;
+
+/// How long a seat whose player dropped is kept for them: they get it back
+/// when they return from the same address.
+const HOLD_SEAT: Duration = Duration::from_secs(300);
 
 /// Longest request or answer line.
 const MAX_LINE: usize = 16 * 1024;
@@ -106,9 +122,13 @@ pub struct Offer {
     /// Players the room takes at most, the host included.
     #[serde(default)]
     pub max_players: u8,
-    /// The game has started: nobody else can join.
+    /// The game has started: nobody else can join (unless it is `rejoin`).
     #[serde(default)]
     pub started: bool,
+    /// The game has started but takes players back, and new ones in a free
+    /// seat: those that announce [`CAP_REJOIN`] may join.
+    #[serde(default)]
+    pub rejoin: bool,
 }
 
 const fn first_version() -> u32 {
@@ -134,6 +154,10 @@ pub struct Seat {
     /// The host's name, for the others.
     #[serde(default)]
     pub host_name: String,
+    /// The game has started: the host sends the state to go on from
+    /// ([`Notice::Resume`]) instead of the start.
+    #[serde(default)]
+    pub late: bool,
 }
 
 /// Why a room turned a player away.
@@ -177,6 +201,10 @@ enum Request {
         /// The player's name, for the others.
         #[serde(default)]
         name: String,
+        /// What the player can do ([`CAP_REJOIN`]...); an older one says
+        /// nothing.
+        #[serde(default)]
+        caps: u32,
     },
 }
 
@@ -250,6 +278,8 @@ pub struct Joiner<'a> {
     pub udp_port: u16,
     /// Their name, for the others.
     pub name: &'a str,
+    /// What their Overlan Play can do ([`CAP_REJOIN`]...).
+    pub caps: u32,
 }
 
 /// Takes a seat in the room at `room`, retrying until `patience` runs out
@@ -273,6 +303,7 @@ pub fn join(room: SocketAddr, joiner: Joiner<'_>, patience: Duration) -> Result<
             core: joiner.core.to_owned(),
             udp_port: joiner.udp_port,
             name: joiner.name.to_owned(),
+            caps: joiner.caps,
         },
     )?;
     // Read the answer without a buffer: the host may send more right after
@@ -299,6 +330,10 @@ pub struct Guest {
     pub player: u8,
     /// Their name (may be empty).
     pub name: String,
+    /// What they can do ([`CAP_REJOIN`]...).
+    pub caps: u32,
+    /// They took the seat after the game started.
+    pub late: bool,
 }
 
 /// An open room. Dropping it stops answering new players.
@@ -313,22 +348,63 @@ pub struct Room {
 #[derive(Debug)]
 struct Shared {
     table: Table,
-    /// Taken seats: index 0 is player 2.
-    taken: Mutex<Vec<bool>>,
+    /// The seats: index 0 is player 2.
+    seats: Mutex<Vec<SeatState>>,
     started: AtomicBool,
     closed: AtomicBool,
+    /// The started game takes players back (see [`Room::allow_rejoin`]).
+    rejoin: AtomicBool,
+    /// Seats beyond this many (counting from player 2) stay empty: the game
+    /// has no controller for them.
+    limit: AtomicUsize,
+}
+
+/// One seat of the room.
+#[derive(Debug, Clone, Copy, Default)]
+struct SeatState {
+    taken: bool,
+    /// The address whose player dropped from the seat, and when: it is kept
+    /// for them for [`HOLD_SEAT`].
+    held: Option<(IpAddr, Instant)>,
+}
+
+impl SeatState {
+    /// Who the seat is kept for right now.
+    fn held_for(&self) -> Option<IpAddr> {
+        self.held
+            .filter(|(_, since)| since.elapsed() < HOLD_SEAT)
+            .map(|(ip, _)| ip)
+    }
 }
 
 impl Shared {
-    fn taken(&self) -> std::sync::MutexGuard<'_, Vec<bool>> {
-        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
+    fn seats(&self) -> std::sync::MutexGuard<'_, Vec<SeatState>> {
+        self.seats.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Claims the first free seat: its player number, or `None` when full.
-    fn take_seat(&self) -> Option<u8> {
-        let mut taken = self.taken();
-        let index = taken.iter().position(|t| !t)?;
-        taken[index] = true;
+    /// The seats the game has controllers for.
+    fn usable(&self) -> usize {
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// The seat `from` may take: the one kept for them, else the first free
+    /// one that is not kept for somebody else.
+    fn free_seat(&self, seats: &[SeatState], from: IpAddr) -> Option<usize> {
+        let usable = &seats[..self.usable().min(seats.len())];
+        usable
+            .iter()
+            .position(|s| !s.taken && s.held_for() == Some(from))
+            .or_else(|| usable.iter().position(|s| !s.taken && s.held_for().is_none()))
+    }
+
+    /// Claims a seat for `from`: its player number, or `None` when full.
+    fn take_seat(&self, from: IpAddr) -> Option<u8> {
+        let mut seats = self.seats();
+        let index = self.free_seat(&seats, from)?;
+        seats[index] = SeatState {
+            taken: true,
+            held: None,
+        };
         u8::try_from(index + 2).ok()
     }
 }
@@ -366,10 +442,12 @@ impl Room {
         let port = listener.local_addr()?.port();
         let (found, guests) = mpsc::channel();
         let shared = Arc::new(Shared {
-            taken: Mutex::new(vec![false; usize::from(table.seats)]),
+            seats: Mutex::new(vec![SeatState::default(); usize::from(table.seats)]),
+            limit: AtomicUsize::new(usize::from(table.seats)),
             table,
             started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            rejoin: AtomicBool::new(false),
         });
         let listening = shared.clone();
         thread::spawn(move || {
@@ -400,19 +478,52 @@ impl Room {
         self.guests.try_recv().ok()
     }
 
-    /// Player `player` left: their seat is free again (until the game
-    /// starts).
+    /// Player `player` left: their seat is free again.
     pub fn release(&self, player: u8) {
+        self.set_seat(player, SeatState::default());
+    }
+
+    /// Player `player` dropped: their seat is free again, but kept for
+    /// whoever comes from `from` (them, back) for a few minutes.
+    pub fn release_held(&self, player: u8, from: IpAddr) {
+        self.set_seat(
+            player,
+            SeatState {
+                taken: false,
+                held: Some((from, Instant::now())),
+            },
+        );
+    }
+
+    fn set_seat(&self, player: u8, state: SeatState) {
         if let Some(seat) = usize::from(player).checked_sub(2)
-            && let Some(taken) = self.shared.taken().get_mut(seat)
+            && let Some(slot) = self.shared.seats().get_mut(seat)
         {
-            *taken = false;
+            *slot = state;
         }
     }
 
-    /// The game started: nobody else can join.
+    /// The game started: nobody else can join, unless it
+    /// [takes players back](Self::allow_rejoin).
     pub fn start(&self) {
         self.shared.started.store(true, Ordering::SeqCst);
+    }
+
+    /// The started game goes on from a saved state when someone comes back
+    /// or joins late: players that announce [`CAP_REJOIN`] may take a free
+    /// seat among the first `players` (the host included), the ones the
+    /// game has controllers for.
+    pub fn allow_rejoin(&self, players: u8) {
+        self.shared
+            .limit
+            .store(usize::from(players.saturating_sub(1)), Ordering::Relaxed);
+        self.shared.rejoin.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops taking players back (the game cannot go on from a state any
+    /// more, or an older player is in it).
+    pub fn forbid_rejoin(&self) {
+        self.shared.rejoin.store(false, Ordering::SeqCst);
     }
 
     /// Players in the room, the host included.
@@ -427,7 +538,7 @@ impl Room {
 }
 
 fn players(shared: &Shared) -> u8 {
-    let taken = shared.taken().iter().filter(|t| **t).count();
+    let taken = shared.seats().iter().filter(|s| s.taken).count();
     u8::try_from(taken + 1).unwrap_or(u8::MAX)
 }
 
@@ -445,6 +556,7 @@ impl Drop for Room {
 fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Result<(), Error> {
     let table = &shared.table;
     let started = shared.started.load(Ordering::SeqCst);
+    let rejoin = started && shared.rejoin.load(Ordering::SeqCst);
     stream.set_read_timeout(Some(EXCHANGE_TIMEOUT))?;
     stream.set_write_timeout(Some(EXCHANGE_TIMEOUT))?;
     let from = stream.peer_addr()?;
@@ -460,11 +572,12 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
             size: table.size,
             core: table.core.clone(),
             mode: table.mode,
-            open: !started && shared.taken().iter().any(|t| !t),
+            open: (!started || rejoin) && shared.free_seat(&shared.seats(), from.ip()).is_some(),
             version: VERSION,
             players: players(shared),
             max_players: table.max_players(),
             started,
+            rejoin,
         }),
         Request::Join { version, .. } if version != VERSION => Answer::Refused {
             reason: Refusal::Version,
@@ -475,11 +588,14 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
         Request::Join { core, .. } if table.mode == Mode::Rollback && core != table.core => Answer::Refused {
             reason: Refusal::DifferentCore,
         },
-        Request::Join { .. } if started => Answer::Refused {
+        // A started game only takes back players that can resume from a state.
+        Request::Join { caps, .. } if started && !(rejoin && caps & CAP_REJOIN != 0) => Answer::Refused {
             reason: Refusal::Started,
         },
-        Request::Join { udp_port, name, .. } => {
-            if let Some(player) = shared.take_seat() {
+        Request::Join {
+            udp_port, name, caps, ..
+        } => {
+            if let Some(player) = shared.take_seat(from.ip()) {
                 send(
                     &mut stream,
                     &Answer::Seat(Seat {
@@ -489,6 +605,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
                         delay: table.delay,
                         options: table.options.clone(),
                         host_name: table.host_name.clone(),
+                        late: started,
                     }),
                 )?;
                 stream.set_read_timeout(None)?;
@@ -500,6 +617,8 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
                     udp,
                     player,
                     name: clean_name(&name),
+                    caps,
+                    late: started,
                 });
                 return Ok(());
             }
@@ -624,6 +743,53 @@ pub enum Notice {
     Save { data: String },
     /// Player `player` left (host to guests).
     Left { player: u8 },
+    /// The game goes on from the state that follows ([`Notice::State`]) with
+    /// these players, a fresh session, after someone came back or joined
+    /// late (host to everyone; only to players that announced
+    /// [`CAP_REJOIN`]).
+    Resume(Box<Resume>),
+    /// A piece of the state a [`Notice::Resume`] announced.
+    State {
+        /// The resume it belongs to.
+        epoch: u32,
+        /// Which piece, from 0.
+        index: u32,
+        /// The piece, as hex.
+        data: String,
+    },
+    /// The controller each player plays on changes from `frame` on (host to
+    /// everyone that announced [`CAP_REJOIN`]): for each player in the
+    /// game's order, their port, or [`NO_PORT`] when they only watch. A
+    /// shared screen applies it at once (`frame` 0).
+    Seats { frame: i32, ports: Vec<u8> },
+}
+
+/// The port of a player who only watches (see [`Notice::Seats`]).
+pub const NO_PORT: u8 = u8::MAX;
+
+/// What a player needs to go on with a game from a saved state (see
+/// [`Notice::Resume`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    /// Tells this resume's pieces from an older one's.
+    pub epoch: u32,
+    /// Everyone in the game from now on, in the order of the new session:
+    /// each with the number of their seat in the room.
+    pub players: Vec<Member>,
+    /// Where the players' games listen (the host's seat is its own).
+    pub peers: Vec<Peer>,
+    /// Each player's controller port ([`NO_PORT`]: watching), in the order
+    /// of `players`.
+    pub ports: Vec<u8>,
+    /// How many players the consoles were set up for when the game began
+    /// (multitaps are plugged only for more than two).
+    pub setup: u8,
+    /// The frame of the host's game the state was taken at (for the logs).
+    pub frame: i32,
+    /// Size of the state before compression.
+    pub raw: u32,
+    /// Pieces the compressed state comes in.
+    pub pieces: u32,
 }
 
 /// Sends `notice` over a seat's connection.
@@ -735,6 +901,29 @@ impl Listener {
     /// Sends `notice` to the other end.
     pub fn send(&mut self, notice: &Notice) -> io::Result<()> {
         send_locked(&self.stream, notice)
+    }
+
+    /// A way to send over this seat from another thread (see [`Outbox`]).
+    pub fn outbox(&self) -> Outbox {
+        Outbox(self.stream.clone())
+    }
+}
+
+/// Sends over a seat's connection from any thread: for what is too big to
+/// send from the game's (a game state takes megabytes). Every line goes out
+/// whole, so the seat's `Alive` notices still go out between them.
+#[derive(Debug, Clone)]
+pub struct Outbox(Arc<Mutex<TcpStream>>);
+
+impl Outbox {
+    /// Sends `notices` one after the other, waiting on the network. Gives up
+    /// on the first error: the seat is gone.
+    pub fn send_all(&self, notices: Vec<Notice>) {
+        for notice in notices {
+            if send_locked(&self.0, &notice).is_err() {
+                return;
+            }
+        }
     }
 }
 
@@ -855,6 +1044,7 @@ mod tests {
             core,
             udp_port,
             name: "Akira\u{7}Rub ",
+            caps: 0,
         }
     }
 
@@ -1017,6 +1207,119 @@ mod tests {
         assert_eq!((rate.player, rate.fps, rate.nominal), (3, 512, 0));
     }
 
+    fn who_back(udp_port: u16) -> Joiner<'static> {
+        Joiner {
+            caps: CAP_REJOIN,
+            ..who("aa", "cc", udp_port)
+        }
+    }
+
+    #[test]
+    fn a_started_game_takes_back_only_players_that_can_resume() -> Result<(), Error> {
+        let mut table = table(Mode::Rollback);
+        table.seats = 2;
+        let room = Room::open(0, table)?;
+        let (_, _a) = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
+        let (_, _b) = join(local(&room), who("aa", "cc", 2), Duration::ZERO)?;
+        let _ = (next_guest(&room), next_guest(&room));
+        room.start();
+        room.release_held(2, IpAddr::from([127, 0, 0, 1]));
+        // Until the game says it can go on from a state, the started room is shut.
+        assert!(matches!(
+            join(local(&room), who_back(3), Duration::ZERO),
+            Err(Error::Refused(Refusal::Started))
+        ));
+        assert!(!query(local(&room))?.rejoin);
+        room.allow_rejoin(3);
+        let offer = query(local(&room))?;
+        assert!(offer.started && offer.rejoin && offer.open);
+        // An older player (no capability) is still told the game started.
+        assert!(matches!(
+            join(local(&room), who("aa", "cc", 3), Duration::ZERO),
+            Err(Error::Refused(Refusal::Started))
+        ));
+        let (seat, _c) = join(local(&room), who_back(3), Duration::ZERO)?;
+        assert_eq!(seat.player, 2, "back in the seat that was theirs");
+        let guest = next_guest(&room);
+        assert!(guest.late);
+        assert_eq!(guest.caps, CAP_REJOIN);
+        assert!(matches!(
+            join(local(&room), who_back(4), Duration::ZERO),
+            Err(Error::Refused(Refusal::Full))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_player_gets_no_seat_the_game_has_no_controller_for() -> Result<(), Error> {
+        let mut table = table(Mode::Rollback);
+        table.seats = 3;
+        let room = Room::open(0, table)?;
+        let (_, _a) = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
+        let _ = next_guest(&room);
+        room.start();
+        // A two player game: the seats of players 3 and 4 have no controller,
+        // and the only other one is taken.
+        room.allow_rejoin(2);
+        assert!(matches!(
+            join(local(&room), who_back(2), Duration::ZERO),
+            Err(Error::Refused(Refusal::Full))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_resume_is_a_notice_that_older_players_cannot_read() {
+        let resume = Notice::Resume(Box::new(Resume {
+            epoch: 3,
+            players: vec![Member {
+                player: 1,
+                name: "Jean".into(),
+            }],
+            peers: Vec::new(),
+            ports: vec![0],
+            setup: 2,
+            frame: 1200,
+            raw: 400_000,
+            pieces: 2,
+        }));
+        let line = serde_json::to_string(&resume).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(serde_json::from_str::<Notice>(&line).ok(), Some(resume));
+        // This is why it only goes to players that announced the capability.
+        assert!(serde_json::from_str::<v0_14_0::Notice>(&line).is_err());
+        let seats = Notice::Seats {
+            frame: 90,
+            ports: vec![1, 0, NO_PORT],
+        };
+        let line = serde_json::to_string(&seats).unwrap_or_else(|e| panic!("{e}"));
+        assert!(serde_json::from_str::<v0_14_0::Notice>(&line).is_err());
+        assert_eq!(serde_json::from_str::<Notice>(&line).ok(), Some(seats));
+    }
+
+    #[test]
+    fn notices_sent_later_arrive_in_order_beside_the_alive_ones() -> Result<(), Error> {
+        let room = Room::open(0, table(Mode::Rollback))?;
+        let (_, stream) = join(local(&room), who_back(1), Duration::ZERO)?;
+        let guest_end = Listener::new(stream)?;
+        let host_end = Listener::new(next_guest(&room).stream)?;
+        let pieces: Vec<Notice> = (0..40u8)
+            .map(|index| Notice::State {
+                epoch: 7,
+                index: u32::from(index),
+                data: to_hex(&vec![index; 100_000]),
+            })
+            .collect();
+        let (outbox, sending) = (host_end.outbox(), pieces.clone());
+        thread::spawn(move || outbox.send_all(sending));
+        for piece in pieces {
+            assert_eq!(
+                heard_within(&guest_end, Duration::from_secs(5)),
+                Some(Heard::Notice(piece))
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn hex_round_trips() {
         assert_eq!(to_hex(&[0, 0xab, 0x10]), "00ab10");
@@ -1108,6 +1411,7 @@ mod tests {
                 delay: 2,
                 options: BTreeMap::new(),
                 host_name: String::new(),
+                late: false,
             });
             let mut bytes = serde_json::to_vec(&seat).map_err(io::Error::other)?;
             bytes.extend_from_slice(b"\ncable");

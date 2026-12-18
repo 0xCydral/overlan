@@ -729,7 +729,8 @@ fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Joinable, J
             friend_newer: Some(offer.version > overlan_lobby::VERSION),
         });
     }
-    if offer.started {
+    // A started game that goes on from a saved state takes players back.
+    if offer.started && !offer.rejoin {
         return Err(JoinError::Started);
     }
     if !offer.open {

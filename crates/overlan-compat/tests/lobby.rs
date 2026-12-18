@@ -90,6 +90,7 @@ fn a_new_guest_reports_rates_to_a_v0_14_0_host_that_keeps_the_seat() {
         core: CORE,
         udp_port: 1,
         name: "New",
+        caps: 0,
     };
     let (seat, stream) =
         new::join(local(room.port()), joiner, Duration::from_secs(2)).unwrap_or_else(|e| panic!("{e}"));

@@ -9,6 +9,7 @@
 
 pub(crate) mod nerd;
 mod pads;
+mod seats;
 #[cfg(test)]
 mod snapshots;
 mod text;
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 use self::text::{Fonts, Weight};
 use crate::i18n::{Key, t, tf, tn};
 use crate::session::speed::{Pace, SpeedView};
-use crate::session::{PlayerView, Signal, Status};
+use crate::session::{PlayerView, SeatRow, Signal, Status};
 use crate::settings::Settings;
 use crate::share::preference::Preference;
 use crate::share::quality::Quality;
@@ -84,6 +85,8 @@ pub(crate) enum Item {
     Controls,
     /// "Configurar mando".
     PadSetup,
+    /// Who plays on which controller (the host's).
+    Seats,
     Quit,
 }
 
@@ -98,6 +101,8 @@ pub(crate) enum Page {
     Pads,
     /// Asking a controller for its buttons.
     Learn,
+    /// Who plays on which controller.
+    Seats,
 }
 
 /// The open menu.
@@ -141,6 +146,8 @@ pub(crate) struct Facts {
     pub(crate) controllers: Option<Vec<String>>,
     /// The controllers, for the page that sets them up.
     pub(crate) pads: Vec<PadRow>,
+    /// Who plays on which controller (the host's menu).
+    pub(crate) seats: Vec<SeatRow>,
     /// "Configurar mando" asking for a button, when it does.
     pub(crate) wizard: Option<crate::gamepad::wizard::View>,
     /// The advanced panel, when it is on (refreshed a few times a second).
@@ -240,10 +247,10 @@ impl Overlay {
             painter.menu(facts, menu, scene.toasts.last().map(String::as_str));
         } else if lobby {
             painter.lobby(facts);
-        } else if let Some((title, message, tone)) = banner(&facts.status)
+        } else if let Some((title, lines, tone)) = banner(&facts.status)
             && (facts.fresh || !matches!(facts.status, Status::Left))
         {
-            painter.banner(title, message, tone);
+            painter.banner(&title, &lines, tone);
         }
         if !lobby && facts.menu.is_none() && facts.settings.show_players && facts.players.len() > 1 {
             painter.players(&facts.players);
@@ -265,18 +272,45 @@ impl Overlay {
     }
 }
 
-/// The message for a status that needs one: title, text and colour.
-fn banner(status: &Status) -> Option<(&'static str, &'static str, u32)> {
-    Some(match status {
-        Status::Connecting => (t(Key::ConnectingTitle), t(Key::ConnectingBody), color::ACCENT),
-        Status::Waiting => (t(Key::WaitingTitle), t(Key::WaitingBody), color::ACCENT),
-        Status::Unstable => (t(Key::UnstableTitle), t(Key::UnstableBody), color::WARN),
-        Status::Left => (t(Key::LeftTitle), t(Key::LeftBody), color::MUTED),
-        Status::Closed => (t(Key::ClosedTitle), t(Key::ClosedBody), color::DANGER),
-        Status::HostLeft => (t(Key::HostLeftTitle), t(Key::HostLeftBody), color::MUTED),
-        Status::Desynced => (t(Key::DesyncedTitle), t(Key::DesyncedBody), color::DANGER),
-        _ => return None,
-    })
+/// The message for a status that needs one: title, lines of text and colour.
+fn banner(status: &Status) -> Option<(String, Vec<String>, u32)> {
+    let plain = |title: Key, body: Key, tone| Some((t(title).to_owned(), vec![t(body).to_owned()], tone));
+    match status {
+        Status::Connecting => plain(Key::ConnectingTitle, Key::ConnectingBody, color::ACCENT),
+        Status::Waiting => plain(Key::WaitingTitle, Key::WaitingBody, color::ACCENT),
+        Status::Unstable => plain(Key::UnstableTitle, Key::UnstableBody, color::WARN),
+        Status::Left => plain(Key::LeftTitle, Key::LeftBody, color::MUTED),
+        Status::Closed => plain(Key::ClosedTitle, Key::ClosedBody, color::DANGER),
+        Status::HostLeft => plain(Key::HostLeftTitle, Key::HostLeftBody, color::MUTED),
+        Status::Desynced => plain(Key::DesyncedTitle, Key::DesyncedBody, color::DANGER),
+        Status::Resuming => plain(Key::ResumingTitle, Key::ResumingBody, color::ACCENT),
+        Status::Reconnecting { secs } => Some((
+            t(Key::ReconnectingTitle).to_owned(),
+            vec![tf(Key::ReconnectingBody, &[("secs", &secs.to_string())])],
+            color::WARN,
+        )),
+        Status::Paused {
+            waiting,
+            secs,
+            decides,
+        } => Some((
+            tf(Key::PausedTitle, &[("names", &elide(&waiting.join(", "), 40))]),
+            vec![
+                t(if *decides {
+                    Key::PausedBodyHost
+                } else {
+                    Key::PausedBodyGuest
+                })
+                .to_owned(),
+                tf(
+                    Key::PausedCountdown,
+                    &[("time", &format!("{}:{:02}", secs / 60, secs % 60))],
+                ),
+            ],
+            color::WARN,
+        )),
+        _ => None,
+    }
 }
 
 /// "Yes" or "No".
@@ -350,6 +384,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
                 n => tn(Key::PadsMany, n),
             },
         ),
+        Item::Seats => (t(Key::MenuSeats), tn(Key::SeatsCount, facts.seats.len())),
         Item::Quit => (t(Key::MenuQuit), String::new()),
     }
 }
@@ -608,17 +643,21 @@ impl Painter<'_> {
         }
     }
 
-    /// A centred message.
-    fn banner(&mut self, title: &str, message: &str, tone: u32) {
+    /// A centred message: a title and lines of text.
+    fn banner(&mut self, title: &str, lines: &[String], tone: u32) {
         let (w, h) = self.window();
-        let text_w = self
-            .width(title, 17.0, Weight::Bold)
-            .max(self.width(message, 14.0, Weight::Regular));
+        let mut text_w = self.width(title, 17.0, Weight::Bold);
+        for line in lines {
+            text_w = text_w.max(self.width(line, 14.0, Weight::Regular));
+        }
+        let text_w = text_w.min(w - self.px(72.0));
+        let rows = i32::try_from(lines.len()).unwrap_or(1).max(1);
+        let height = self.px(60.0) + self.px(28.0) * rows;
         let rect = Rect {
             x: (w - text_w) / 2 - self.px(24.0),
-            y: h / 2 - self.px(44.0),
+            y: h / 2 - height / 2,
             w: text_w + self.px(48.0),
-            h: self.px(88.0),
+            h: height,
         };
         self.panel(rect);
         self.fill(
@@ -638,14 +677,17 @@ impl Painter<'_> {
             Weight::Bold,
             color::TEXT,
         );
-        self.text(
-            rect.x + self.px(24.0),
-            rect.y + self.px(64.0),
-            message,
-            14.0,
-            Weight::Regular,
-            color::TEXT_2,
-        );
+        for (index, line) in lines.iter().enumerate() {
+            let baseline = rect.y + self.px(64.0) + self.px(26.0) * i32::try_from(index).unwrap_or(0);
+            self.text(
+                rect.x + self.px(24.0),
+                baseline,
+                line,
+                14.0,
+                Weight::Regular,
+                color::TEXT_2,
+            );
+        }
     }
 
     /// The waiting room.
@@ -788,6 +830,7 @@ impl Painter<'_> {
         let (w, h) = self.window();
         match menu.page {
             Page::Pads => return self.pads_page(facts, menu),
+            Page::Seats => return self.seats_page(facts, menu),
             Page::Learn => {
                 if let Some(view) = &facts.wizard {
                     self.learn_page(view);
@@ -977,7 +1020,13 @@ impl Painter<'_> {
 
 /// A player's line: name, ping text and the colour of their dot.
 fn player_line(player: &PlayerView) -> (String, String, u32) {
-    let mut name = format!("{}  {}", player.number, elide(&player.name, 20));
+    // A player who only watches has no number.
+    let number = if player.number == 0 {
+        "\u{2013}".to_owned()
+    } else {
+        player.number.to_string()
+    };
+    let mut name = format!("{number}  {}", elide(&player.name, 20));
     if player.me {
         name = format!("{name} {}", t(Key::YouTag));
     }
@@ -996,7 +1045,12 @@ fn player_line(player: &PlayerView) -> (String, String, u32) {
 /// A line of the speeds panel: who, their frames per second and its colour
 /// (plain at full speed, amber when clearly behind, red when far behind).
 fn speed_line(speed: &SpeedView) -> (String, String, u32) {
-    let mut name = format!("{}  {}", speed.number, elide(&speed.name, 16));
+    let number = if speed.number == 0 {
+        "\u{2013}".to_owned()
+    } else {
+        speed.number.to_string()
+    };
+    let mut name = format!("{number}  {}", elide(&speed.name, 16));
     if speed.me {
         name = format!("{name} {}", t(Key::YouTag));
     }
@@ -1032,12 +1086,15 @@ fn elide(text: &str, max: usize) -> String {
 
 /// The menu entries for a session: the picture quality only when sharing or
 /// watching a shared screen.
-pub(crate) fn items(sharing: bool, watching: bool) -> Vec<Item> {
+pub(crate) fn items(sharing: bool, watching: bool, seats: bool) -> Vec<Item> {
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
     if sharing {
         items.push(Item::Quality);
     } else if watching {
         items.push(Item::WatchQuality);
+    }
+    if seats {
+        items.push(Item::Seats);
     }
     items.extend([
         Item::ShowPlayers,
@@ -1147,9 +1204,10 @@ mod tests {
             ],
             speeds: Vec::new(),
             settings: Settings::default(),
-            items: items(false, false),
+            items: items(false, false, false),
             menu: None,
             fullscreen: false,
+            seats: Vec::new(),
             paused: false,
             fresh: true,
             controllers: Some(vec!["DualSense".into()]),
@@ -1237,9 +1295,9 @@ mod tests {
             viewer_note(&QualityView::default()).lines[0],
             "Recibes esperando la imagen…"
         );
-        assert_eq!(items(false, true)[3], Item::WatchQuality);
-        assert_eq!(items(true, false)[3], Item::Quality);
-        assert!(!items(false, false).contains(&Item::WatchQuality));
+        assert_eq!(items(false, true, false)[3], Item::WatchQuality);
+        assert_eq!(items(true, false, false)[3], Item::Quality);
+        assert!(!items(false, false, false).contains(&Item::WatchQuality));
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 

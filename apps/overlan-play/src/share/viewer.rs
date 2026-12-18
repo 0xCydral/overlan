@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{FrameRate, Heard, Listener};
+use overlan_lobby::{FrameRate, Heard, Listener, NO_PORT, Notice};
 
 use super::adpcm;
 use super::decoder::{Surface, ViewerDecoder};
@@ -154,6 +154,10 @@ pub(crate) struct ShareViewer {
     host_gone: bool,
     /// The host's name, this player's and their number.
     names: (String, String, u8),
+    /// The controller port this viewer plays on (`None`: only watching).
+    port: Option<u8>,
+    /// Changes of controller since the window last asked.
+    changes: Vec<News>,
     /// From the host making a picture to it being handed to the window
     /// (only meaningful when both clocks agree, as in tests on one PC).
     latency: Spread,
@@ -243,6 +247,8 @@ impl ShareViewer {
                 .ok(),
             host_gone: false,
             names: (String::new(), String::new(), 2),
+            port: Some(1),
+            changes: Vec::new(),
             latency: Spread::default(),
             latency_since: Instant::now(),
             own_rate: None,
@@ -265,6 +271,7 @@ impl ShareViewer {
             me.to_owned()
         };
         self.names = (host.to_owned(), me, number);
+        self.port = Some(number.saturating_sub(1));
         self
     }
 
@@ -296,10 +303,13 @@ impl ShareViewer {
 
     /// Notices about the quality since the last call.
     pub(crate) fn take_news(&mut self) -> Vec<News> {
-        std::mem::take(&mut lock(&self.inbox).notes)
-            .into_iter()
-            .map(News::Quality)
-            .collect()
+        let mut news = std::mem::take(&mut self.changes);
+        news.extend(
+            std::mem::take(&mut lock(&self.inbox).notes)
+                .into_iter()
+                .map(News::Quality),
+        );
+        news
     }
 
     /// Wakes the window whenever a new picture is ready.
@@ -309,8 +319,9 @@ impl ShareViewer {
 
     /// The host and this player.
     pub(crate) fn players(&self) -> Vec<PlayerView> {
-        let (host, me, number) = &self.names;
+        let (host, me, _) = &self.names;
         let ping_ms = lock(&self.inbox).ping_ms;
+        let number = self.port.map_or(0, |port| usize::from(port) + 1);
         vec![
             PlayerView {
                 number: 1,
@@ -325,7 +336,7 @@ impl ShareViewer {
                 },
             },
             PlayerView {
-                number: usize::from(*number),
+                number,
                 name: me.clone(),
                 me: true,
                 signal: Signal::Me,
@@ -436,6 +447,7 @@ impl ShareViewer {
     fn watch_seat(&mut self, now: Instant) {
         let Some(seat) = &self.seat else { return };
         let me = self.names.2;
+        let mut moved = None;
         while let Some(heard) = seat.next() {
             match heard {
                 Heard::Gone => {
@@ -451,8 +463,28 @@ impl ShareViewer {
                     }
                     self.rates.hear(&rates, me, now);
                 }
+                Heard::Notice(Notice::Seats { ports, .. }) => moved = Some(ports),
                 Heard::Notice(_) => {}
             }
+        }
+        if let Some(ports) = moved {
+            self.hear_ports(&ports);
+        }
+    }
+
+    /// The host moved controllers: where this viewer plays now.
+    fn hear_ports(&mut self, ports: &[u8]) {
+        let at = usize::from(self.names.2).saturating_sub(1);
+        let port = ports.get(at).copied().map(|p| (p != NO_PORT).then_some(p));
+        if let Some(port) = port
+            && port != self.port
+        {
+            self.port = port;
+            self.changes.push(News::Seat {
+                name: self.names.1.clone(),
+                me: true,
+                port,
+            });
         }
     }
 
@@ -467,12 +499,12 @@ impl ShareViewer {
     /// The host's speed and this viewer's: the pictures a second it shows
     /// next to what the stream sends.
     pub(crate) fn speeds(&self) -> Vec<SpeedView> {
-        let (host, me, number) = &self.names;
+        let (host, me, _) = &self.names;
         let host_rate = self.rates.get(1, Instant::now());
         vec![
             SpeedView::heard(1, host, host_rate, None),
             SpeedView::new(
-                usize::from(*number),
+                self.port.map_or(0, |port| usize::from(port) + 1),
                 me,
                 true,
                 self.own_rate.map(|r| r.fps()),
