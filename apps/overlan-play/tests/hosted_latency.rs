@@ -198,6 +198,44 @@ fn reused_port_rejects_delayed_controls_and_departures() -> Result<()> {
 }
 
 #[test]
+fn reconnecting_guest_at_same_address_gets_a_fresh_challenge_as_new_player() -> Result<()> {
+    let mut d = Desk::new()?;
+    let old = d.offer(0, 111)?;
+    d.send_input(
+        0,
+        2,
+        pad(1, 1),
+        Binding::Bound {
+            client: 111,
+            seat: old,
+        },
+    )?;
+    d.host.poll();
+    assert_eq!(d.host.pads()[0].1, pad(1, 1));
+    // The same PC reconnects under a new player number while the old seat
+    // still holds its UDP address.
+    d.join(0, 4)?;
+    d.host.poll();
+    let new = d.offer(0, 222)?;
+    assert_ne!(old, new);
+    d.send_input(
+        0,
+        4,
+        pad(2, 2),
+        Binding::Bound {
+            client: 222,
+            seat: new,
+        },
+    )?;
+    d.host.poll();
+    assert_eq!(d.host.pads(), [(3, Pad::default()), (4, pad(2, 2))]);
+    // The old seat left through the usual path, which frees its number.
+    assert!(matches!(d.host.take_news().last(),
+        Some(session::News::Left(name)) if name == "P2"));
+    Ok(())
+}
+
+#[test]
 fn tap_survives_drain_without_delaying_analog_or_leaking_across_ports() -> Result<()> {
     let mut d = Desk::new()?;
     d.input(0, u32::MAX, pad(1, 10))?;

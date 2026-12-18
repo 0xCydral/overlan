@@ -523,6 +523,12 @@ impl ShareHost {
                 .map_err(|error| tracing::warn!(%error, "cannot keep the viewer's seat"))
                 .ok();
             self.viewers.retain(|v| v.player != guest.player);
+            // A viewer's port is fixed, so one that reconnects before its old
+            // seat closed has the same address: the old seat must not catch
+            // its packets. `drop_leavers` then frees the old player number.
+            for stale in self.viewers.iter_mut().filter(|v| v.addr == guest.udp) {
+                stale.left = true;
+            }
             self.news.push(News::Joined(name.clone()));
             self.viewers.push(Viewer {
                 addr: guest.udp,
