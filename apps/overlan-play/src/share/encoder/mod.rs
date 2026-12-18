@@ -14,7 +14,19 @@
 //! fails a picture, or turns out slower than the CPU in its first seconds
 //! ([`trial`]), the next one (or the CPU) takes over at once with a key
 //! picture. After a failure that encoder is not tried again while the
-//! program runs; after proving too slow, not for pictures up to that size.
+//! program runs (for 30 seconds only, when the reason was a passing one:
+//! no memory just now, the encoder busy; see [`policy`]); after proving too
+//! slow, not for pictures up to that size. If no encoder can start at all
+//! (the CPU one included) it is tried again only every few seconds.
+//!
+//! A driver that crashes the whole program cannot be caught: while a native
+//! encoder is first opened a note is left on disk, removed once it passed its
+//! test pictures, and a note found at the next start skips that encoder with
+//! that driver version ([`probe`]). A call into a driver that never returns
+//! (NVENC and AMF are used synchronously) cannot be interrupted from here;
+//! only the first open, test pictures included, is covered by the note, and
+//! the bounded waits AMF's calls have (`QueryOutput`, `SubmitInput`).
+//! A refused bitrate rebuilds the encoder at most once every 10 seconds.
 //!
 //! `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` (default `auto`)
 //! picks the encoder for tests; everything but `auto` skips the speed
@@ -38,6 +50,9 @@ mod native;
 mod nvenc;
 #[cfg(any(windows, test))]
 mod nvenc_sys;
+mod policy;
+#[cfg(any(windows, test))]
+mod probe;
 #[cfg(windows)]
 mod selftest;
 mod slots;
@@ -48,11 +63,13 @@ mod vpl;
 mod yuv;
 
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use anyhow::Result;
 
 use self::backend::Choice;
 use self::cpu::Cpu;
+use self::policy::Refused;
 use super::quality::MAX_SCALE;
 use super::video::bits_per_second;
 use crate::libretro::host::Frame;
@@ -117,6 +134,17 @@ pub(crate) struct VideoEncoder {
     confirm_pending: Option<(u32, i32)>,
     /// The long-term reference slots of a hardware encoder.
     slots: slots::Slots,
+    /// How often a refused bitrate may rebuild the encoder.
+    rebuilds: policy::Rebuilds,
+}
+
+/// Where the encoders' crash notes are kept: under the folder the player's
+/// settings are in (see [`probe`]).
+pub(crate) fn set_data_dir(dir: &std::path::Path) {
+    #[cfg(windows)]
+    probe::set_data_dir(dir);
+    #[cfg(not(windows))]
+    let _ = dir;
 }
 
 enum Backend {
@@ -174,6 +202,7 @@ impl VideoEncoder {
             confirmed: None,
             confirm_pending: None,
             slots: slots::Slots::default(),
+            rebuilds: policy::Rebuilds::default(),
         })
     }
 
@@ -201,11 +230,35 @@ impl VideoEncoder {
                 Ok(Some(encoder))
             }
             Some(mut encoder) if encoder.size == size => {
+                // A refused bitrate is kept out of the encoder for a while.
+                if encoder.rebuilds.holding(Instant::now) {
+                    return Ok(Some(encoder));
+                }
                 if encoder.set_scale(scale) {
-                    Ok(Some(encoder))
-                } else {
-                    // Once, rather than trying again on every picture.
-                    Self::new(size, scale, low).map(Some)
+                    encoder.rebuilds.accepted();
+                    return Ok(Some(encoder));
+                }
+                let now = Instant::now();
+                match encoder.rebuilds.refused(now) {
+                    // Once, rather than trying again on every picture, and
+                    // never more than one new encoder every few seconds
+                    // (setting up a hardware one holds the game up).
+                    Refused::Rebuild => {
+                        tracing::info!(
+                            scale,
+                            "video encoder: the bitrate was refused, a new encoder takes over"
+                        );
+                        let mut fresh = Self::new(size, scale, low)?;
+                        fresh.rebuilds = policy::Rebuilds::after_rebuild(now);
+                        Ok(Some(fresh))
+                    }
+                    Refused::Keep => {
+                        tracing::debug!(
+                            scale,
+                            "video encoder: the bitrate was refused again, the old one stays"
+                        );
+                        Ok(Some(encoder))
+                    }
                 }
             }
             _ => Self::new(size, scale, low).map(Some),
@@ -388,7 +441,7 @@ mod hardware {
     use std::sync::{Mutex, OnceLock, PoisonError};
     use std::time::Instant;
 
-    use anyhow::{Result, anyhow};
+    use anyhow::{Result, anyhow, bail};
 
     use super::amf::Amf;
     use super::backend::{Choice, Kind};
@@ -396,24 +449,26 @@ mod hardware {
     use super::media_foundation::Hardware;
     use super::native::HardwareEncoder;
     use super::nvenc::Nvenc;
+    use super::policy::{Backoff, RuledOut};
+    use super::probe;
     use super::slots::Step;
     use super::trial::{Trial, Verdict, Watch};
     use super::vpl::Vpl;
     use super::{Backend, bits_per_second, gpu};
 
     /// The encoders that failed, and why: not tried again while the program
-    /// runs.
-    static RULED_OUT: Mutex<Vec<(Kind, String)>> = Mutex::new(Vec::new());
+    /// runs, unless the failure was a passing one (see [`super::policy`]).
+    static RULED_OUT: Mutex<RuledOut> = Mutex::new(RuledOut::new());
     /// The largest picture (in pixels) each encoder was too slow for, and
     /// why: it is not tried again for pictures up to that size (larger ones
     /// cost the CPU more, so it may well win there).
     static TOO_SLOW: Mutex<Vec<(Kind, u32, String)>> = Mutex::new(Vec::new());
 
     fn rule_out(kind: Kind, reason: &str) {
-        let mut out = RULED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
-        if !out.iter().any(|(k, _)| *k == kind) {
-            out.push((kind, reason.to_owned()));
-        }
+        RULED_OUT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(kind, reason, Instant::now());
     }
 
     fn too_slow(kind: Kind, size: (u32, u32), reason: &str) {
@@ -431,9 +486,7 @@ mod hardware {
         let failed = RULED_OUT
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(k, _)| *k == kind)
-            .map(|(_, reason)| reason.clone());
+            .why(kind, Instant::now());
         failed.or_else(|| {
             TOO_SLOW
                 .lock()
@@ -454,8 +507,39 @@ mod hardware {
         })
     }
 
-    /// The encoder of `kind` for `size` pictures at `bps`, tested.
+    /// `OVERLAN_PLAY_ENCODER_BITRATE_FAIL`: a drill in which the hardware
+    /// encoder refuses every new bitrate.
+    fn bitrate_fail() -> bool {
+        static FAIL: OnceLock<bool> = OnceLock::new();
+        *FAIL.get_or_init(|| std::env::var_os("OVERLAN_PLAY_ENCODER_BITRATE_FAIL").is_some())
+    }
+
+    /// What names the graphics driver `kind` runs on, for the crash note.
+    fn driver_of(kind: Kind) -> String {
+        let vendor = match kind {
+            Kind::Nvenc => Some(super::backend::Vendor::Nvidia),
+            Kind::Amf => Some(super::backend::Vendor::Amd),
+            Kind::Vpl => Some(super::backend::Vendor::Intel),
+            Kind::MediaFoundation => None,
+        };
+        match vendor {
+            Some(vendor) => gpu::card_of(vendor).map_or_else(|| "none".to_owned(), |card| card.driver),
+            None => gpu::all_drivers(),
+        }
+    }
+
+    /// The encoder of `kind` for `size` pictures at `bps`, tested. A note
+    /// is left on disk while the driver is first used, so that a driver that
+    /// takes the whole program down is not used again (see [`probe`]).
     pub(super) fn open(kind: Kind, size: (u32, u32), bps: u32) -> Result<Box<dyn HardwareEncoder>> {
+        let driver = driver_of(kind);
+        let dir = probe::dir();
+        if let Some(reason) = probe::crashed_in(&dir, kind, &driver, probe::process_alive) {
+            bail!("skipped: {reason}");
+        }
+        tracing::info!(encoder = %kind, %driver, "video encoder: trying");
+        // Gone when this function ends, whatever way it ends.
+        let _note = probe::Probe::begin(&dir, kind, &driver);
         Ok(match kind {
             Kind::Nvenc => Box::new(Nvenc::new(size, bps)?),
             Kind::Amf => Box::new(Amf::new(size, bps)?),
@@ -532,6 +616,10 @@ mod hardware {
         pictures: u64,
         /// A drill: fail after this many pictures.
         pub(super) fail_after: Option<u64>,
+        /// No encoder could be started: when to try again.
+        backoff: Backoff,
+        /// `backoff` is in force.
+        latched: bool,
     }
 
     impl std::fmt::Debug for Run {
@@ -562,6 +650,8 @@ mod hardware {
                 watch: None,
                 pictures: 0,
                 fail_after: fail_after(),
+                backoff: Backoff::default(),
+                latched: false,
             }
         }
 
@@ -578,6 +668,10 @@ mod hardware {
             if let Some(rival) = &mut self.rival {
                 rival.set_bitrate(bps, most);
             }
+            if bitrate_fail() {
+                tracing::warn!("a drill refusal of the bitrate (OVERLAN_PLAY_ENCODER_BITRATE_FAIL)");
+                return false;
+            }
             self.encoder.set_bitrate(bps)
         }
 
@@ -585,6 +679,12 @@ mod hardware {
         /// encoder to take over comes back with the outcome. Only when even
         /// the CPU cannot start is the picture lost (as an empty one).
         pub(super) fn encode(&mut self, pixels: &[u32], key: bool, scale: f64, step: Step) -> Outcome {
+            if self.latched {
+                // No encoder started the last time: not before the pause is over.
+                if !self.backoff.open(Instant::now()) {
+                    return Outcome::Encoded((Vec::new(), false));
+                }
+            }
             let begun = Instant::now();
             let result = if self.fail_after.is_some_and(|after| self.pictures >= after) {
                 Err(anyhow!("a drill failure (OVERLAN_PLAY_ENCODER_FAIL_AFTER)"))
@@ -595,6 +695,11 @@ mod hardware {
             match result {
                 Ok(encoded) => {
                     self.pictures += 1;
+                    if self.latched {
+                        self.latched = false;
+                        self.backoff.recovered();
+                        tracing::info!(encoder = self.name(), "the hardware encoder works again");
+                    }
                     match self.judge(pixels, took, scale) {
                         Some(cpu) => Outcome::SwitchAfter(encoded, Backend::Cpu(Box::new(cpu))),
                         None => Outcome::Encoded(encoded),
@@ -618,8 +723,15 @@ mod hardware {
                     match self.cpu(scale) {
                         Ok(cpu) => Outcome::Failed(Backend::Cpu(Box::new(cpu))),
                         Err(error) => {
-                            tracing::error!("{error:#}");
-                            // Nothing else to do: keep trying the hardware.
+                            // Nothing else to do: no picture until the next
+                            // try, which is not before a pause (longer after
+                            // each failure), and the failure is told once.
+                            self.latched = true;
+                            if self.backoff.failed(Instant::now()) {
+                                tracing::error!(
+                                    "no video encoder works, trying again now and then: {error:#}"
+                                );
+                            }
                             Outcome::Encoded((Vec::new(), false))
                         }
                     }
@@ -752,6 +864,7 @@ mod tests {
             confirmed: None,
             confirm_pending: None,
             slots: slots::Slots::default(),
+            rebuilds: policy::Rebuilds::default(),
         })
     }
 
@@ -789,6 +902,7 @@ mod tests {
             confirmed: None,
             confirm_pending: None,
             slots: slots::Slots::default(),
+            rebuilds: policy::Rebuilds::default(),
         })
     }
 

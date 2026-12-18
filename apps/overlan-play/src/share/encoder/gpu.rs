@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
 use windows::core::{Interface, PCSTR};
 
@@ -46,6 +46,124 @@ pub(super) struct Card {
     /// Dedicated video memory: a discrete card has gigabytes, an integrated
     /// one next to none.
     pub(super) memory: usize,
+    /// The graphics driver's version as DXGI reports it (hex), or
+    /// `unknown`: it names the crash notes ([`super::probe`]).
+    pub(super) driver: String,
+    /// The adapter's locally unique id (low, high).
+    luid: (u32, i32),
+}
+
+impl Card {
+    /// The folder of the driver's user mode files in the driver store,
+    /// where the Intel runtime lives on current drivers. Only a folder
+    /// under `%SystemRoot%\System32\DriverStore` is believed.
+    pub(super) fn driver_folder(&self) -> Option<std::path::PathBuf> {
+        let umd = kmt::umd_name(self.luid)?;
+        let path = std::path::PathBuf::from(umd);
+        let folder = path.parent()?.to_path_buf();
+        let root = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
+            .join("System32")
+            .join("DriverStore");
+        let (a, b) = (
+            folder.to_string_lossy().to_lowercase(),
+            root.to_string_lossy().to_lowercase(),
+        );
+        (a.starts_with(&b) && !a.contains("..")).then_some(folder)
+    }
+}
+
+/// `gdi32`'s kernel mode thunks, for the driver's own file name (they are
+/// not in the `windows` crate).
+mod kmt {
+    #[repr(C)]
+    struct OpenAdapterFromLuid {
+        luid_low: u32,
+        luid_high: i32,
+        adapter: u32,
+    }
+    #[repr(C)]
+    struct QueryAdapterInfo {
+        adapter: u32,
+        kind: u32,
+        data: *mut core::ffi::c_void,
+        size: u32,
+    }
+    #[repr(C)]
+    struct UmdFileName {
+        version: u32,
+        name: [u16; 260],
+    }
+    #[repr(C)]
+    struct CloseAdapter {
+        adapter: u32,
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTOpenAdapterFromLuid(arg: *mut OpenAdapterFromLuid) -> i32;
+        fn D3DKMTQueryAdapterInfo(arg: *mut QueryAdapterInfo) -> i32;
+        fn D3DKMTCloseAdapter(arg: *mut CloseAdapter) -> i32;
+    }
+
+    /// `KMTQAITYPE_UMDRIVERNAME`.
+    const UM_DRIVER_NAME: u32 = 1;
+
+    /// The full name of the adapter's user mode driver DLL.
+    pub(super) fn umd_name(luid: (u32, i32)) -> Option<String> {
+        let mut open = OpenAdapterFromLuid {
+            luid_low: luid.0,
+            luid_high: luid.1,
+            adapter: 0,
+        };
+        // SAFETY: plain thunks with structures of the headers' layout.
+        unsafe {
+            if D3DKMTOpenAdapterFromLuid(&raw mut open) != 0 {
+                return None;
+            }
+            // KMTUMDVERSION_DX10 and DX11 (the same driver file on today's GPUs).
+            let mut found = None;
+            for version in [1u32, 2] {
+                let mut info = UmdFileName {
+                    version,
+                    name: [0; 260],
+                };
+                let mut query = QueryAdapterInfo {
+                    adapter: open.adapter,
+                    kind: UM_DRIVER_NAME,
+                    data: (&raw mut info).cast(),
+                    size: u32::try_from(size_of::<UmdFileName>()).unwrap_or(0),
+                };
+                if D3DKMTQueryAdapterInfo(&raw mut query) == 0 {
+                    let end = info.name.iter().position(|&c| c == 0).unwrap_or(info.name.len());
+                    if end > 0 {
+                        found = Some(String::from_utf16_lossy(&info.name[..end]));
+                        break;
+                    }
+                }
+            }
+            let mut close = CloseAdapter {
+                adapter: open.adapter,
+            };
+            let _ = D3DKMTCloseAdapter(&raw mut close);
+            found
+        }
+    }
+}
+
+/// The driver version of `adapter` in hex.
+fn driver_version(adapter: &IDXGIAdapter1) -> String {
+    // SAFETY: a plain DXGI call with a live adapter.
+    unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .map_or_else(|_| "unknown".to_owned(), |version| format!("{version:016x}"))
+}
+
+/// What names the graphics drivers of every card (for the crash note of an
+/// encoder that is not one maker's, such as Media Foundation's).
+pub(super) fn all_drivers() -> String {
+    cards()
+        .iter()
+        .map(|card| card.driver.as_str())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// The hardware graphics cards, the strongest first (the one with the most
@@ -70,11 +188,14 @@ pub(super) fn cards() -> Vec<Card> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(desc.Description.len());
+            let driver = driver_version(&adapter);
             found.push(Card {
                 adapter,
                 vendor: Vendor::from_id(desc.VendorId),
                 name: String::from_utf16_lossy(&desc.Description[..end]),
                 memory: desc.DedicatedVideoMemory,
+                driver,
+                luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
             });
         }
         found
@@ -434,6 +555,22 @@ impl Converter {
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+
+    /// The driver's folder, where the system gives one, is in the driver store.
+    #[test]
+    fn a_cards_driver_folder_is_in_the_driver_store() {
+        for card in super::cards() {
+            eprintln!(
+                "{}: driver {} folder {:?}",
+                card.name,
+                card.driver,
+                card.driver_folder()
+            );
+            if let Some(folder) = card.driver_folder() {
+                assert!(folder.to_string_lossy().to_lowercase().contains("driverstore"));
+            }
+        }
+    }
 
     use super::*;
     use crate::share::encoder::yuv;

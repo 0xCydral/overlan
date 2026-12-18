@@ -96,13 +96,13 @@ fn status_advice(code: u32) -> Option<&'static str> {
 /// Fills in the settings of the stream on a preset's configuration:
 /// `bps` bits per second, constant bit rate, a short video buffer, no
 /// B-pictures, Baseline, and long-term references when `ltr`.
-fn configure(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool) {
+fn configure(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool, small_buffer: bool) {
     config.profileGUID = sys::NV_ENC_H264_PROFILE_BASELINE_GUID;
     // The key pictures come when asked and, as a last resort, now and then.
     config.gopLength = KEY_EVERY_FRAMES;
     // One picture predicted from the one before: no B-pictures.
     config.frameIntervalP = 1;
-    rate(config, bps);
+    rate(config, bps, small_buffer);
     let rc = &mut config.rcParams;
     rc.rateControlMode = sys::NV_ENC_PARAMS_RC_CBR;
     rc.multiPass = sys::NV_ENC_MULTI_PASS_DISABLED;
@@ -124,8 +124,10 @@ fn configure(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool) {
     h264.idrPeriod = KEY_EVERY_FRAMES;
     h264.entropyCodingMode = sys::NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
     h264.adaptiveTransformMode = sys::NV_ENC_H264_ADAPTIVE_TRANSFORM_DISABLE;
-    h264.sliceMode = 0;
-    h264.sliceModeData = 0;
+    // Mode 3: a fixed number of slices per picture, here one (mode 0 would
+    // be "by macroblocks" with a count of none).
+    h264.sliceMode = 3;
+    h264.sliceModeData = 1;
     h264.chromaFormatIDC = 1;
     h264.disableDeblockingFilterIDC = 0;
     set_bits(&mut h264.bits1, sys::NV_ENC_CONFIG_H264_outputAUD, 0);
@@ -152,14 +154,24 @@ fn configure(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool) {
     }
 }
 
-/// The rate control's numbers for `bps` bits per second.
-fn rate(config: &mut sys::NV_ENC_CONFIG, bps: u32) {
+/// The rate control's numbers for `bps` bits per second. The small video
+/// buffer is only set where the encoder takes a custom one (`small_buffer`);
+/// else the preset's stays.
+fn rate(config: &mut sys::NV_ENC_CONFIG, bps: u32, small_buffer: bool) {
     let rc = &mut config.rcParams;
     rc.averageBitRate = bps;
     rc.maxBitRate = bps;
-    let buffer = vbv_bits(bps);
-    rc.vbvBufferSize = buffer;
-    rc.vbvInitialDelay = buffer;
+    if small_buffer {
+        let buffer = vbv_bits(bps);
+        rc.vbvBufferSize = buffer;
+        rc.vbvInitialDelay = buffer;
+    }
+}
+
+/// Whether the encoder's long-term reference slots (as it reports them)
+/// are enough for this program's use.
+fn ltr_fits(max_frames: u32) -> bool {
+    max_frames >= LTR_FRAMES
 }
 
 /// The session's initialization for `size` pictures around `config`.
@@ -232,11 +244,11 @@ mod session {
 
     use super::super::backend::{Kind, Vendor};
     use super::super::gpu::{self, Converter, Device};
-    use super::super::native::{HardwareEncoder, picture_time};
+    use super::super::native::{HardwareEncoder, load_system_library, output_len, picture_time};
     use super::super::{h264, nvenc_sys as sys};
     use super::{
-        API_VERSION, c_void, configure, initialization, is_key_type, ltr_use, picture_flags, rate, set_bits,
-        status_advice, status_name,
+        API_VERSION, c_void, configure, initialization, is_key_type, ltr_fits, ltr_use, picture_flags, rate,
+        set_bits, status_advice, status_name,
     };
     use crate::share::encoder::slots::Step;
     use crate::share::video::VideoDecoder;
@@ -261,6 +273,8 @@ mod session {
     type Encode = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_PIC_PARAMS) -> Status;
     type Lock = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_LOCK_BITSTREAM) -> Status;
     type Destroy = unsafe extern "system" fn(*mut c_void) -> Status;
+    type Caps =
+        unsafe extern "system" fn(*mut c_void, sys::Guid, *mut sys::NV_ENC_CAPS_PARAM, *mut i32) -> Status;
     type LastError = unsafe extern "system" fn(*mut c_void) -> *const c_char;
 
     /// The driver's functions, taken from its table.
@@ -280,6 +294,7 @@ mod session {
         unlock: Release,
         destroy: Destroy,
         last_error: Option<LastError>,
+        caps: Option<Caps>,
     }
 
     fn api() -> Result<&'static Api> {
@@ -291,7 +306,7 @@ mod session {
 
     fn load() -> Result<Api> {
         // SAFETY: loading the driver's own runtime from the system folder.
-        let library = unsafe { libloading::Library::new("nvEncodeAPI64.dll") }
+        let library = load_system_library("nvEncodeAPI64.dll")
             .context("no NVIDIA runtime (nvEncodeAPI64.dll): this is not a GeForce with its driver")?;
         // The runtime must stay loaded for good.
         let library: &'static libloading::Library = Box::leak(Box::new(library));
@@ -389,6 +404,8 @@ mod session {
                 )?),
                 last_error: (!list.nvEncGetLastErrorString.is_null())
                     .then(|| std::mem::transmute::<*const c_void, LastError>(list.nvEncGetLastErrorString)),
+                caps: (!list.nvEncGetEncodeCaps.is_null())
+                    .then(|| std::mem::transmute::<*const c_void, Caps>(list.nvEncGetEncodeCaps)),
             })
         }
     }
@@ -417,6 +434,52 @@ mod session {
         converter: Converter,
     }
 
+    impl Drop for Session {
+        /// Lets go of everything the driver holds, in the order it wants
+        /// (the registered textures and the stream buffer, then the session,
+        /// whose count `GeForce` cards limit): also on every way out of a
+        /// failed setup.
+        fn drop(&mut self) {
+            // SAFETY: a live session, closed once.
+            unsafe {
+                for registered in self.registered.drain(..) {
+                    let _ = (self.api.unregister)(self.encoder, registered);
+                }
+                if !self.bitstream.is_null() {
+                    let _ = (self.api.destroy_bitstream)(self.encoder, self.bitstream);
+                    self.bitstream = std::ptr::null_mut();
+                }
+                if !self.encoder.is_null() {
+                    let _ = (self.api.destroy)(self.encoder);
+                    self.encoder = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl Session {
+        /// What the encoder says of one capability (0 when it cannot say).
+        fn cap(&self, what: u32) -> i32 {
+            let Some(caps) = self.api.caps else { return 0 };
+            let mut query = sys::NV_ENC_CAPS_PARAM {
+                version: sys::NV_ENC_CAPS_PARAM_VER,
+                capsToQuery: what,
+                ..sys::NV_ENC_CAPS_PARAM::default()
+            };
+            let mut value = 0i32;
+            // SAFETY: a live session; the parameters and the out-pointer outlive the call.
+            let status = unsafe {
+                caps(
+                    self.encoder,
+                    sys::NV_ENC_CODEC_H264_GUID,
+                    &raw mut query,
+                    &raw mut value,
+                )
+            };
+            if status == sys::NV_ENC_SUCCESS { value } else { 0 }
+        }
+    }
+
     /// NVIDIA's encoder at one picture size.
     pub(in crate::share::encoder) struct Nvenc {
         session: Option<Session>,
@@ -430,6 +493,8 @@ mod session {
         /// The next picture must be a key picture (after the test pictures).
         key_next: bool,
         ltr: bool,
+        /// The small video buffer is in use (the encoder takes a custom one).
+        small_buffer: bool,
     }
 
     impl std::fmt::Debug for Nvenc {
@@ -446,7 +511,15 @@ mod session {
         /// the first `GeForce`, if it passes the test pictures.
         pub(in crate::share::encoder) fn new(size: (u32, u32), bps: u32) -> Result<Self> {
             let card = gpu::card_of(Vendor::Nvidia).context("no GeForce graphics card")?;
-            let mut encoder = Self::open(card.clone(), size, bps, true)?.tested()?;
+            let mut encoder = match Self::open(card.clone(), size, bps, true).and_then(Self::tested) {
+                Ok(encoder) => encoder,
+                // A driver that dislikes the long-term references (or
+                // anything about them) still has an encoder without.
+                Err(error) => {
+                    tracing::info!("NVENC with long-term references failed ({error:#}): trying without");
+                    Self::open(card.clone(), size, bps, false).and_then(Self::tested)?
+                }
+            };
             if encoder.ltr && !super::super::selftest::repairs_or_say(&mut encoder) {
                 encoder = Self::open(card, size, bps, false)?.tested()?;
             }
@@ -480,7 +553,12 @@ mod session {
                 bitstream: std::ptr::null_mut(),
                 converter,
             };
-            let ltr = want_ltr && std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0");
+            let max_ltr = u32::try_from(session.cap(sys::NV_ENC_CAPS_NUM_MAX_LTR_FRAMES)).unwrap_or(0);
+            let small_buffer = session.cap(sys::NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE) > 0;
+            let ltr = want_ltr
+                && std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
+                && ltr_fits(max_ltr);
+            tracing::debug!(max_ltr, small_buffer, ltr, "NVENC capabilities");
             let mut preset = sys::NV_ENC_PRESET_CONFIG {
                 version: sys::NV_ENC_PRESET_CONFIG_VER,
                 presetCfg: sys::NV_ENC_CONFIG {
@@ -504,7 +582,7 @@ mod session {
             )?;
             let mut config = Box::new(preset.presetCfg);
             config.version = sys::NV_ENC_CONFIG_VER;
-            configure(&mut config, bps, ltr);
+            configure(&mut config, bps, ltr, small_buffer);
             let mut init = Box::new(initialization(size, &raw mut *config));
             // SAFETY: a live session; the parameters and configuration live
             // in boxes the encoder struct keeps.
@@ -553,6 +631,7 @@ mod session {
                 pictures: 0,
                 key_next: false,
                 ltr,
+                small_buffer,
             })
         }
 
@@ -621,7 +700,7 @@ mod session {
             let Some(session) = &self.session else {
                 return false;
             };
-            rate(&mut self.config, bps);
+            rate(&mut self.config, bps, self.small_buffer);
             let mut again = sys::NV_ENC_RECONFIGURE_PARAMS {
                 version: sys::NV_ENC_RECONFIGURE_PARAMS_VER,
                 reInitEncodeParams: *self.init,
@@ -694,41 +773,50 @@ mod session {
                 h264.ltrMarkFrameIdx = mark_slot;
                 h264.ltrUseFrameBitmap = refer_slots;
             }
+            let (encoder, bitstream) = (session.encoder, session.bitstream);
             // SAFETY: a live session; the parameters live through the call.
-            let status = unsafe { (api.encode)(session.encoder, &raw mut picture) };
-            // SAFETY: the resource was mapped above; it is let go whatever happened.
-            unsafe { (api.unmap)(session.encoder, mapped) };
+            let status = unsafe { (api.encode)(encoder, &raw mut picture) };
             self.pictures += 1;
+            // The input stays mapped until the picture is read out (as in
+            // NVIDIA's samples), and is let go on every way out.
+            let unmap = || {
+                // SAFETY: the resource was mapped above.
+                unsafe { (api.unmap)(encoder, mapped) };
+            };
             if status != sys::NV_ENC_SUCCESS {
+                unmap();
                 let detail = self.last_error();
                 bail!("{}{detail}", failed(status, "NVENC refuses the picture"));
             }
-            let session = self.session.as_ref().context("the encoder is closed")?;
             let mut lock = sys::NV_ENC_LOCK_BITSTREAM {
                 version: sys::NV_ENC_LOCK_BITSTREAM_VER,
-                outputBitstream: session.bitstream,
+                outputBitstream: bitstream,
                 ..sys::NV_ENC_LOCK_BITSTREAM::default()
             };
             // SAFETY: a live session and its stream buffer; the driver keeps
             // the bytes until the unlock.
-            check(
-                unsafe { (api.lock)(session.encoder, &raw mut lock) },
-                "cannot take the encoded picture",
-            )?;
-            // SAFETY: the buffer holds `bitstreamSizeInBytes` bytes while locked.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    lock.bitstreamBufferPtr.cast::<u8>(),
-                    lock.bitstreamSizeInBytes as usize,
-                )
+            let locked = unsafe { (api.lock)(encoder, &raw mut lock) };
+            if let Err(error) = check(locked, "cannot take the encoded picture") {
+                unmap();
+                return Err(error);
             }
-            .to_vec();
+            let bytes = output_len(
+                lock.bitstreamBufferPtr.is_null(),
+                u64::from(lock.bitstreamSizeInBytes),
+                None,
+            )
+            .map(|length| {
+                // SAFETY: the buffer holds `bitstreamSizeInBytes` bytes while
+                // locked, and the pointer and size were checked.
+                unsafe { std::slice::from_raw_parts(lock.bitstreamBufferPtr.cast::<u8>(), length) }.to_vec()
+            });
             let kind = lock.pictureType;
             // SAFETY: locked above.
-            unsafe { (api.unlock)(session.encoder, session.bitstream) };
-            if bytes.is_empty() {
-                bail!("the encoder gave no bitstream");
-            }
+            unsafe { (api.unlock)(encoder, bitstream) };
+            unmap();
+            let Some(bytes) = bytes else {
+                bail!("the encoder gave no usable bitstream");
+            };
             let stream = h264::without_filler(bytes);
             let is_key = h264::is_key(&stream) || is_key_type(kind);
             if key && !is_key {
@@ -750,19 +838,8 @@ mod session {
         fn drop(&mut self) {
             if let Some(session) = self.session.take() {
                 let boxes = (std::mem::take(&mut self.init), std::mem::take(&mut self.config));
-                super::super::native::deferred((session, boxes), |(session, _boxes)| {
-                    // SAFETY: a live session; its resources first, then it.
-                    unsafe {
-                        for registered in &session.registered {
-                            let _ = (session.api.unregister)(session.encoder, *registered);
-                        }
-                        if !session.bitstream.is_null() {
-                            let _ = (session.api.destroy_bitstream)(session.encoder, session.bitstream);
-                        }
-                        let _ = (session.api.destroy)(session.encoder);
-                    }
-                    drop(session.converter);
-                });
+                // The session's own drop does the closing, off the game's thread.
+                super::super::native::deferred((session, boxes), |(session, _boxes)| drop(session));
             }
         }
     }
@@ -774,7 +851,7 @@ mod tests {
 
     fn configured(bps: u32, ltr: bool) -> sys::NV_ENC_CONFIG {
         let mut config = sys::NV_ENC_CONFIG::default();
-        configure(&mut config, bps, ltr);
+        configure(&mut config, bps, ltr, true);
         config
     }
 
@@ -823,7 +900,8 @@ mod tests {
             get_bits(h264.bits1, sys::NV_ENC_CONFIG_H264_enableIntraRefresh),
             0
         );
-        assert_eq!(h264.sliceMode, 0);
+        assert_eq!(h264.sliceMode, 3, "a fixed number of slices");
+        assert_eq!(h264.sliceModeData, 1, "one slice a picture");
         assert_eq!(h264.chromaFormatIDC, 1);
     }
 
@@ -848,11 +926,25 @@ mod tests {
     #[test]
     fn the_rate_changes_without_touching_the_rest() {
         let mut config = configured(2_500_000, true);
-        rate(&mut config, 800_000);
+        rate(&mut config, 800_000, true);
         assert_eq!(config.rcParams.averageBitRate, 800_000);
         assert_eq!(config.rcParams.maxBitRate, 800_000);
         assert_eq!(config.rcParams.rateControlMode, sys::NV_ENC_PARAMS_RC_CBR);
         assert!(config.rcParams.vbvBufferSize < 30_000);
+    }
+
+    #[test]
+    fn long_term_references_need_enough_slots_and_the_buffer_a_capable_encoder() {
+        assert!(!ltr_fits(0));
+        assert!(!ltr_fits(1));
+        assert!(ltr_fits(2));
+        assert!(ltr_fits(4));
+        // Without custom buffer support the preset's buffer stays.
+        let mut config = sys::NV_ENC_CONFIG::default();
+        config.rcParams.vbvBufferSize = 123;
+        rate(&mut config, 2_500_000, false);
+        assert_eq!(config.rcParams.vbvBufferSize, 123);
+        assert_eq!(config.rcParams.averageBitRate, 2_500_000);
     }
 
     #[test]
