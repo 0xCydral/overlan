@@ -16,7 +16,9 @@
 //! ```
 //!
 //! Options: `OVERLAN_PAIR_HASH_EVERY` (frames between fingerprints, 0 =
-//! only when the script asks), `OVERLAN_PAIR_OUT` (where pictures go).
+//! only when the script asks), `OVERLAN_PAIR_OUT` (where pictures go),
+//! `OVERLAN_PAIR_CONSOLES` (how many consoles, 2 to 4; default 2),
+//! `OVERLAN_PAIR_VIEW` (the console this PC watches, 1-based; default 1).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -52,13 +54,23 @@ pub(crate) fn run(
     options: BTreeMap<String, String>,
     script: &Path,
 ) -> Result<()> {
-    let steps = parse(&std::fs::read_to_string(script).context("cannot read the script")?)?;
+    let env_number = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let consoles = env_number("OVERLAN_PAIR_CONSOLES", 2).clamp(2, pair::MAX_CONSOLES);
+    let view = env_number("OVERLAN_PAIR_VIEW", 1);
+    let steps = parse(
+        &std::fs::read_to_string(script).context("cannot read the script")?,
+        consoles,
+    )?;
     let hash_every: u64 = std::env::var("OVERLAN_PAIR_HASH_EVERY")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(60);
     let out = std::env::var_os("OVERLAN_PAIR_OUT").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let consoles = 2;
     let started = Instant::now();
     let mut ds = DsPair::start(&pair::Config {
         core: core.to_path_buf(),
@@ -66,10 +78,14 @@ pub(crate) fn run(
         system_dir: system_dir.to_path_buf(),
         save_dir: save_dir.to_path_buf(),
         options,
-        names: vec!["Jean".into(), "Akira".into()],
+        names: ["Jean", "Akira", "Mei", "Lars"][..consoles]
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect(),
         saves: vec![None; consoles],
         clock_ms: 1_797_519_845_000,
     })?;
+    ds.set_view(view.saturating_sub(1));
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "started in {} ms", started.elapsed().as_millis())?;
     let mut pads = vec![Pad::default(); consoles];
@@ -120,16 +136,12 @@ pub(crate) fn run(
             writeln!(stdout, "hash {frame} {}", text.join(" "))?;
         }
         if frame.is_multiple_of(600) {
-            let stats = ds.take_stats();
             let elapsed = window.elapsed().as_secs_f64();
             writeln!(
                 stdout,
-                "speed {frame} {:.1} fps switches={} waits={} gave_up={} packets={}",
+                "speed {frame} {:.1} fps {}",
                 600.0 / elapsed,
-                stats.switches,
-                stats.waits,
-                stats.gave_up,
-                stats.packets
+                ds.last_report().summary(consoles)
             )?;
             window = Instant::now();
         }
@@ -144,7 +156,7 @@ pub(crate) fn run(
     Ok(())
 }
 
-fn parse(script: &str) -> Result<Vec<(u64, Step)>> {
+fn parse(script: &str, consoles: usize) -> Result<Vec<(u64, Step)>> {
     let mut steps = Vec::new();
     for (number, line) in script.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -156,8 +168,8 @@ fn parse(script: &str) -> Result<Vec<(u64, Step)>> {
         let frame: u64 = words.first().and_then(|w| w.parse().ok()).ok_or_else(bad)?;
         let console = |word: Option<&&str>| -> Result<usize> {
             let index: usize = word.and_then(|w| w.parse().ok()).ok_or_else(bad)?;
-            if !(1..=2).contains(&index) {
-                bail!("line {}: consoles are 1 and 2", number + 1);
+            if !(1..=consoles).contains(&index) {
+                bail!("line {}: this test has consoles 1 to {consoles}", number + 1);
             }
             Ok(index - 1)
         };

@@ -496,7 +496,7 @@ impl Rollback {
         let socket = UdpNonBlockingSocket::from_socket(udp)?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // fps is ~50-60
         let fps = self.frame_rate.round().max(1.0) as usize;
-        let session = Self::build_session(&players, socket, self.delay.delay, fps, true)?;
+        let session = Self::build_session(&players, socket, self.delay.delay, fps, true, false)?;
         // Who came: said once, for the ones this PC had not seen.
         for player in &players {
             if player.seat != my_seat && !self.players.iter().any(|p| p.seat == player.seat) && !self.hosting

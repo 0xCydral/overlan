@@ -11,6 +11,7 @@ service, server and protocol do not change for it.
 | --- | --- | --- | --- |
 | Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5) |
 | Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
+| Linked DSs | Every player runs every DS of the game | Buttons and touches (lockstep) | DS wireless play for up to 4: Skyjo, Mario Kart DS… each PC shows its own console |
 | Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube, Wii and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
 | Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
 | Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles) |
@@ -320,6 +321,7 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | Genesis / Mega Drive | Genesis Plus GX | Screen share | 4 (Team Player) |
 | Game Boy / Color | Gambatte | Alone (link play later) | 1 |
 | Game Boy Advance | mGBA, built in (together); gpSP (alone) | Linked GBAs | 4 |
+| Nintendo DS | melonDS, built in | Linked DSs; alone | 4 |
 | PlayStation | PCSX ReARMed | Screen share (`.cue`, `.chd`, `.pbp`, `.iso`) | 4 (multitap) |
 | Nintendo 64 | Mupen64Plus-Next (OpenGL) | Screen share | 4 |
 | GameCube | Dolphin (`.rvz`, `.gcz`, `.ciso`, `.gcm`, `.iso`) | Screen share | 4 |
@@ -511,6 +513,43 @@ the start, so every PC starts the same GBAs. When the game closes, each PC
 writes back only its own GBA's save (through the usual one-time backup and
 temporary file). Cartridge clocks (Pokémon's RTC) start at the host's time
 and then follow emulated time, so they match everywhere.
+
+## Linked DSs
+
+DS wireless play (Skyjo, Mario Kart DS, Pokémon…) works the same way as
+linked GBAs: every PC runs every player's melonDS console, each in its own
+copy of the core on its own thread, and only buttons and touches travel, in
+lockstep. Two to four players; each PC shows its own console.
+
+- **Turns.** Consoles never run at the same time. A fixed rule (the console
+  waiting for a wireless packet first, then the idle console that is
+  furthest behind) decides who runs next, so every PC makes the same
+  choices and the emulated wireless is identical everywhere. The rule is
+  part of the protocol: changing it breaks play with older builds.
+- **Handover.** Console threads sleep on their own condition variable and
+  run at a raised priority. Spinning waiters starved their own hyperthread
+  siblings and, under load, a wake-up took hundreds of microseconds; a
+  sleeping, high-priority thread is woken in about ten.
+- **Compatibility.** A two-player room keeps the identity `:ds-link-1`; three
+  or four players use `:ds-link-2`. A build that only knows the first is
+  refused by the host of a bigger room, and a new build that is refused with
+  the second identity tries the first, so old and new players keep sharing
+  two-player rooms.
+- **Latency.** The input delay adapts to the slowest peer's ping and jitter,
+  like the other lockstep modes.
+- **A player who leaves.** The others wait a short while (a little over
+  twice the worst ping, between 0.3 and 1.5 s, after the seat closes; five
+  seconds if the connection just goes quiet), with a banner that says who
+  and for how long. Then every PC drops the player at the same moment and
+  their console carries on with neutral input, so nobody freezes. A toast
+  tells who left.
+- **Stats for nerds** show a Consoles row: milliseconds each console held
+  the turn per frame, and microseconds per handover. It turns yellow when
+  the sum no longer fits the frame.
+
+Every console costs about 2 to 3 ms a frame in Skyjo's wireless lobby, and
+the consoles run one after the other, so four DSs need roughly four times
+what two do. A fast 6 to 8 core PC holds 60 fps; slower ones may not.
 
 ## Graphics and controls
 

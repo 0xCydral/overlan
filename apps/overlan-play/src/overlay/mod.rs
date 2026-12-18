@@ -294,6 +294,11 @@ fn banner(status: &Status) -> Option<(String, Vec<String>, u32)> {
         Status::Connecting => plain(Key::ConnectingTitle, Key::ConnectingBody, color::ACCENT),
         Status::Waiting => plain(Key::WaitingTitle, Key::WaitingBody, color::ACCENT),
         Status::Unstable => plain(Key::UnstableTitle, Key::UnstableBody, color::WARN),
+        Status::Stalled { name, seconds } => Some((
+            tf(Key::StalledTitle, &[("name", name)]),
+            vec![seconds.map_or_else(|| t(Key::StalledBodySoon).to_owned(), |n| tn(Key::StalledBody, n))],
+            color::WARN,
+        )),
         Status::Left => plain(Key::LeftTitle, Key::LeftBody, color::MUTED),
         Status::Closed => plain(Key::ClosedTitle, Key::ClosedBody, color::DANGER),
         Status::HostLeft => plain(Key::HostLeftTitle, Key::HostLeftBody, color::MUTED),

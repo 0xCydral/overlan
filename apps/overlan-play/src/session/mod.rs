@@ -58,6 +58,9 @@ pub(crate) enum Status {
     Reconnecting { secs: u32 },
     /// The game goes on from a saved state: players came back or joined.
     Resuming,
+    /// A DS game of three or more waits for `name`, whose connection
+    /// dropped; the game goes on without them in `seconds` (when known).
+    Stalled { name: String, seconds: Option<u32> },
     /// Every other player left.
     Left,
     /// The host closed the room before the game started.
@@ -73,6 +76,8 @@ pub(crate) enum Status {
 pub(crate) enum News {
     Joined(String),
     Left(String),
+    /// A player left a game whose consoles all run here: theirs stays idle.
+    LeftIdle(String),
     HostClosed,
     /// A notice about the picture quality, already worded.
     Quality(String),

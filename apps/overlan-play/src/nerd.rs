@@ -163,6 +163,17 @@ pub(crate) struct Insight {
     pub(crate) cable: Option<Cable>,
     pub(crate) hosting: Option<Hosting>,
     pub(crate) watching: Option<Watching>,
+    /// What each console of a linked DS game costs on this PC.
+    pub(crate) consoles: Option<ConsoleCost>,
+}
+
+/// What the consoles of a DS game linked in this process cost per frame.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConsoleCost {
+    /// Each console's emulation (ms per frame).
+    pub(crate) ms: Vec<f64>,
+    /// One hand-over of the turn between consoles (us).
+    pub(crate) handover_us: f64,
 }
 
 /// What the app hands over at every refresh.
@@ -711,6 +722,20 @@ impl Builder<'_> {
                     format!("{} · {:.1}/s", rw.stalled, r.stalled),
                     if r.stalled > 0.5 { Tone::Warn } else { Tone::Normal },
                 ));
+                if let Some(cost) = &insight.consoles {
+                    // The consoles take turns: together they must fit in a frame.
+                    let total: f64 = cost.ms.iter().sum();
+                    let each: Vec<String> = cost.ms.iter().map(|ms| format!("{ms:.1}")).collect();
+                    rows.push(Row::new(
+                        t(Key::RowConsoles),
+                        format!("{} ms · {:.0} µs", each.join(" · "), cost.handover_us),
+                        if total > 850.0 / s.target_fps {
+                            Tone::Warn
+                        } else {
+                            Tone::Normal
+                        },
+                    ));
+                }
             } else {
                 rows.push(Row::new(
                     "Rewinds",

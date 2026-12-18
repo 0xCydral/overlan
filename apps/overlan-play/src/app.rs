@@ -684,6 +684,7 @@ impl App {
             let text = match news {
                 News::Joined(name) => tf(Key::ToastJoined, &[("name", &name)]),
                 News::Left(name) => tf(Key::ToastLeft, &[("name", &name)]),
+                News::LeftIdle(name) => tf(Key::ToastLeftIdle, &[("name", &name)]),
                 News::HostClosed => t(Key::ToastHostClosed).to_owned(),
                 News::Quality(text) => text,
                 News::Seat { name, me, port } => match (me, port) {
@@ -717,7 +718,12 @@ impl App {
             if self.nerd.due(now) {
                 let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
                 let speeds = self.session.speeds();
-                let insight = self.session.insight();
+                let mut insight = self.session.insight();
+                insight.consoles = self
+                    .core
+                    .as_ref()
+                    .and_then(Core::link_cost)
+                    .map(|(ms, handover_us)| nerd::ConsoleCost { ms, handover_us });
                 // Ask the service for routes only while the panel shows
                 // them and there is somebody to ask about.
                 let ask_routes =
@@ -1621,6 +1627,7 @@ fn title(game: &str, status: &Status) -> String {
         ),
         Status::Reconnecting { .. } => with_game(Key::TitleReconnecting),
         Status::Resuming => with_game(Key::TitleResuming),
+        Status::Stalled { name, .. } => tf(Key::TitleStalled, &[("game", game), ("name", name)]),
         Status::Left => with_game(Key::TitleLeft),
         Status::Closed => with_game(Key::TitleClosed),
         Status::HostLeft => with_game(Key::TitleHostLeft),

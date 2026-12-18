@@ -238,6 +238,15 @@ impl Core {
         }
     }
 
+    /// What each linked console's emulation costs per frame (ms) and one
+    /// hand-over of the turn (us), when the DS pair runs.
+    pub(crate) fn link_cost(&self) -> Option<(Vec<f64>, f64)> {
+        match &self.engine {
+            Engine::DsPair(pair) => pair.cost(),
+            Engine::Libretro(_) | Engine::Gba(_) => None,
+        }
+    }
+
     /// The cartridge save of player `player`'s console, when every PC runs
     /// every player's console (linked GBAs, the DS pair).
     pub(crate) fn link_save(&mut self, player: usize) -> Option<Vec<u8>> {
