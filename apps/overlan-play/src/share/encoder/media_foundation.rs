@@ -28,6 +28,7 @@ use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVEncVideoLTRBufferControl, CODECAPI_AVEncVideoMarkLTRFrame, CODECAPI_AVEncVideoUseLTRFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFSample,
     IMFShutdown, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput,
     METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
@@ -46,6 +47,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMe
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
+use super::slots::Step;
 use super::{KEY_EVERY_FRAMES, h264, yuv};
 use crate::libretro::host::Frame;
 use crate::share::video::VideoDecoder;
@@ -61,6 +63,11 @@ const FIRST_WAIT: Duration = Duration::from_millis(1500);
 /// How long a picture may take once running: anything near this is far
 /// too slow anyway, and the CPU encoder takes over.
 const WAIT: Duration = Duration::from_millis(250);
+/// Long-term reference slots asked for: one holds what every viewer
+/// confirmed while the other takes the next mark.
+const LTR_FRAMES: u32 = 2;
+/// "Trust until revoked": a marked picture stays usable until replaced.
+const LTR_TRUST_UNTIL_REVOKED: u32 = 1;
 
 /// A hardware H.264 encoder at one picture size.
 pub(super) struct Hardware {
@@ -83,6 +90,8 @@ pub(super) struct Hardware {
     pictures: i64,
     /// The next picture must be a key picture (after the test pictures).
     key_next: bool,
+    /// The encoder keeps a long-term reference (see `mark`).
+    ltr: bool,
 }
 
 impl std::fmt::Debug for Hardware {
@@ -131,6 +140,7 @@ impl Hardware {
         &self.name
     }
 
+    #[allow(clippy::too_many_lines)] // one setting after another
     fn open(activate: &IMFActivate, name: String, size: (u32, u32), bps: u32) -> Result<Self> {
         // SAFETY: plain COM calls on live objects; out-parameters are locals.
         unsafe {
@@ -175,6 +185,15 @@ impl Hardware {
                 "key interval",
             );
 
+            // Before the types: it cannot be changed once streaming. Not every
+            // driver has it.
+            let ltr = std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
+                && codec
+                    .SetValue(
+                        &CODECAPI_AVEncVideoLTRBufferControl,
+                        &VARIANT::from(LTR_FRAMES | (LTR_TRUST_UNTIL_REVOKED << 16)),
+                    )
+                    .is_ok();
             // Output first: encoders only list their inputs once it is set.
             let output = media_type(&MFVideoFormat_H264, size)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bps)?;
@@ -235,6 +254,7 @@ impl Hardware {
                 inputs: Vec::new(),
                 pictures: 0,
                 key_next: false,
+                ltr,
             })
         }
     }
@@ -283,6 +303,16 @@ impl Hardware {
     /// Encodes `pixels` (`0x00RRGGBB`, exactly the encoder's size); returns
     /// the bitstream and whether it is a key picture.
     pub(super) fn encode(&mut self, pixels: &[u32], key: bool) -> Result<(Vec<u8>, bool)> {
+        self.encode_with(pixels, key, Step::Nothing)
+    }
+
+    /// Whether the encoder takes long-term references.
+    pub(super) fn has_ltr(&self) -> bool {
+        self.ltr
+    }
+
+    /// As `encode`, with what the picture does with the long-term reference.
+    pub(super) fn encode_with(&mut self, pixels: &[u32], key: bool, ltr: Step) -> Result<(Vec<u8>, bool)> {
         let key = key || std::mem::take(&mut self.key_next);
         // The test pictures and the first real one.
         let wait = if self.pictures <= 2 { FIRST_WAIT } else { WAIT };
@@ -291,6 +321,17 @@ impl Hardware {
         unsafe {
             if let Some(events) = &mut self.events {
                 events.wait(Event::NeedInput, wait)?;
+            }
+            match (ltr, self.ltr) {
+                (Step::Mark(slot), true) => self
+                    .codec
+                    .SetValue(&CODECAPI_AVEncVideoMarkLTRFrame, &VARIANT::from(slot))
+                    .context("cannot mark a long-term reference")?,
+                (Step::Refer(slot), true) => self
+                    .codec
+                    .SetValue(&CODECAPI_AVEncVideoUseLTRFrame, &VARIANT::from(1u32 << slot))
+                    .context("cannot use the long-term reference")?,
+                _ => {}
             }
             // Right before the picture it is for.
             if key {
@@ -319,6 +360,11 @@ impl Hardware {
             }
             stream.splice(0..0, self.header.iter().copied());
         }
+        let stream = if is_key {
+            h264::allow_frame_num_gaps(stream)
+        } else {
+            stream
+        };
         Ok((stream, is_key))
     }
 
@@ -675,4 +721,82 @@ fn start_media_foundation() -> Result<()> {
         })
         .clone()
         .map_err(|error| anyhow::anyhow!("cannot start Media Foundation: {error}"))
+}
+
+#[cfg(test)]
+mod ltr_tests {
+    use super::*;
+    use crate::share::video::VideoDecoder;
+
+    fn scene(width: u32, height: u32, i: u32) -> Vec<u32> {
+        (0..width * height)
+            .map(|p| {
+                let (x, y) = ((p % width + i * 2) % width, p / width);
+                (if (x / 6 + y / 6) % 2 == 0 {
+                    0x00c0_8040
+                } else {
+                    0x0020_5090
+                }) ^ ((x * 255 / width) << 8)
+                    ^ ((y * i) & 7)
+            })
+            .collect()
+    }
+
+    fn psnr(a: &[u32], b: &[u32]) -> f64 {
+        let (mut error, mut n) = (0.0, 0.0);
+        for (&a, &b) in a.iter().zip(b) {
+            for shift in [0, 8, 16] {
+                let d = f64::from((a >> shift) & 255) - f64::from((b >> shift) & 255);
+                error += d * d;
+                n += 1.0;
+            }
+        }
+        10.0 * (255.0 * 255.0 / (error / n).max(1e-9)).log10()
+    }
+
+    /// The picture after a loss that refers to `slot` (marked at 20 or 30)
+    /// is clean again, and the encoder says what it sent (run by hand: it
+    /// needs the GPU).
+    #[test]
+    #[ignore = "needs a hardware encoder"]
+    #[allow(clippy::print_stdout)]
+    fn a_hardware_reference_repairs_a_loss() -> Result<()> {
+        let size = (640u32, 480u32);
+        for slot in [0u32, 1] {
+            let mut encoder = Hardware::new(size, 2_500_000)?;
+            assert!(encoder.has_ltr(), "no long-term references on {}", encoder.name());
+            let mut decoder = VideoDecoder::new()?;
+            let mut shown = Frame::default();
+            let mut before = 0.0;
+            for i in 0..90u32 {
+                let ltr = match i {
+                    20 => Step::Mark(0),
+                    30 => Step::Mark(1),
+                    43 => Step::Refer(slot),
+                    _ => Step::Nothing,
+                };
+                let source = scene(size.0, size.1, i);
+                let (stream, key) = encoder.encode_with(&source, i == 0, ltr)?;
+                if (40..43).contains(&i) {
+                    continue;
+                }
+                let ok = decoder.decode(&stream, &mut shown)?;
+                let quality = psnr(&source, &shown.pixels);
+                if i == 39 {
+                    before = quality;
+                }
+                if (43..48).contains(&i) || i == 80 {
+                    println!(
+                        "slot {slot} picture {i}: {} bytes key={key} shown={ok} psnr {quality:.1} (before {before:.1}) {:?}",
+                        stream.len(),
+                        decoder.marking()
+                    );
+                }
+                if i >= 43 {
+                    assert!(quality > before - 4.0, "picture {i} is not clean");
+                }
+            }
+        }
+        Ok(())
+    }
 }

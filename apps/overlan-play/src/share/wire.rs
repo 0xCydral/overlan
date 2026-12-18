@@ -30,11 +30,23 @@ const KIND_REPORT: u8 = 10;
 /// Opus sound. Unknown to v0.14.x, which ignores packets of a kind it does
 /// not know, so it is sent only to viewers that announced they can play it.
 const KIND_AUDIO_OPUS: u8 = 11;
+/// A viewer decoded the frame that marked a long-term reference. Unknown to
+/// v0.14.x, which ignores it (and is never sent it: see [`CAP_RECOVER`]).
+const KIND_LTR_MARK: u8 = 12;
+/// A viewer lost pictures and asks for one that refers to a long-term
+/// reference instead of a whole key frame.
+const KIND_RECOVER: u8 = 13;
 
 /// What a viewer can do beyond what v0.14.x could, announced in the byte after
 /// [`Packet::Hello`]'s kind (v0.14.x ignores bytes after a `Hello`, and sends
 /// none, which reads as no capabilities here). The packet version stays 3.
 pub(crate) const CAP_OPUS: u8 = 1;
+/// The sender can repair losses without a key frame: a viewer announcing it
+/// reports long-term reference marks and asks for [`Packet::Recover`]; a host
+/// announcing it (in its own `Hello`) answers with recovery pictures.
+pub(crate) const CAP_RECOVER: u8 = 2;
+/// A viewer announcing it follows a lower-rate stream (see [`Fragment::half`]).
+pub(crate) const CAP_PROFILES: u8 = 4;
 
 /// Most Opus frames one datagram carries (the newest and the copies of the
 /// ones before it).
@@ -50,6 +62,11 @@ pub(crate) const MAX_NACK: usize = 256;
 /// Video fragment flags.
 const FLAG_KEY: u8 = 1;
 const FLAG_RESENT: u8 = 2;
+/// The picture refers to a long-term reference, not to the picture before it:
+/// a viewer that lost pictures goes on from here without a key frame.
+const FLAG_RECOVERY: u8 = 4;
+/// A lower-rate stream: only every other picture number is sent in it.
+const FLAG_HALF: u8 = 8;
 
 /// What a video frame looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,8 +77,32 @@ pub(crate) struct Picture {
     pub(crate) aspect_milli: u16,
 }
 
+/// What kind of picture a frame carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Kind {
+    /// A key picture: nothing before it is needed.
+    pub(crate) key: bool,
+    /// Refers to a long-term reference, not to the picture before it.
+    pub(crate) recovery: bool,
+    /// In a lower-rate stream, where picture numbers step by two.
+    pub(crate) half: bool,
+}
+
+impl Kind {
+    /// A key picture or an ordinary one.
+    #[cfg(test)]
+    pub(crate) const fn key(key: bool) -> Self {
+        Self {
+            key,
+            recovery: false,
+            half: false,
+        }
+    }
+}
+
 /// One video fragment's header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the flags of the header
 pub(crate) struct Fragment {
     pub(crate) frame: u32,
     /// Below `count`: data; from `count` on: parity.
@@ -71,6 +112,10 @@ pub(crate) struct Fragment {
     /// Parity fragments of the frame.
     pub(crate) parity: u8,
     pub(crate) key: bool,
+    /// Refers to a long-term reference (see [`FLAG_RECOVERY`]).
+    pub(crate) recovery: bool,
+    /// Belongs to a lower-rate stream, where picture numbers step by two.
+    pub(crate) half: bool,
     /// A copy sent again on request.
     pub(crate) resent: bool,
     pub(crate) picture: Picture,
@@ -110,6 +155,20 @@ pub(crate) enum Packet<'a> {
     },
     /// The viewer lost a frame for good and needs a fresh key frame.
     KeyRequest,
+    /// The viewer decoded `frame`, which marked a long-term reference (the
+    /// decoder's own numbers: the key frame period and the marked picture's
+    /// `frame_num`).
+    LtrMark {
+        frame: u32,
+        idr: u32,
+        num: i32,
+    },
+    /// The viewer lost pictures (the newest it heard of is `newest`) and
+    /// asks for a picture that refers to a long-term reference; a key frame
+    /// does as well.
+    Recover {
+        newest: u32,
+    },
     /// The viewer is still there, and what it can do ([`CAP_OPUS`]...).
     Hello {
         caps: u8,
@@ -152,7 +211,12 @@ impl Packet<'_> {
                 out.extend_from_slice(&f.index.to_le_bytes());
                 out.extend_from_slice(&f.count.to_le_bytes());
                 out.push(f.parity);
-                out.push(if f.key { FLAG_KEY } else { 0 } | if f.resent { FLAG_RESENT } else { 0 });
+                out.push(
+                    if f.key { FLAG_KEY } else { 0 }
+                        | if f.resent { FLAG_RESENT } else { 0 }
+                        | if f.recovery { FLAG_RECOVERY } else { 0 }
+                        | if f.half { FLAG_HALF } else { 0 },
+                );
                 out.extend_from_slice(&f.picture.width.to_le_bytes());
                 out.extend_from_slice(&f.picture.height.to_le_bytes());
                 out.extend_from_slice(&f.picture.aspect_milli.to_le_bytes());
@@ -174,6 +238,16 @@ impl Packet<'_> {
                 out.extend_from_slice(&stamp.to_le_bytes());
             }
             Self::KeyRequest => out.push(KIND_KEY_REQUEST),
+            Self::LtrMark { frame, idr, num } => {
+                out.push(KIND_LTR_MARK);
+                out.extend_from_slice(&frame.to_le_bytes());
+                out.extend_from_slice(&idr.to_le_bytes());
+                out.extend_from_slice(&num.to_le_bytes());
+            }
+            Self::Recover { newest } => {
+                out.push(KIND_RECOVER);
+                out.extend_from_slice(&newest.to_le_bytes());
+            }
             Self::Hello { caps } => {
                 out.push(KIND_HELLO);
                 out.push(*caps);
@@ -223,6 +297,7 @@ impl Packet<'_> {
     }
 
     /// Parses a datagram; anything malformed is `None`.
+    #[allow(clippy::too_many_lines)] // one arm per kind of packet
     pub(crate) fn decode(bytes: &[u8]) -> Option<Packet<'_>> {
         let (header, body) = bytes.split_at_checked(4)?;
         if header[..2] != MAGIC || header[2] != VERSION {
@@ -247,6 +322,8 @@ impl Packet<'_> {
                         parity,
                         key: flags & FLAG_KEY != 0,
                         resent: flags & FLAG_RESENT != 0,
+                        recovery: flags & FLAG_RECOVERY != 0,
+                        half: flags & FLAG_HALF != 0,
                         picture: Picture {
                             width: u16_at(10)?,
                             height: u16_at(12)?,
@@ -277,6 +354,12 @@ impl Packet<'_> {
                 stamp: u32_at(10)?,
             },
             KIND_KEY_REQUEST => Packet::KeyRequest,
+            KIND_LTR_MARK => Packet::LtrMark {
+                frame: u32_at(0)?,
+                idr: u32_at(4)?,
+                num: i32::from_le_bytes(body.get(8..12)?.try_into().ok()?),
+            },
+            KIND_RECOVER => Packet::Recover { newest: u32_at(0)? },
             KIND_HELLO => Packet::Hello {
                 caps: body.first().copied().unwrap_or(0),
             },
@@ -358,7 +441,7 @@ pub(crate) fn parity_for(count: usize, group: usize) -> u8 {
 /// `parity` parity fragments (see the module docs).
 pub(crate) fn fragments(
     frame: u32,
-    key: bool,
+    kind: Kind,
     picture: Picture,
     stamp: u32,
     bitstream: &[u8],
@@ -378,7 +461,9 @@ pub(crate) fn fragments(
         index: u16::try_from(index).unwrap_or(u16::MAX),
         count,
         parity,
-        key,
+        key: kind.key,
+        recovery: kind.recovery,
+        half: kind.half,
         resent: false,
         picture,
         stamp,
@@ -492,6 +577,15 @@ mod tests {
             Packet::KeyRequest,
             Packet::Hello { caps: 0 },
             Packet::Hello { caps: CAP_OPUS },
+            Packet::Hello {
+                caps: CAP_OPUS | CAP_RECOVER | CAP_PROFILES,
+            },
+            Packet::LtrMark {
+                frame: 4_000_000_000,
+                idr: 3,
+                num: -2,
+            },
+            Packet::Recover { newest: 77 },
             Packet::Bye,
             Packet::AudioOpus {
                 seq: 9,
@@ -512,6 +606,8 @@ mod tests {
                     count: 2,
                     parity: 1,
                     key: true,
+                    recovery: false,
+                    half: false,
                     resent: true,
                     picture: PICTURE,
                     stamp: 1234,
@@ -595,6 +691,56 @@ mod tests {
     }
 
     #[test]
+    fn recovery_packets_and_flags_are_invisible_to_v0_14_x() {
+        use super::super::wire_v0_14_1 as old;
+        // Kinds v0.14.x does not know are dropped, never taken for something else.
+        for packet in [
+            Packet::LtrMark {
+                frame: 9,
+                idr: 1,
+                num: 30,
+            },
+            Packet::Recover { newest: 12 },
+        ] {
+            assert!(old::Packet::decode(&packet.encode()).is_none());
+        }
+        // The capability byte of a Hello is ignored by it too.
+        let hello = Packet::Hello {
+            caps: CAP_OPUS | CAP_RECOVER | CAP_PROFILES,
+        }
+        .encode();
+        assert!(matches!(old::Packet::decode(&hello), Some(old::Packet::Hello)));
+        // A recovery picture is a plain picture to it: same header, and its
+        // key flag is what it looks at.
+        let kind = Kind {
+            key: false,
+            recovery: true,
+            half: true,
+        };
+        let datagrams = fragments(11, kind, PICTURE, 5, &[1, 2, 3, 4], 1);
+        for datagram in &datagrams {
+            let Some(old::Packet::Video { fragment, data }) = old::Packet::decode(datagram) else {
+                panic!("v0.14.x does not read the picture");
+            };
+            assert!(!fragment.key);
+            assert_eq!(fragment.frame, 11);
+            assert!(fragment.size == 4 && (data.len() == 4 || data.len() == 4));
+        }
+        // And what a new peer reads of its own pictures.
+        let Some(Packet::Video { fragment, .. }) = Packet::decode(&datagrams[0]) else {
+            panic!("not video");
+        };
+        assert!(fragment.recovery && fragment.half && !fragment.key);
+        // Marking a copy as sent again keeps the new flags.
+        let mut copy = datagrams[0].clone();
+        mark_resent(&mut copy);
+        let Some(Packet::Video { fragment, .. }) = Packet::decode(&copy) else {
+            panic!("not video");
+        };
+        assert!(fragment.resent && fragment.recovery && fragment.half);
+    }
+
+    #[test]
     fn malformed_opus_packets_are_ignored() {
         let good = Packet::AudioOpus {
             seq: 1,
@@ -623,7 +769,7 @@ mod tests {
         assert_eq!(Packet::decode(b"XX\x03\x05"), None);
         assert_eq!(Packet::decode(b"OS\x02\x05"), None, "an older version");
         assert_eq!(Packet::decode(b"OS\x03\x03\x00"), None);
-        let datagrams = fragments(1, false, PICTURE, 0, &[1, 2, 3], 1);
+        let datagrams = fragments(1, Kind::key(false), PICTURE, 0, &[1, 2, 3], 1);
         let mut video = datagrams[0].clone();
         video[8] = 5; // index past the count and parity
         assert_eq!(Packet::decode(&video), None);
@@ -639,7 +785,7 @@ mod tests {
     #[test]
     fn datagrams_fit_and_a_resent_copy_is_marked() {
         let bitstream: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        let datagrams = fragments(4, true, PICTURE, 7, &bitstream, 2);
+        let datagrams = fragments(4, Kind::key(true), PICTURE, 7, &bitstream, 2);
         assert_eq!(datagrams.len(), 5 + 2);
         assert!(datagrams.iter().all(|d| d.len() <= MAX_PAYLOAD + 4));
         let mut copy = datagrams[1].clone();
@@ -669,7 +815,7 @@ mod tests {
         let bitstream: Vec<u8> = (0..9000u32).map(|i| (i * 7 % 253) as u8).collect();
         let parity = parity_for(bitstream.len().div_ceil(CHUNK), 3);
         assert_eq!(parity, 3);
-        let datagrams = fragments(1, false, PICTURE, 0, &bitstream, parity);
+        let datagrams = fragments(1, Kind::key(false), PICTURE, 0, &bitstream, parity);
         let (mut all, f) = pieces(&datagrams);
         let (count, size) = (usize::from(f.count), f.size as usize);
         // A burst of three in a row: one per group.
