@@ -147,16 +147,18 @@ other takes the next mark; the sequence set is patched to allow `frame_num`
 gaps). Each viewer’s decoder reports which picture it marked and the viewer
 tells the host (`LtrMark`, three copies); the host only refers to a mark that
 every recover-capable viewer of the stream confirmed (an unconfirmed one is
-given up after 1.5 s). A viewer that gave up a frame asks `Recover` (up to 3
-times, then a key request); decoder errors and drivers without long-term
+given up after 1.5 s). A viewer that gave up a frame (after 1.8 round trips, at most 0.3 s) asks `Recover` once and, when none arrived within a round trip and 30 ms, asks for a key frame (waiting longer would only lengthen the freeze); a gap of more than 30 pictures is a key frame at once; decoder errors and drivers without long-term
 references (a hardware encoder that refuses the control, or
 `OVERLAN_PLAY_HW_LTR=0`) still use key frames. `OVERLAN_PLAY_SHARE_KEYS_ONLY=1` turns the
 whole thing off (for A/B tests).
 
+Hardware LTR was measured on this PC's AMD encoder (CBR, N64): 2.99 Mbit/s against 3.15 for 0.14.1 on the same encoder, so it stays on for AMD, NVIDIA and Intel (a driver that refuses the control falls back to key frames).
+
+**Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps (GameCube at 119.88) sends one picture out of every 2 (`thin_by`): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
+
 **One struggling viewer.** The host normally encodes once for everybody and
 its bit rate follows the worst viewer. When one viewer keeps losing
-pictures (smoothed loss over 8%, or repeated queueing, or repeated
-troubles) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
+pictures (pictures queuing up on the way, alone or with smoothed loss over 8% or repeated troubles: a link that is full; random loss with a flat delay does not count, a lighter stream would not lose fewer pictures and parity and repairs are for it) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
 frame; it is measured, never assumed), the host starts a second, lighter
 OpenH264 stream (every picture, at most 0.5x the bit rate, with a rate of its
 own that follows only the viewers on it) for the struggling viewer and the

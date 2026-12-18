@@ -795,8 +795,15 @@ impl Receiver {
         // Ask again after about a round trip; give up on a frame after a
         // few round trips (a key frame then costs about one more).
         let retry = (ping.mul_f64(1.2) + Duration::from_millis(5)).max(Duration::from_millis(15));
-        let patience = (ping.mul_f64(2.5) + Duration::from_millis(30))
-            .clamp(Duration::from_millis(100), Duration::from_millis(350));
+        // A repair that needs no key frame costs little, so it is tried sooner:
+        // a second round of requests rarely makes it before a recovery would.
+        let patience = if self.recovers() {
+            (ping.mul_f64(1.8) + Duration::from_millis(20))
+                .clamp(Duration::from_millis(100), Duration::from_millis(300))
+        } else {
+            (ping.mul_f64(2.5) + Duration::from_millis(30))
+                .clamp(Duration::from_millis(100), Duration::from_millis(350))
+        };
         let requests = self.repair.requests(now, retry, patience);
         for (frame, missing) in requests.nacks {
             self.figures.nacks += 1;
@@ -884,7 +891,7 @@ impl Receiver {
         // A round trip, the host's next picture and some jitter: after that
         // the recovery is not coming (it or the request got lost) and waiting
         // longer only adds to the freeze: the key frame, which always works.
-        let wait = (ping.mul_f64(1.1) + Duration::from_millis(40)).max(Duration::from_millis(70));
+        let wait = (ping + Duration::from_millis(30)).max(Duration::from_millis(70));
         if now.duration_since(asked) < wait {
             return;
         }
