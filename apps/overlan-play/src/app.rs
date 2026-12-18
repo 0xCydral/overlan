@@ -472,7 +472,12 @@ impl App {
                 geometry.max_width.max(geometry.base_width),
                 geometry.max_height.max(geometry.base_height),
             );
-            match GlPresenter::open_plain(event_loop, attributes.clone(), max) {
+            let plain = if no_gl() {
+                Err(anyhow::anyhow!("OVERLAN_PLAY_TEST_NO_GL is set"))
+            } else {
+                GlPresenter::open_plain(event_loop, attributes.clone(), max)
+            };
+            match plain {
                 Ok((window, presenter)) => {
                     self.screen = Some(Screen::Gl(Box::new(presenter)));
                     self.window = Some(window);
@@ -1642,6 +1647,12 @@ fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
         let ratio = frame.width as f32 / frame.height.max(1) as f32;
         ratio
     }
+}
+
+/// Test knob `OVERLAN_PLAY_TEST_NO_GL=1`: act as if no OpenGL window could be made, to
+/// run the software presenter.
+fn no_gl() -> bool {
+    std::env::var_os("OVERLAN_PLAY_TEST_NO_GL").is_some_and(|v| v == "1")
 }
 
 /// Test knob `OVERLAN_PLAY_RATE_WATCH=off`: pace by what the core reports.

@@ -4,7 +4,7 @@
 mod lan;
 mod link;
 mod lobby;
-mod netsim;
+pub(crate) mod netsim;
 mod rejoin;
 mod rollback;
 pub(crate) mod speed;

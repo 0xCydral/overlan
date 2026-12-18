@@ -22,21 +22,48 @@ pub(crate) struct Socket {
 }
 
 /// A packet held back: when it leaves, what, where to.
-type Held = (Instant, Message, SocketAddr);
+type Held = (Instant, (Message, SocketAddr));
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Conditions {
+pub(crate) struct Conditions {
     delay: Duration,
     jitter: Duration,
     loss: f64,
 }
 
+impl Conditions {
+    /// The conditions `OVERLAN_PLAY_TEST_NET` asks for, if it is set.
+    pub(crate) fn from_env() -> Option<Self> {
+        std::env::var("OVERLAN_PLAY_TEST_NET")
+            .ok()
+            .and_then(|text| parse(&text))
+    }
+
+    /// How long a packet is held, or `None` when it is lost.
+    pub(crate) fn plan(&self, seed: &mut u64) -> Option<Duration> {
+        if random(seed) < self.loss {
+            return None;
+        }
+        Some(self.delay + self.jitter.mul_f64(random(seed)))
+    }
+}
+
+/// A fraction from 0 to 1 (xorshift: no two packets need unrelated luck).
+pub(crate) fn random(seed: &mut u64) -> f64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    #[allow(clippy::cast_precision_loss)] // a fraction is enough
+    let fraction = (*seed >> 11) as f64 / (1u64 << 53) as f64;
+    fraction
+}
+
+/// The seed of the first packet of a socket.
+pub(crate) const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
 impl Socket {
     pub(crate) fn new(inner: UdpNonBlockingSocket) -> Self {
-        let conditions = std::env::var("OVERLAN_PLAY_TEST_NET")
-            .ok()
-            .and_then(|text| parse(&text));
-        Self::with(inner, conditions)
+        Self::with(inner, Conditions::from_env())
     }
 
     /// The socket with these test conditions (none: a plain socket).
@@ -48,7 +75,14 @@ impl Socket {
             let socket = Arc::clone(&inner);
             std::thread::Builder::new()
                 .name("test-net".into())
-                .spawn(move || deliver(&held, &socket))
+                .spawn(move || {
+                    deliver(&held, |(message, address)| {
+                        socket
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .send_to(&message, &address);
+                    });
+                })
                 .map_err(|error| tracing::warn!(%error, "no test network thread"))
                 .ok()
                 .map(|_| (conditions, sender))
@@ -56,40 +90,27 @@ impl Socket {
         Self {
             inner,
             test,
-            seed: 0x9E37_79B9_7F4A_7C15,
+            seed: SEED,
         }
-    }
-
-    fn random(&mut self) -> f64 {
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 7;
-        self.seed ^= self.seed << 17;
-        #[allow(clippy::cast_precision_loss)] // a fraction is enough
-        let fraction = (self.seed >> 11) as f64 / (1u64 << 53) as f64;
-        fraction
     }
 }
 
-/// The sending thread: sends each held packet when it is due, until the
-/// socket is gone.
-fn deliver(held: &mpsc::Receiver<Held>, socket: &Mutex<UdpNonBlockingSocket>) {
-    let mut waiting: Vec<Held> = Vec::new();
+/// The sending thread: hands each held packet to `send` when it is due, until
+/// the sender is gone.
+pub(crate) fn deliver<T>(held: &mpsc::Receiver<(Instant, T)>, mut send: impl FnMut(T)) {
+    let mut waiting: Vec<(Instant, T)> = Vec::new();
     loop {
         let now = Instant::now();
         // Jitter can put a packet behind a later one: send all that are due.
         let mut index = 0;
         while index < waiting.len() {
             if waiting[index].0 <= now {
-                let (_, message, address) = waiting.swap_remove(index);
-                socket
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .send_to(&message, &address);
+                send(waiting.swap_remove(index).1);
             } else {
                 index += 1;
             }
         }
-        let next = waiting.iter().map(|(due, _, _)| *due).min();
+        let next = waiting.iter().map(|(due, _)| *due).min();
         let packet = match next {
             Some(due) => held.recv_timeout(due.saturating_duration_since(now)),
             None => held.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -117,20 +138,16 @@ fn parse(text: &str) -> Option<Conditions> {
 
 impl NonBlockingSocket<SocketAddr> for Socket {
     fn send_to(&mut self, msg: &Message, addr: &SocketAddr) {
-        let Some((conditions, _)) = self.test else {
+        let Some((conditions, sender)) = &self.test else {
             self.inner
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .send_to(msg, addr);
             return;
         };
-        if self.random() < conditions.loss {
-            return;
-        }
-        let due = Instant::now() + conditions.delay + conditions.jitter.mul_f64(self.random());
-        if let Some((_, sender)) = &self.test {
+        if let Some(hold) = conditions.plan(&mut self.seed) {
             // The thread only stops when this socket is dropped.
-            let _ = sender.send((due, msg.clone(), *addr));
+            let _ = sender.send((Instant::now() + hold, (msg.clone(), *addr)));
         }
     }
 

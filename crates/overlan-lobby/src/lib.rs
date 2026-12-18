@@ -57,6 +57,11 @@ pub const VERSION: u32 = 3;
 /// back to a game that started, and understand the notices that go with it
 /// ([`Notice::Resume`], [`Notice::State`], [`Notice::Seats`]).
 pub const CAP_REJOIN: u32 = 1;
+/// The player knows [`Mode::Lan`] rooms. Older ones cannot read such a room's
+/// answers, so a room that plays that way refuses them as a different
+/// version (they say so and offer to update) instead of leaving them with
+/// a seat they cannot use. Every [`query`] and [`join`] announces it.
+pub const CAP_LAN: u32 = 2;
 
 /// How long a seat whose player dropped is kept for them: they get it back
 /// when they return from the same address.
@@ -197,6 +202,9 @@ pub enum Error {
 enum Request {
     Query {
         version: u32,
+        /// What the asker can do ([`CAP_LAN`]); an older one says nothing.
+        #[serde(default)]
+        caps: u32,
     },
     Join {
         version: u32,
@@ -264,7 +272,13 @@ pub fn fingerprint(path: &Path) -> io::Result<String> {
 /// Asks the room at `room` what it offers.
 pub fn query(room: SocketAddr) -> Result<Offer, Error> {
     let mut stream = connect(room)?;
-    send(&mut stream, &Request::Query { version: VERSION })?;
+    send(
+        &mut stream,
+        &Request::Query {
+            version: VERSION,
+            caps: CAP_LAN,
+        },
+    )?;
     match receive(&mut BufReader::new(stream))? {
         Answer::Offer(offer) => Ok(offer),
         Answer::Refused { reason } => Err(reason.into()),
@@ -308,7 +322,7 @@ pub fn join(room: SocketAddr, joiner: Joiner<'_>, patience: Duration) -> Result<
             core: joiner.core.to_owned(),
             udp_port: joiner.udp_port,
             name: joiner.name.to_owned(),
-            caps: joiner.caps,
+            caps: joiner.caps | CAP_LAN,
         },
     )?;
     // Read the answer without a buffer: the host may send more right after
@@ -558,6 +572,14 @@ impl Drop for Room {
     }
 }
 
+/// Whether a player that can do `caps` can play a room of `mode`.
+const fn understands(mode: Mode, caps: u32) -> bool {
+    match mode {
+        Mode::Lan => caps & CAP_LAN != 0,
+        Mode::Rollback | Mode::Link | Mode::Share => true,
+    }
+}
+
 fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Result<(), Error> {
     let table = &shared.table;
     let started = shared.started.load(Ordering::SeqCst);
@@ -570,6 +592,11 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
         read_json(&mut reader)?
     };
     let answer = match request {
+        Request::Query { caps, .. } | Request::Join { caps, .. } if !understands(table.mode, caps) => {
+            Answer::Refused {
+                reason: Refusal::Version,
+            }
+        }
         Request::Query { .. } => Answer::Offer(Offer {
             title: table.title.clone(),
             console: table.console.clone(),
@@ -1251,7 +1278,7 @@ mod tests {
         assert_eq!(seat.player, 2, "back in the seat that was theirs");
         let guest = next_guest(&room);
         assert!(guest.late);
-        assert_eq!(guest.caps, CAP_REJOIN);
+        assert_eq!(guest.caps, CAP_REJOIN | CAP_LAN);
         assert!(matches!(
             join(local(&room), who_back(4), Duration::ZERO),
             Err(Error::Refused(Refusal::Full))
@@ -1396,6 +1423,43 @@ mod tests {
             Err(Error::Refused(Refusal::DifferentCore))
         ));
         assert!(join(local(&lan), who("aa", "cc", 1), Duration::ZERO).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_player_is_told_to_update_for_a_lan_room() -> Result<(), Error> {
+        let ask = |room: &Room, request: &Request| -> Result<Answer, Error> {
+            let mut stream = connect(local(room))?;
+            send(&mut stream, request)?;
+            receive(&mut BufReader::new(stream))
+        };
+        // What v0.16.0 sends: no capabilities for a query, and a join that
+        // only knows how to come back to a game.
+        let asking = Request::Query {
+            version: VERSION,
+            caps: 0,
+        };
+        let join = Request::Join {
+            version: VERSION,
+            game: "aa".into(),
+            core: "cc".into(),
+            udp_port: 1,
+            name: "old".into(),
+            caps: CAP_REJOIN,
+        };
+        let lan = Room::open(0, table(Mode::Lan))?;
+        for request in [&asking, &join] {
+            assert!(matches!(
+                ask(&lan, request)?,
+                Answer::Refused {
+                    reason: Refusal::Version
+                }
+            ));
+        }
+        // Other rooms stay open to them, and this version still gets in.
+        let rollback = Room::open(0, table(Mode::Rollback))?;
+        assert!(matches!(ask(&rollback, &asking)?, Answer::Offer(_)));
+        assert!(query(local(&lan)).is_ok());
         Ok(())
     }
 
