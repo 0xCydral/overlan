@@ -21,6 +21,7 @@ use super::opus;
 use super::preference::{self, Preference, State};
 use super::profile::{self, Candidate, Health, Move};
 use super::quality::{self, Quality, Rate};
+use super::relay::Played;
 use super::stats::{self, Spread, Timing};
 use super::stream::{Kept, Stream, Which};
 use super::wire::{self, Binding, Kind as PictureKind, Packet, Picture};
@@ -198,6 +199,10 @@ pub(crate) struct ShareHost {
     exact_idr: bool,
     /// Whether viewers need to hear who is in the room again.
     roster_dirty: bool,
+    /// The players of a game played elsewhere that this screen only shows
+    /// (see [`ShareHost::show_game`]): what viewers are told instead of the
+    /// room's own seats.
+    game: Option<Played>,
     /// Pictures sent since `stream_since`, and the pictures a second the
     /// stream had over the last [`speed::REPORT_EVERY`]: what a viewer can
     /// show at most.
@@ -373,6 +378,7 @@ impl ShareHost {
             exact_misses: 0,
             exact_idr: false,
             roster_dirty: false,
+            game: None,
             stream: (0, Instant::now(), None),
         })
     }
@@ -540,6 +546,45 @@ impl ShareHost {
             }
         });
         core.run();
+    }
+
+    /// The buttons of the screen's one viewer, for a game played elsewhere
+    /// (see `session::Helper`; the game does not run here, so [`step`](Self::step)
+    /// is not used): follows the room and the viewer's packets first. Neutral
+    /// while no viewer is there or it is out of reach.
+    pub(crate) fn viewer_pad(&mut self) -> Pad {
+        self.poll();
+        let played = wire::wall_ms();
+        let now = Instant::now();
+        let Some(viewer) = self.viewers.iter_mut().find(|v| v.port.is_some()) else {
+            return Pad::default();
+        };
+        let (pad, stamp) = viewer.input.sample();
+        if let Some(stamp) = stamp {
+            self.figures.input.add(f64::from(played.wrapping_sub(stamp)));
+        }
+        if now.duration_since(viewer.seen) >= VIEWER_UNSTABLE {
+            Pad::default()
+        } else {
+            pad
+        }
+    }
+
+    /// How many viewers are here.
+    pub(crate) fn viewer_count(&self) -> usize {
+        self.viewers.len()
+    }
+
+    /// Tells viewers who plays the game this screen shows, when it is played
+    /// elsewhere: `view` is its players as the one playing it sees them.
+    pub(crate) fn show_game(&mut self, view: &[PlayerView]) {
+        let played = Played::of(view);
+        if played == self.game {
+            return;
+        }
+        self.game = played;
+        self.roster_dirty = true;
+        self.tell_ports();
     }
 
     /// Follows the room and the viewers' packets; returns the controller
@@ -713,22 +758,28 @@ impl ShareHost {
     /// Tells upgraded viewers who is playing, so their player list shows
     /// every friend and not just the host and themselves.
     fn send_roster(&mut self) {
-        let mut players = vec![Member {
-            player: 1,
-            name: self.name.clone(),
-            screen: false,
-        }];
-        let mut members: Vec<Member> = self
-            .viewers
-            .iter()
-            .map(|v| Member {
-                player: v.player,
-                name: v.name.clone(),
-                screen: false,
-            })
-            .collect();
-        members.sort_by_key(|member| member.player);
-        players.extend(members);
+        let players = self.game.as_ref().map_or_else(
+            || {
+                let mut players = vec![Member {
+                    player: 1,
+                    name: self.name.clone(),
+                    screen: false,
+                }];
+                let mut members: Vec<Member> = self
+                    .viewers
+                    .iter()
+                    .map(|v| Member {
+                        player: v.player,
+                        name: v.name.clone(),
+                        screen: false,
+                    })
+                    .collect();
+                members.sort_by_key(|member| member.player);
+                players.extend(members);
+                players
+            },
+            |game| game.members.clone(),
+        );
         let notice = Notice::Roster {
             players,
             // Viewers only read the names; the room's size is not told here.
@@ -1767,6 +1818,20 @@ impl ShareHost {
 
     /// Tells every viewer that can understand it where each of them plays.
     fn tell_ports(&mut self) {
+        let ports = match &self.game {
+            Some(game) => game.ports.clone(),
+            None => self.seat_ports(),
+        };
+        let notice = Notice::Seats { frame: 0, ports };
+        for viewer in self.viewers.iter_mut().filter(|v| v.rejoin) {
+            if let Some(seat) = &mut viewer.seat {
+                let _ = seat.send(&notice);
+            }
+        }
+    }
+
+    /// The controller of each seat of the room, by seat.
+    fn seat_ports(&self) -> Vec<u8> {
         let top = self
             .viewers
             .iter()
@@ -1778,12 +1843,7 @@ impl ShareHost {
         for viewer in &self.viewers {
             ports[usize::from(viewer.player) - 1] = viewer.port.unwrap_or(NO_PORT);
         }
-        let notice = Notice::Seats { frame: 0, ports };
-        for viewer in self.viewers.iter_mut().filter(|v| v.rejoin) {
-            if let Some(seat) = &mut viewer.seat {
-                let _ = seat.send(&notice);
-            }
-        }
+        ports
     }
 
     /// Each viewer and the controller they play on, for the host's menu

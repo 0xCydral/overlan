@@ -175,6 +175,35 @@ Measured on one PC (release build, zlib fast level, state half random bytes):
 unpacking takes about half that. A real SNES state is 823 KB raw and a piece
 or two.
 
+#### Friends who watch the host's screen
+
+A rollback room (`Offer::screens`) also takes friends with no copy of the
+game: they join with `--screen` (`JoinWay::Screen`) and the room keeps a seat
+for a *helper*. The host starts it on its own PC: the same program, hidden
+(`--hidden`: no window, no sound, no controls of its own, nothing written or
+reported), with the host's command line minus what is the host's (see
+`Args::helper_arguments`) plus `--join <host's Overlan address>:<room>
+--proxy-token <what the room handed out> --serve-room <port> --share-port
+<port> --name <the friend>`. The helper joins through the host's Overlan
+address, not 127.0.0.1, because the host tells every guest where each player
+is as it sees them. It takes the kept seat as an ordinary guest (rejoin
+works as for any other, and the lobby marks the seat `screen` so the player
+lists read "Name (screen)") and runs the game with the others.
+
+Next to it the helper opens a shared screen of its own (`Session::Helper`: a
+`ShareHost` that does not run the core). Its one viewer is the friend, who
+joins that room as any shared screen's viewer. After every frame the
+helper's picture and sound go to the friend; the friend's buttons, polled
+before every frame, are the helper's local input (neutral while they are
+away). The friend's overlay lists the real game's players: the helper tells
+the viewer the roster renumbered into the screen's seats (the host, the
+viewer, the rest) and each player's controller (`share/relay.rs`). The
+helper ends with the game (the host left, the games stopped matching), or
+when its friend has been gone for three minutes (a friend who comes back
+sooner finds the game going on); the host also ends every helper when it
+quits. A DS pair works the same way, but a game that cannot resume from a
+state takes no new screen seats after it started.
+
 ### Screen share
 
 Only the host runs the game (`--host --mode share`); up to the console's

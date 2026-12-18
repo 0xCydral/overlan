@@ -58,16 +58,21 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use overlan_lobby::{CAP_REJOIN, JoinWay, Joiner, Listener, Mode, Refusal, Room, Seat, Table};
+use overlan_lobby::{
+    CAP_REJOIN, JoinWay, Joiner, Listener, Mode, NO_GAME, Refusal, Room, ScreenSeat, Seat, Table,
+};
 
 use crate::cli::Args;
 use crate::libretro::{Core, SystemAvInfo, host, netpacket, pair};
-use crate::session::{Lan, Link, Lobby, Rejoiner, Rollback, Session, SyncTest};
+use crate::session::{Helper, Helpers, Lan, Link, Lobby, Rejoiner, Rollback, Session, SyncTest};
 use crate::settings::Settings;
 use crate::share::{ShareHost, ShareViewer};
 
 /// How long a joining player keeps trying to reach the room.
 const JOIN_PATIENCE: Duration = Duration::from_secs(30);
+/// How long a friend who plays by watching the host's screen waits for it to
+/// open: the host starts a helper, which loads the game first.
+const SCREEN_PATIENCE: Duration = Duration::from_secs(60);
 
 /// Why the player stopped, for Overlan to tell the user: the process exit
 /// code. Overlan maps these numbers (see `apps/overlan/src/play/launch.rs`).
@@ -213,6 +218,7 @@ fn run(args: &Args) -> Result<()> {
         settings,
         settings_path: args.settings.clone(),
         console: args.console.clone(),
+        hidden: args.hidden,
     };
     let joined = match joined {
         Some((room, (seat, stream, again))) if seat.mode == Mode::Share => {
@@ -263,7 +269,7 @@ fn run(args: &Args) -> Result<()> {
         .clone()
         .unwrap_or_else(|| save::default_path(&save_dir, game));
     // Linked consoles start with every player's own save: this one travels.
-    let own_save = if core.links_consoles() {
+    let own_save = if core.links_consoles() && !args.hidden {
         save::read(&save_path)
     } else {
         None
@@ -274,7 +280,13 @@ fn run(args: &Args) -> Result<()> {
         core.prepare_players(players);
         Session::SyncTest(Box::new(SyncTest::start(players)?))
     } else if let Some((room, (seat, stream, who))) = joined {
-        guest_session(args, room, &seat, stream, who, own_save.as_deref())?
+        let play = guest_session(args, room, &seat, stream, who, own_save.as_deref())?;
+        match (args.serve_room, args.share_port) {
+            (Some(room), Some(udp)) => {
+                helper_session(play, &seat, &title, args, (room, udp), &window.settings)?
+            }
+            _ => play,
+        }
     } else if args.host {
         // A game that every PC runs from one console can go on from a saved
         // state when someone comes back; linked consoles cannot (see
@@ -285,7 +297,8 @@ fn run(args: &Args) -> Result<()> {
         Session::Solo
     };
 
-    let save = (session.keeps_saves() || core.links_consoles()).then_some(save_path);
+    // A helper plays for a friend: whatever it saves is nobody's.
+    let save = (!args.hidden && (session.keeps_saves() || core.links_consoles())).then_some(save_path);
     let av = core.av;
     play(session, Some(core), av, window, save)
 }
@@ -353,8 +366,15 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
         Some(core) => join_identities(core)?,
         None => vec![overlan_lobby::NO_GAME.to_owned()],
     };
-    let token = overlan_lobby::new_token();
-    tracing::info!(%room, "joining the game room");
+    // A helper takes the seat the room kept for it with the token the room
+    // gave the host.
+    let token = args.proxy_token.unwrap_or_else(overlan_lobby::new_token);
+    let way = match (args.proxy_token, args.screen) {
+        (Some(proxy), _) => JoinWay::Proxy(proxy),
+        (None, true) => JoinWay::Screen,
+        (None, false) => JoinWay::Play,
+    };
+    tracing::info!(%room, ?way, "joining the game room");
     let mut joined = None;
     for (attempt, core) in cores.iter().enumerate() {
         let who = Joiner {
@@ -364,7 +384,7 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
             name: &player_name(args),
             caps: CAP_REJOIN,
             token,
-            way: JoinWay::Play,
+            way,
         };
         match overlan_lobby::join(room, who, JOIN_PATIENCE) {
             // The room may link fewer DS consoles (see `pair::identity_suffix`).
@@ -379,6 +399,11 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
     }
     let ((seat, stream), core) = joined.context("no way of joining the room")?;
     tracing::info!(mode = ?seat.mode, player = seat.player, late = seat.late, "seat taken");
+    if let Some(screen) = seat.screen {
+        // The host's helper plays this seat: the game is watched on its screen.
+        drop(stream);
+        return watch_helper(args, room, screen, token);
+    }
     if seat.mode != Mode::Share && args.game.is_none() {
         bail!("this game is played on every PC: a copy of it is needed");
     }
@@ -390,6 +415,41 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
         name: player_name(args),
         udp_port: args.udp_port,
         token,
+        way,
+    };
+    Ok((seat, stream, again))
+}
+
+/// Joins the shared screen of the host's helper, which plays the seat the
+/// room kept for this friend (`screen` says where it opens): it takes a
+/// moment to start and load the game.
+fn watch_helper(
+    args: &Args,
+    room: SocketAddr,
+    screen: ScreenSeat,
+    token: u64,
+) -> Result<(Seat, TcpStream, Rejoiner)> {
+    let helper = SocketAddr::new(room.ip(), screen.room_port);
+    tracing::info!(%helper, "waiting for the host's screen to open");
+    let who = Joiner {
+        game: NO_GAME,
+        core: NO_GAME,
+        udp_port: args.udp_port,
+        name: &player_name(args),
+        caps: CAP_REJOIN,
+        token,
+        way: JoinWay::Play,
+    };
+    let (seat, stream) =
+        overlan_lobby::join(helper, who, SCREEN_PATIENCE).context("the host's screen did not open")?;
+    let again = Rejoiner {
+        room: helper,
+        game: NO_GAME.to_owned(),
+        core: NO_GAME.to_owned(),
+        name: player_name(args),
+        udp_port: args.udp_port,
+        token,
+        way: JoinWay::Play,
     };
     Ok((seat, stream, again))
 }
@@ -492,7 +552,8 @@ fn host_session(
         options: args.option_map(),
         seats,
         host_name: host_name(args),
-        screens: false,
+        // Friends with no copy of the game may play by watching this screen.
+        screens: mode == Mode::Rollback,
     };
     let open = |table| {
         Room::open(args.room_port, table)
@@ -503,7 +564,11 @@ fn host_session(
         Mode::Rollback => {
             // Take the UDP port first: the room promises it to the guests.
             let socket = Rollback::bind(args.udp_port)?;
-            let lobby = Lobby::host(open(table)?, socket, args.delay, &name, own_save).with_lockstep(paired);
+            let room = open(table)?;
+            let helpers = Helpers::new(args, room.port());
+            let lobby = Lobby::host(room, socket, args.delay, &name, own_save)
+                .with_lockstep(paired)
+                .with_helpers(helpers);
             Session::Lobby(Box::new(if rejoin && !paired {
                 lobby.with_rejoin(None, false)
             } else {
@@ -519,6 +584,36 @@ fn host_session(
             &name,
         )?)),
     })
+}
+
+/// Makes `play` (a guest's session in the host's room) a host's helper: it
+/// shows its screen to the friend it plays for, in a room of its own.
+fn helper_session(
+    play: Session,
+    seat: &Seat,
+    title: &str,
+    args: &Args,
+    (room_port, share_port): (u16, u16),
+    settings: &Settings,
+) -> Result<Session> {
+    let table = Table {
+        title: title.to_owned(),
+        console: args.console.clone(),
+        game: NO_GAME.to_owned(),
+        size: 0,
+        core: NO_GAME.to_owned(),
+        mode: Mode::Share,
+        udp_port: share_port,
+        delay: 0,
+        options: std::collections::BTreeMap::new(),
+        seats: 1,
+        host_name: seat.host_name.clone(),
+        screens: false,
+    };
+    let room = Room::open(room_port, table)
+        .with_context(|| format!("cannot open the room of the screen on port {room_port}"))?;
+    let share = ShareHost::start(room, share_port, settings.quality, &seat.host_name)?;
+    Ok(Session::Helper(Box::new(Helper::new(play, share))))
 }
 
 /// The address of the host's ad hoc server, when this game plays ad hoc:

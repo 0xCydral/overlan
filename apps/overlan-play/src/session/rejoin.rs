@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use overlan_lobby::{CAP_REJOIN, Joiner, Notice, Outbox, Resume, Seat};
+use overlan_lobby::{CAP_REJOIN, JoinWay, Joiner, Notice, Outbox, Resume, Seat};
 
 /// Bytes of compressed state in one piece.
 pub(super) const PIECE: usize = 128 * 1024;
@@ -159,6 +159,8 @@ pub(crate) struct Rejoiner {
     /// Tells this PC apart from friends joining from the same address
     /// (see [`overlan_lobby::Joiner::token`]).
     pub(crate) token: u64,
+    /// How this PC takes part: a host's helper takes its seat again as such.
+    pub(crate) way: JoinWay,
 }
 
 /// A player who lost the game, trying to take their seat again from a
@@ -189,7 +191,7 @@ impl Reconnect {
                 name: &who.name,
                 caps: CAP_REJOIN,
                 token: who.token,
-                way: overlan_lobby::JoinWay::Play,
+                way: who.way,
             };
             let mut refusals = 0;
             let deadline = Instant::now() + RECONNECT_FOR;

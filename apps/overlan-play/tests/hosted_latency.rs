@@ -33,6 +33,8 @@ mod ltr;
 mod preference;
 #[path = "../src/share/profile.rs"]
 mod profile;
+#[path = "../src/share/relay.rs"]
+mod relay;
 #[path = "../src/session/speed.rs"]
 mod speed;
 #[path = "../src/share/stats.rs"]
@@ -770,7 +772,7 @@ enum Notice {
     Seats { frame: i32, ports: Vec<u8> },
     End,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Member {
     player: u8,
     name: String,

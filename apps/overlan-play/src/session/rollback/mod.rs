@@ -20,10 +20,11 @@ use ggrs::{
 
 use overlan_lobby::{FrameRate, Heard, Listener, Notice, Room};
 
+use super::helpers::Helpers;
 use super::rejoin::Ports;
 use super::speed::{self, Rates, SpeedView};
 use super::timing::{self, Ahead, Debt, DelayControl};
-use super::{News, PlayerView, Signal, Status, netsim};
+use super::{News, PlayerView, Signal, Status, netsim, shown_name};
 use crate::libretro::{Core, host};
 use crate::nerd::{Insight, Kind, Peer, Rewinds};
 use crate::pad::Pad;
@@ -78,6 +79,9 @@ pub(crate) struct Player {
     pub(crate) seat: u8,
     /// Where their game listens; `None` for this PC's player.
     pub(crate) address: Option<SocketAddr>,
+    /// A friend who plays by watching the host's screen: a helper of the
+    /// host plays their seat.
+    pub(crate) screen: bool,
 }
 
 /// How things stand with one player.
@@ -116,6 +120,8 @@ pub(crate) struct Rollback {
     news: Vec<News>,
     /// The host keeps its room open so others see the game is on.
     room: Option<Room>,
+    /// The host's helpers for friends who watch its screen.
+    helpers: Option<Helpers>,
     /// How far ahead of each player this game runs (by handle).
     ahead: Vec<Ahead>,
     /// This player's input delay, following the connection.
@@ -306,6 +312,7 @@ impl Rollback {
             rewound: false,
             news: Vec::new(),
             room: None,
+            helpers: None,
             ahead: vec![Ahead::default(); count],
             delay: DelayControl::new(delay),
             base_delay: delay,
@@ -381,6 +388,12 @@ impl Rollback {
     /// Keeps the host's room open for as long as the session runs.
     pub(crate) fn with_room(mut self, room: Room) -> Self {
         self.room = Some(room);
+        self
+    }
+
+    /// Starts helpers for friends who join by watching the host's screen.
+    pub(crate) fn with_helpers(mut self, helpers: Helpers) -> Self {
+        self.helpers = Some(helpers);
         self
     }
 
@@ -903,7 +916,7 @@ impl Rollback {
             .enumerate()
             .map(|(handle, player)| PlayerView {
                 number: self.number(handle),
-                name: player.name.clone(),
+                name: shown_name(&player.name, player.screen && handle != self.local),
                 me: handle == self.local,
                 signal: match self.reach[handle] {
                     _ if handle == self.local => Signal::Me,

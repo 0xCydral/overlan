@@ -153,6 +153,16 @@ impl Audio {
                 (None, 48_000.0)
             }
         };
+        Self::with_output(in_rate, ring, backend, out_rate)
+    }
+
+    /// No output at all: what is pushed is dropped (a host's helper, whose
+    /// sound goes to its friend and would play twice on the host's PC).
+    pub(crate) fn silent(in_rate: f64) -> Self {
+        Self::with_output(in_rate, Arc::new(Ring::new()), None, 48_000.0)
+    }
+
+    fn with_output(in_rate: f64, ring: Arc<Ring>, backend: Option<Backend>, out_rate: f64) -> Self {
         let feed = Arc::new(Mutex::new(Feed {
             ready: backend.is_some(),
             ring,

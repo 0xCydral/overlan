@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ggrs::UdpNonBlockingSocket;
-use overlan_lobby::{Member, NO_PORT, Notice, Peer, Resume};
+use overlan_lobby::{Guest, Member, NO_PORT, Notice, Peer, Resume};
 
 use super::{Player, Ports, Reach, Rollback, WAIT_LIMIT};
 use crate::i18n::{Key, tn};
@@ -78,6 +78,16 @@ impl Rejoin {
             resuming: false,
         }
     }
+}
+
+/// A player in the game a host takes newcomers into.
+struct Admitted {
+    seat: u8,
+    address: Option<SocketAddr>,
+    /// The controller port they play on (`None`: they only watch).
+    port: Option<u8>,
+    name: String,
+    screen: bool,
 }
 
 /// A controller port of the room's seat order: `None` for a player who
@@ -179,6 +189,7 @@ impl Rollback {
         }
         self.follow_reconnect();
         if self.hosting {
+            self.follow_helpers();
             self.admit(core)?;
             self.decide(local);
         }
@@ -350,6 +361,32 @@ impl Rollback {
         self.restart(core, &state, &resume)
     }
 
+    /// Everyone still in the game but the `newcomers` (who take their seats
+    /// anew), with the controller they play on.
+    fn members_but(&self, newcomers: &[Guest]) -> Vec<Admitted> {
+        (0..self.players.len())
+            .filter(|&h| !matches!(self.reach[h], Reach::Left | Reach::Away))
+            .filter(|&h| !newcomers.iter().any(|g| g.player == self.players[h].seat))
+            .map(|h| {
+                let player = &self.players[h];
+                Admitted {
+                    seat: player.seat,
+                    address: player.address,
+                    port: self.ports.latest().get(h).copied().flatten(),
+                    name: player.name.clone(),
+                    screen: player.screen,
+                }
+            })
+            .collect()
+    }
+
+    /// Starts helpers for friends who joined by watching the host's screen.
+    fn follow_helpers(&mut self) {
+        if let (Some(room), Some(helpers)) = (&self.room, &mut self.helpers) {
+            helpers.follow(room);
+        }
+    }
+
     /// The host takes in players who came to the room after the game
     /// started (they dropped and are back, or are new), and goes on from
     /// its state with them and everyone still here.
@@ -372,23 +409,15 @@ impl Rollback {
             }
             return Ok(());
         }
+        let mut members = self.members_but(&newcomers);
         let Some(rejoin) = &mut self.rejoin else {
             return Ok(());
         };
-        let used = |ports: &[(u8, Option<SocketAddr>, Option<u8>, String)]| -> Vec<u8> {
-            ports.iter().filter_map(|(_, _, port, _)| *port).collect()
-        };
-        // Everyone still here, with the controller they play on.
-        let mut members: Vec<(u8, Option<SocketAddr>, Option<u8>, String)> = (0..self.players.len())
-            .filter(|&h| !matches!(self.reach[h], Reach::Left | Reach::Away))
-            .filter(|&h| !newcomers.iter().any(|g| g.player == self.players[h].seat))
-            .map(|h| {
-                let player = &self.players[h];
-                let port = self.ports.latest().get(h).copied().flatten();
-                (player.seat, player.address, port, player.name.clone())
-            })
-            .collect();
+        let used = |ports: &[Admitted]| -> Vec<u8> { ports.iter().filter_map(|m| m.port).collect() };
         for guest in newcomers {
+            if let Some(helpers) = &mut self.helpers {
+                helpers.took_seat(&guest);
+            }
             let name = if guest.name.is_empty() {
                 tn(Key::DefaultPlayerName, guest.player)
             } else {
@@ -418,29 +447,35 @@ impl Rollback {
             rejoin.memory.retain(|(seat, _)| *seat != guest.player);
             tracing::info!(player = guest.player, %name, ?port, late = guest.late, "a player joins the game");
             self.news.push(News::Joined(name.clone()));
-            members.push((guest.player, Some(guest.udp), port, name));
+            members.push(Admitted {
+                seat: guest.player,
+                address: Some(guest.udp),
+                port,
+                name,
+                screen: guest.screen,
+            });
         }
-        members.sort_by_key(|(seat, ..)| *seat);
+        members.sort_by_key(|m| m.seat);
         let resume = Resume {
             epoch: rejoin.epoch + 1,
             players: members
                 .iter()
-                .map(|(seat, _, _, name)| Member {
-                    player: *seat,
-                    name: name.clone(),
-                    screen: false,
+                .map(|m| Member {
+                    player: m.seat,
+                    name: m.name.clone(),
+                    screen: m.screen,
                 })
                 .collect(),
             peers: members
                 .iter()
-                .filter_map(|(seat, address, ..)| {
+                .filter_map(|m| {
                     Some(Peer {
-                        player: *seat,
-                        address: (*address)?,
+                        player: m.seat,
+                        address: m.address?,
                     })
                 })
                 .collect(),
-            ports: members.iter().map(|(_, _, port, _)| wire_port(*port)).collect(),
+            ports: members.iter().map(|m| wire_port(m.port)).collect(),
             setup: rejoin.setup,
             frame: self.session.current_frame(),
             raw: 0,
@@ -449,7 +484,7 @@ impl Rollback {
         let outboxes = self
             .seats
             .iter()
-            .filter(|(seat, _)| members.iter().any(|(s, ..)| s == seat))
+            .filter(|(seat, _)| members.iter().any(|m| m.seat == *seat))
             .map(|(_, listener)| listener.outbox())
             .collect();
         send_state(state.clone(), resume.clone(), outboxes);
@@ -483,6 +518,7 @@ impl Rollback {
                 name: member.name.clone(),
                 seat: member.player,
                 address,
+                screen: member.screen,
             });
         }
         let local = local.context("this PC is not in the new list of players")?;

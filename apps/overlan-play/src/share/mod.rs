@@ -20,6 +20,7 @@ pub(crate) mod opus;
 pub(crate) mod preference;
 mod profile;
 pub(crate) mod quality;
+mod relay;
 mod repair;
 mod stats;
 pub(crate) mod stream;

@@ -62,6 +62,9 @@ pub(crate) struct Window {
     pub(crate) settings_path: Option<PathBuf>,
     /// The console's short id.
     pub(crate) console: Option<String>,
+    /// A host's helper: no window shown, no sound played, no controls read
+    /// and nothing reported or saved on this PC (see `session::Helper`).
+    pub(crate) hidden: bool,
 }
 
 /// The Overlan icon, 64 px straight RGBA.
@@ -95,6 +98,7 @@ enum Nav {
 
 /// The running player. Fields drop in order: the session (which may still
 /// talk to the core) goes before the core.
+#[allow(clippy::struct_excessive_bools)] // independent switches of one window
 pub(crate) struct App {
     session: Session,
     /// The emulator; a viewer of a shared screen has none.
@@ -151,6 +155,8 @@ pub(crate) struct App {
     wiimotes: [Style; 4],
     /// The console's short id.
     console: Option<String>,
+    /// See [`Window::hidden`].
+    hidden: bool,
     /// Control is held (Ctrl+F3 is the advanced panel, F3 alone the speeds).
     ctrl: bool,
     error: Option<anyhow::Error>,
@@ -275,7 +281,11 @@ impl App {
             window.settings.nerd_compact = view == "compact";
         }
         let fps = av.timing.fps;
-        let mut audio = Audio::new(av.timing.sample_rate, fps);
+        let mut audio = if window.hidden {
+            Audio::silent(av.timing.sample_rate)
+        } else {
+            Audio::new(av.timing.sample_rate, fps)
+        };
         audio.set_gain(window.settings.gain());
         let mut session = session;
         let ahead = RunAhead::new(
@@ -311,7 +321,11 @@ impl App {
             session,
             core,
             av,
-            input: Input::new(&window.settings.pad_mappings),
+            input: if window.hidden {
+                Input::none()
+            } else {
+                Input::new(&window.settings.pad_mappings)
+            },
             mouse: Mouse::default(),
             aim: Aim::default(),
             cursor_hidden: false,
@@ -335,17 +349,18 @@ impl App {
             speed: Speed::new(),
             presented: 0,
             slow_warned: None,
-            bot: Bot::from_env(),
+            bot: (!window.hidden).then(Bot::from_env).flatten(),
             ahead,
             waiter: Waiter::new(),
             nerd: Nerd::new(),
             routes: Watcher::new(),
             wiimotes,
             console: window.console,
+            hidden: window.hidden,
             ctrl: false,
             error: None,
             quality_script: (quality_script(), Instant::now(), 0),
-            diag: diag::Recorder::from_env(),
+            diag: (!window.hidden).then(diag::Recorder::from_env).flatten(),
             report_text: String::new(),
         }
     }
@@ -445,6 +460,7 @@ impl App {
         let min = LogicalSize::new(width.max(480.0), height.max(360.0));
         let attributes = OsWindow::default_attributes()
             .with_title(title(&self.game, &self.session.status()))
+            .with_visible(!self.hidden)
             .with_inner_size(LogicalSize::new(
                 (width * scale).max(min.width),
                 (height * scale).max(min.height),
@@ -574,7 +590,10 @@ impl App {
                 let sound = self.after_frame();
                 self.watch_rate(frames_run, sound.len() / 2);
                 // Show the picture before the work of sharing it.
-                if precise && !(self.session.shares() && matches!(self.screen, Some(Screen::Gl(_)))) {
+                if precise
+                    && !self.hidden
+                    && !(self.session.shares() && matches!(self.screen, Some(Screen::Gl(_))))
+                {
                     self.present_now();
                 }
                 if let Err(error) = self.share_frame(&sound) {
@@ -619,7 +638,7 @@ impl App {
         if now >= self.next_frame {
             self.next_frame = now + self.frame_time; // too far behind: resync
         }
-        if host::with(|h| h.shutdown) {
+        if host::with(|h| h.shutdown) || self.session.finished() {
             event_loop.exit();
             return;
         }
@@ -627,7 +646,9 @@ impl App {
         self.follow_pads();
         self.run_quality_script(now);
         self.follow_session();
-        if let Some(window) = self.window.clone() {
+        if !self.hidden
+            && let Some(window) = self.window.clone()
+        {
             let overlay_changed = self.update_overlay(&window, now);
             if (ran && host::with(|h| h.frame_ready)) || overlay_changed {
                 window.request_redraw();
@@ -1472,6 +1493,9 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        if self.hidden {
+            return;
+        }
         let (Some(window), Some(screen)) = (&self.window, &mut self.screen) else {
             return;
         };
@@ -1505,6 +1529,9 @@ impl App {
     }
 
     fn key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        if self.hidden {
+            return;
+        }
         let PhysicalKey::Code(code) = event.physical_key else {
             return;
         };

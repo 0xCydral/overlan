@@ -81,6 +81,20 @@ pub(crate) struct Input {
 const RIGHT_STICK_KEYS: [KeyCode; 4] = [KeyCode::KeyJ, KeyCode::KeyL, KeyCode::KeyI, KeyCode::KeyK];
 
 impl Input {
+    /// No controls at all: neither this PC's keyboard nor its gamepads (a
+    /// host's helper plays for a friend, and those belong to the host).
+    pub(crate) fn none() -> Self {
+        Self {
+            gamepads: None,
+            readings: Vec::new(),
+            controllers: Vec::new(),
+            keys: 0,
+            right_keys: 0,
+            guide: false,
+            trace: None,
+        }
+    }
+
     /// `mappings` are the buttons the player set for their controllers.
     pub(crate) fn new(mappings: &BTreeMap<String, String>) -> Self {
         let gamepads = match Gamepads::new(mappings) {

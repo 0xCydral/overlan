@@ -14,7 +14,7 @@ use super::quality::Quality;
 use super::{ShareHost, ShareViewer};
 use crate::libretro::host::{self, Frame};
 use crate::pad::Pad;
-use crate::session::{Rejoiner, Status};
+use crate::session::{PlayerView, Rejoiner, Signal, Status};
 
 fn pad(buttons: u16, x: i8) -> Pad {
     Pad {
@@ -56,6 +56,7 @@ fn again(room: SocketAddr, port: u16) -> Rejoiner {
         name: "P2".into(),
         udp_port: port,
         token: 7,
+        way: overlan_lobby::JoinWay::Play,
     }
 }
 
@@ -251,4 +252,80 @@ fn a_viewer_back_in_another_seat_frees_its_old_one() -> Result<()> {
     // A friend finds the old seat free.
     let _friend = sit_as(room_addr, free_port()?, "P3", 9)?;
     Ok(())
+}
+
+#[test]
+fn a_screen_played_elsewhere_takes_its_buttons_from_its_one_viewer() -> Result<()> {
+    let room = room(1)?;
+    let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
+    let (host_port, viewer_port) = (free_port()?, free_port()?);
+    let seat = sit(room_addr, viewer_port)?;
+    let cable = seat.try_clone()?;
+    let mut host = ShareHost::start(room, host_port, Quality::Auto, "P1")?;
+    let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
+    // The viewer sat down but has said nothing: neutral buttons.
+    assert_eq!(host.viewer_pad(), Pad::default());
+    assert_eq!(host.viewer_count(), 1);
+    let mut guest = ShareViewer::start(host_addr, viewer_port, seat, again(room_addr, viewer_port))?
+        .with_players("P1", "P2", 2);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        guest.step(pad(1, 22));
+        if host.viewer_pad() == pad(1, 22) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the viewer's buttons never arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(host.viewer_count(), 1);
+    // The viewer is told who plays the game shown, with its own controller.
+    host.show_game(&[view(1, "Host", false), view(2, "Bo", false), view(3, "P2", true)]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        guest.step(pad(1, 22));
+        host.viewer_pad();
+        let numbers: Vec<_> = guest
+            .players()
+            .iter()
+            .map(|p| (p.number, p.name.clone(), p.me))
+            .collect();
+        if numbers
+            == [
+                (1, "P1".to_owned(), false),
+                (3, "P2".to_owned(), true),
+                (2, "Bo".to_owned(), false),
+            ]
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the game's players never arrived: {numbers:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // It lets go of the buttons when the viewer is gone.
+    cable.shutdown(Shutdown::Both)?;
+    drop(guest);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while host.viewer_count() != 0 {
+        host.viewer_pad();
+        assert!(Instant::now() < deadline, "the viewer never left");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(host.viewer_pad(), Pad::default());
+    Ok(())
+}
+
+fn view(number: usize, name: &str, me: bool) -> PlayerView {
+    PlayerView {
+        number,
+        name: name.to_owned(),
+        me,
+        signal: if me {
+            Signal::Me
+        } else {
+            Signal::Good { ping_ms: None }
+        },
+    }
 }
