@@ -531,7 +531,38 @@ pub(crate) unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usi
     frames
 }
 
-pub(crate) unsafe extern "C" fn input_poll() {}
+pub(crate) unsafe extern "C" fn input_poll() {
+    if trace_inputs() {
+        log_input_changes();
+    }
+}
+
+/// Test knob: with a fake controller on (`OVERLAN_PLAY_FAKE_PAD`) every change
+/// of what the core is handed, per player, is logged.
+fn trace_inputs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OVERLAN_PLAY_FAKE_PAD").is_some())
+}
+
+fn log_input_changes() {
+    thread_local! {
+        static LAST: Cell<[u16; MAX_PORTS]> = const { Cell::new([0; MAX_PORTS]) };
+    }
+    try_with((), |host| {
+        let mut last = LAST.get();
+        for (port, pad) in host.inputs.iter().enumerate() {
+            if last[port] != pad.buttons {
+                last[port] = pad.buttons;
+                tracing::info!(
+                    port,
+                    buttons = format!("{:016b}", pad.buttons),
+                    "game input changed"
+                );
+            }
+        }
+        LAST.set(last);
+    });
+}
 
 /// The core's log, formatted with its first few arguments.
 unsafe extern "C" fn core_log(level: c_uint, format: *const c_char, a: usize, b: usize, c: usize, d: usize) {

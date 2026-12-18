@@ -2,6 +2,7 @@
 //! picture's quality and whether the ping and every player's frames per
 //! second are shown.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,9 @@ pub(crate) struct Settings {
     pub(crate) nerd: bool,
     /// The panel shows only the essentials.
     pub(crate) nerd_compact: bool,
+    /// The buttons the player set for a controller ("Configurar mando"), by
+    /// the controller model's GUID: SDL mapping strings.
+    pub(crate) pad_mappings: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -45,6 +49,7 @@ impl Default for Settings {
             run_ahead: true,
             nerd: false,
             nerd_compact: false,
+            pad_mappings: BTreeMap::new(),
         }
     }
 }
@@ -119,6 +124,10 @@ mod tests {
             run_ahead: false,
             nerd: true,
             nerd_compact: true,
+            pad_mappings: BTreeMap::from([(
+                "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa,Pad,a:b1".to_owned(),
+            )]),
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);

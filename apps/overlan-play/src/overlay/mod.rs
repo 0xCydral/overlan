@@ -8,6 +8,7 @@
 //! the game picture (see [`Layer::rects`]).
 
 pub(crate) mod nerd;
+mod pads;
 #[cfg(test)]
 mod snapshots;
 mod text;
@@ -75,15 +76,40 @@ pub(crate) enum Item {
     RunAhead,
     Fullscreen,
     Controls,
+    /// "Configurar mando".
+    PadSetup,
     Quit,
+}
+
+/// What the menu shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// The entries.
+    Entries,
+    /// The keyboard layout and the connected pads.
+    Controls,
+    /// The controllers, to set up or reset one.
+    Pads,
+    /// Asking a controller for its buttons.
+    Learn,
 }
 
 /// The open menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Menu {
     pub(crate) selected: usize,
-    /// The controls page is shown instead of the entries.
-    pub(crate) controls: bool,
+    pub(crate) page: Page,
+    /// On the controllers page: the action of the selected row (0 set up,
+    /// 1 reset).
+    pub(crate) action: usize,
+}
+
+/// A connected controller, for the controllers page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PadRow {
+    pub(crate) label: String,
+    /// The player set its buttons themselves.
+    pub(crate) custom: bool,
 }
 
 /// Everything the overlay shows, gathered by the app every frame.
@@ -107,6 +133,10 @@ pub(crate) struct Facts {
     /// What to call each connected controller, or `None` when gamepads
     /// are unavailable (the controls page lists them).
     pub(crate) controllers: Option<Vec<String>>,
+    /// The controllers, for the page that sets them up.
+    pub(crate) pads: Vec<PadRow>,
+    /// "Configurar mando" asking for a button, when it does.
+    pub(crate) wizard: Option<crate::gamepad::wizard::View>,
     /// The advanced panel, when it is on (refreshed a few times a second).
     pub(crate) nerd: Option<std::sync::Arc<nerd::View>>,
 }
@@ -306,6 +336,14 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
             if facts.fullscreen { "Sí" } else { "No" }.to_owned(),
         ),
         Item::Controls => ("Controles", String::new()),
+        Item::PadSetup => (
+            "Configurar mando",
+            match facts.pads.len() {
+                0 => "Ninguno conectado".to_owned(),
+                1 => "1 conectado".to_owned(),
+                n => format!("{n} conectados"),
+            },
+        ),
         Item::Quit => ("Salir del juego", String::new()),
     }
 }
@@ -740,9 +778,24 @@ impl Painter<'_> {
     #[allow(clippy::too_many_lines)] // one panel, drawn top to bottom
     fn menu(&mut self, facts: &Facts, menu: Menu) {
         let (w, h) = self.window();
-        let row = self.px(40.0);
+        match menu.page {
+            Page::Pads => return self.pads_page(facts, menu),
+            Page::Learn => {
+                if let Some(view) = &facts.wizard {
+                    self.learn_page(view);
+                }
+                return;
+            }
+            Page::Entries | Page::Controls => {}
+        }
+        let items = i32::try_from(facts.items.len()).unwrap_or(0);
+        // A small window closes the rows up so every entry still fits.
+        let row = self
+            .px(40.0)
+            .min((h - self.px(16.0) - self.px(120.0)) / items.max(1))
+            .max(self.px(26.0));
         let width = self.px(420.0).min(w - self.px(24.0));
-        if menu.controls {
+        if menu.page == Page::Controls {
             let pads = controller_lines(facts.controllers.as_deref());
             let lines = i32::try_from(CONTROLS.len()).unwrap_or(0);
             let pad_lines = i32::try_from(pads.len()).unwrap_or(0);
@@ -797,7 +850,6 @@ impl Painter<'_> {
             );
             return;
         }
-        let items = i32::try_from(facts.items.len()).unwrap_or(0);
         let height = self.px(84.0) + row * items + self.px(36.0);
         let rect = Rect {
             x: (w - width) / 2,
@@ -854,7 +906,7 @@ impl Painter<'_> {
             } else {
                 color::TEXT
             };
-            let baseline = line.y + self.px(23.0);
+            let baseline = line.y + line.h / 2 + self.px(5.0);
             self.text(
                 line.x + self.px(14.0),
                 baseline,
@@ -955,6 +1007,7 @@ pub(crate) fn items(sharing: bool) -> Vec<Item> {
         Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
+        Item::PadSetup,
         Item::Quit,
     ]);
     items
@@ -1002,6 +1055,11 @@ mod tests {
             paused: false,
             fresh: true,
             controllers: Some(vec!["DualSense".into()]),
+            pads: vec![PadRow {
+                label: "DualSense".into(),
+                custom: false,
+            }],
+            wizard: None,
             nerd: None,
         }
     }
@@ -1041,7 +1099,8 @@ mod tests {
         let mut menu = facts(Status::Solo);
         menu.menu = Some(Menu {
             selected: 2,
-            controls: false,
+            page: Page::Entries,
+            action: 0,
         });
         menu.paused = true;
         assert!(overlay.update(&menu, (800, 600), 1.0, now));
@@ -1117,7 +1176,8 @@ mod tests {
         let mut page = facts(Status::Solo);
         page.menu = Some(Menu {
             selected: 0,
-            controls: true,
+            page: Page::Controls,
+            action: 0,
         });
         assert!(overlay.update(&page, (800, 600), 1.0, Instant::now()));
     }

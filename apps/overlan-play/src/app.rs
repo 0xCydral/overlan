@@ -20,13 +20,13 @@ use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 use crate::audio::Audio;
 use crate::bot::Bot;
 use crate::clock::{self, Percentiles, Spread, Waiter};
-use crate::gamepad::Controller;
+use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
 use crate::input::Input;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::nerd::{self, Nerd};
-use crate::overlay::{self, Facts, Item, Menu, Overlay};
+use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page};
 use crate::pad::Pad;
 use crate::pointer::{Mouse, Touch};
 use crate::route::Watcher;
@@ -266,7 +266,7 @@ impl App {
             session,
             core,
             av,
-            input: Input::new(),
+            input: Input::new(&window.settings.pad_mappings),
             mouse: Mouse::default(),
             audio,
             game: window.title,
@@ -523,6 +523,7 @@ impl App {
             return;
         }
         self.follow_session();
+        self.follow_pads();
         if let Some(window) = self.window.clone() {
             let overlay_changed = self.update_overlay(&window, now);
             if (ran && host::with(|h| h.frame_ready)) || overlay_changed {
@@ -670,6 +671,17 @@ impl App {
                 .input
                 .controllers()
                 .map(|pads| pads.iter().map(Controller::label).collect()),
+            pads: self
+                .input
+                .controllers()
+                .unwrap_or_default()
+                .iter()
+                .map(|pad| PadRow {
+                    label: pad.label(),
+                    custom: pad.custom,
+                })
+                .collect(),
+            wizard: self.input.wizard_view(),
             nerd,
         };
         self.overlay
@@ -719,16 +731,34 @@ impl App {
                 self.input.release_keys();
                 self.menu = Some(Menu {
                     selected: 0,
-                    controls: false,
+                    page: Page::Entries,
+                    action: 0,
                 });
             }
             return;
         };
-        if menu.controls {
-            if matches!(nav, Nav::Back | Nav::Accept | Nav::Toggle) {
-                menu.controls = false;
+        match menu.page {
+            Page::Controls => {
+                if matches!(nav, Nav::Back | Nav::Accept | Nav::Toggle) {
+                    menu.page = Page::Entries;
+                }
+                return;
             }
-            return;
+            Page::Pads => {
+                self.navigate_pads(nav, &items);
+                return;
+            }
+            Page::Learn => {
+                match nav {
+                    Nav::Left => self.input.wizard_select(false),
+                    Nav::Right => self.input.wizard_select(true),
+                    Nav::Accept => self.input.wizard_accept(),
+                    Nav::Back | Nav::Toggle => self.input.wizard_cancel(),
+                    Nav::Up | Nav::Down => {}
+                }
+                return;
+            }
+            Page::Entries => {}
         }
         let count = items.len();
         let item = items.get(menu.selected).copied();
@@ -740,6 +770,76 @@ impl App {
                 let Some(item) = item else { return };
                 self.use_item(item, nav, event_loop);
             }
+        }
+    }
+
+    /// Commands on the controllers page: pick a pad, then set it up or take
+    /// it back to its default buttons.
+    fn navigate_pads(&mut self, nav: Nav, items: &[Item]) {
+        let pads = self.input.controllers().unwrap_or_default().to_vec();
+        let Some(menu) = &mut self.menu else { return };
+        // The pads and a last row, "Volver".
+        let rows = pads.len() + 1;
+        let custom = pads.get(menu.selected).is_some_and(|pad| pad.custom);
+        let leave = |menu: &mut Menu| {
+            menu.page = Page::Entries;
+            menu.selected = items.iter().position(|item| *item == Item::PadSetup).unwrap_or(0);
+            menu.action = 0;
+        };
+        match nav {
+            Nav::Toggle | Nav::Back => leave(menu),
+            Nav::Up => {
+                menu.selected = (menu.selected + rows - 1) % rows;
+                menu.action = 0;
+            }
+            Nav::Down => {
+                menu.selected = (menu.selected + 1) % rows;
+                menu.action = 0;
+            }
+            Nav::Left | Nav::Right if custom => menu.action = 1 - menu.action.min(1),
+            Nav::Left | Nav::Right => {}
+            Nav::Accept if menu.selected >= pads.len() => leave(menu),
+            Nav::Accept => {
+                let index = menu.selected;
+                if custom && menu.action == 1 {
+                    menu.action = 0;
+                    self.input.reset_pad(index);
+                } else if self.input.start_wizard(index) {
+                    menu.page = Page::Learn;
+                }
+            }
+        }
+    }
+
+    /// Notices and saved buttons for what happened to the controllers, and
+    /// back to the list when the wizard ends.
+    fn follow_pads(&mut self) {
+        for event in self.input.take_events() {
+            let text = match event {
+                PadEvent::Connected(label) => format!("Mando conectado: {label}"),
+                PadEvent::Disconnected(label) => format!("Mando desconectado: {label}"),
+                PadEvent::Configured { label, guid, mapping } => {
+                    self.settings.pad_mappings.insert(guid, mapping);
+                    self.settings_changed();
+                    format!("Mando configurado: {label}")
+                }
+                PadEvent::Reset { label, guid } => {
+                    self.settings.pad_mappings.remove(&guid);
+                    self.settings_changed();
+                    format!("Mando restablecido: {label}")
+                }
+                PadEvent::Aborted { idle: true, .. } => {
+                    "No se detectó ningún botón: configuración cancelada".to_owned()
+                }
+                PadEvent::Aborted { label, idle: false } => format!("Sin cambios en el mando: {label}"),
+            };
+            self.overlay.toast(text);
+        }
+        if let Some(menu) = &mut self.menu
+            && menu.page == Page::Learn
+            && !self.input.wizard_active()
+        {
+            menu.page = Page::Pads;
         }
     }
 
@@ -784,11 +884,18 @@ impl App {
             Item::Fullscreen => self.toggle_fullscreen(),
             Item::Controls if nav == Nav::Accept => {
                 if let Some(menu) = &mut self.menu {
-                    menu.controls = true;
+                    menu.page = Page::Controls;
+                }
+            }
+            Item::PadSetup if nav == Nav::Accept => {
+                if let Some(menu) = &mut self.menu {
+                    menu.page = Page::Pads;
+                    menu.selected = 0;
+                    menu.action = 0;
                 }
             }
             Item::Quit if nav == Nav::Accept => event_loop.exit(),
-            Item::Resume | Item::Controls | Item::Quit => {}
+            Item::Resume | Item::Controls | Item::PadSetup | Item::Quit => {}
         }
     }
 
