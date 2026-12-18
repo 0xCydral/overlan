@@ -413,8 +413,11 @@ and then follow emulated time, so they match everywhere.
 
 ## Graphics and controls
 
-Most cores hand over plain pixels, drawn in software (softbuffer). Cores that
-draw with the GPU (`RETRO_ENVIRONMENT_SET_HW_RENDER`, OpenGL or OpenGL core
+Most cores hand over plain pixels. They are uploaded to a texture and shown
+through OpenGL like the rest (so the picture filters below work for every
+console and for viewers of a shared screen); only where no OpenGL context can
+be made does a software presenter (softbuffer) show them, without filters.
+Cores that draw with the GPU (`RETRO_ENVIRONMENT_SET_HW_RENDER`, OpenGL or OpenGL core
 profile) get a window with an OpenGL context of the requested kind
 (glutin), an offscreen framebuffer (colour texture plus depth/stencil when
 asked) whose name they draw into, and a function lookup for their OpenGL
@@ -506,6 +509,29 @@ and with either set every change of the local buttons and of what the core is
 handed, per player, is logged (`local pad changed`, `game input changed`). F11 toggles full screen; Esc (or
 a gamepad's Guide button, or Select and Start together) opens the menu.
 
+### Picture filters
+
+How the picture is scaled to the window is a local choice (nothing is sent
+over the network, so every player and every viewer of a shared screen picks
+their own): *Original* (nearest-neighbour, sharp pixels), *Smooth*
+(sharp-bilinear: whole-pixel steps with a one-pixel soft edge, no blur and
+no shimmer at fractional sizes), *CRT* (scanlines that fade in as the
+picture is scaled up, a faint aperture-grille mask, a little glow on bright
+lines) and *LCD grid* (the dark gaps between a handheld's pixels; GB, GBA,
+DS). *Original* is a plain `glBlitFramebuffer`; the others are one shader
+pass, drawn straight from the picture's texture to the window in the same
+step as the blit (no extra copy), with the viewport set to the picture's
+rectangle so the DS's two screens and the window's bars are untouched. The
+shader keeps and restores the OpenGL state it touches, like the blit.
+
+The choice is kept per console id in the settings (`filters`, e.g.
+`{"nes":"crt"}`; a viewer of a shared screen, who does not know the console,
+uses the key `viewer`). Defaults keep the look each console always had:
+Smooth for N64, GameCube, PS2 and viewers, Original for the rest. It is
+changed from the game menu (Esc, *Picture filter*, left/right, with an
+instant preview) or in the app's Games settings. Switch games shared from
+the Ryubing window have no Overlan presenter and so no filter.
+
 ## In the game
 
 The overlay (`overlay/`) draws flat, opaque panels with Inter (SIL Open
@@ -519,7 +545,7 @@ alone. It shows:
 - the waiting room, connection messages (for a few seconds when everyone
   left) and short notices (who joined or left);
 - the menu: resume, volume, sound on or off, shared picture quality (when
-  sharing), show players, advanced statistics, run-ahead, full screen, the
+  sharing), picture filter, show players, advanced statistics, run-ahead, full screen, the
   keyboard controls and quit.
   Playing alone the menu pauses the game; playing together it cannot (the
   others go on), so it only takes this player's controls while open.

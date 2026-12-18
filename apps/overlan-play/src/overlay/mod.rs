@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use self::text::{Fonts, Weight};
+use crate::filter::Filter;
 use crate::i18n::{Key, t, tf, tn};
 use crate::session::speed::{Pace, SpeedView};
 use crate::session::{PlayerView, Signal, Status};
@@ -76,6 +77,8 @@ pub(crate) enum Item {
     Quality,
     /// The quality a viewer gets from the host.
     WatchQuality,
+    /// How the picture is scaled to the window.
+    Filter,
     ShowPlayers,
     ShowFps,
     Nerd,
@@ -127,6 +130,8 @@ pub(crate) struct Facts {
     /// How fast each player's game runs (empty when playing alone).
     pub(crate) speeds: Vec<SpeedView>,
     pub(crate) settings: Settings,
+    /// The picture filter in use.
+    pub(crate) filter: Filter,
     /// The menu's entries (they depend on the session).
     pub(crate) items: Vec<Item>,
     pub(crate) menu: Option<Menu>,
@@ -309,6 +314,10 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
         Item::Quality => (
             t(Key::MenuPictureQuality),
             format!("‹  {}  ›", settings.quality.label()),
+        ),
+        Item::Filter => (
+            t(Key::MenuPictureFilter),
+            format!("‹  {}  ›", facts.filter.label()),
         ),
         Item::WatchQuality => (
             t(Key::MenuPictureQuality),
@@ -1032,12 +1041,15 @@ fn elide(text: &str, max: usize) -> String {
 
 /// The menu entries for a session: the picture quality only when sharing or
 /// watching a shared screen.
-pub(crate) fn items(sharing: bool, watching: bool) -> Vec<Item> {
+pub(crate) fn items(sharing: bool, watching: bool, filters: bool) -> Vec<Item> {
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
     if sharing {
         items.push(Item::Quality);
     } else if watching {
         items.push(Item::WatchQuality);
+    }
+    if filters {
+        items.push(Item::Filter);
     }
     items.extend([
         Item::ShowPlayers,
@@ -1147,7 +1159,8 @@ mod tests {
             ],
             speeds: Vec::new(),
             settings: Settings::default(),
-            items: items(false, false),
+            items: items(false, false, true),
+            filter: Filter::Original,
             menu: None,
             fullscreen: false,
             paused: false,
@@ -1237,9 +1250,9 @@ mod tests {
             viewer_note(&QualityView::default()).lines[0],
             "Recibes esperando la imagen…"
         );
-        assert_eq!(items(false, true)[3], Item::WatchQuality);
-        assert_eq!(items(true, false)[3], Item::Quality);
-        assert!(!items(false, false).contains(&Item::WatchQuality));
+        assert_eq!(items(false, true, false)[3], Item::WatchQuality);
+        assert_eq!(items(true, false, false)[3], Item::Quality);
+        assert!(!items(false, false, false).contains(&Item::WatchQuality));
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 

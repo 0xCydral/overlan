@@ -773,6 +773,13 @@ catalog! {
     QualityHigh => ("High", "Alta"),
     QualityMedium => ("Medium", "Media"),
     QualityLow => ("Low", "Baja"),
+    FilterTitle => ("Picture filter", "Filtro de imagen"),
+    FilterViewerText => ("What you see when a friend shares their screen. All filters are also in the game menu (Esc) and only change your own screen.", "Lo que ves cuando un amigo comparte su pantalla. Todos los filtros tambi\u{e9}n est\u{e1}n en el men\u{fa} del juego (Esc) y solo cambian tu pantalla."),
+    FilterViewer => ("Shared screen", "Pantalla compartida"),
+    FilterOriginal => ("Original", "Original"),
+    FilterSmooth => ("Smooth", "Suave"),
+    FilterCrt => ("CRT", "CRT"),
+    FilterLcd => ("LCD grid", "Rejilla LCD"),
     ShowPlayersTitle => ("Show players and ping", "Mostrar jugadores y ping"),
     ShowPlayersText => ("A small panel in a corner of the game with who is playing and their ping.", "Un panel peque\u{f1}o en una esquina del juego con qui\u{e9}n juega y su ping."),
     ConsoleInstalled => ("Installed", "Instalada"),
@@ -961,6 +968,8 @@ mod tests {
             Key::ColumnPing,
             Key::NatEasy,
             Key::Seconds,
+            Key::FilterOriginal,
+            Key::FilterCrt,
         ];
         for &key in Key::ALL {
             if !shared.contains(&key) {
