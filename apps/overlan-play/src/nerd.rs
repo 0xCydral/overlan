@@ -144,6 +144,8 @@ pub(crate) struct Watching {
     pub(crate) bytes: u64,
     pub(crate) decode_us: u64,
     pub(crate) decodes: u64,
+    /// What decodes the pictures ("GPU (`D3D11VA`)" or "CPU (`OpenH264`)").
+    pub(crate) decoder: Option<String>,
     /// Display latency (host makes a picture, window gets it): average and
     /// worst of the last few seconds. Meaningful when both clocks agree.
     pub(crate) latency_ms: Option<(f64, f64)>,
@@ -807,6 +809,11 @@ impl Builder<'_> {
                     || NONE.to_owned(),
                     |(avg, max)| format!("{avg:.0} · máx {max:.0} ms"),
                 ),
+                Tone::Normal,
+            ));
+            rows.push(Row::new(
+                "Decodificador",
+                view.decoder.clone().unwrap_or_else(|| NONE.to_owned()),
                 Tone::Normal,
             ));
             rows.push(Row::new(

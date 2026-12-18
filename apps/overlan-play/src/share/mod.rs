@@ -4,6 +4,7 @@
 //! driver.
 
 pub(crate) mod adpcm;
+pub(crate) mod decoder;
 pub(crate) mod encoder;
 pub(crate) mod external;
 mod host;

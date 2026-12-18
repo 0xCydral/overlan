@@ -539,6 +539,7 @@ fn nerd_scenes() -> Vec<Scene> {
             bytes: 9_000_000,
             decode_us: 3_900 * 1_100,
             decodes: 3_900,
+            decoder: Some("GPU (D3D11VA)".to_owned()),
             latency_ms: Some((38.0, 61.0)),
         }),
         ..Insight::default()

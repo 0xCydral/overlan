@@ -17,10 +17,10 @@ use anyhow::{Context, Result};
 use overlan_lobby::{FrameRate, Heard, Listener};
 
 use super::adpcm;
+use super::decoder::{Surface, ViewerDecoder};
 use super::opus;
 use super::repair::{Counts, Repair};
 use super::stats::{self, Spread, Timing};
-use super::video::VideoDecoder;
 use super::wire::{self, Packet};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
@@ -61,6 +61,9 @@ pub(crate) type Waker = Box<dyn Fn() + Send>;
 #[derive(Debug, Default)]
 struct Picture {
     frame: Frame,
+    /// The picture itself, when the graphics card holds it (`frame` has
+    /// only the size then).
+    surface: Option<Surface>,
     aspect_milli: u16,
     /// When the host made it ([`wire::wall_ms`]).
     stamp: u32,
@@ -112,6 +115,8 @@ pub(crate) struct ShareViewer {
     /// stream sends (from the host).
     own_rate: Option<FrameRate>,
     stream: Option<FrameRate>,
+    /// The picture may be shown by OpenGL (the card's decoder is wanted).
+    gl: bool,
     /// The host's speed.
     rates: Rates,
 }
@@ -164,9 +169,11 @@ impl ShareViewer {
             } else {
                 wire::CAP_RECOVER | wire::CAP_PROFILES
             };
+        let gl;
         let worker = {
             let (inbox, stop) = (inbox.clone(), stop.clone());
-            let decoder = VideoDecoder::new()?;
+            let decoder = ViewerDecoder::new()?;
+            gl = decoder.wants_gl();
             thread::Builder::new()
                 .name("share-viewer".into())
                 .spawn(move || Receiver::new(receiving, host, decoder, opus, inbox, caps).run(&stop))?
@@ -193,6 +200,7 @@ impl ShareViewer {
             own_rate: None,
             stream: None,
             rates: Rates::default(),
+            gl,
         })
     }
 
@@ -206,6 +214,12 @@ impl ShareViewer {
         };
         self.names = (host.to_owned(), me, number);
         self
+    }
+
+    /// Whether the window should be one OpenGL draws (the card's video
+    /// decoder gives pictures that only OpenGL shows without a copy).
+    pub(crate) fn wants_gl(&self) -> bool {
+        self.gl
     }
 
     /// Wakes the window whenever a new picture is ready.
@@ -322,6 +336,7 @@ impl ShareViewer {
         self.latency.add(f64::from(latency));
         host::with(|h| {
             std::mem::swap(&mut h.frame, &mut picture.frame);
+            h.surface = picture.surface.take();
             h.frame_ready = true;
             let (width, height) = (h.frame.width, h.frame.height);
             h.geometry = Some(GameGeometry {
@@ -430,7 +445,7 @@ impl Drop for ShareViewer {
 struct Receiver {
     socket: UdpSocket,
     host: SocketAddr,
-    decoder: VideoDecoder,
+    decoder: ViewerDecoder,
     repair: Repair,
     inbox: Arc<Mutex<Inbox>>,
     epoch: Instant,
@@ -607,7 +622,7 @@ impl Receiver {
     fn new(
         socket: UdpSocket,
         host: SocketAddr,
-        decoder: VideoDecoder,
+        decoder: ViewerDecoder,
         opus: Option<opus::Receiver>,
         inbox: Arc<Mutex<Inbox>>,
         caps: u8,
@@ -641,6 +656,8 @@ impl Receiver {
     }
 
     fn run(mut self, stop: &AtomicBool) {
+        // The card's decoder is started on the thread that uses it.
+        self.decoder.start();
         let mut buffer = [0u8; 2048];
         while !stop.load(Ordering::Relaxed) {
             match self.socket.recv_from(&mut buffer) {
@@ -740,8 +757,9 @@ impl Receiver {
                 pixels: std::mem::take(&mut lock(&self.inbox).spare),
                 ..Frame::default()
             };
+            let mut surface = None;
             let begun = Instant::now();
-            let decoded = self.decoder.decode(&frame.bitstream, &mut target);
+            let decoded = self.decoder.decode(&frame.bitstream, &mut target, &mut surface);
             self.figures.decode.add(begun.elapsed());
             self.totals.decode_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(0);
             self.totals.decodes += 1;
@@ -758,6 +776,7 @@ impl Receiver {
                     self.note_marking(frame.frame, now);
                     shown = Some(Picture {
                         frame: target,
+                        surface,
                         aspect_milli: frame.picture.aspect_milli,
                         stamp: frame.stamp,
                     });
@@ -949,6 +968,7 @@ impl Receiver {
         }
         self.published = now;
         let counts = self.repair.counts;
+        self.totals.decoder = Some(self.decoder.name().to_owned());
         self.totals.missed = u64::from(counts.missed);
         self.totals.rebuilt = u64::from(counts.rebuilt);
         self.totals.repaired = u64::from(counts.resent);
@@ -975,6 +995,7 @@ impl Receiver {
             recovered = figures.recovered,
             kbps = stats::kbps(figures.bytes, figures.since, now),
             decode_ms = figures.decode.show(),
+            decoder = self.decoder.name(),
             gap_ms = figures.gaps.show(),
             ping_ms = ?self.ping_ms,
             "share viewer figures"

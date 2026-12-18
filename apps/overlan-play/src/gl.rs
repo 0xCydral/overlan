@@ -31,9 +31,24 @@ use winit::window::{Window, WindowAttributes};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{HwRenderCallback, hw_kind};
 use crate::overlay::Layer;
+use crate::share::decoder::Surface as GpuPicture;
+#[cfg(windows)]
+use crate::share::decoder::interop::Interop;
+#[cfg(windows)]
+use crate::share::decoder::set_interop;
 
 /// Overlan's window background (`#111317`).
 const BACKGROUND: (f32, f32, f32) = (0.067, 0.075, 0.09);
+
+/// How the card's decoder pictures reach OpenGL.
+#[cfg(windows)]
+enum Link {
+    /// Not tried yet: the first picture tells.
+    Unknown,
+    /// Shared with the decoder's device, and the framebuffer they are read from.
+    Open(Interop, glow::Framebuffer),
+    Failed,
+}
 
 /// The window, its OpenGL context and the core's framebuffer.
 pub(crate) struct GlPresenter {
@@ -51,6 +66,13 @@ pub(crate) struct GlPresenter {
     readback: Vec<u8>,
     /// The overlay's own framebuffer, its size and the layer version in it.
     overlay: Option<(glow::Framebuffer, glow::Texture, (i32, i32), u64)>,
+    /// A viewer's presenter: the picture's texture grows with the pictures.
+    viewer: bool,
+    /// Shows the card's decoder pictures without a copy (see `decoder::interop`).
+    #[cfg(windows)]
+    link: Link,
+    #[cfg(windows)]
+    display: glutin::display::Display,
 }
 
 impl std::fmt::Debug for GlPresenter {
@@ -140,8 +162,39 @@ impl GlPresenter {
                 bottom_left: request.bottom_left_origin,
                 readback: Vec::new(),
                 overlay: None,
+                viewer: false,
+                #[cfg(windows)]
+                link: Link::Unknown,
+                #[cfg(windows)]
+                display,
             },
         ))
+    }
+
+    /// Opens the window of a viewer, who has no core: plain OpenGL, with a
+    /// framebuffer of `max` pixels (it grows if a picture is bigger).
+    pub(crate) fn open_viewer(
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+        max: (u32, u32),
+    ) -> Result<(Arc<Window>, Self)> {
+        let request = HwRenderCallback {
+            context_type: hw_kind::OPENGL,
+            context_reset: None,
+            get_current_framebuffer: None,
+            get_proc_address: None,
+            depth: false,
+            stencil: false,
+            bottom_left_origin: false,
+            version_major: 0,
+            version_minor: 0,
+            cache_context: false,
+            context_destroy: None,
+            debug_context: false,
+        };
+        let (window, mut presenter) = Self::open(event_loop, attributes, &request, max)?;
+        presenter.viewer = true;
+        Ok((window, presenter))
     }
 
     /// The window changed size.
@@ -157,6 +210,7 @@ impl GlPresenter {
         &mut self,
         window: &Window,
         frame: &Frame,
+        surface: Option<&GpuPicture>,
         aspect: f32,
         layer: &Layer,
     ) -> Result<()> {
@@ -164,6 +218,21 @@ impl GlPresenter {
         if software {
             self.upload(frame);
         }
+        // A picture in the card's memory is locked for OpenGL; one that
+        // cannot be shown is skipped (the decoder then reads pictures back).
+        #[cfg(windows)]
+        let card = match surface {
+            Some(surface) => match self.lock_surface(surface) {
+                Some(shown) => Some(shown),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        #[cfg(not(windows))]
+        let card = {
+            let _ = surface;
+            None::<(glow::Framebuffer, (i32, i32))>
+        };
         let size = window.inner_size();
         let (out_w, out_h) = (
             i32::try_from(size.width).unwrap_or(0),
@@ -172,7 +241,8 @@ impl GlPresenter {
         if out_w == 0 || out_h == 0 {
             return Ok(());
         }
-        let (src_w, src_h) = self.picture_size(frame);
+        let (src_w, src_h) = card.map_or_else(|| self.picture_size(frame), |(_, size)| size);
+        let read_from = card.map_or(self.framebuffer, |(framebuffer, _)| framebuffer);
         let gl = &self.gl;
         let saved = Saved::capture(gl);
         // SAFETY: the context is current; names are this module's own.
@@ -184,9 +254,9 @@ impl GlPresenter {
             gl.clear(glow::COLOR_BUFFER_BIT);
             if src_w > 0 && src_h > 0 {
                 let (x, y, w, h) = fit(out_w, out_h, aspect);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer));
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read_from));
                 // Window coordinates grow upwards: a top-left picture is flipped.
-                let upright = self.bottom_left && !software;
+                let upright = self.bottom_left && !software && card.is_none();
                 let (dst_y0, dst_y1) = if upright { (y, y + h) } else { (y + h, y) };
                 gl.blit_framebuffer(
                     0,
@@ -210,7 +280,75 @@ impl GlPresenter {
             .swap_buffers(&self.context)
             .context("cannot show the picture");
         saved.restore(&self.gl);
+        #[cfg(windows)]
+        if card.is_some()
+            && let Link::Open(interop, _) = &mut self.link
+        {
+            interop.release();
+        }
         shown
+    }
+
+    /// Locks `surface` for OpenGL and attaches it to a framebuffer to read
+    /// from, with its size; `None` when this graphics card cannot (then the
+    /// decoder reads its pictures back instead).
+    #[cfg(windows)]
+    fn lock_surface(&mut self, surface: &GpuPicture) -> Option<(glow::Framebuffer, (i32, i32))> {
+        if matches!(self.link, Link::Unknown) {
+            let display = self.display.clone();
+            let loader = move |name: &CStr| display.get_proc_address(name).cast();
+            self.link = match Interop::open(&loader, surface).and_then(|interop| {
+                // SAFETY: the context is current.
+                let framebuffer = unsafe { self.gl.create_framebuffer() }.map_err(|e| anyhow!("{e}"))?;
+                Ok((interop, framebuffer))
+            }) {
+                Ok((interop, framebuffer)) => {
+                    tracing::info!("pictures of the video decoder are shown without a copy");
+                    set_interop(true);
+                    Link::Open(interop, framebuffer)
+                }
+                Err(error) => {
+                    tracing::info!("pictures of the video decoder are copied: {error:#}");
+                    set_interop(false);
+                    Link::Failed
+                }
+            };
+        }
+        let Link::Open(interop, framebuffer) = &mut self.link else {
+            return None;
+        };
+        let framebuffer = *framebuffer;
+        let texture = match interop.bind(&self.gl, surface) {
+            Ok(texture) => texture,
+            Err(error) => {
+                tracing::warn!("pictures of the video decoder are copied from now on: {error:#}");
+                set_interop(false);
+                interop.close(&self.gl);
+                self.link = Link::Failed;
+                return None;
+            }
+        };
+        let (width, height) = surface.size();
+        // SAFETY: the context is current; the names are this module's own
+        // and the texture is locked for OpenGL.
+        unsafe {
+            self.gl
+                .bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
+            self.gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                0,
+            );
+        }
+        Some((
+            framebuffer,
+            (
+                i32::try_from(width).unwrap_or(0),
+                i32::try_from(height).unwrap_or(0),
+            ),
+        ))
     }
 
     /// Copies the overlay's panels over the window (uploading the overlay
@@ -310,23 +448,26 @@ impl GlPresenter {
     }
 
     /// Puts a software picture (top row first) into the texture.
-    fn upload(&self, frame: &Frame) {
+    fn upload(&mut self, frame: &Frame) {
+        if self.viewer {
+            self.grow(frame.width, frame.height);
+        }
         let (w, h) = self.picture_size(frame);
         let row = frame.width as usize;
         let (wu, hu) = (usize::try_from(w).unwrap_or(0), usize::try_from(h).unwrap_or(0));
         if wu == 0 || hu == 0 || frame.pixels.len() < row * hu {
             return;
         }
-        let bytes: Vec<u8> = frame
-            .pixels
-            .chunks(row)
-            .take(hu)
-            .flat_map(|line| line[..wu].iter().flat_map(|p| p.to_le_bytes()))
-            .collect();
-        // SAFETY: `bytes` holds `w * h` BGRA pixels.
+        // SAFETY: the pixels are `0x00RRGGBB` words, which in memory are
+        // the bytes of BGRA pixels; the slice holds at least `h` rows of
+        // `row` pixels, and the row length tells OpenGL where each starts.
         unsafe {
+            let bytes =
+                std::slice::from_raw_parts(frame.pixels.as_ptr().cast::<u8>(), frame.pixels.len() * 4);
             self.gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            self.gl
+                .pixel_store_i32(glow::UNPACK_ROW_LENGTH, i32::try_from(row).unwrap_or(0));
             self.gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 0,
@@ -336,8 +477,34 @@ impl GlPresenter {
                 h,
                 glow::BGRA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&bytes)),
+                glow::PixelUnpackData::Slice(Some(bytes)),
             );
+            self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        }
+    }
+
+    /// A viewer's picture may be bigger than the first guess: a texture
+    /// that fits it replaces the old one.
+    fn grow(&mut self, width: u32, height: u32) {
+        let wanted = (
+            i32::try_from(width).unwrap_or(0).max(self.size.0),
+            i32::try_from(height).unwrap_or(0).max(self.size.1),
+        );
+        if wanted == self.size {
+            return;
+        }
+        match create_framebuffer(&self.gl, wanted, false, false) {
+            Ok((framebuffer, texture)) => {
+                // SAFETY: the context is current; the old names are this module's own.
+                unsafe {
+                    self.gl.delete_framebuffer(self.framebuffer);
+                    self.gl.delete_texture(self.texture);
+                }
+                self.framebuffer = framebuffer;
+                self.texture = texture;
+                self.size = wanted;
+            }
+            Err(error) => tracing::warn!(%error, "no room for a bigger picture"),
         }
     }
 
