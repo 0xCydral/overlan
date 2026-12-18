@@ -138,7 +138,10 @@ const LOCKSTEP_MAX_OWED: u32 = 8;
 const LOCKSTEP_START_DELAY: usize = 3;
 /// Longest input delay of a lockstep game (frames).
 const LOCKSTEP_MAX_DELAY: usize = 15;
-/// Frames between two looks at the ping in lockstep.
+/// Frames between two looks at the ping in lockstep, to grow the delay
+/// (a short delay makes the game wait on every frame, so it grows soon).
+const LOCKSTEP_GROW_EVERY: u32 = 6;
+/// Frames between two looks at the ping that may shrink the delay.
 const LOCKSTEP_CHECK_EVERY: u32 = 60;
 /// Checks in a row that must agree before the delay shrinks (it grows at
 /// once).
@@ -480,9 +483,11 @@ impl Rollback {
         // the frames a longer delay adds from the last input added, so a
         // second change before the next input leaves a frame the other
         // PCs never get, and the game waits for it forever.
-        if frame == lockstep.checked_at || frame % i32::try_from(LOCKSTEP_CHECK_EVERY).unwrap_or(60) != 0 {
+        let every = |frames: u32| frame % i32::try_from(frames).unwrap_or(60) == 0;
+        if frame == lockstep.checked_at || !every(LOCKSTEP_GROW_EVERY) {
             return;
         }
+        let may_shrink = every(LOCKSTEP_CHECK_EVERY);
         lockstep.checked_at = frame;
         self.lockstep = Some(lockstep);
         let ping = (0..self.players.len())
@@ -498,6 +503,7 @@ impl Rollback {
         let roomy = lockstep_delay(ping.saturating_add(LOCKSTEP_SHRINK_ROOM_MS), self.frame_rate);
         let change = match wanted.cmp(&lockstep.delay) {
             std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less if !may_shrink => false,
             std::cmp::Ordering::Less if roomy >= lockstep.delay => {
                 lockstep.calmer = 0;
                 false
@@ -507,7 +513,9 @@ impl Rollback {
                 lockstep.calmer >= LOCKSTEP_CALM_CHECKS
             }
             std::cmp::Ordering::Equal => {
-                lockstep.calmer = 0;
+                if may_shrink {
+                    lockstep.calmer = 0;
+                }
                 false
             }
         };
