@@ -271,6 +271,7 @@ impl VideoEncoder {
     }
 
     /// What the picture does with the hardware encoder's references.
+    #[cfg_attr(not(windows), allow(unused_variables))]
     fn plan(&mut self, key: bool, repair: bool, number: u32) -> slots::Step {
         match &self.backend {
             Backend::Cpu(_) => slots::Step::Nothing,
@@ -302,6 +303,7 @@ impl VideoEncoder {
     /// Every viewer decoded the picture `number` that marked a long-term
     /// reference (the decoder's numbers are `idr` and `num`): pictures may
     /// refer to it from now on.
+    #[cfg_attr(not(windows), allow(unused_variables))]
     pub(crate) fn ltr_confirmed(&mut self, number: u32, idr: u32, num: i32) {
         match &mut self.backend {
             Backend::Cpu(cpu) => {
@@ -314,6 +316,7 @@ impl VideoEncoder {
     }
 
     /// The marked reference did not arrive everywhere: another is marked.
+    #[cfg_attr(not(windows), allow(unused_variables))]
     pub(crate) fn ltr_failed(&mut self, number: u32, idr: u32, num: i32) {
         match &mut self.backend {
             Backend::Cpu(cpu) => cpu.ltr_failed(idr, num),
@@ -329,6 +332,7 @@ impl VideoEncoder {
         }
     }
 
+    #[cfg_attr(not(windows), allow(unused_variables))]
     fn encode_pixels(&mut self, pixels: &[u32], key: bool, step: slots::Step) -> Result<(Vec<u8>, bool)> {
         match &mut self.backend {
             Backend::Cpu(cpu) => cpu.encode(pixels, key),

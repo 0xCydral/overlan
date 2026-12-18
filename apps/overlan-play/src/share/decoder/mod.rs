@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-#[cfg(windows)]
-use super::video::Marking;
-use super::video::VideoDecoder;
+use super::video::{Marking, VideoDecoder};
 use crate::libretro::host::Frame;
 
 #[cfg(windows)]
