@@ -334,6 +334,21 @@ impl App {
         }
     }
 
+    /// The size of the OpenGL framebuffer when this viewer is to be drawn
+    /// by OpenGL.
+    fn viewer_gl(&self) -> Option<(u32, u32)> {
+        let Session::View(viewer) = &self.session else {
+            return None;
+        };
+        let geometry = self.av.geometry;
+        viewer.wants_gl().then(|| {
+            (
+                geometry.max_width.max(geometry.base_width),
+                geometry.max_height.max(geometry.base_height),
+            )
+        })
+    }
+
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let geometry = self.av.geometry;
         let (width, height) = (
@@ -365,7 +380,25 @@ impl App {
             self.window = Some(window);
             // The context exists: the core may set up its graphics now.
             hw::context_reset();
+        } else if let Some(max) = self.viewer_gl() {
+            // A viewer with the graphics card's video decoder: its pictures
+            // are shown by OpenGL, without a copy. Without OpenGL it goes on
+            // with the plain window and the card's pictures are read back.
+            match GlPresenter::open_viewer(event_loop, attributes.clone(), max) {
+                Ok((window, presenter)) => {
+                    self.screen = Some(Screen::Gl(Box::new(presenter)));
+                    self.window = Some(window);
+                }
+                Err(error) => {
+                    tracing::info!("no OpenGL window for the viewer: {error:#}");
+                    crate::share::decoder::set_interop(false);
+                    let window = Arc::new(event_loop.create_window(attributes)?);
+                    self.screen = Some(Screen::Soft(Presenter::new(&window)?));
+                    self.window = Some(window);
+                }
+            }
         } else {
+            crate::share::decoder::set_interop(false);
             let window = Arc::new(event_loop.create_window(attributes)?);
             self.screen = Some(Screen::Soft(Presenter::new(&window)?));
             self.window = Some(window);
@@ -869,7 +902,9 @@ impl App {
             let aspect = shown_aspect(geometry, &h.frame);
             match screen {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
-                Screen::Gl(presenter) => presenter.present(window, &h.frame, aspect, layer),
+                Screen::Gl(presenter) => {
+                    presenter.present(window, &h.frame, h.surface.as_ref(), aspect, layer)
+                }
             }
         });
         if let Err(error) = result {

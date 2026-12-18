@@ -57,6 +57,9 @@ pub(crate) type Packet = (u16, Vec<u8>);
 pub(crate) struct Host {
     pixel_format: i32,
     pub(crate) frame: Frame,
+    /// The picture is in the graphics card, not in `frame` (a viewer whose
+    /// video decoder is the card's).
+    pub(crate) surface: Option<crate::share::decoder::Surface>,
     /// A new picture arrived since the flag was last cleared.
     pub(crate) frame_ready: bool,
     /// Pictures the core has handed over so far (a counter: tells whether a
@@ -103,6 +106,7 @@ impl Default for Host {
         Self {
             pixel_format: pixel::RGB1555,
             frame: Frame::default(),
+            surface: None,
             frame_ready: false,
             serial: 0,
             pictures: (0, 0),
