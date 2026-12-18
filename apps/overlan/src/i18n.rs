@@ -24,6 +24,16 @@ impl Lang {
     /// Every language, in the order shown in the language picker.
     pub(crate) const ALL: [Self; 2] = [Self::En, Self::Es];
 
+    /// The short code (`en`, `es`) other programs understand, such as the
+    /// player's `OVERLAN_LANG`.
+    #[must_use]
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Es => "es",
+        }
+    }
+
     /// The name of the language in that language.
     #[must_use]
     pub(crate) const fn native_name(self) -> &'static str {

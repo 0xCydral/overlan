@@ -64,6 +64,46 @@ smoothed frame advantage beyond 0.3 frames), the one ahead slows down by up
 to 12% instead of stopping for whole frames, and the sound is resampled to
 the same pace so it neither starves nor piles up.
 
+Sound output keeps the shortest queue that plays cleanly: the device pulls a
+few milliseconds at a time (on Windows through a shared `IAudioClient3` stream
+with the shortest period the driver offers, 10 ms on many sound cards, 3 ms on
+others; cpal with a small fixed buffer elsewhere), the game pushes a frame at a
+time into a lock-free queue, and the queue is held a margin above what the
+device pulls by bending the resampling rate by at most 0.5% (2.5% for a second
+after a pile-up). For a game on this PC the margin starts at 5 ms, grows by how
+late the sound was after every break and gives back 10% for every 8 s of clean
+sound. A shared game's sound (a viewer) is sized from the jitter of its stream
+instead (`audio/jitter.rs`): each block is compared with the clock (`late =
+arrival - first arrival - sound before it`), the least lateness of the last 6 s
+is the on-time reference, and the queue is built on the 99.9th percentile of
+the lateness above it (decayed with an 8 s half life, so a calm link gives the
+queue back slowly; stalls over 60 ms and a stream's first 3 s are not counted)
+plus 3 ms; a growing jitter bends the rate up to 1.5% to get there before the
+next late block, and a break adds at most 5 ms (10 in all) on top. It needs
+nothing from the sender and works for Opus and ADPCM alike. When the queue does
+run dry the sound fades out and back in instead of clicking. The reference follows a
+step in the stream: if not one block of 300 ms comes within 20 ms of it (the
+host had a gap right after its first block, a game hitched for good), it starts
+over from those blocks. Without that a viewer joining a game that is starting
+up measured every block as ~120 ms late for 6 s, steered a queue of "queue +
+lateness" it did not have and drained it (breaks for the first 5-12 s).
+The viewer logs `play_ms` (host stamp to heard, per sound burst) next to the
+picture's display latency: their difference is the sound's offset from the
+picture (the sound is a little behind, never ahead, on a loaded link). Test
+knobs: `OVERLAN_PLAY_AUDIO_WAV=<path>` (records what the device is given, before
+the volume, and what was queued for it to `<path>.in.wav`),
+`OVERLAN_PLAY_AUDIO_LEGACY=1` (the old network queue), `OVERLAN_PLAY_RATE_WATCH=off`,
+`OVERLAN_PLAY_CPAL_AUDIO=1` (always use cpal), `OVERLAN_PLAY_AUDIO_PERIOD=<frames>`,
+`OVERLAN_PLAY_AUDIO_FILL=<tenths of a period>`, `OVERLAN_PLAY_SHARE_ADPCM=1`
+(behave like v0.14.x in a shared game), `OVERLAN_PLAY_OPUS_MS=<ms>`.
+
+The sound is also the core's clock: Dolphin reports 119.88 fps but mixes a whole
+59.94 Hz frame of sound (800 frames) on every run, so pacing by the report ran the
+game at double speed and made twice the sound the device can play (a queue of 80 ms
+with a 150 ms cut every few frames). After 180 runs above 90 fps, a core that made
+1.8 to 2.2 times the sound its frame rate says (`RateWatch` in `app.rs`) has its
+reported rate halved, for good (also when it reports again).
+
 Every game must start identical: same core build, same game file, same
 core options and no cartridge save (rollback sessions neither load nor
 write saves, except the linked GBAs, which carry every player's save).
@@ -88,9 +128,12 @@ Only the host runs the game (`--host --mode share`); up to the console's
 players minus one join without a copy of the game or an emulator
 (`--join <ip>` alone). Each
 frame the host encodes the picture with OpenH264 (BSD, built from source:
-baseline profile, no frame skipping, key frames every 300 frames and on
-request; a bit rate change keeps the encoder) and the sound with IMA ADPCM, and sends both over UDP to every
-seated viewer. Video frames are cut into datagrams of at most 1100 bytes
+baseline profile, no frame skipping, key frames every 1800 frames and on
+request; a bit rate change keeps the encoder) and the sound with Opus (libopus, BSD, built
+from source: 48 kHz stereo, restricted low-delay mode, 5 ms frames at 112 kbit/s, each datagram
+repeating the frame before it, Opus loss concealment for longer bursts), and sends both over UDP to every
+seated viewer. A viewer announces Opus in the byte after its hello; the host sends IMA ADPCM, as v0.14.x
+did, to every viewer that did not (and v0.14.x hosts and viewers ignore what they do not know). Video frames are cut into datagrams of at most 1100 bytes
 (under the tunnel MTU) and put back together by the viewer. Each frame
 carries XOR parity: fragment *i* belongs to group *i mod g* and every group
 has one parity datagram, so one loss per group is rebuilt without a round
@@ -101,8 +144,9 @@ round trips have passed; only then does the viewer skip to a key frame
 (at once after more than 30 frames missing in a row, a dropped connection,
 whose old pictures are not worth showing).
 Pictures are decoded on a receiving thread and handed to the window as they
-come; lost sound blocks are covered by repeating the last one quietly, then
-silence, so the sound queue never drains on loss. Viewers send
+come, and the sound goes straight from that thread into the sound queue; a lost
+Opus datagram is made up by the next one, longer bursts by Opus itself, and a lost ADPCM block by repeating
+the last one quietly, then silence, so the sound queue never drains on loss. Viewers send
 their buttons every frame; the host feeds them into the game as players 2,
 3 and 4, so no virtual controller driver is involved. Bit rate follows the
 picture size (1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
@@ -112,15 +156,59 @@ loses a picture (repairs not counted), when its smoothed packet loss
 passes 8% or when its packets queue up more than 40 ms twice in a row, and
 climbs 15% after 10 s without loss (0.4x to 1.8x). Viewers report loss and
 queueing (from the host's send stamps) every 500 ms.
+**Repairing a loss without a key frame.** Hosts and viewers that announce the
+recover capability (hello caps bit 2; v0.14.x ones ignore it, and a host
+that does not announce it is answered with key requests as before) repair
+a picture that never came with a *recovery frame*: a small predicted
+frame that refers to a long-term reference every viewer already holds instead of
+to the missing pictures, so no key frame is needed and the picture is whole again about one round
+trip after the loss. How big the recovery frame is depends on how much
+changed since the reference (on synthetic video it is a third of a key
+frame; on busy game scenes it is of the same order, and a key frame under a
+constant bit rate comes out blurrier). The encoder marks a
+long-term reference every 30 frames (OpenH264: `iLTRRefNum`/marking; Media
+Foundation: `CODECAPI_AVEncVideoLTRBufferControl`, `MarkLTRFrame`,
+`UseLTRFrame` on two slots, one holding the confirmed reference while the
+other takes the next mark; the sequence set is patched to allow `frame_num`
+gaps). Each viewer’s decoder reports which picture it marked and the viewer
+tells the host (`LtrMark`, three copies); the host only refers to a mark that
+every recover-capable viewer of the stream confirmed (an unconfirmed one is
+given up after 1.5 s). A viewer that gave up a frame (after 1.8 round trips, at most 0.3 s) asks `Recover` once and, when none arrived within a round trip and 30 ms, asks for a key frame (waiting longer would only lengthen the freeze); a gap of more than 30 pictures is a key frame at once; decoder errors and drivers without long-term
+references (a hardware encoder that refuses the control, or
+`OVERLAN_PLAY_HW_LTR=0`) still use key frames. `OVERLAN_PLAY_SHARE_KEYS_ONLY=1` turns the
+whole thing off (for A/B tests).
+
+Hardware LTR was measured on this PC's AMD encoder (CBR, N64): 2.99 Mbit/s against 3.15 for 0.14.1 on the same encoder, so it stays on for AMD, NVIDIA and Intel (a driver that refuses the control falls back to key frames).
+
+**Viewer decoding.** On Windows a viewer can decode with the graphics card (NVIDIA, AMD or Intel alike) instead of OpenH264: Media Foundation's H.264 decoder in low-latency mode (`MF_LOW_LATENCY`, Direct3D 11 with a shared device, one picture out for each picture in, no wait to reorder: the streams have no B-frames, and recovery frames with long-term references and `frame_num` gaps decode like any other). Pictures stay in the card's memory: a video processor converts the NV12 texture to BGRA (BT.601, limited range, as the CPU path does) and the window, now OpenGL, shows it through `WGL_NV_DX_interop2` without a copy through memory. If the driver refuses the interop the picture is read back and uploaded (still decoded by the card), and any error of the card's decoder (a failed call, no picture for 5 in a row, a size change it cannot follow) hands the stream to OpenH264 at once; the viewer asks for a key picture and shows the stream again within a round trip. The long-term reference marks the host needs are read from the picture's own slice header (`dec_ref_pic_marking`), which a test checks against OpenH264's on a real stream with losses and repairs. `OVERLAN_PLAY_DECODER=cpu|hardware|auto` (default `auto`) picks the decoder: `auto` decodes the first 36 pictures with both, shows the CPU's, and keeps the card's decoder only if it made a picture for every picture, at the same size and the same colours (mean difference of a channel under 6 of 255), faster than the CPU did (a modest CPU or a big picture; at 640x480 on a fast CPU OpenH264 takes 0.6 ms against 1.7 ms for the card, which has to wake up for each picture). `cpu` keeps the plain window of before. `compare` is a test knob that shows the CPU's pictures while checking the card's against them all run long. The advanced panel shows which decoder is at work (`Decodificador`), and the viewer's log line `share viewer figures` has `decoder=`.
+
+**Video encoders.** Whatever encodes, the stream is the same: H.264 Constrained Baseline, one slice, no B-pictures, constant bit rate with a video buffer of about 1.5 pictures, key pictures on request and every 1800 pictures, so 0.14.x viewers decode it as before. The host tries, in order, the maker's own runtime for each graphics card it finds (biggest card first): NVIDIA NVENC (`nvEncodeAPI64.dll`, P3 preset with the ultra low latency tuning), AMD AMF (`amfrt64.dll`, ultra low latency usage), Intel oneVPL / Quick Sync (`libvpl.dll`, or the driver's `libmfxhw64.dll`; fastest target usage, `AsyncDepth` 1, low power when the hardware has it), then Media Foundation's hardware encoder, then OpenH264 on the CPU. All of those runtimes come with the graphics driver and are loaded when needed: nothing of theirs is shipped or linked. NVIDIA and AMD take the picture as an NV12 Direct3D 11 texture converted on the GPU (BT.601 limited range, byte for byte what the CPU conversion gives, a test checks it), so the picture is uploaded once and never read back; Intel gets NV12 in system memory from the CPU conversion. Every encoder has to pass two test pictures (a key picture, Baseline, which OpenH264 decodes) and a long-term reference check (marks, a loss, a repair that must be as clean as the picture before the loss) before it is believed to keep references; one that fails the second goes on without them (key pictures repair). Then the usual 2 s trial (budget 12 ms a picture, never slower than the CPU by the old rule) and the watch afterwards apply to the first choice; any failure, at the start or in the middle of a share, hands over to the next encoder in the list and finally the CPU, with a key picture, without stopping the share, and a failed encoder is not tried again in that run. `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` forces one (`hardware` skips the CPU comparison, a named one uses only that encoder and the CPU if it fails). The host log and the nerd panel show the encoder in use (`encoder=`, e.g. `AMD AMF (AMD Radeon RX 7800 XT)`) and the encode time. Setting an encoder up (a few hundred milliseconds with the tests) never holds the game up: it is built on a worker thread, one at a time, while OpenH264, which starts in milliseconds, sends the first pictures; the hardware encoder takes over from a key picture once it is ready (a viewer's first picture comes sooner, not later). The same goes for a new picture size, a refused bitrate (the old encoder keeps going until the new one is ready) and the next encoder after a failure. `OVERLAN_PLAY_HW_LTR=0` still turns off the long-term references of every hardware encoder.
+
+**Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps sends one picture out of every 2 (`thin_by`): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
+
+**One struggling viewer.** The host normally encodes once for everybody and
+its bit rate follows the worst viewer. When one viewer keeps losing
+pictures (pictures queuing up on the way, alone or with smoothed loss over 8% or repeated troubles: a link that is full; random loss with a flat delay does not count, a lighter stream would not lose fewer pictures and parity and repairs are for it) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
+frame; it is measured, never assumed), the host starts a second, lighter
+OpenH264 stream (every picture, at most 0.5x the bit rate, with a rate of its
+own that follows only the viewers on it) for the struggling viewer and the
+others keep their quality. The viewer follows without being told (both
+streams share the picture numbers), returns to
+the main stream after 20 s without trouble (the hold doubles after each
+return, up to 4 minutes) and the lighter stream stops 5 s after nobody uses
+it. A PC that cannot keep up is never asked to: the lower stream is banned
+for 60 s. Viewers that did not announce the capability (v0.14.x) never move.
+
 Controller ports follow the highest seat taken (multitaps plug in when a
 third player joins). Viewers leave as soon as their seat connection
 closes.
 
 Packets (version 3): `"OS" | version | kind`, then per kind: video (frame,
-index, count, parity group, flags: key and resent, width, height, aspect
+index, count, parity group, flags: key, resent, recovery and lower stream, width, height, aspect
 x1000, send stamp, frame size, data; indexes past `count` are parity),
-audio (seq, sample rate, ADPCM block), input (seq, buttons, send stamp),
-key request, hello (every second), bye, ping and pong (a stamp echoed back:
+audio (seq, sample rate, ADPCM block), Opus audio (seq, send stamp, the newest
+Opus frame and the one before it), input (seq, buttons, send stamp),
+key request, recover (the newest frame seen), long-term reference mark (frame, key period, frame_num), hello (every second; capabilities, one byte: Opus 1, recover 2, lower stream 4), bye, ping and pong (a stamp echoed back:
 both sides show their ping), NACK (frame, missing indexes) and report
 (loss per mille, queueing in ms). The
 host only listens to the addresses that took a seat in its room.
@@ -380,9 +468,29 @@ picks a save file, `--system-dir` the BIOS folder, `--settings` the file
 for the player's own settings. Keys: arrows, Z/X/A/S, Q/W, Enter (Start),
 Backspace (Select); any gamepad works too (read through SDL3: Xbox,
 PlayStation, Switch Pro and Joy-Cons, the Steam Controller and the pads in
-SDL's controller database; with Steam running, Steam may keep the Steam
-Controller to itself). The menu's controls page names the connected
-controllers. F11 toggles full screen; Esc (or
+SDL's controller database and in the community one built into the program,
+`third_party/sdl_gamecontrollerdb`; with Steam running, Steam may keep the
+Steam Controller to itself). The menu's controls page names the connected
+controllers (and a toast says when one is plugged or unplugged).
+
+A controller nobody has mapped (cheap USB pads, odd adapters) is given a
+guessed layout when it appears (face buttons first, then the shoulders, Select
+and Start, the first hat as the d-pad, the first axes as the sticks) and
+plays like any other. "Configurar mando" in the menu (also while watching a
+shared screen) asks for one control after another, with a drawing of the pad,
+Omitir, Terminar y guardar and Cancelar, and also works for known pads (to
+swap A and B, say); the result is kept per controller model in the player's
+settings (`pad_mappings`, SDL mapping strings) and applied at every start, and
+"Restablecer" goes back to the default. Only buttons travel, so nothing of
+this touches the wire format. The pad being set up is ignored by the menu and
+the game meanwhile; the keyboard or another pad drives the screen.
+
+Test knobs: `OVERLAN_PLAY_FAKE_PAD=generic|generic12|nohat|blank|xbox` attaches
+a virtual controller of that kind (SDL virtual joystick; `none` attaches
+nothing), `OVERLAN_PLAY_FAKE_PAD_SCRIPT` makes it press by itself
+(`start_ms:b3|h0.1|a2=-30000:hold_ms;…`, `OVERLAN_PLAY_FAKE_PAD_LOOP` repeats it),
+and with either set every change of the local buttons and of what the core is
+handed, per player, is logged (`local pad changed`, `game input changed`). F11 toggles full screen; Esc (or
 a gamepad's Guide button, or Select and Start together) opens the menu.
 
 ## In the game
@@ -398,9 +506,86 @@ alone. It shows:
 - the waiting room, connection messages (for a few seconds when everyone
   left) and short notices (who joined or left);
 - the menu: resume, volume, sound on or off, shared picture quality (when
-  sharing), show players, full screen, the keyboard controls and quit.
+  sharing), show players, advanced statistics, run-ahead, full screen, the
+  keyboard controls and quit.
   Playing alone the menu pauses the game; playing together it cannot (the
   others go on), so it only takes this player's controls while open.
+
+### Stats for nerds
+
+An advanced panel for the owner and advanced users, hidden by default.
+Ctrl+F3 shows or hides it, F4 switches between the full and the compact
+view (essentials only), and the menu entry "Estadísticas avanzadas" cycles
+no / compact / full. The choice is kept in the settings (`nerd`,
+`nerd_compact`); `OVERLAN_PLAY_NERD=1` (or `compact`) turns it on from the
+start without saving, for tests.
+
+Everything on it is measured, and shows "—" where it does not apply:
+
+- **Juego**: game, console and core name and version, resolution, frames
+  per second against the core's target, the time between frame starts
+  (average and p99), the work a frame took (step, sound, picture and sharing),
+  how late frames start (p50/p99, from the precise clock of `clock.rs`), how
+  old the buttons were at the start, run-ahead (frames, or why it is off),
+  CPU use of the process (100 % = one core), and a graph of the last ~4 s
+  of frame intervals (bars, with the frame budget as a blue line; amber
+  above 1.35 frames, red above 2).
+- **Red**, by way of playing: GGRS (rollback or lockstep) shows each peer's
+  ping and send queue, jitter, input delay, rewinds per second, replayed
+  frames, deepest rewind, stalls and desync checks; the cable shows packets
+  and heartbeats per second and when the other end was last heard; sharing
+  shows the encoder (hardware name or CPU), encode time, bitrate, pictures
+  and key frames per second, each viewer's ping, loss and frames per second,
+  and the repair counters (resent, NACKs, key requests); watching shows
+  pictures shown per second, bitrate, lost/rebuilt/repaired/given-up
+  packets, NACKs, key requests, display latency (average and worst) and
+  decode time. A second graph shows the round trip over 12 s.
+- **Sonido**: device rate, queue against its target, underruns and breaks
+  since the start, and how much the resampling rate is bent.
+- **Overlan**: whether each peer is reached directly, through a relay or
+  through another member. Not available yet (see below).
+
+It costs one boolean test per frame while hidden. Shown, each frame adds
+four numbers to fixed rings and, four times a second, the text is rebuilt
+and the overlay redrawn. Sessions describe themselves with a plain
+`nerd::Insight` of cumulative counters (rates are derived from them in
+`nerd.rs`, nothing is reset behind the logs), and the sound output fills a
+`nerd::AudioStats` (`Audio::stats`), the stable contract for any sound
+implementation. Packet loss for rollback is not exposed by GGRS and shows
+"—". The Overlan path (direct / relay / via a member) needs the route from
+the Overlan service, which Overlan Play does not talk to; the row is a
+placeholder (see the TODO in `nerd.rs`) until the app passes the routes in
+(an argument or `crates/overlan-ipc`).
+
+### Frame timing and run-ahead
+
+`clock.rs` keeps frames on time: the process asks Windows for 1 ms timer
+ticks, turns off power throttling (EcoQoS) and registers the game thread
+with MMCSS ("Games"); the loop wakes 2.5 ms before a frame and waits the
+rest on a high-resolution waitable timer plus a spin of under a millisecond.
+The buttons are read right before the frame, and the picture is presented
+before the work of sharing it. `OVERLAN_PLAY_LEGACY_TIMING=1` turns all of
+it (and run-ahead) off to compare. The log's `speed` line shows how late
+frames started (`late_us` p50/p95/p99) and how old the buttons were
+(`input_age_us`).
+
+Run-ahead (`runahead.rs`, `libretro/shadow.rs`) hides the lag frames of the
+game itself on NES, SNES, Genesis, Game Boy and GBA: after each real frame a
+second copy of the core (a private copy of the core library on its own
+thread) is loaded with the game's state and runs one or two frames with the
+same buttons; its picture is shown. The real core is never touched, so
+sound, saves, rollback and the shared screen are exactly as without it, and
+it cannot desync. How many frames to run ahead is measured live (the second
+core presses a button from the current state and counts the frames until
+the picture changes) and falls back to one. While it runs it compares each
+real frame with the second core's prediction when the buttons did not
+change; a core that cannot be copied exactly turns it off. It also stands
+aside when the real frame plus the extra work take more than 80% of a
+frame (back after 5 s, then 10, 20…). Never for N64, PlayStation,
+GameCube, PS2, DS, Switch, OpenGL cores or the link cable. The menu entry
+turns it off (`run_ahead` in the settings); `OVERLAN_PLAY_RUNAHEAD=<0-2>`
+forces the frames. `--lag-test <script>` (hidden) measures the input lag in
+frames of a game with and without it, headless.
 
 Settings are kept in the `--settings` file (written through a temporary
 file; a damaged one falls back to the defaults).
@@ -426,14 +611,14 @@ Overlan itself will start the player with full arguments.
 | --- | --- |
 | `libretro` | The only `unsafe` code: core loading, the C callbacks (thread-local state), the netpacket calls |
 | `session` | Solo, waiting room, rollback (GGRS), link cable and the self-check |
-| `share` | Screen share: host, viewer, wire format, H.264, ADPCM, quality |
+| `share` | Screen share: host, viewer, wire format, H.264, Opus and ADPCM, quality |
 | `overlay` | The panels drawn over the game, and its text |
 | `settings` | The player's own settings file |
 | `gba` + `native/ol_link.c` | The linked GBAs (mGBA) |
 | `video` | Software scaling into the window (softbuffer), aspect-correct, sharp pixels |
-| `audio` | cpal output with linear resampling and dynamic rate control |
+| `audio` | Sound output: lock-free queue, cubic resampling with dynamic rate control, a queue length that adapts to glitches, WASAPI `IAudioClient3` on Windows (cpal elsewhere) |
 | `input` | Keyboard and gamepads as a libretro joypad mask |
-| `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings |
+| `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings, guessed mappings for unknown pads (`mapping`), the compiled-in controller database (`database`), "Configurar mando" (`wizard`) |
 | `save` | Cartridge saves with a one-time backup |
 | `guide` | The guided console start for testers |
 

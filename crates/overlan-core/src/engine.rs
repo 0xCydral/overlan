@@ -12,7 +12,8 @@ use overlan_crypto::session::random_index;
 use overlan_crypto::sign::verify_move;
 use overlan_crypto::{Initiator, PublicKey, Responder, Session};
 use overlan_proto::control::{
-    ClientMessage, FEATURE_SHORTCUTS, PeerInfo, PeerMessage, RouteReport, ServerMessage, SignedMoveNotice,
+    ClientMessage, FEATURE_PMTU, FEATURE_SHORTCUTS, PeerInfo, PeerMessage, RouteReport, ServerMessage,
+    SignedMoveNotice,
 };
 use overlan_proto::datagram::{
     NAT_PROBE_TOKEN_LEN, PUNCH_NONCE_LEN, nat_probe, write_handshake_init, write_handshake_response,
@@ -20,9 +21,9 @@ use overlan_proto::datagram::{
 };
 use overlan_proto::handshake::{ClientHello, PeerHello, ServerHello};
 use overlan_proto::ipv4::{Delivery, Ipv4Header, Ipv4Net, classify};
-use overlan_proto::limits::MAX_ROUTE_REPORTS;
+use overlan_proto::limits::{MAX_ROUTE_REPORTS, MTU};
 use overlan_proto::payload::{
-    KIND_CONTROL, KIND_FORWARD_TO, KIND_FORWARDED_FROM, KIND_IP, Payload, write_forward,
+    KIND_CONTROL, KIND_FORWARD_TO, KIND_FORWARDED_FROM, KIND_IP, KIND_PROBE, Payload, write_forward,
 };
 use overlan_proto::types::Hosting;
 use overlan_proto::{Datagram, NodeId, PROTOCOL_VERSION, SessionIndex};
@@ -35,6 +36,8 @@ use crate::api::{
     PathPreference, PathRole, PathView, PeerView, Preferences, RouteReason, RouteView, ServerTransport,
     ServerView, SocketId, Transmit, TransportPreference,
 };
+use crate::pmtu::PathMtu;
+use crate::priority;
 use crate::routing::{
     self, Budget, Candidate, FORWARD_COST_MS, RACE_MARGIN_MS, Reason, Route, SWITCH_CONFIRM,
     SWITCH_MARGIN_MS, Stability,
@@ -141,11 +144,21 @@ const SHORTCUT_BACKOFF: Duration = Duration::from_secs(120);
 /// not doubled, which would only crowd a weak uplink.
 const RACE_RATE: f64 = 64.0 * 1024.0;
 const RACE_BURST: f64 = 64.0 * 1024.0;
+/// Insurance copies of small game packets (inputs, voice) on a second path,
+/// per peer. Inputs are a few KB a second, so a burst of loss on one path
+/// never costs a button press, while a flood of small packets is capped.
+const INSURANCE_RATE: f64 = 24.0 * 1024.0;
+const INSURANCE_BURST: f64 = 12.0 * 1024.0;
+/// ...and all peers together, so a large room cannot flood the uplink.
+const INSURANCE_TOTAL_RATE: f64 = 96.0 * 1024.0;
+const INSURANCE_TOTAL_BURST: f64 = 32.0 * 1024.0;
+/// Packets above this size are never copied as insurance.
+const INSURANCE_MAX_PACKET: usize = 512;
 /// Traffic this device forwards for one member as a shortcut.
 const FORWARD_RATE: f64 = 2.0 * 1024.0 * 1024.0;
 const FORWARD_BURST: f64 = 4.0 * 1024.0 * 1024.0;
 /// What this version supports, announced to peers.
-const FEATURES: u32 = FEATURE_SHORTCUTS;
+const FEATURES: u32 = FEATURE_SHORTCUTS | FEATURE_PMTU;
 
 // NAT check.
 const NAT_PROBE_TRIES: u32 = 3;
@@ -194,6 +207,7 @@ impl Via {
 struct Shortcut {
     via: NodeId,
     stats: LinkStats,
+    mtu: PathMtu,
     since: Instant,
     /// Measured faster than the other paths at the end of its trial.
     proven: bool,
@@ -315,6 +329,10 @@ struct Peer {
     /// Where a copy of each packet also goes.
     race: Option<Route>,
     race_budget: Budget,
+    insurance_budget: Budget,
+    /// What each path carries (see `pmtu`).
+    mtu_direct: PathMtu,
+    mtu_relay: PathMtu,
     forward_budget: Budget,
     /// The peer's `FEATURE_*` bits (0 until its hello arrives).
     features: u32,
@@ -370,6 +388,9 @@ impl Peer {
             stability: Stability::default(),
             race: None,
             race_budget: Budget::new(RACE_RATE, RACE_BURST, now),
+            insurance_budget: Budget::new(INSURANCE_RATE, INSURANCE_BURST, now),
+            mtu_direct: PathMtu::new(),
+            mtu_relay: PathMtu::new(),
             forward_budget: Budget::new(FORWARD_RATE, FORWARD_BURST, now),
             features: 0,
             reports: Vec::new(),
@@ -406,6 +427,8 @@ impl Peer {
         self.stability = Stability::default();
         self.race = None;
         self.features = 0;
+        self.mtu_direct = PathMtu::new();
+        self.mtu_relay = PathMtu::new();
         self.doors = None;
     }
 
@@ -472,6 +495,8 @@ pub struct Engine {
     locals: Vec<SocketAddr>,
     hosting: Option<Hosting>,
     latest_move: Option<SignedMoveNotice>,
+    /// Insurance copies of all peers together (see `INSURANCE_RATE`).
+    insurance_total: Budget,
     removed: bool,
     probe_seq: u32,
     /// Last stamp used in an outgoing peer handshake.
@@ -546,6 +571,7 @@ impl Engine {
             locals: Vec::new(),
             hosting: None,
             latest_move: None,
+            insurance_total: Budget::new(INSURANCE_TOTAL_RATE, INSURANCE_TOTAL_BURST, now),
             removed: false,
             probe_seq: 0,
             init_stamp: wall_clock_ms(),
@@ -1281,6 +1307,8 @@ impl Engine {
         self.send_server_plain(&[], now);
         // Direct paths can be opened through the internet now.
         for peer in self.peers.values_mut() {
+            peer.mtu_direct = PathMtu::new();
+            peer.mtu_relay = PathMtu::new();
             if peer.direct.is_none() {
                 peer.next_connect = now;
             }
@@ -2121,6 +2149,7 @@ impl Engine {
             self.send_peer_plain(node, &[], now);
         }
         self.watch_main_path(node, now);
+        self.probe_mtu(node, now);
     }
 
     /// While game traffic flows, probes the path it takes every few hundred
@@ -2392,6 +2421,7 @@ impl Engine {
             peer.shortcut = Some(Shortcut {
                 via,
                 stats: LinkStats::default(),
+                mtu: PathMtu::new(),
                 since: now,
                 proven: false,
             });
@@ -2458,7 +2488,7 @@ impl Engine {
         // working one too: a lost initiation would cost a retry. The second
         // copy is ignored by the peer as a replay.
         let via = self.via_for(peer);
-        let backup = self.backup_via(peer, via);
+        let backup = self.backup_via(peer, via, 0);
         self.init_stamp = self.init_stamp.max(wall_clock_ms()) + 1;
         let hello = PeerHello {
             node_id: my_node,
@@ -2755,6 +2785,7 @@ impl Engine {
             if previous != Some((addr, socket)) {
                 info!(%node, %addr, socket, "direct path established");
                 peer.direct_stats.reset();
+                peer.mtu_direct = PathMtu::new();
                 // Straight to the new path only while the relay has no
                 // numbers yet; otherwise it must prove itself first.
                 if previous.is_none()
@@ -2772,6 +2803,13 @@ impl Engine {
         }
         let plaintext = self.scratch[..len].to_vec();
         let forwarded = matches!(via, Via::Through(_));
+        // A path MTU probe: answer on the path it came by.
+        if let Some((&KIND_PROBE, rest)) = plaintext.split_first() {
+            if let Some(id) = rest.first_chunk::<4>() {
+                self.send_peer_to(node, &PeerMessage::MtuAck(u32::from_le_bytes(*id)), via, now);
+            }
+            return;
+        }
         match Payload::parse(&plaintext) {
             Ok(Payload::Ip(packet)) => self.deliver_ip(node, packet),
             Ok(Payload::Control(bytes)) => {
@@ -2875,6 +2913,13 @@ impl Engine {
                 }
             }
             PeerMessage::OpenDoors => self.maybe_open_doors(node, true, now),
+            PeerMessage::MtuAck(id) => {
+                if let Some(peer) = self.peers.get_mut(&node) {
+                    let _ = peer.mtu_direct.answered(id, now)
+                        || peer.mtu_relay.answered(id, now)
+                        || peer.shortcut.as_mut().is_some_and(|s| s.mtu.answered(id, now));
+                }
+            }
             PeerMessage::Routes(list) => {
                 if let Some(peer) = self.peers.get_mut(&node) {
                     peer.reports = list;
@@ -2911,6 +2956,110 @@ impl Engine {
         (race != self.via_for(peer)).then_some(race)
     }
 
+    /// The largest inner packet `via` is known to carry to `peer`.
+    fn path_limit(peer: &Peer, via: Via) -> usize {
+        if !peer.supports(FEATURE_PMTU) {
+            return usize::from(MTU);
+        }
+        let limit = match via {
+            Via::Direct(..) => peer.mtu_direct.limit(),
+            Via::Relay => peer.mtu_relay.limit(),
+            Via::Through(node) => peer
+                .shortcut
+                .as_ref()
+                .filter(|s| s.via == node)
+                .map_or(MTU, |s| s.mtu.limit()),
+        };
+        usize::from(limit)
+    }
+
+    /// Sends the path MTU probes that are due (see `pmtu`), to members that
+    /// answer them.
+    fn probe_mtu(&mut self, node: NodeId, now: Instant) {
+        let confirmed = self.link.confirmed;
+        let Some(peer) = self.peers.get(&node) else {
+            return;
+        };
+        if peer.session.is_none() || !peer.supports(FEATURE_PMTU) {
+            return;
+        }
+        let direct = peer.direct.map(Via::direct);
+        let shortcut = peer
+            .shortcut
+            .as_ref()
+            .filter(|s| self.shortcut_usable(peer, s.via))
+            .map(|s| Via::Through(s.via));
+        let mut due: Vec<(Via, u32, u16)> = Vec::new();
+        let mut probe_seq = self.probe_seq;
+        let mut fresh = || {
+            probe_seq = probe_seq.wrapping_add(1);
+            probe_seq
+        };
+        let Some(peer) = self.peers.get_mut(&node) else {
+            return;
+        };
+        if let Some(via) = direct
+            && let Some((id, size)) = peer.mtu_direct.poll(now, &mut fresh)
+        {
+            due.push((via, id, size));
+        }
+        if confirmed && let Some((id, size)) = peer.mtu_relay.poll(now, &mut fresh) {
+            due.push((Via::Relay, id, size));
+        }
+        if let Some(via) = shortcut
+            && let Some(s) = peer.shortcut.as_mut()
+            && let Some((id, size)) = s.mtu.poll(now, &mut fresh)
+        {
+            due.push((via, id, size));
+        }
+        self.probe_seq = probe_seq;
+        for (via, id, size) in due {
+            // Same size on the wire as an inner packet of `size` bytes.
+            let mut plaintext = vec![0u8; usize::from(size) + 1];
+            plaintext[0] = KIND_PROBE;
+            plaintext[1..5].copy_from_slice(&id.to_le_bytes());
+            self.encrypt_peer(node, &plaintext, Some(via), now);
+        }
+    }
+
+    /// An inner packet too big for the path it would take: another path
+    /// that carries it, else IP fragments, else an ICMP error that makes the
+    /// sender's operating system use smaller packets.
+    fn send_oversize(&mut self, node: NodeId, packet: &[u8], main: Via, now: Instant) {
+        let Some(peer) = self.peers.get(&node) else {
+            return;
+        };
+        if let Some(other) = self.backup_via(peer, main, packet.len()) {
+            if let Some(datagram) = self.seal_ip(node, packet, now) {
+                self.route_peer_datagram(node, datagram, other, now);
+            }
+            return;
+        }
+        let limit = Self::path_limit(peer, main);
+        if overlan_proto::ipv4::dont_fragment(packet) {
+            let from = peer.info.address;
+            let limit = u16::try_from(limit).unwrap_or(MTU);
+            if let Some(icmp) = overlan_proto::ipv4::icmp_fragmentation_needed(packet, limit, from) {
+                debug!(%node, limit, "packet too big for the path, asking the sender to shrink");
+                self.out.push_back(Output::Tun(icmp));
+            }
+            return;
+        }
+        if let Some(fragments) = overlan_proto::ipv4::fragment(packet, limit) {
+            for fragment in fragments {
+                self.send_ip(node, &fragment, now);
+            }
+        }
+    }
+
+    /// Encrypts an inner packet for `node`.
+    fn seal_ip(&mut self, node: NodeId, packet: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let mut plaintext = Vec::with_capacity(packet.len() + 1);
+        plaintext.push(KIND_IP);
+        plaintext.extend_from_slice(packet);
+        self.seal_peer(node, &plaintext, now)
+    }
+
     fn send_ip(&mut self, node: NodeId, packet: &[u8], now: Instant) {
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
@@ -2921,35 +3070,61 @@ impl Engine {
             }
             return;
         }
-        let mut plaintext = Vec::with_capacity(packet.len() + 1);
-        plaintext.push(KIND_IP);
-        plaintext.extend_from_slice(packet);
-        let Some(datagram) = self.seal_peer(node, &plaintext, now) else {
+        let Some(peer) = self.peers.get(&node) else {
+            return;
+        };
+        let main = self.via_for(peer);
+        if packet.len() > Self::path_limit(peer, main) {
+            self.send_oversize(node, packet, main, now);
+            return;
+        }
+        let Some(datagram) = self.seal_ip(node, packet, now) else {
             return;
         };
         let Some(peer) = self.peers.get(&node) else {
             return;
         };
-        let main = self.via_for(peer);
         // A main path that just missed a probe may have stopped working:
         // packets also take another path until it answers again or is left
         // (within about a second, see `watch_main_path`). Copies stay within
         // the race budget: a probe also goes unanswered on a congested
         // uplink, where doubling a stream would only make things worse.
         let suspect = peer.stats_for(main).is_some_and(|s| s.lost_in_a_row() > 0);
-        let copy = if suspect {
-            self.backup_via(peer, main)
+        // Game inputs (marked) and other small game packets also go over a
+        // second path when there is one, so a burst of loss on one path never
+        // costs a button press (probes are too sparse to tell in advance:
+        // Wi-Fi bursts last a few packets). The first copy to arrive wins and
+        // the other is dropped as a replay. Budgets keep this to a trickle.
+        let class = priority::classify(packet);
+        let insured = packet.len() <= INSURANCE_MAX_PACKET
+            && class.is_fast()
+            && packet.get(16..20) == Some(&peer.info.address.octets()[..]);
+        let race = if suspect { None } else { self.race_via(peer) };
+        let (copy, insurance) = if suspect {
+            (self.backup_via(peer, main, 0), false)
+        } else if race.is_some() {
+            (race, false)
+        } else if insured {
+            (self.backup_via(peer, main, packet.len()), true)
         } else {
-            self.race_via(peer)
+            (None, false)
         };
         let mut copy_allowed = false;
         if let Some(peer) = self.peers.get_mut(&node) {
-            copy_allowed = copy.is_some() && peer.race_budget.take(datagram.len(), now);
+            let budget = if insurance {
+                &mut peer.insurance_budget
+            } else {
+                &mut peer.race_budget
+            };
+            copy_allowed = copy.is_some() && budget.take(datagram.len(), now);
             if now >= peer.active_until {
                 // Traffic starts: watch its path from now on.
                 peer.next_watch = now;
             }
             peer.active_until = now + ACTIVE_FOR;
+        }
+        if copy_allowed && insurance {
+            copy_allowed = self.insurance_total.take(datagram.len(), now);
         }
         if let Some(copy) = copy.filter(|_| copy_allowed) {
             self.route_peer_datagram(node, datagram.clone(), copy, now);
@@ -2957,9 +3132,10 @@ impl Engine {
         self.route_peer_datagram(node, datagram, main, now);
     }
 
-    /// The best working path other than `main`, if any: direct, relay or
-    /// the shortcut, by score (an unmeasured path counts as working).
-    fn backup_via(&self, peer: &Peer, main: Via) -> Option<Via> {
+    /// The best working path other than `main` that carries packets of
+    /// `len` bytes, if any: direct, relay or the shortcut, by score (an
+    /// unmeasured path counts as working).
+    fn backup_via(&self, peer: &Peer, main: Via, len: usize) -> Option<Via> {
         let mut options: Vec<(Via, &LinkStats)> = Vec::with_capacity(3);
         if let Some(direct) = peer.direct {
             options.push((Via::direct(direct), &peer.direct_stats));
@@ -2974,7 +3150,7 @@ impl Engine {
         }
         options
             .into_iter()
-            .filter(|(via, _)| *via != main)
+            .filter(|(via, _)| *via != main && Self::path_limit(peer, *via) >= len)
             .filter_map(|(via, stats)| match routing::score(stats) {
                 Some(routing::UNREACHABLE) => None,
                 score => Some((via, score.unwrap_or(routing::UNREACHABLE - 1))),

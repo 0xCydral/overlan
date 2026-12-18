@@ -26,6 +26,18 @@ pub(crate) fn bits_per_second(size: (u32, u32), scale: f64) -> u32 {
     bps
 }
 
+/// What the decoder says about long-term references after a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Marking {
+    /// Which key frame's period the picture belongs to.
+    pub(crate) idr: u32,
+    /// The picture's own `frame_num`.
+    pub(crate) frame_num: i32,
+    /// The `frame_num` of the picture this one marked as a long-term
+    /// reference, if it marked one.
+    pub(crate) marked: Option<i32>,
+}
+
 /// Decodes the shared pictures.
 pub(crate) struct VideoDecoder {
     decoder: Decoder,
@@ -46,6 +58,30 @@ impl VideoDecoder {
         })
     }
 
+    /// What the picture just decoded says about long-term references.
+    #[allow(unsafe_code)] // the crate has no safe way to read these
+    pub(crate) fn marking(&mut self) -> Marking {
+        use openh264_sys2::{
+            DECODER_OPTION_FRAME_NUM, DECODER_OPTION_IDR_PIC_ID, DECODER_OPTION_LTR_MARKED_FRAME_NUM,
+            DECODER_OPTION_LTR_MARKING_FLAG,
+        };
+        let mut read = |option| {
+            let mut value = 0i32;
+            // SAFETY: these options write one `int` through the pointer.
+            let result = unsafe { self.decoder.raw_api().get_option(option, (&raw mut value).cast()) };
+            (result == 0).then_some(value)
+        };
+        let idr = read(DECODER_OPTION_IDR_PIC_ID).unwrap_or(0);
+        let frame_num = read(DECODER_OPTION_FRAME_NUM).unwrap_or(0);
+        let flag = read(DECODER_OPTION_LTR_MARKING_FLAG).unwrap_or(0);
+        let marked = read(DECODER_OPTION_LTR_MARKED_FRAME_NUM).filter(|_| flag != 0);
+        Marking {
+            idr: u32::try_from(idr).unwrap_or(0),
+            frame_num,
+            marked,
+        }
+    }
+
     /// Decodes one frame's bitstream into `frame` (`0x00RRGGBB`); `false`
     /// when there is no picture (yet).
     pub(crate) fn decode(&mut self, bitstream: &[u8], frame: &mut Frame) -> Result<bool> {
@@ -57,18 +93,20 @@ impl VideoDecoder {
             return Ok(false);
         };
         let (width, height) = yuv.dimensions();
-        self.rgb.resize(width * height * 3, 0);
-        yuv.write_rgb8(&mut self.rgb);
+        // Four bytes a pixel: the repack below is then a plain shuffle the
+        // compiler vectorises.
+        self.rgb.resize(width * height * 4, 0);
+        yuv.write_rgba8(&mut self.rgb);
         frame.width = u32::try_from(width).unwrap_or_default();
         frame.height = u32::try_from(height).unwrap_or_default();
         frame.pixels.clear();
-        frame.pixels.extend(
-            self.rgb
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|&[r, g, b]| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)),
-        );
+        frame
+            .pixels
+            .extend(self.rgb.as_chunks::<4>().0.iter().map(|&pixel| {
+                // Bytes r, g, b, a to 0x00RRGGBB.
+                let p = u32::from_le_bytes(pixel);
+                (p & 0xff00) | ((p & 0xff) << 16) | ((p >> 16) & 0xff)
+            }));
         Ok(true)
     }
 }

@@ -1,12 +1,19 @@
-//! Offline loopback checks. The host, UDP codec, ADPCM and counters are the
-//! real modules. Stand-ins below replace the lobby, UI, core and H.264.
+//! Offline loopback checks. The host, UDP codec, ADPCM, seat input, streams
+//! and counters are the real modules. Stand-ins below replace the lobby, UI,
+//! core, Opus and H.264.
+
+// Only the host's side of the shared modules is compiled here: what the
+// viewer, the menus and the stats panel use is never called.
+#![allow(dead_code)]
 
 use std::cell::Cell;
-use std::io::{self, Result};
+use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
+use encoder::Request;
 use host::ShareHost;
 use libretro::host::Frame;
 use pad::Pad;
@@ -20,18 +27,22 @@ mod exact;
 mod host;
 #[path = "../src/share/input.rs"]
 mod input;
-#[path = "../src/share/repair.rs"]
-mod repair;
-#[path = "../src/share/sender.rs"]
-mod sender;
+#[path = "../src/share/ltr.rs"]
+mod ltr;
+#[path = "../src/share/preference.rs"]
+mod preference;
+#[path = "../src/share/profile.rs"]
+mod profile;
 #[path = "../src/session/speed.rs"]
 mod speed;
 #[path = "../src/share/stats.rs"]
 mod stats;
-#[path = "../src/share/viewer.rs"]
-mod viewer;
+#[path = "../src/share/stream.rs"]
+mod stream;
 #[path = "../src/share/wire.rs"]
 mod wire;
+#[path = "../src/share/wire_v0_14_1.rs"]
+mod wire_v0_14_1;
 
 fn pad(buttons: u16, x: i8) -> Pad {
     Pad {
@@ -50,7 +61,7 @@ struct Desk {
 impl Desk {
     fn new() -> Result<Self> {
         let (joins, rx) = mpsc::channel();
-        let host = ShareHost::start(Room(rx, Cell::new(None)), 0, quality::Quality, "P1")?;
+        let host = ShareHost::start(Room(rx, Cell::new(None)), 0, quality::Quality::Auto, "P1")?;
         let socket = || -> Result<UdpSocket> {
             let s = UdpSocket::bind(("127.0.0.1", 0))?;
             s.connect(("127.0.0.1", PORT.get()))?;
@@ -79,7 +90,7 @@ impl Desk {
                 name: format!("P{player}"),
                 stream: Ok(stream),
             })
-            .map_err(|_| io::Error::other("test lobby closed"))
+            .map_err(|_| anyhow::anyhow!("test lobby closed"))
     }
 
     fn input(&self, index: usize, seq: u32, value: Pad) -> Result<()> {
@@ -426,131 +437,6 @@ fn video(socket: &UdpSocket) -> Result<(wire::Fragment, u8)> {
 }
 
 #[test]
-fn real_viewer_negotiates_then_displays_native_rgb_over_udp() -> Result<()> {
-    use std::net::{Ipv4Addr, TcpListener, TcpStream};
-    let (joins, rx) = mpsc::channel();
-    let mut host = ShareHost::start(Room(rx, Cell::new(None)), 0, quality::Quality, "P1")?;
-    host.set_probe_limit(Duration::MAX);
-    let addr = || SocketAddr::from((Ipv4Addr::LOCALHOST, PORT.get()));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let seat = TcpStream::connect(listener.local_addr()?)?;
-    let mut guest = viewer::ShareViewer::start(addr(), 0, seat)?.with_players("P1", "P2", 2);
-    let (_tx, stream) = mpsc::channel();
-    joins
-        .send(Guest {
-            udp: addr(),
-            player: 2,
-            name: "P2".into(),
-            stream: Ok(stream),
-        })
-        .map_err(|_| io::Error::other("test lobby closed"))?;
-    let (tx, ready) = mpsc::channel();
-    guest.set_waker(Box::new(move || {
-        let _ = tx.send(());
-    }));
-    let until = Instant::now() + Duration::from_secs(2);
-    guest.step(pad(1, 22));
-    loop {
-        // Release while the seat is negotiating. Preserve the initial tap
-        // on the first verified update, but use the newest analog value.
-        guest.step(pad(0, 40));
-        host.poll();
-        if host.pads() == [(2, pad(1, 40))] {
-            break;
-        }
-        assert!(Instant::now() < until, "first tap lost during seat negotiation");
-        std::thread::park_timeout(Duration::from_millis(1));
-    }
-    let pixels = [vec![0x00ff_00ff; 16], vec![0x0011_cc33; 15]].concat().repeat(17);
-    let frame = Frame {
-        width: 31,
-        height: 17,
-        pixels: pixels.clone(),
-        ..Frame::default()
-    };
-    host.send_media(Some((|| Arc::new(frame), 1.33)), 48000.0, &[])?;
-    ready
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(io::Error::other)?;
-    assert!(guest.collect());
-    libretro::host::with(|h| {
-        assert_eq!(h.frame.pixels, pixels);
-        let geo = h.geometry.as_ref().unwrap_or_else(|| panic!("missing geometry"));
-        assert_eq!(
-            (geo.base_width, geo.base_height, geo.max_width, geo.max_height),
-            (31, 17, 31, 17)
-        );
-        assert!((geo.aspect_ratio - 1.33).abs() < 0.001);
-    });
-    guest.step(Pad::default());
-    assert!(matches!(guest.status(), session::Status::Watching { .. }));
-    assert_eq!(guest.players().len(), 2);
-    guest.report_speed(Some(60.0));
-    assert_eq!(guest.speeds().len(), 2);
-    let av = viewer::ShareViewer::initial_av();
-    assert!(av.timing.fps > 0.0 && av.geometry.base_width > 0);
-    drop(guest);
-    host.poll();
-    assert_eq!(host.pads(), []);
-    Ok(())
-}
-
-#[test]
-fn real_viewer_recovers_controls_after_same_address_reseat() -> Result<()> {
-    use std::net::{Ipv4Addr, TcpListener, TcpStream};
-    let (joins, rx) = mpsc::channel();
-    let mut host = ShareHost::start(Room(rx, Cell::new(None)), 0, quality::Quality, "P1")?;
-    host.set_probe_limit(Duration::MAX);
-    let addr = || SocketAddr::from((Ipv4Addr::LOCALHOST, PORT.get()));
-    let host_addr = addr();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let seat = TcpStream::connect(listener.local_addr()?)?;
-    let mut guest = viewer::ShareViewer::start(host_addr, 0, seat)?.with_players("P1", "P2", 2);
-    let viewer_addr = addr();
-    let join = |joins: &mpsc::Sender<Guest>| -> Result<()> {
-        let (_tx, stream) = mpsc::channel();
-        joins
-            .send(Guest {
-                udp: viewer_addr,
-                player: 2,
-                name: "P2".into(),
-                stream: Ok(stream),
-            })
-            .map_err(|_| io::Error::other("test lobby closed"))
-    };
-    join(&joins)?;
-    host.poll();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        guest.step(pad(1, 22));
-        host.poll();
-        if host.pads() == [(2, pad(1, 22))] {
-            break;
-        }
-        assert!(Instant::now() < deadline, "initial seat never bound");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    // The same UDP address rejoins after the viewer accepted the previous
-    // challenge; host replacement invalidates it.
-    join(&joins)?;
-    host.poll();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        guest.step(pad(2, 33));
-        host.poll();
-        if host.pads() == [(2, pad(2, 33))] {
-            break;
-        }
-        assert!(Instant::now() < deadline, "controls did not recover after reseat");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    drop(guest);
-    host.poll();
-    assert_eq!(host.pads(), []);
-    Ok(())
-}
-
-#[test]
 fn all_guests_must_confirm_exact_and_fallback_requires_a_key() -> Result<()> {
     let mut d = Desk::new()?;
     d.host.set_probe_limit(Duration::MAX);
@@ -571,8 +457,7 @@ fn all_guests_must_confirm_exact_and_fallback_requires_a_key() -> Result<()> {
         pixels: vec![0xff00; 21],
         ..Frame::default()
     };
-    d.host
-        .send_media(Some((|| Arc::new(odd.clone()), 1.6)), 48000.0, &[])?;
+    d.host.send_media(Some((&odd, 1.6)), 48000.0, &[])?;
     for guest in &d.guests {
         let (rgb, _) = video(guest)?;
         assert!(rgb.exact && rgb.key);
@@ -673,120 +558,16 @@ fn cached_resends_never_cross_a_seat_generation() -> Result<()> {
 }
 
 #[test]
-fn media_report_tracks_sent_encode_and_capture_times() -> Result<()> {
-    let mut d = Desk::new()?;
-    d.host.set_probe_limit(Duration::MAX);
-    let origin = Instant::now()
-        .checked_sub(Duration::from_millis(5))
-        .ok_or_else(|| io::Error::other("clock cannot represent the past"))?;
-    let frame = picture(1);
-    d.host
-        .send_media_from(Some(origin), Some((|| Arc::new(frame), 0.0)), 48000.0, &[])?;
-    let (fragment, id) = video(&d.guests[0])?;
-    assert_eq!((fragment.frame, id), (1, 1));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let report = loop {
-        let report = d.host.take_media_report();
-        if report.sent == 1 {
-            break report;
-        }
-        assert!(Instant::now() < deadline, "worker report missing");
-        std::thread::yield_now();
-    };
-    assert_eq!(report.sent, 1);
-    assert!(report.capture_to_sent >= Duration::from_millis(5));
-    assert!(report.capture_to_sent >= report.encode_and_send);
-    assert_eq!(d.host.take_media_report(), sender::MediaReport::default());
-    Ok(())
-}
-
-#[test]
-fn blocked_encoder_allows_audio_and_controls_and_keeps_only_latest_raw_frame() -> Result<()> {
-    let mut d = Desk::new()?;
-    d.host.set_quality(quality::Quality);
-    let (started, wait) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
-    let mut first = picture(1);
-    first.gate = Some(Arc::new((started, Mutex::new(blocked))));
-    send(&mut d.host, first)?;
-    wait.recv_timeout(Duration::from_secs(3))
-        .map_err(io::Error::other)?;
-    let mut buf = [0; 1500];
-    for socket in &d.guests {
-        let n = socket.recv(&mut buf)?;
-        assert!(matches!(Packet::decode(&buf[..n]), Some(Packet::Audio { .. })));
-    }
-    d.input(1, 1, pad(4, 2))?;
-    d.host.poll();
-    assert_eq!(d.host.pads()[1], (3, pad(4, 2)));
-    // Reseat P2 while encoding. Its request must survive the older key
-    // picture completing, even if its first pending raw picture is replaced.
-    d.join(0, 2)?;
-    d.host.poll();
-    send(&mut d.host, picture(2))?;
-    send(&mut d.host, picture(3))?;
-    release.send(()).map_err(io::Error::other)?;
-    let (first, id) = video(&d.guests[1])?;
-    assert_eq!((first.frame, first.key, id), (1, true, 1));
-    for socket in &d.guests {
-        let (latest, id) = video(socket)?;
-        assert_eq!((latest.frame, latest.key, id), (2, true, 3));
-    }
-    send(&mut d.host, picture(4))?;
-    for socket in &d.guests {
-        let (next, id) = video(socket)?;
-        assert_eq!((next.frame, next.key, id), (3, false, 4));
-    }
-    d.guests[0].send(
-        &Packet::Nack {
-            frame: 3,
-            missing: vec![0],
-        }
-        .encode(),
-    )?;
-    d.host.poll();
-    let (copy, id) = video(&d.guests[0])?;
-    assert_eq!((copy.frame, copy.resent, id), (3, true, 4));
-    Ok(())
-}
-
-#[test]
-fn shutdown_is_bounded_while_an_encode_is_in_flight() -> Result<()> {
-    let mut d = Desk::new()?;
-    let (started, wait) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
-    let (destroyed, dropped) = mpsc::channel();
-    let mut first = picture(1);
-    first.gate = Some(Arc::new((started, Mutex::new(blocked))));
-    first.destroyed = Some(destroyed);
-    send(&mut d.host, first)?;
-    wait.recv_timeout(Duration::from_secs(3))
-        .map_err(io::Error::other)?;
-    let begin = Instant::now();
-    drop(d);
-    let elapsed = begin.elapsed();
-    assert!(elapsed < Duration::from_secs(2), "shutdown hung for {elapsed:?}");
-    release.send(()).map_err(io::Error::other)?;
-    let thread = dropped
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(io::Error::other)?;
-    assert_ne!(thread, std::thread::current().id());
-    Ok(())
-}
-
-#[test]
 fn empty_encode_retries_key_on_a_still_external_picture() -> Result<()> {
     let mut d = Desk::new()?;
-    let still = Arc::new(picture(0));
-    d.host
-        .send_media(Some((|| Arc::clone(&still), 1.5)), 48000.0, &[])?;
+    let still = picture(0);
+    d.host.send_media(Some((&still, 1.5)), 48000.0, &[])?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while !d.host.wants_key() {
         assert!(Instant::now() < deadline, "key request lost");
         std::thread::yield_now();
     }
-    d.host
-        .send_media(Some((|| Arc::clone(&still), 1.5)), 48000.0, &[])?;
+    d.host.send_media(Some((&still, 1.5)), 48000.0, &[])?;
     for socket in &d.guests {
         let (fragment, id) = video(socket)?;
         assert_eq!((fragment.frame, fragment.key, id), (1, true, 0));
@@ -795,47 +576,14 @@ fn empty_encode_retries_key_on_a_still_external_picture() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn encoder_lives_and_dies_on_the_worker_and_errors_reach_the_host() -> Result<()> {
-    let mut d = Desk::new()?;
-    let (tx, rx) = mpsc::channel();
-    let mut frame = picture(1);
-    frame.destroyed = Some(tx);
-    send(&mut d.host, frame)?;
-    video(&d.guests[0])?;
-    drop(d);
-    let thread = rx.try_recv().map_err(io::Error::other)?;
-    assert_ne!(thread, std::thread::current().id());
-
-    let mut d = Desk::new()?;
-    send(&mut d.host, picture(9))?;
-    assert_eq!(video(&d.guests[0])?.0.frame, 1);
-    send(&mut d.host, picture(255))?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let audio_only = None::<(fn() -> Arc<Frame>, f32)>;
-        if let Err(error) = d.host.send_media(audio_only, 48000.0, &[]) {
-            assert_eq!(error.to_string(), "simulated encoder failure");
-            break;
-        }
-        assert!(Instant::now() < deadline, "missing worker error");
-        std::thread::yield_now();
-    }
-    // The integrated host logs a failed submission and continues playing.
-    send(&mut d.host, picture(10))?;
-    let (fragment, id) = video(&d.guests[0])?;
-    assert_eq!((fragment.frame, fragment.key, id), (2, true, 10));
-    Ok(())
-}
-
 // A controlled scheduling comparison, not a display or WAN measurement.
 // Both runs use the same real UDP receive, input latch and sampling code.
-// The baseline calls the slow codec double inline, without any video I/O.
-// The worker run waits for both video deliveries *after* sampling, so it
-// processes exactly the same number of slow frames without a backlog.
+// The baseline calls the slow codec double directly, without any video I/O.
+// The hosted run sends every picture through the host (which encodes it in
+// the game loop) and waits for both video deliveries *after* sampling.
 #[test]
 fn loopback_send_to_sample() -> Result<()> {
-    for worker in [false, true] {
+    for hosted in [false, true] {
         let mut d = Desk::new()?;
         let mut samples = Vec::new();
         let (mut lost, mut crossed) = (0, 0);
@@ -849,10 +597,11 @@ fn loopback_send_to_sample() -> Result<()> {
                 d.input(index, 2 * tick + 1, Pad::default())?;
                 Ok(start)
             });
-            if worker {
+            if hosted {
                 send(&mut d.host, frame)?;
             } else {
-                inline.encode(&frame, tick == 0)?;
+                let request = if tick == 0 { Request::Key } else { Request::Next };
+                inline.encode_with(&frame, request, tick + 1)?;
             }
             d.host.poll();
             let pads = d.host.pads();
@@ -869,7 +618,7 @@ fn loopback_send_to_sample() -> Result<()> {
                     crossed += 1;
                 }
             }
-            if worker {
+            if hosted {
                 for socket in &d.guests {
                     assert_eq!(video(socket)?.0.frame, tick + 1);
                 }
@@ -878,7 +627,7 @@ fn loopback_send_to_sample() -> Result<()> {
         }
         samples.sort_unstable();
         let p = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
-        let mode = if worker { "worker" } else { "inline" };
+        let mode = if hosted { "hosted" } else { "inline" };
         assert_eq!(samples.len() + lost, 200);
         assert_ne!(samples.len(), 0);
         eprintln!(
@@ -894,51 +643,16 @@ fn loopback_send_to_sample() -> Result<()> {
 }
 
 // Dependency doubles for compiling the host directly with rustc.
-extern crate self as anyhow;
 extern crate self as overlan_lobby;
-extern crate self as rand;
-extern crate self as share;
-extern crate self as tracing;
 
-fn random() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-trait Context {
-    fn with_context(self, message: impl FnOnce() -> String) -> Self;
-}
-impl<T> Context for Result<T> {
-    fn with_context(self, _: impl FnOnce() -> String) -> Self {
-        self
-    }
-}
-
-macro_rules! info {
-    (latency_ms = $value:expr, $skipped:ident, $msg:literal) => { let _ = ($value, $skipped); };
-    (shown = $shown:expr, missed = $missed:expr, $($other:tt)*) => { let _ = ($shown, $missed); };
-    ($($name:ident = $value:expr,)+ ?$p:ident, ?$l:ident, $msg:literal) => { let _ = ($($value,)+ $p, $l); };
-    ($($other:tt)*) => {{}};
-}
-macro_rules! warning {
-    (%$err:ident, $msg:literal) => {
-        eprintln!("{}: {}", $msg, $err)
-    };
-    ($msg:literal) => {
-        eprintln!($msg)
-    };
-}
-macro_rules! debug {
-    (%$err:ident, $($args:tt)*) => {{
-        let _ = &$err;
-    }};
-    ($($args:tt)*) => {{}};
-}
-pub(crate) use {debug, info, warning as warn};
 thread_local! { static PORT: Cell<u16> = const { Cell::new(0) }; }
 fn roomy(socket: &UdpSocket) {
     PORT.set(socket.local_addr().map_or(0, |addr| addr.port()));
+}
+
+/// No test splits viewers into streams or repairs from long-term references.
+fn keys_only() -> bool {
+    false
 }
 
 mod pad {
@@ -968,23 +682,15 @@ impl Room {
 }
 
 #[derive(Debug)]
-struct Listener(mpsc::Receiver<Heard>, std::cell::RefCell<Vec<FrameRate>>);
-trait TestStream {
-    fn events(self) -> Result<mpsc::Receiver<Heard>>;
-}
-impl TestStream for Result<mpsc::Receiver<Heard>> {
-    fn events(self) -> Self {
-        self
-    }
-}
-impl TestStream for std::net::TcpStream {
-    fn events(self) -> Result<mpsc::Receiver<Heard>> {
-        Ok(mpsc::channel().1)
-    }
-}
+/// Heard events, the rates last reported and the notices sent.
+struct Listener(
+    mpsc::Receiver<Heard>,
+    std::cell::RefCell<Vec<FrameRate>>,
+    Vec<String>,
+);
 impl Listener {
-    fn new(stream: impl TestStream) -> Result<Self> {
-        Ok(Self(stream.events()?, std::cell::RefCell::default()))
+    fn new(stream: Result<mpsc::Receiver<Heard>>) -> Result<Self> {
+        Ok(Self(stream?, std::cell::RefCell::default(), Vec::new()))
     }
     fn next(&self) -> Option<Heard> {
         self.0.try_recv().ok()
@@ -992,7 +698,9 @@ impl Listener {
     fn report(&self, rates: Vec<FrameRate>) {
         self.1.replace(rates);
     }
-    fn send(&mut self, _notice: &Notice) -> Result<()> {
+    #[allow(clippy::unnecessary_wraps)] // the lobby's signature
+    fn send(&mut self, notice: &Notice) -> io::Result<()> {
+        self.2.push(format!("{notice:?}"));
         Ok(())
     }
 }
@@ -1029,13 +737,69 @@ impl FrameRate {
     }
 }
 
+mod i18n {
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Key {
+        DefaultPlayerName,
+        QualityAuto,
+        PrefMax,
+        PrefSaver,
+    }
+    pub(crate) fn t(key: Key) -> &'static str {
+        match key {
+            Key::DefaultPlayerName => "Player",
+            Key::QualityAuto => "Automatic",
+            Key::PrefMax => "Best",
+            Key::PrefSaver => "Data saver",
+        }
+    }
+    pub(crate) fn tn(key: Key, n: impl std::fmt::Display) -> String {
+        format!("{} {n}", t(key))
+    }
+}
+
+mod nerd {
+    use std::net::IpAddr;
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) enum Kind {
+        #[default]
+        Solo,
+        ShareHost,
+    }
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct Hosting {
+        pub pictures: u64,
+        pub keys: u64,
+        pub key_requests: u64,
+        pub nacks: u64,
+        pub resent: u64,
+        pub bytes: u64,
+        pub encode_us: u64,
+        pub encodes: u64,
+        pub encoder: Option<String>,
+        pub scale: f64,
+    }
+    #[derive(Debug, Default)]
+    pub(crate) struct Peer {
+        pub number: usize,
+        pub name: String,
+        pub addr: Option<IpAddr>,
+        pub ping_ms: Option<u32>,
+        pub loss_permille: Option<u16>,
+        pub send_queue: Option<usize>,
+    }
+    #[derive(Debug, Default)]
+    pub(crate) struct Insight {
+        pub kind: Kind,
+        pub peers: Vec<Peer>,
+        pub hosting: Option<Hosting>,
+        pub watching: Option<()>,
+    }
+}
+
 mod session {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Status {
-        Connecting,
-        HostLeft,
-        Unstable,
-        Watching { ping_ms: Option<u32> },
         Waiting,
         Sharing { viewers: usize },
     }
@@ -1046,7 +810,6 @@ mod session {
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Signal {
-        Left,
         Me,
         Good { ping_ms: Option<u32> },
         Unstable,
@@ -1061,21 +824,6 @@ mod session {
 }
 
 mod libretro {
-    pub(crate) struct SystemAvInfo {
-        pub geometry: GameGeometry,
-        pub timing: SystemTiming,
-    }
-    pub(crate) struct GameGeometry {
-        pub base_width: u32,
-        pub base_height: u32,
-        pub max_width: u32,
-        pub max_height: u32,
-        pub aspect_ratio: f32,
-    }
-    pub(crate) struct SystemTiming {
-        pub fps: f64,
-        pub sample_rate: f64,
-    }
     #[derive(Default)]
     pub(crate) struct Core {
         pub av: Av,
@@ -1101,6 +849,7 @@ mod libretro {
     }
     #[derive(Default)]
     pub(crate) struct Timing {
+        pub fps: f64,
         pub sample_rate: f64,
     }
     pub(crate) mod host {
@@ -1112,16 +861,11 @@ mod libretro {
             pub width: u32,
             pub height: u32,
             pub pixels: Vec<u32>,
-            pub gate: Option<crate::Gate>,
+            /// How long the codec double takes for this picture.
             pub delay: std::time::Duration,
-            pub destroyed: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
         }
         #[derive(Default)]
         pub(crate) struct Host {
-            pub frame_ready: bool,
-            pub geometry: Option<super::GameGeometry>,
-            pub av_info: Option<super::SystemAvInfo>,
-            pub audio: Vec<i16>,
             pub inputs: [Pad; MAX_PORTS],
             pub frame: Frame,
         }
@@ -1133,10 +877,19 @@ mod libretro {
 }
 
 mod quality {
-    use std::time::{Duration, Instant};
-    pub(crate) const REPORT_FRESH: Duration = Duration::from_secs(3);
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub(crate) struct Quality;
+    use std::time::Instant;
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(crate) enum Quality {
+        #[default]
+        Auto,
+        High,
+        Medium,
+        Low,
+    }
+    impl Quality {
+        #[allow(dead_code)] // the preference tests go through every quality
+        pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::High, Self::Medium, Self::Low];
+    }
     #[derive(Debug)]
     pub(crate) struct Rate {
         quality: Quality,
@@ -1165,50 +918,16 @@ mod quality {
             self.last_report = Some((loss, queued, now));
         }
         pub(crate) fn congested(&self, _: Instant) -> bool {
-            self.last_report.is_some()
+            self.last_report.is_some() || self.last_loss.is_some()
         }
         pub(crate) fn current(&self) -> f64 {
             self.scale
         }
-        #[cfg_attr(feature = "nightly-streaming", allow(dead_code))]
         pub(crate) fn scale(&mut self, _: Instant) -> f64 {
             self.current()
         }
         pub(crate) fn send_every(&self) -> u32 {
             self.every
-        }
-        #[cfg(feature = "nightly-streaming")]
-        pub(crate) fn shared_scale<'a>(
-            &mut self,
-            _: impl IntoIterator<Item = &'a mut ViewerRate>,
-            _: Instant,
-        ) -> f64 {
-            self.scale
-        }
-    }
-    #[cfg(feature = "nightly-streaming")]
-    #[derive(Debug)]
-    pub(crate) struct ViewerRate {
-        rate: Rate,
-    }
-    #[cfg(feature = "nightly-streaming")]
-    impl Default for ViewerRate {
-        fn default() -> Self {
-            Self {
-                rate: Rate::new(Quality),
-            }
-        }
-    }
-    #[cfg(feature = "nightly-streaming")]
-    impl ViewerRate {
-        pub(crate) fn report(&mut self, loss: u16, queued: u16, now: Instant) {
-            self.rate.report(loss, queued, now);
-        }
-        pub(crate) fn loss(&mut self, now: Instant) {
-            self.rate.loss(now);
-        }
-        pub(crate) fn congested(&self, now: Instant) -> bool {
-            self.rate.congested(now)
         }
     }
     pub(crate) fn parity_group(_: u16) -> usize {
@@ -1216,91 +935,97 @@ mod quality {
     }
 }
 
-type Gate = Arc<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>;
-
 mod video {
-    pub(crate) struct VideoDecoder(Vec<u8>);
-    impl VideoDecoder {
-        pub(crate) fn new() -> crate::Result<Self> {
-            let mut bytes = Vec::new();
-            bytes.try_reserve(1).map_err(std::io::Error::other)?;
-            Ok(Self(bytes))
-        }
-        pub(crate) fn decode(&mut self, data: &[u8], _: &mut crate::Frame) -> crate::Result<bool> {
-            self.0.extend_from_slice(data);
-            Err(std::io::Error::other("unexpected H.264 decode"))
-        }
-    }
     pub(crate) fn bits_per_second(_: (u32, u32), _: f64) -> u32 {
         1_200_000
     }
 }
 
+mod opus {
+    pub(crate) const FRAME: usize = 240;
+    /// No viewer here announces Opus: the host keeps ADPCM.
+    #[derive(Debug)]
+    pub(crate) struct Sender;
+    pub(crate) struct Datagram {
+        pub seq: u32,
+        pub frames: Vec<Vec<u8>>,
+    }
+    #[allow(clippy::unused_self)] // the real sender's signatures
+    impl Sender {
+        pub(crate) fn new() -> anyhow::Result<Self> {
+            anyhow::bail!("no Opus in these checks")
+        }
+        pub(crate) fn with_frame(_: usize) -> anyhow::Result<Self> {
+            Self::new()
+        }
+        pub(crate) fn push(&mut self, _: u32, _: &[i16]) -> Vec<Datagram> {
+            Vec::new()
+        }
+    }
+}
+
 mod encoder {
-    use crate::{Result, libretro::host::Frame};
+    use crate::libretro::host::Frame;
+    use anyhow::Result;
+
+    /// What the next picture must be.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Request {
+        Next,
+        Key,
+        Recover,
+    }
+    pub(crate) struct Encoded {
+        pub bitstream: Vec<u8>,
+        pub key: bool,
+        pub recovery: bool,
+    }
+    /// One byte per picture: its first pixel. A first picture whose first
+    /// pixel is 0 comes out empty, as a hardware encoder still warming up.
     #[derive(Debug)]
     pub(crate) struct VideoEncoder {
-        destroyed: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
         first: bool,
-        label: String,
-        // Like a thread-affine hardware codec, this double cannot be sent.
-        local: std::rc::Rc<std::thread::ThreadId>,
     }
-    impl Default for VideoEncoder {
-        fn default() -> Self {
-            Self {
-                destroyed: None,
-                first: true,
-                label: String::from("test"),
-                local: std::rc::Rc::new(std::thread::current().id()),
-            }
-        }
-    }
-    impl Drop for VideoEncoder {
-        fn drop(&mut self) {
-            assert_eq!(*self.local, std::thread::current().id());
-            if let Some(tx) = &self.destroyed {
-                let _ = tx.send(std::thread::current().id());
-            }
-        }
-    }
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)] // the real encoder's signatures
     impl VideoEncoder {
-        pub(crate) fn for_frame(current: Option<Self>, frame: &Frame, _: f64) -> Result<Option<Self>> {
-            if frame.pixels.is_empty() {
-                return Err(std::io::Error::other("missing test pixels"));
-            }
-            Ok(Some(current.unwrap_or_else(|| {
-                let mut encoder = Self::default();
-                encoder.destroyed.clone_from(&frame.destroyed);
-                encoder
-            })))
+        pub(crate) fn for_stream(
+            current: Option<Self>,
+            frame: &Frame,
+            _: f64,
+            _: bool,
+        ) -> Result<Option<Self>> {
+            anyhow::ensure!(!frame.pixels.is_empty(), "missing test pixels");
+            Ok(Some(current.unwrap_or(Self { first: true })))
         }
-        pub(crate) fn label(&self) -> &str {
-            &self.label
+        pub(crate) fn label(&self) -> &'static str {
+            "test"
         }
-        pub(crate) fn encode(&mut self, frame: &Frame, key: bool) -> Result<(Vec<u8>, bool)> {
-            assert_eq!(*self.local, std::thread::current().id());
+        pub(crate) fn recovers(&self) -> bool {
+            false
+        }
+        pub(crate) fn ltr_confirmed(&mut self, _: u32, _: u32, _: i32) {}
+        pub(crate) fn ltr_failed(&mut self, _: u32, _: u32, _: i32) {}
+        pub(crate) fn encode_with(&mut self, frame: &Frame, request: Request, _: u32) -> Result<Encoded> {
             if !frame.delay.is_zero() {
                 std::thread::sleep(frame.delay);
             }
             if std::mem::take(&mut self.first) && frame.pixels[0] == 0 {
-                return Ok((Vec::new(), false));
+                return Ok(Encoded {
+                    bitstream: Vec::new(),
+                    key: false,
+                    recovery: false,
+                });
             }
-            if frame.pixels[0] == 255 {
-                return Err(std::io::Error::other("simulated encoder failure"));
-            }
-            if let Some(gate) = &frame.gate {
-                gate.0.send(()).map_err(std::io::Error::other)?;
-                gate.1
-                    .lock()
-                    .map_err(|_| std::io::Error::other("gate poisoned"))?
-                    .recv_timeout(std::time::Duration::from_secs(3))
-                    .map_err(std::io::Error::other)?;
-            }
-            Ok((
-                vec![u8::try_from(frame.pixels[0]).map_err(std::io::Error::other)?],
-                key,
-            ))
+            Ok(Encoded {
+                bitstream: vec![u8::try_from(frame.pixels[0])?],
+                key: request == Request::Key,
+                recovery: request == Request::Recover,
+            })
+        }
+    }
+    impl Default for VideoEncoder {
+        fn default() -> Self {
+            Self { first: true }
         }
     }
 }

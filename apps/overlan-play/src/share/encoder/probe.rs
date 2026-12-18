@@ -1,0 +1,233 @@
+//! A note left on disk while a native encoder is first opened, because a
+//! driver that crashes the process cannot be caught as an error. If the
+//! program dies inside the driver, the note is still there at the next
+//! start, and that encoder (with that driver version) is skipped; a new
+//! driver version has a new note name, so it is tried again by itself.
+//!
+//! The note exists only during the risky window: from before the first call
+//! into the driver until the encoder passed its test pictures (and the
+//! long-term reference check). Every orderly way out of the window (success,
+//! an error, a panic unwinding) removes it, so only a death inside the
+//! driver leaves one behind.
+//!
+//! The notes live in `<data folder>/play/encoder-probe/<encoder>-<driver>.trying`.
+
+#![cfg_attr(not(windows), allow(dead_code))] // only the tests use it off Windows
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::backend::Kind;
+
+/// A note of another live program younger than this is that program
+/// probing right now, not a crash.
+const IN_FLIGHT: Duration = Duration::from_secs(120);
+
+static DATA: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the notes go: under the folder the settings are kept in.
+pub(crate) fn set_data_dir(dir: &Path) {
+    let _ = DATA.set(dir.to_path_buf());
+}
+
+/// The notes' folder.
+pub(super) fn dir() -> PathBuf {
+    DATA.get()
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("overlan-play"))
+        .join("play")
+        .join("encoder-probe")
+}
+
+/// The file name of the note for `kind` with `driver`: nothing but safe
+/// characters.
+pub(super) fn file_name(kind: Kind, driver: &str) -> String {
+    let driver: String = driver
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    format!("{}-{driver}.trying", kind.name())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// What a note says: the program that wrote it and when.
+fn parse(text: &str) -> (Option<u32>, Option<u64>) {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.trim().parse().ok())
+    };
+    (
+        field("pid=").and_then(|v: u64| u32::try_from(v).ok()),
+        field("since="),
+    )
+}
+
+/// Why `kind` with `driver` is not to be tried, if an earlier run died
+/// while opening it. `alive` tells whether a program is still running.
+pub(super) fn crashed_in(
+    dir: &Path,
+    kind: Kind,
+    driver: &str,
+    alive: impl Fn(u32) -> bool,
+) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(file_name(kind, driver))).ok()?;
+    let (pid, since) = parse(&text);
+    if let Some(pid) = pid {
+        let young = since.is_some_and(|since| now_secs().saturating_sub(since) < IN_FLIGHT.as_secs());
+        // This program's own note, or another one probing at this moment.
+        if pid == std::process::id() || (young && alive(pid)) {
+            return None;
+        }
+    }
+    Some(format!(
+        "an earlier run died while opening it with this driver ({driver}); it is tried again after a driver update, or when {} is deleted",
+        dir.join(file_name(kind, driver)).display()
+    ))
+}
+
+/// The note of a probe in progress; removed when dropped.
+#[derive(Debug)]
+pub(super) struct Probe {
+    path: Option<PathBuf>,
+}
+
+impl Probe {
+    /// Writes the note into `dir`. Without a note (the folder cannot be
+    /// written) the probe goes on unprotected: a failure to write must not
+    /// cost the user the encoder.
+    pub(super) fn begin(dir: &Path, kind: Kind, driver: &str) -> Self {
+        let path = dir.join(file_name(kind, driver));
+        let written = std::fs::create_dir_all(dir).and_then(|()| {
+            std::fs::write(
+                &path,
+                format!("pid={}\nsince={}\n", std::process::id(), now_secs()),
+            )
+        });
+        match written {
+            Ok(()) => Self { path: Some(path) },
+            Err(error) => {
+                tracing::debug!(%error, "cannot leave the encoder probe note");
+                Self { path: None }
+            }
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Whether the program `pid` is running.
+#[cfg(windows)]
+pub(super) fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: plain calls; the handle is closed.
+    #[allow(unsafe_code)]
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &raw mut code).is_ok() && code == STILL_ACTIVE;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // scratch files in tests
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("overlan-probe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn files(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, Iterator::count)
+    }
+
+    #[test]
+    fn names_are_safe_and_tell_the_encoder_and_the_driver() {
+        assert_eq!(file_name(Kind::Amf, "00010001.2a"), "amf-00010001.2a.trying");
+        assert_eq!(file_name(Kind::Nvenc, "../..\\x y"), "nvenc-.._.._x_y.trying");
+        assert_ne!(file_name(Kind::Amf, "1"), file_name(Kind::Amf, "2"));
+        assert_ne!(file_name(Kind::Amf, "1"), file_name(Kind::Vpl, "1"));
+    }
+
+    #[test]
+    fn the_note_is_there_during_the_probe_and_gone_after_it() {
+        let dir = scratch("life");
+        let probe = Probe::begin(&dir, Kind::Nvenc, "d1");
+        assert_eq!(files(&dir), 1);
+        drop(probe);
+        assert_eq!(files(&dir), 0, "an orderly end leaves nothing");
+    }
+
+    #[test]
+    fn a_note_of_a_dead_program_skips_that_encoder_and_driver_only() {
+        let dir = scratch("dead");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file_name(Kind::Amf, "d1")), "pid=1\nsince=1\n").unwrap();
+        let never = |_| false;
+        assert!(crashed_in(&dir, Kind::Amf, "d1", never).is_some());
+        // A new driver, another encoder, or no note: tried.
+        assert!(crashed_in(&dir, Kind::Amf, "d2", never).is_none());
+        assert!(crashed_in(&dir, Kind::Vpl, "d1", never).is_none());
+        assert!(crashed_in(&scratch("none"), Kind::Amf, "d1", never).is_none());
+        // An unreadable note counts too: something died while writing it.
+        std::fs::write(dir.join(file_name(Kind::Vpl, "d1")), "garbage").unwrap();
+        assert!(crashed_in(&dir, Kind::Vpl, "d1", never).is_some());
+    }
+
+    #[test]
+    fn a_probe_in_flight_elsewhere_or_here_is_no_crash() {
+        let dir = scratch("flight");
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join(file_name(Kind::Amf, "d1"));
+        // Another program, alive, a moment ago.
+        std::fs::write(&note, format!("pid=7\nsince={}\n", now_secs())).unwrap();
+        assert!(crashed_in(&dir, Kind::Amf, "d1", |pid| pid == 7).is_none());
+        // The same program, long ago, is gone: a crash.
+        std::fs::write(&note, "pid=7\nsince=1\n").unwrap();
+        assert!(crashed_in(&dir, Kind::Amf, "d1", |pid| pid == 7).is_some());
+        // This very program's note is a probe of its own.
+        std::fs::write(&note, format!("pid={}\nsince=1\n", std::process::id())).unwrap();
+        assert!(crashed_in(&dir, Kind::Amf, "d1", |_| false).is_none());
+    }
+
+    #[test]
+    fn an_unwritable_folder_costs_no_encoder() {
+        let dir = scratch("blocked");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, "x").unwrap();
+        // A folder under a file cannot be made.
+        let probe = Probe::begin(&file.join("below"), Kind::Amf, "d1");
+        assert!(probe.path.is_none());
+    }
+}

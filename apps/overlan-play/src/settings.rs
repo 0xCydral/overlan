@@ -2,13 +2,16 @@
 //! picture's quality and whether the ping and every player's frames per
 //! second are shown.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::share::preference::Preference;
 use crate::share::quality::Quality;
 
 /// Settings the player changes from the in-game menu.
+#[allow(clippy::struct_excessive_bools)] // one switch per menu entry
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Settings {
@@ -18,11 +21,24 @@ pub(crate) struct Settings {
     pub(crate) muted: bool,
     /// The quality of a shared screen.
     pub(crate) quality: Quality,
+    /// The quality this player asks for when watching a shared screen.
+    pub(crate) watch_quality: Preference,
     /// Players and their ping stay on screen while playing together.
     pub(crate) show_players: bool,
     /// Every player's frames per second stay on screen while playing
     /// together.
     pub(crate) show_fps: bool,
+    /// Run-ahead (see `runahead.rs`): consoles that allow it show the
+    /// picture a frame ahead, so the game answers the buttons sooner.
+    pub(crate) run_ahead: bool,
+    /// The advanced "stats for nerds" panel (see `nerd.rs`), hidden unless
+    /// turned on.
+    pub(crate) nerd: bool,
+    /// The panel shows only the essentials.
+    pub(crate) nerd_compact: bool,
+    /// The buttons the player set for a controller ("Configurar mando"), by
+    /// the controller model's GUID: SDL mapping strings.
+    pub(crate) pad_mappings: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -31,8 +47,13 @@ impl Default for Settings {
             volume: 100,
             muted: false,
             quality: Quality::Auto,
+            watch_quality: Preference::Auto,
             show_players: true,
             show_fps: true,
+            run_ahead: true,
+            nerd: false,
+            nerd_compact: false,
+            pad_mappings: BTreeMap::new(),
         }
     }
 }
@@ -102,8 +123,16 @@ mod tests {
             volume: 40,
             muted: true,
             quality: Quality::Low,
+            watch_quality: Preference::Saver,
             show_players: false,
             show_fps: false,
+            run_ahead: false,
+            nerd: true,
+            nerd_compact: true,
+            pad_mappings: BTreeMap::from([(
+                "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa,Pad,a:b1".to_owned(),
+            )]),
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);
@@ -114,6 +143,15 @@ mod tests {
         assert!(
             Settings::load(Some(&path)).show_fps,
             "older settings show the speeds"
+        );
+        assert_eq!(
+            Settings::load(Some(&path)).watch_quality,
+            Preference::Auto,
+            "older settings let the host decide"
+        );
+        assert!(
+            Settings::load(Some(&path)).run_ahead,
+            "older settings keep run-ahead on"
         );
         let _ = std::fs::remove_dir_all(&dir);
         assert!((Settings::default().gain() - 1.0).abs() < f32::EPSILON);

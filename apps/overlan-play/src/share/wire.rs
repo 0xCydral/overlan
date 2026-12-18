@@ -27,20 +27,33 @@ const KIND_PING: u8 = 7;
 const KIND_PONG: u8 = 8;
 const KIND_NACK: u8 = 9;
 const KIND_REPORT: u8 = 10;
-const KIND_CHALLENGE: u8 = 11;
-const KIND_BOUND: u8 = 12;
-const KIND_LEAVE: u8 = 13;
+/// Opus sound. Unknown to v0.14.x, which ignores packets of a kind it does
+/// not know, so it is sent only to viewers that announced they can play it.
+const KIND_AUDIO_OPUS: u8 = 11;
+/// A viewer decoded the frame that marked a long-term reference. Unknown to
+/// v0.14.x, which ignores it (and is never sent it: see [`CAP_RECOVER`]).
+const KIND_LTR_MARK: u8 = 12;
+/// A viewer lost pictures and asks for one that refers to a long-term
+/// reference instead of a whole key frame.
+const KIND_RECOVER: u8 = 13;
+/// A viewer's choice of picture quality ([`Packet::Prefer`]). Unknown to
+/// v0.14.x and v0.15.0, which ignore it (and are never sent it: see
+/// [`CAP_QUALITY`]).
+const KIND_PREFER: u8 = 14;
+/// What the host gives a viewer ([`Packet::StreamState`]): the answer to
+/// [`Packet::Prefer`], repeated about every second and whenever it changes.
+const KIND_STREAM_STATE: u8 = 15;
+
+// Nightly-only kinds live from 0x80 up, so the kinds upstream adds in order
+// (16, 17...) never collide with them. Every released version ignores them.
+const KIND_CHALLENGE: u8 = 0x80;
+const KIND_BOUND: u8 = 0x81;
+const KIND_LEAVE: u8 = 0x82;
 // Old readers ignore unknown kinds instead of feeding RGB data to H.264.
-const KIND_EXACT: u8 = 14;
+const KIND_EXACT: u8 = 0x83;
 // Old readers ignore unknown kinds too: the host only confirms a seat the
 // viewer already echoes.
-const KIND_CONFIRMED: u8 = 15;
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Coding {
-    H264 { key: bool },
-    Exact,
-}
+const KIND_CONFIRMED: u8 = 0x84;
 
 /// Offers append a nonce to the v3 input old hosts already understand.
 /// Only echoing a fresh host challenge confirms both the seat and RGB support.
@@ -55,6 +68,29 @@ pub(crate) enum Binding {
     },
 }
 
+/// What a viewer can do beyond what v0.14.x could, announced in the byte after
+/// [`Packet::Hello`]'s kind (v0.14.x ignores bytes after a `Hello`, and sends
+/// none, which reads as no capabilities here). The packet version stays 3.
+pub(crate) const CAP_OPUS: u8 = 1;
+/// The sender can repair losses without a key frame: a viewer announcing it
+/// reports long-term reference marks and asks for [`Packet::Recover`]; a host
+/// announcing it (in its own `Hello`) answers with recovery pictures.
+pub(crate) const CAP_RECOVER: u8 = 2;
+/// A viewer announcing it follows a lower-rate stream (see [`Fragment::half`]).
+pub(crate) const CAP_PROFILES: u8 = 4;
+/// The sender knows [`Packet::Prefer`] and [`Packet::StreamState`]: a viewer
+/// announcing it can choose its picture quality, a host announcing it honours
+/// the choice and says what each viewer gets.
+pub(crate) const CAP_QUALITY: u8 = 16;
+
+/// [`Packet::StreamState`] flag: the choice cannot be honoured at the moment
+/// (the lighter stream was asked for and the PC cannot encode it).
+pub(crate) const STATE_LIMITED: u8 = 1;
+
+/// Most Opus frames one datagram carries (the newest and the copies of the
+/// ones before it).
+pub(crate) const MAX_OPUS_FRAMES: usize = 4;
+
 /// Size of the video fragment header after the common header.
 pub(crate) const VIDEO_HEADER: usize = 4 + 2 + 2 + 1 + 1 + 2 + 2 + 2 + 4 + 4;
 /// Bitstream bytes in one fragment.
@@ -65,6 +101,11 @@ pub(crate) const MAX_NACK: usize = 256;
 /// Video fragment flags.
 const FLAG_KEY: u8 = 1;
 const FLAG_RESENT: u8 = 2;
+/// The picture refers to a long-term reference, not to the picture before it:
+/// a viewer that lost pictures goes on from here without a key frame.
+const FLAG_RECOVERY: u8 = 4;
+/// A lower-rate stream: only every other picture number is sent in it.
+const FLAG_HALF: u8 = 8;
 
 /// What a video frame looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +116,44 @@ pub(crate) struct Picture {
     pub(crate) aspect_milli: u16,
 }
 
+/// What kind of picture a frame carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the flags of the header
+pub(crate) struct Kind {
+    /// A key picture: nothing before it is needed.
+    pub(crate) key: bool,
+    /// Refers to a long-term reference, not to the picture before it.
+    pub(crate) recovery: bool,
+    /// In a lower-rate stream, where picture numbers step by two.
+    pub(crate) half: bool,
+    /// Raw RGB, not H.264 (see [`KIND_EXACT`]); always a key picture.
+    pub(crate) exact: bool,
+}
+
+impl Kind {
+    /// A key picture or an ordinary one.
+    #[cfg(test)]
+    pub(crate) const fn key(key: bool) -> Self {
+        Self {
+            key,
+            recovery: false,
+            half: false,
+            exact: false,
+        }
+    }
+
+    /// A negotiated exact RGB picture.
+    pub(crate) const EXACT: Self = Self {
+        key: true,
+        recovery: false,
+        half: false,
+        exact: true,
+    };
+}
+
 /// One video fragment's header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the flags of the header
 pub(crate) struct Fragment {
     pub(crate) frame: u32,
     /// Below `count`: data; from `count` on: parity.
@@ -86,6 +163,11 @@ pub(crate) struct Fragment {
     /// Parity fragments of the frame.
     pub(crate) parity: u8,
     pub(crate) key: bool,
+    /// Refers to a long-term reference (see [`FLAG_RECOVERY`]).
+    pub(crate) recovery: bool,
+    /// Belongs to a lower-rate stream, where picture numbers step by two.
+    pub(crate) half: bool,
+    /// Raw RGB of a negotiated exact picture, not H.264 (see [`KIND_EXACT`]).
     pub(crate) exact: bool,
     /// A copy sent again on request.
     pub(crate) resent: bool,
@@ -107,6 +189,15 @@ pub(crate) enum Packet<'a> {
         seq: u32,
         rate: u32,
         data: &'a [u8],
+    },
+    /// Opus sound at 48 kHz stereo: `frames` are consecutive Opus frames
+    /// (oldest first, the last one is `seq`), so a lost datagram is made up
+    /// for by the next one.
+    AudioOpus {
+        seq: u32,
+        /// When the host had made the newest frame's sound ([`wall_ms`]).
+        stamp: u32,
+        frames: Vec<&'a [u8]>,
     },
     /// The viewer's controls (sent every frame; the newest `seq` wins).
     Input {
@@ -130,8 +221,24 @@ pub(crate) enum Packet<'a> {
     },
     /// The viewer lost a frame for good and needs a fresh key frame.
     KeyRequest,
-    /// The viewer is still there.
-    Hello,
+    /// The viewer decoded `frame`, which marked a long-term reference (the
+    /// decoder's own numbers: the key frame period and the marked picture's
+    /// `frame_num`).
+    LtrMark {
+        frame: u32,
+        idr: u32,
+        num: i32,
+    },
+    /// The viewer lost pictures (the newest it heard of is `newest`) and
+    /// asks for a picture that refers to a long-term reference; a key frame
+    /// does as well.
+    Recover {
+        newest: u32,
+    },
+    /// The viewer is still there, and what it can do ([`CAP_OPUS`]...).
+    Hello {
+        caps: u8,
+    },
     /// The viewer leaves.
     Bye,
     /// Asks for a [`Packet::Pong`] with the same stamp (both ways): the
@@ -147,6 +254,23 @@ pub(crate) enum Packet<'a> {
         frame: u32,
         missing: Vec<u16>,
     },
+    /// The viewer's choice of picture quality (`pref`, see
+    /// `share::preference::Preference`), numbered by `seq` so the host's
+    /// answer says which choice it is about.
+    Prefer {
+        pref: u8,
+        seq: u8,
+    },
+    /// What a viewer gets, from the host: the choice it holds for them
+    /// (`pref`, numbered `seq`), the stream they follow (0 main, 1 lighter),
+    /// the host's own quality setting and the `STATE_*` flags.
+    StreamState {
+        pref: u8,
+        seq: u8,
+        stream: u8,
+        quality: u8,
+        flags: u8,
+    },
     /// How the pictures are arriving at a viewer (every half second).
     Report {
         /// Fragments that did not arrive, per thousand.
@@ -158,6 +282,7 @@ pub(crate) enum Packet<'a> {
 }
 
 impl Packet<'_> {
+    #[allow(clippy::too_many_lines)] // one arm per kind of packet
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MAX_PAYLOAD + 32);
         out.extend_from_slice(&MAGIC);
@@ -170,7 +295,12 @@ impl Packet<'_> {
                 out.extend_from_slice(&f.index.to_le_bytes());
                 out.extend_from_slice(&f.count.to_le_bytes());
                 out.push(f.parity);
-                out.push(if f.key { FLAG_KEY } else { 0 } | if f.resent { FLAG_RESENT } else { 0 });
+                out.push(
+                    if f.key { FLAG_KEY } else { 0 }
+                        | if f.resent { FLAG_RESENT } else { 0 }
+                        | if f.recovery { FLAG_RECOVERY } else { 0 }
+                        | if f.half { FLAG_HALF } else { 0 },
+                );
                 out.extend_from_slice(&f.picture.width.to_le_bytes());
                 out.extend_from_slice(&f.picture.height.to_le_bytes());
                 out.extend_from_slice(&f.picture.aspect_milli.to_le_bytes());
@@ -223,7 +353,47 @@ impl Packet<'_> {
                 out.extend_from_slice(&seat.to_le_bytes());
             }
             Self::KeyRequest => out.push(KIND_KEY_REQUEST),
-            Self::Hello => out.push(KIND_HELLO),
+            Self::LtrMark { frame, idr, num } => {
+                out.push(KIND_LTR_MARK);
+                out.extend_from_slice(&frame.to_le_bytes());
+                out.extend_from_slice(&idr.to_le_bytes());
+                out.extend_from_slice(&num.to_le_bytes());
+            }
+            Self::Recover { newest } => {
+                out.push(KIND_RECOVER);
+                out.extend_from_slice(&newest.to_le_bytes());
+            }
+            Self::Prefer { pref, seq } => {
+                out.push(KIND_PREFER);
+                out.extend_from_slice(&[*pref, *seq]);
+            }
+            Self::StreamState {
+                pref,
+                seq,
+                stream,
+                quality,
+                flags,
+            } => {
+                out.push(KIND_STREAM_STATE);
+                out.extend_from_slice(&[*pref, *seq, *stream, *quality, *flags]);
+            }
+            Self::Hello { caps } => {
+                out.push(KIND_HELLO);
+                out.push(*caps);
+            }
+            Self::AudioOpus { seq, stamp, frames } => {
+                out.push(KIND_AUDIO_OPUS);
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&stamp.to_le_bytes());
+                let frames = &frames[..frames.len().min(MAX_OPUS_FRAMES)];
+                #[allow(clippy::cast_possible_truncation)] // at most MAX_OPUS_FRAMES
+                out.push(frames.len() as u8);
+                for frame in frames {
+                    let len = u16::try_from(frame.len()).unwrap_or(u16::MAX);
+                    out.extend_from_slice(&len.to_le_bytes());
+                    out.extend_from_slice(&frame[..usize::from(len)]);
+                }
+            }
             Self::Bye => out.push(KIND_BYE),
             Self::Ping { stamp } => {
                 out.push(KIND_PING);
@@ -256,6 +426,7 @@ impl Packet<'_> {
     }
 
     /// Parses a datagram; anything malformed is `None`.
+    #[allow(clippy::too_many_lines)] // one arm per kind of packet
     pub(crate) fn decode(bytes: &[u8]) -> Option<Packet<'_>> {
         let (header, body) = bytes.split_at_checked(4)?;
         if header[..2] != MAGIC || header[2] != VERSION {
@@ -303,7 +474,44 @@ impl Packet<'_> {
                 stamp: u32_at(10)?,
             },
             KIND_KEY_REQUEST => Packet::KeyRequest,
-            KIND_HELLO => Packet::Hello,
+            KIND_LTR_MARK => Packet::LtrMark {
+                frame: u32_at(0)?,
+                idr: u32_at(4)?,
+                num: i32::from_le_bytes(body.get(8..12)?.try_into().ok()?),
+            },
+            KIND_RECOVER => Packet::Recover { newest: u32_at(0)? },
+            KIND_PREFER => Packet::Prefer {
+                pref: *body.first()?,
+                seq: *body.get(1)?,
+            },
+            KIND_STREAM_STATE => Packet::StreamState {
+                pref: *body.first()?,
+                seq: *body.get(1)?,
+                stream: *body.get(2)?,
+                quality: *body.get(3)?,
+                flags: *body.get(4)?,
+            },
+            KIND_HELLO => Packet::Hello {
+                caps: body.first().copied().unwrap_or(0),
+            },
+            KIND_AUDIO_OPUS => {
+                let count = usize::from(*body.get(8)?);
+                if count == 0 || count > MAX_OPUS_FRAMES {
+                    return None;
+                }
+                let mut frames = Vec::with_capacity(count);
+                let mut at = 9;
+                for _ in 0..count {
+                    let len = usize::from(u16_at(at)?);
+                    frames.push(body.get(at + 2..at + 2 + len)?);
+                    at += 2 + len;
+                }
+                Packet::AudioOpus {
+                    seq: u32_at(0)?,
+                    stamp: u32_at(4)?,
+                    frames,
+                }
+            }
             KIND_BYE => Packet::Bye,
             KIND_PING => Packet::Ping { stamp: u32_at(0)? },
             KIND_PONG => Packet::Pong { stamp: u32_at(0)? },
@@ -367,6 +575,8 @@ fn decode_video(body: &[u8], exact: bool) -> Option<Packet<'_>> {
             parity,
             key: flags & FLAG_KEY != 0,
             resent: flags & FLAG_RESENT != 0,
+            recovery: flags & FLAG_RECOVERY != 0,
+            half: flags & FLAG_HALF != 0,
             picture: Picture {
                 width: u16_at(10)?,
                 height: u16_at(12)?,
@@ -414,7 +624,7 @@ pub(crate) fn parity_for(count: usize, group: usize) -> u8 {
 /// `parity` parity fragments (see the module docs).
 pub(crate) fn fragments(
     frame: u32,
-    coding: Coding,
+    kind: Kind,
     picture: Picture,
     stamp: u32,
     bitstream: &[u8],
@@ -434,8 +644,10 @@ pub(crate) fn fragments(
         index: u16::try_from(index).unwrap_or(u16::MAX),
         count,
         parity,
-        key: !matches!(coding, Coding::H264 { key: false }),
-        exact: matches!(coding, Coding::Exact),
+        key: kind.key,
+        recovery: kind.recovery,
+        half: kind.half,
+        exact: kind.exact,
         resent: false,
         picture,
         stamp,
@@ -548,8 +760,34 @@ mod tests {
                 stamp: 99,
             },
             Packet::KeyRequest,
-            Packet::Hello,
+            Packet::Hello { caps: 0 },
+            Packet::Hello { caps: CAP_OPUS },
+            Packet::Hello {
+                caps: CAP_OPUS | CAP_RECOVER | CAP_PROFILES,
+            },
+            Packet::LtrMark {
+                frame: 4_000_000_000,
+                idr: 3,
+                num: -2,
+            },
+            Packet::Recover { newest: 77 },
+            Packet::Prefer { pref: 2, seq: 255 },
+            Packet::StreamState {
+                pref: 1,
+                seq: 7,
+                stream: 1,
+                quality: 3,
+                flags: STATE_LIMITED,
+            },
+            Packet::Hello {
+                caps: CAP_OPUS | CAP_QUALITY | 0x80,
+            },
             Packet::Bye,
+            Packet::AudioOpus {
+                seq: 9,
+                stamp: 123,
+                frames: vec![&[1, 2, 3], &[], &[4; 200]],
+            },
             Packet::Ping { stamp: 77 },
             Packet::Pong { stamp: u32::MAX },
             Packet::Audio {
@@ -564,6 +802,8 @@ mod tests {
                     count: 2,
                     parity: 1,
                     key: true,
+                    recovery: false,
+                    half: false,
                     exact: false,
                     resent: true,
                     picture: PICTURE,
@@ -619,7 +859,7 @@ mod tests {
 
     #[test]
     fn exact_fragments_require_consistent_sizes_and_key_flags() {
-        let mut chunk = fragments(9, Coding::Exact, PICTURE, 1, &[1, 2, 3], 1).remove(0);
+        let mut chunk = fragments(9, Kind::EXACT, PICTURE, 1, &[1, 2, 3], 1).remove(0);
         mark_resent(&mut chunk);
         assert!(
             matches!(Packet::decode(&chunk), Some(Packet::Video { fragment, .. }) if fragment.exact && fragment.key && fragment.resent)
@@ -633,12 +873,220 @@ mod tests {
     }
 
     #[test]
+    fn nightly_kinds_never_collide_and_are_invisible_to_v0_14_x() {
+        use super::super::wire_v0_14_1 as old;
+        let kinds = [
+            KIND_VIDEO,
+            KIND_AUDIO,
+            KIND_INPUT,
+            KIND_KEY_REQUEST,
+            KIND_HELLO,
+            KIND_BYE,
+            KIND_PING,
+            KIND_PONG,
+            KIND_NACK,
+            KIND_REPORT,
+            KIND_AUDIO_OPUS,
+            KIND_LTR_MARK,
+            KIND_RECOVER,
+            KIND_PREFER,
+            KIND_STREAM_STATE,
+            KIND_CHALLENGE,
+            KIND_BOUND,
+            KIND_LEAVE,
+            KIND_EXACT,
+            KIND_CONFIRMED,
+        ];
+        let mut distinct = kinds.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), kinds.len());
+        let input = |binding| Packet::Input {
+            binding,
+            seq: 7,
+            pad: Pad::default(),
+            stamp: 9,
+        };
+        for packet in [
+            Packet::Challenge { client: 1, seat: 2 },
+            Packet::Confirmed { client: 1, seat: 2 },
+            Packet::Leave { seat: 2 },
+            input(Binding::Bound { client: 1, seat: 2 }),
+        ] {
+            assert!(old::Packet::decode(&packet.encode()).is_none());
+        }
+        let exact = fragments(9, Kind::EXACT, PICTURE, 1, &[1, 2, 3], 1);
+        assert!(old::Packet::decode(&exact[0]).is_none());
+        // An offer is plain input to an older host.
+        assert!(matches!(
+            old::Packet::decode(&input(Binding::Offer(1)).encode()),
+            Some(old::Packet::Input { seq: 7, .. })
+        ));
+    }
+
+    #[test]
+    fn v0_14_x_peers_ignore_what_they_do_not_know_and_still_hear_adpcm() {
+        use super::super::wire_v0_14_1 as old;
+        // The packet version is the same: nothing is refused.
+        assert_eq!(VERSION, 3);
+        // A new viewer's Hello, with its capabilities, is a plain Hello to a
+        // v0.14.x host (which only checks the kind), so the viewer still counts.
+        let hello = Packet::Hello { caps: CAP_OPUS }.encode();
+        assert!(matches!(old::Packet::decode(&hello), Some(old::Packet::Hello)));
+        // A new host's Opus sound is ignored by a v0.14.x viewer.
+        let opus = Packet::AudioOpus {
+            seq: 4,
+            stamp: 1,
+            frames: vec![&[1, 2, 3], &[4, 5]],
+        }
+        .encode();
+        assert!(old::Packet::decode(&opus).is_none());
+        // ADPCM sound is the same bytes in both versions.
+        let adpcm = Packet::Audio {
+            seq: 8,
+            rate: 32_040,
+            data: &[9, 9, 9],
+        }
+        .encode();
+        assert!(matches!(
+            old::Packet::decode(&adpcm),
+            Some(old::Packet::Audio {
+                seq: 8,
+                rate: 32_040,
+                ..
+            })
+        ));
+        assert_eq!(
+            old::Packet::Audio {
+                seq: 8,
+                rate: 32_040,
+                data: &[9, 9, 9],
+            }
+            .encode(),
+            adpcm
+        );
+        // A v0.14.x viewer's Hello has no capabilities.
+        assert_eq!(
+            Packet::decode(&old::Packet::Hello.encode()),
+            Some(Packet::Hello { caps: 0 })
+        );
+        // Every other packet is understood both ways, as before.
+        for packet in [
+            Packet::KeyRequest,
+            Packet::Bye,
+            Packet::Ping { stamp: 5 },
+            Packet::Pong { stamp: 6 },
+        ] {
+            assert!(old::Packet::decode(&packet.encode()).is_some());
+        }
+    }
+
+    #[test]
+    fn quality_packets_are_invisible_to_older_peers_and_truncated_ones_are_refused() {
+        use super::super::wire_v0_14_1 as old;
+        let prefer = Packet::Prefer { pref: 1, seq: 3 }.encode();
+        let state = Packet::StreamState {
+            pref: 1,
+            seq: 3,
+            stream: 0,
+            quality: 0,
+            flags: 0,
+        }
+        .encode();
+        assert!(old::Packet::decode(&prefer).is_none());
+        assert!(old::Packet::decode(&state).is_none());
+        for packet in [&prefer, &state] {
+            assert!(Packet::decode(&packet[..packet.len() - 1]).is_none());
+        }
+        // A capability this version does not know is ignored by both ends.
+        let hello = Packet::Hello {
+            caps: 0x80 | CAP_QUALITY,
+        }
+        .encode();
+        assert!(matches!(old::Packet::decode(&hello), Some(old::Packet::Hello)));
+    }
+
+    #[test]
+    fn recovery_packets_and_flags_are_invisible_to_v0_14_x() {
+        use super::super::wire_v0_14_1 as old;
+        // Kinds v0.14.x does not know are dropped, never taken for something else.
+        for packet in [
+            Packet::LtrMark {
+                frame: 9,
+                idr: 1,
+                num: 30,
+            },
+            Packet::Recover { newest: 12 },
+        ] {
+            assert!(old::Packet::decode(&packet.encode()).is_none());
+        }
+        // The capability byte of a Hello is ignored by it too.
+        let hello = Packet::Hello {
+            caps: CAP_OPUS | CAP_RECOVER | CAP_PROFILES,
+        }
+        .encode();
+        assert!(matches!(old::Packet::decode(&hello), Some(old::Packet::Hello)));
+        // A recovery picture is a plain picture to it: same header, and its
+        // key flag is what it looks at.
+        let kind = Kind {
+            key: false,
+            recovery: true,
+            half: true,
+            exact: false,
+        };
+        let datagrams = fragments(11, kind, PICTURE, 5, &[1, 2, 3, 4], 1);
+        for datagram in &datagrams {
+            let Some(old::Packet::Video { fragment, data }) = old::Packet::decode(datagram) else {
+                panic!("v0.14.x does not read the picture");
+            };
+            assert!(!fragment.key);
+            assert_eq!(fragment.frame, 11);
+            assert!(fragment.size == 4 && (data.len() == 4 || data.len() == 4));
+        }
+        // And what a new peer reads of its own pictures.
+        let Some(Packet::Video { fragment, .. }) = Packet::decode(&datagrams[0]) else {
+            panic!("not video");
+        };
+        assert!(fragment.recovery && fragment.half && !fragment.key);
+        // Marking a copy as sent again keeps the new flags.
+        let mut copy = datagrams[0].clone();
+        mark_resent(&mut copy);
+        let Some(Packet::Video { fragment, .. }) = Packet::decode(&copy) else {
+            panic!("not video");
+        };
+        assert!(fragment.resent && fragment.recovery && fragment.half);
+    }
+
+    #[test]
+    fn malformed_opus_packets_are_ignored() {
+        let good = Packet::AudioOpus {
+            seq: 1,
+            stamp: 2,
+            frames: vec![&[7; 10], &[8; 12]],
+        }
+        .encode();
+        assert!(Packet::decode(&good).is_some());
+        for cut in 0..good.len() {
+            if cut >= good.len() - 1 {
+                continue;
+            }
+            assert_eq!(Packet::decode(&good[..cut]), None, "cut at {cut}");
+        }
+        let mut none = good.clone();
+        none[12] = 0; // no frames
+        assert_eq!(Packet::decode(&none), None);
+        let mut many = good.clone();
+        many[12] = 200;
+        assert_eq!(Packet::decode(&many), None);
+    }
+
+    #[test]
     fn malformed_packets_are_ignored() {
         assert_eq!(Packet::decode(b""), None);
         assert_eq!(Packet::decode(b"XX\x03\x05"), None);
         assert_eq!(Packet::decode(b"OS\x02\x05"), None, "an older version");
         assert_eq!(Packet::decode(b"OS\x03\x03\x00"), None);
-        let datagrams = fragments(1, Coding::H264 { key: false }, PICTURE, 0, &[1, 2, 3], 1);
+        let datagrams = fragments(1, Kind::key(false), PICTURE, 0, &[1, 2, 3], 1);
         let mut video = datagrams[0].clone();
         video[8] = 5; // index past the count and parity
         assert_eq!(Packet::decode(&video), None);
@@ -654,7 +1102,7 @@ mod tests {
     #[test]
     fn datagrams_fit_and_a_resent_copy_is_marked() {
         let bitstream: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        let datagrams = fragments(4, Coding::H264 { key: true }, PICTURE, 7, &bitstream, 2);
+        let datagrams = fragments(4, Kind::key(true), PICTURE, 7, &bitstream, 2);
         assert_eq!(datagrams.len(), 5 + 2);
         assert!(datagrams.iter().all(|d| d.len() <= MAX_PAYLOAD + 4));
         let mut copy = datagrams[1].clone();
@@ -684,7 +1132,7 @@ mod tests {
         let bitstream: Vec<u8> = (0..9000u32).map(|i| (i * 7 % 253) as u8).collect();
         let parity = parity_for(bitstream.len().div_ceil(CHUNK), 3);
         assert_eq!(parity, 3);
-        let datagrams = fragments(1, Coding::H264 { key: false }, PICTURE, 0, &bitstream, parity);
+        let datagrams = fragments(1, Kind::key(false), PICTURE, 0, &bitstream, parity);
         let (mut all, f) = pieces(&datagrams);
         let (count, size) = (usize::from(f.count), f.size as usize);
         // A burst of three in a row: one per group.

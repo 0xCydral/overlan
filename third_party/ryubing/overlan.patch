@@ -1,3 +1,1199 @@
+diff --git a/src/Ryujinx.Common/Overlan/OverlanFrames.cs b/src/Ryujinx.Common/Overlan/OverlanFrames.cs
+new file mode 100644
+index 0000000..1424c0e
+--- /dev/null
++++ b/src/Ryujinx.Common/Overlan/OverlanFrames.cs
+@@ -0,0 +1,282 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.IO.MemoryMappedFiles;
++using System.Threading;
++
++namespace Ryujinx.Common.Overlan
++{
++    /// <summary>
++    /// Hands each finished game picture straight to Overlan Play, which streams it to friends,
++    /// so Overlan Play does not have to capture this emulator's window (which costs about a
++    /// frame and needs the window to be on screen). Only active when Overlan Play passes
++    /// <c>--overlan-frames &lt;name&gt;</c>; without it nothing here is used.
++    /// </summary>
++    /// <remarks>
++    /// Two channels, both named after <c>&lt;name&gt;</c>, a random secret that only the two
++    /// programs know:
++    /// <list type="bullet">
++    /// <item>a shared-memory block <c>Local\olf-&lt;name&gt;</c> (see the layout below) and an auto-reset event
++    /// <c>Local\olf-&lt;name&gt;-ev</c>, set for every picture;</item>
++    /// <item>the controls connection of <see cref="Ryujinx.Input.Overlan.RemotePads"/>, over which this side
++    /// announces how the pictures are handed over (<see cref="MessageSetup"/>).</item>
++    /// </list>
++    /// Header (little endian, 4096 bytes): magic <c>OLFR</c> (u32), version (u32), mode (u32, see
++    /// <see cref="ModeTexture"/>), slots (u32), max width (u32), max height (u32), QPC frequency (u64 at 24),
++    /// latest sequence number (u64 at 32), latest slot (u32 at 40), the slot Overlan Play is reading (u32 at 44,
++    /// <see cref="NoSlot"/> when none). Slot headers of 64 bytes start at 64: sequence (u64, 0 while the slot is
++    /// being written), width (u32), height (u32), stride in bytes (u32), reserved (u32), present time (u64, QPC
++    /// ticks: when the emulator presented the picture), ready time (u64, QPC ticks: when the picture was complete
++    /// in its slot), pixel offset (u64, <see cref="ModePixels"/> only). Pixels are B8G8R8A8, top row first.
++    /// </remarks>
++    public static class OverlanFrames
++    {
++        public const uint Magic = 0x52464C4F; // "OLFR"
++        public const uint Version = 1;
++
++        public const uint ModeTexture = 1;
++        public const uint ModePixels = 2;
++
++        public const int HeaderSize = 4096;
++        public const int SlotHeaderStart = 64;
++        public const int SlotHeaderSize = 64;
++        public const uint NoSlot = 0xFFFF_FFFF;
++
++        public const int OffsetFrequency = 24;
++        public const int OffsetLatestSeq = 32;
++        public const int OffsetLatestSlot = 40;
++        public const int OffsetReading = 44;
++
++        /// <summary>The largest picture handed over; bigger game pictures are scaled down to fit.</summary>
++        public const int MaxWidth = 1280;
++        public const int MaxHeight = 720;
++        public const int Slots = 4;
++
++        /// <summary>Control message, this side to Overlan Play: how pictures are handed over.</summary>
++        public const byte MessageSetup = 1;
++
++        /// <summary>Control message, this side to Overlan Play: no more pictures will come.</summary>
++        public const byte MessageStopped = 2;
++
++        /// <summary>Command, Overlan Play to this side (record with player number 0): hand pixels over instead.</summary>
++        public const byte CommandUsePixels = 1;
++
++        /// <summary>Command, Overlan Play to this side: stop handing pictures over.</summary>
++        public const byte CommandStop = 2;
++
++        /// <summary>Command, Overlan Play to this side: a texture for a slot (record byte 2: slot, bytes 8 to 15: NT handle in this process).</summary>
++        public const byte CommandTexture = 3;
++
++        private static readonly object _lock = new();
++        private static readonly List<byte[]> _outbox = [];
++        private static byte[] _setup;
++
++        /// <summary>Set whenever there is something in the outbox.</summary>
++        public static readonly AutoResetEvent OutboxReady = new(false);
++        private static Action<byte[]> _commandHandler;
++
++        /// <summary>The secret name given by Overlan Play; null when pictures are not handed over.</summary>
++        public static string Name { get; private set; }
++
++        public static bool Enabled => Name != null;
++
++        /// <summary>Set once Overlan Play said to stop (or the hand-over failed for good).</summary>
++        public static volatile bool Stopped;
++
++        public static void Start(string name)
++        {
++            if (!string.IsNullOrEmpty(name) && name.Length <= 64 && IsSafe(name))
++            {
++                Name = name;
++            }
++        }
++
++        private static bool IsSafe(string name)
++        {
++            foreach (char c in name)
++            {
++                if (!char.IsAsciiLetterOrDigit(c))
++                {
++                    return false;
++                }
++            }
++
++            return true;
++        }
++
++        public static string MemoryName(uint generation) => @"Local\olf-" + Name + "-" + generation;
++
++        public static string EventName(uint generation) => @"Local\olf-" + Name + "-ev-" + generation;
++
++        /// <summary>Messages sent over the controls connection: one at a time, in order.</summary>
++        public static byte[] Message(byte type, ReadOnlySpan<byte> payload)
++        {
++            byte[] message = new byte[4 + payload.Length];
++
++            message[0] = type;
++            message[2] = (byte)payload.Length;
++            message[3] = (byte)(payload.Length >> 8);
++            payload.CopyTo(message.AsSpan(4));
++
++            return message;
++        }
++
++        /// <summary>Announces how pictures are handed over; sent again whenever the connection is made anew.</summary>
++        public static void Announce(byte[] setup)
++        {
++            lock (_lock)
++            {
++                _setup = setup;
++                _outbox.Add(setup);
++            }
++
++            OutboxReady.Set();
++        }
++
++        public static void Send(byte[] message)
++        {
++            lock (_lock)
++            {
++                _outbox.Add(message);
++            }
++
++            OutboxReady.Set();
++        }
++
++        /// <summary>Messages to send now (after a new connection: the setup again first).</summary>
++        public static List<byte[]> TakeOutbox(bool fresh)
++        {
++            lock (_lock)
++            {
++                List<byte[]> taken = [.. _outbox];
++
++                _outbox.Clear();
++
++                if (fresh && _setup != null && !taken.Contains(_setup))
++                {
++                    taken.Insert(0, _setup);
++                }
++
++                return taken;
++            }
++        }
++
++        public static bool HasOutbox
++        {
++            get
++            {
++                lock (_lock)
++                {
++                    return _outbox.Count > 0;
++                }
++            }
++        }
++
++        /// <summary>Called from the controls connection when Overlan Play sends a command.</summary>
++        public static void SetCommandHandler(Action<byte[]> handler)
++        {
++            lock (_lock)
++            {
++                _commandHandler = handler;
++            }
++        }
++
++        public static void Command(byte[] record)
++        {
++            Action<byte[]> handler;
++
++            lock (_lock)
++            {
++                handler = _commandHandler;
++            }
++
++            handler?.Invoke(record);
++        }
++    }
++
++    /// <summary>The shared-memory block and event of <see cref="OverlanFrames"/>, written by this side.</summary>
++    public sealed unsafe class OverlanFrameBlock : IDisposable
++    {
++        private readonly MemoryMappedFile _file;
++        private readonly MemoryMappedViewAccessor _view;
++        private readonly byte* _base;
++        private readonly EventWaitHandle _event;
++
++        public int Slots { get; }
++
++        public OverlanFrameBlock(uint generation, uint mode, int slots, long pixelBytesPerSlot, long frequency)
++        {
++            Slots = slots;
++
++            long size = OverlanFrames.HeaderSize + (mode == OverlanFrames.ModePixels ? pixelBytesPerSlot * slots : 0);
++
++            _file = MemoryMappedFile.CreateNew(OverlanFrames.MemoryName(generation), size, MemoryMappedFileAccess.ReadWrite, MemoryMappedFileOptions.None, HandleInheritability.None);
++            _view = _file.CreateViewAccessor(0, size, MemoryMappedFileAccess.ReadWrite);
++
++            byte* pointer = null;
++
++            _view.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
++            _base = pointer;
++
++            _event = new EventWaitHandle(false, EventResetMode.AutoReset, OverlanFrames.EventName(generation));
++
++            *(uint*)(_base + 0) = OverlanFrames.Magic;
++            *(uint*)(_base + 4) = OverlanFrames.Version;
++            *(uint*)(_base + 8) = mode;
++            *(uint*)(_base + 12) = (uint)slots;
++            *(uint*)(_base + 16) = OverlanFrames.MaxWidth;
++            *(uint*)(_base + 20) = OverlanFrames.MaxHeight;
++            *(long*)(_base + OverlanFrames.OffsetFrequency) = frequency;
++            *(uint*)(_base + OverlanFrames.OffsetLatestSlot) = OverlanFrames.NoSlot;
++            *(uint*)(_base + OverlanFrames.OffsetReading) = OverlanFrames.NoSlot;
++
++            for (int i = 0; i < slots; i++)
++            {
++                *(long*)SlotHeader(i) = 0;
++                *(long*)(SlotHeader(i) + 40) = OverlanFrames.HeaderSize + (long)i * pixelBytesPerSlot;
++            }
++        }
++
++        private byte* SlotHeader(int slot) => _base + OverlanFrames.SlotHeaderStart + (long)slot * OverlanFrames.SlotHeaderSize;
++
++        /// <summary>Where the pixels of a slot are (pixel mode).</summary>
++        public byte* Pixels(int slot) => _base + *(long*)(SlotHeader(slot) + 40);
++
++        /// <summary>The slot Overlan Play is reading right now, if any.</summary>
++        public uint Reading => Volatile.Read(ref *(uint*)(_base + OverlanFrames.OffsetReading));
++
++        public uint LatestSlot => Volatile.Read(ref *(uint*)(_base + OverlanFrames.OffsetLatestSlot));
++
++        /// <summary>Marks a slot as being written (readers drop what they read from it).</summary>
++        public void Begin(int slot)
++        {
++            Volatile.Write(ref *(long*)SlotHeader(slot), 0);
++        }
++
++        /// <summary>Publishes a finished picture and wakes Overlan Play.</summary>
++        public void Publish(int slot, long sequence, int width, int height, int stride, long presentTicks, long readyTicks)
++        {
++            byte* header = SlotHeader(slot);
++
++            *(uint*)(header + 8) = (uint)width;
++            *(uint*)(header + 12) = (uint)height;
++            *(uint*)(header + 16) = (uint)stride;
++            *(long*)(header + 24) = presentTicks;
++            *(long*)(header + 32) = readyTicks;
++
++            Volatile.Write(ref *(long*)header, sequence);
++            *(uint*)(_base + OverlanFrames.OffsetLatestSlot) = (uint)slot;
++            Volatile.Write(ref *(long*)(_base + OverlanFrames.OffsetLatestSeq), sequence);
++
++            _event.Set();
++        }
++
++        public void Dispose()
++        {
++            _view.SafeMemoryMappedViewHandle.ReleasePointer();
++            _view.Dispose();
++            _file.Dispose();
++            _event.Dispose();
++        }
++    }
++}
+diff --git a/src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs b/src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs
+new file mode 100644
+index 0000000..1c4a7f7
+--- /dev/null
++++ b/src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs
+@@ -0,0 +1,790 @@
++using Ryujinx.Common.Logging;
++using Ryujinx.Common.Overlan;
++using Ryujinx.Graphics.GAL;
++using Silk.NET.Vulkan;
++using System;
++using System.Collections.Concurrent;
++using System.Diagnostics;
++using System.Runtime.InteropServices;
++using System.Threading;
++using Buffer = Silk.NET.Vulkan.Buffer;
++using Format = Silk.NET.Vulkan.Format;
++
++namespace Ryujinx.Graphics.Vulkan
++{
++    /// <summary>
++    /// Copies every presented game picture, scaled to the size it is streamed at, into images that
++    /// Overlan Play reads directly, so that it does not have to capture the window (see
++    /// <see cref="OverlanFrames"/>). Two ways, tried in this order:
++    /// <list type="number">
++    /// <item><b>Shared texture</b>: Overlan Play creates Direct3D 11 textures (on this GPU, whose LUID is announced)
++    /// and passes their NT handles in; they are imported here (<c>VK_KHR_external_memory_win32</c>,
++    /// D3D11 texture handles, which every desktop GPU can import) and the picture is blitted straight into them,
++    /// so it never touches system memory on this side.</item>
++    /// <item><b>Pixels</b>: the picture is copied to host memory and from there into the shared-memory block.
++    /// Used when the GPU cannot import the textures, and when Overlan Play cannot create them.</item>
++    /// </list>
++    /// A picture is handed over once the GPU finished the copy (a fence, waited for on a thread of its own, so the
++    /// emulator never waits for it), with the time it was presented at.
++    /// </summary>
++    unsafe class OverlanFrameExporter : IDisposable
++    {
++        private const Format ExportFormat = Format.B8G8R8A8Unorm;
++        private const uint DxgiFormatB8G8R8A8 = 87;
++
++        // Transfer is what the copy needs; sampled and color attachment make the image one Direct3D 11 can map to a texture.
++        private const ImageUsageFlags ExportUsage = ImageUsageFlags.TransferDstBit | ImageUsageFlags.TransferSrcBit | ImageUsageFlags.SampledBit | ImageUsageFlags.ColorAttachmentBit;
++
++        private sealed class Slot
++        {
++            public Image Image;
++            public DeviceMemory Memory;
++            public CommandBuffer Commands;
++            public Fence Fence;
++            public Buffer Buffer;
++            public DeviceMemory BufferMemory;
++            public byte* Mapped;
++            public volatile bool InFlight;
++        }
++
++        private readonly record struct Job(int Slot, long Sequence, int Width, int Height, long PresentTicks);
++
++        private readonly VulkanRenderer _gd;
++        private readonly Device _device;
++        private readonly PhysicalDevice _physicalDevice;
++        private readonly CommandPool _pool;
++        private readonly Slot[] _slots = new Slot[OverlanFrames.Slots];
++        private readonly ConcurrentDictionary<int, long> _handles = new();
++        private readonly BlockingCollection<Job> _jobs = [];
++        private readonly Thread _worker;
++
++        private OverlanFrameBlock _block;
++        private uint _mode;
++        private uint _generation;
++        private long _sequence;
++        private int _next;
++        private bool _texturesReady;
++        private volatile bool _usePixels;
++        private volatile bool _disposed;
++        private bool _failed;
++
++        private long _exported;
++        private long _skipped;
++        private long _lastLog = Stopwatch.GetTimestamp();
++
++        public static OverlanFrameExporter TryCreate(VulkanRenderer gd, Device device, PhysicalDevice physicalDevice)
++        {
++            if (!OverlanFrames.Enabled)
++            {
++                return null;
++            }
++
++            try
++            {
++                return new OverlanFrameExporter(gd, device, physicalDevice);
++            }
++            catch (Exception exception)
++            {
++                Logger.Warning?.Print(LogClass.Gpu, $"Overlan frames: not handing pictures over ({exception.Message})");
++
++                return null;
++            }
++        }
++
++        private OverlanFrameExporter(VulkanRenderer gd, Device device, PhysicalDevice physicalDevice)
++        {
++            _gd = gd;
++            _device = device;
++            _physicalDevice = physicalDevice;
++
++            CommandPoolCreateInfo poolInfo = new()
++            {
++                SType = StructureType.CommandPoolCreateInfo,
++                Flags = CommandPoolCreateFlags.ResetCommandBufferBit,
++                QueueFamilyIndex = gd.QueueFamilyIndex,
++            };
++
++            gd.Api.CreateCommandPool(device, in poolInfo, null, out _pool).ThrowOnError();
++
++            if (CanImportTextures())
++            {
++                SetUpTextures();
++            }
++            else
++            {
++                SetUpPixels();
++            }
++
++            OverlanFrames.SetCommandHandler(OnCommand);
++
++            _worker = new Thread(Work)
++            {
++                Name = "Overlan.FrameExport",
++                IsBackground = true,
++            };
++
++            _worker.Start();
++        }
++
++        private void OnCommand(byte[] record)
++        {
++            switch (record[1])
++            {
++                case OverlanFrames.CommandUsePixels:
++                    _usePixels = true;
++                    break;
++                case OverlanFrames.CommandStop:
++                    OverlanFrames.Stopped = true;
++                    break;
++                case OverlanFrames.CommandTexture:
++                    _handles[record[2]] = BitConverter.ToInt64(record, 8);
++                    break;
++            }
++        }
++
++        /// <summary>Whether this GPU imports Direct3D 11 textures as the images the pictures are copied into.</summary>
++        private bool CanImportTextures()
++        {
++            if (!_gd.HasDeviceExtension("VK_KHR_external_memory_win32"))
++            {
++                Logger.Info?.Print(LogClass.Gpu, "Overlan frames: no VK_KHR_external_memory_win32");
++
++                return false;
++            }
++
++            PhysicalDeviceExternalImageFormatInfo external = new()
++            {
++                SType = StructureType.PhysicalDeviceExternalImageFormatInfo,
++                HandleType = ExternalMemoryHandleTypeFlags.D3D11TextureBit,
++            };
++
++            PhysicalDeviceImageFormatInfo2 info = new()
++            {
++                SType = StructureType.PhysicalDeviceImageFormatInfo2,
++                PNext = &external,
++                Format = ExportFormat,
++                Type = ImageType.Type2D,
++                Tiling = ImageTiling.Optimal,
++                Usage = ExportUsage,
++            };
++
++            ExternalImageFormatProperties externalProperties = new()
++            {
++                SType = StructureType.ExternalImageFormatProperties,
++            };
++
++            ImageFormatProperties2 properties = new()
++            {
++                SType = StructureType.ImageFormatProperties2,
++                PNext = &externalProperties,
++            };
++
++            Result result = _gd.Api.GetPhysicalDeviceImageFormatProperties2(_physicalDevice, &info, &properties);
++            ExternalMemoryFeatureFlags features = externalProperties.ExternalMemoryProperties.ExternalMemoryFeatures;
++
++            Logger.Info?.Print(LogClass.Gpu, $"Overlan frames: D3D11 textures: {result}, {features}");
++
++            return result == Result.Success &&
++                features.HasFlag(ExternalMemoryFeatureFlags.ImportableBit) &&
++                properties.ImageFormatProperties.MaxExtent.Width >= OverlanFrames.MaxWidth &&
++                properties.ImageFormatProperties.MaxExtent.Height >= OverlanFrames.MaxHeight;
++        }
++
++        private (byte[] Luid, bool Valid) DeviceLuid()
++        {
++            PhysicalDeviceIDProperties id = new()
++            {
++                SType = StructureType.PhysicalDeviceIDProperties,
++            };
++
++            PhysicalDeviceProperties2 properties = new()
++            {
++                SType = StructureType.PhysicalDeviceProperties2,
++                PNext = &id,
++            };
++
++            _gd.Api.GetPhysicalDeviceProperties2(_physicalDevice, &properties);
++
++            byte[] luid = new byte[8];
++
++            for (int i = 0; i < 8; i++)
++            {
++                luid[i] = id.DeviceLuid[i];
++            }
++
++            return (luid, id.DeviceLuidvalid);
++        }
++
++        private void SetUpTextures()
++        {
++            _mode = OverlanFrames.ModeTexture;
++            _texturesReady = false;
++            _handles.Clear();
++
++            for (int i = 0; i < _slots.Length; i++)
++            {
++                _slots[i] = CreateSlot(withBuffer: false);
++            }
++
++            _block = new OverlanFrameBlock(++_generation, _mode, _slots.Length, 0, Stopwatch.Frequency);
++            AnnounceSetup();
++
++            Logger.Info?.Print(LogClass.Gpu, "Overlan frames: waiting for Overlan Play's shared textures");
++        }
++
++        private void SetUpPixels()
++        {
++            _mode = OverlanFrames.ModePixels;
++
++            for (int i = 0; i < _slots.Length; i++)
++            {
++                _slots[i] = CreateSlot(withBuffer: true);
++                CreateImage(_slots[i], 0);
++            }
++
++            _block = new OverlanFrameBlock(++_generation, _mode, _slots.Length, (long)OverlanFrames.MaxWidth * OverlanFrames.MaxHeight * 4, Stopwatch.Frequency);
++            AnnounceSetup();
++
++            Logger.Info?.Print(LogClass.Gpu, "Overlan frames: handing over pixels");
++        }
++
++        private void AnnounceSetup()
++        {
++            (byte[] luid, bool luidValid) = _mode == OverlanFrames.ModeTexture ? DeviceLuid() : (new byte[8], false);
++            byte[] payload = new byte[32];
++
++            payload[0] = (byte)_mode;
++            payload[2] = (byte)_slots.Length;
++            payload[3] = (byte)(luidValid ? 1 : 0);
++            BitConverter.TryWriteBytes(payload.AsSpan(4), (uint)OverlanFrames.MaxWidth);
++            BitConverter.TryWriteBytes(payload.AsSpan(8), (uint)OverlanFrames.MaxHeight);
++            BitConverter.TryWriteBytes(payload.AsSpan(12), (uint)Environment.ProcessId);
++            luid.CopyTo(payload, 16);
++            BitConverter.TryWriteBytes(payload.AsSpan(24), DxgiFormatB8G8R8A8);
++            BitConverter.TryWriteBytes(payload.AsSpan(28), _generation);
++
++            OverlanFrames.Announce(OverlanFrames.Message(OverlanFrames.MessageSetup, payload));
++        }
++
++        /// <summary>The command buffer, fence and, for pixels, the host buffer of a slot.</summary>
++        private Slot CreateSlot(bool withBuffer)
++        {
++            Vk api = _gd.Api;
++            Slot slot = new();
++
++            if (withBuffer)
++            {
++                BufferCreateInfo bufferInfo = new()
++                {
++                    SType = StructureType.BufferCreateInfo,
++                    Size = (ulong)OverlanFrames.MaxWidth * OverlanFrames.MaxHeight * 4,
++                    Usage = BufferUsageFlags.TransferDstBit,
++                    SharingMode = SharingMode.Exclusive,
++                };
++
++                api.CreateBuffer(_device, in bufferInfo, null, out slot.Buffer).ThrowOnError();
++                api.GetBufferMemoryRequirements(_device, slot.Buffer, out MemoryRequirements bufferRequirements);
++
++                MemoryAllocateInfo bufferAllocate = new()
++                {
++                    SType = StructureType.MemoryAllocateInfo,
++                    AllocationSize = bufferRequirements.Size,
++                    MemoryTypeIndex = FindMemoryType(
++                        bufferRequirements.MemoryTypeBits,
++                        MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit | MemoryPropertyFlags.HostCachedBit,
++                        MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit),
++                };
++
++                api.AllocateMemory(_device, in bufferAllocate, null, out slot.BufferMemory).ThrowOnError();
++                api.BindBufferMemory(_device, slot.Buffer, slot.BufferMemory, 0).ThrowOnError();
++
++                void* mapped;
++
++                api.MapMemory(_device, slot.BufferMemory, 0, bufferRequirements.Size, 0, &mapped).ThrowOnError();
++                slot.Mapped = (byte*)mapped;
++            }
++
++            CommandBufferAllocateInfo commandInfo = new()
++            {
++                SType = StructureType.CommandBufferAllocateInfo,
++                CommandPool = _pool,
++                Level = CommandBufferLevel.Primary,
++                CommandBufferCount = 1,
++            };
++
++            api.AllocateCommandBuffers(_device, in commandInfo, out slot.Commands).ThrowOnError();
++
++            FenceCreateInfo fenceInfo = new()
++            {
++                SType = StructureType.FenceCreateInfo,
++            };
++
++            api.CreateFence(_device, in fenceInfo, null, out slot.Fence).ThrowOnError();
++
++            return slot;
++        }
++
++        /// <summary>The slot's image: plain, or the Direct3D 11 texture behind <paramref name="importHandle"/>.</summary>
++        private void CreateImage(Slot slot, long importHandle)
++        {
++            Vk api = _gd.Api;
++            bool imported = importHandle != 0;
++
++            ExternalMemoryImageCreateInfo externalImage = new()
++            {
++                SType = StructureType.ExternalMemoryImageCreateInfo,
++                HandleTypes = ExternalMemoryHandleTypeFlags.D3D11TextureBit,
++            };
++
++            ImageCreateInfo imageInfo = new()
++            {
++                SType = StructureType.ImageCreateInfo,
++                PNext = imported ? &externalImage : null,
++                ImageType = ImageType.Type2D,
++                Format = ExportFormat,
++                Extent = new Extent3D(OverlanFrames.MaxWidth, OverlanFrames.MaxHeight, 1),
++                MipLevels = 1,
++                ArrayLayers = 1,
++                Samples = SampleCountFlags.Count1Bit,
++                Tiling = ImageTiling.Optimal,
++                Usage = ExportUsage,
++                SharingMode = SharingMode.Exclusive,
++                InitialLayout = ImageLayout.Undefined,
++            };
++
++            api.CreateImage(_device, in imageInfo, null, out slot.Image).ThrowOnError();
++            api.GetImageMemoryRequirements(_device, slot.Image, out MemoryRequirements requirements);
++
++            MemoryDedicatedAllocateInfo dedicated = new()
++            {
++                SType = StructureType.MemoryDedicatedAllocateInfo,
++                Image = slot.Image,
++            };
++
++            ImportMemoryWin32HandleInfoKHR import = new()
++            {
++                SType = StructureType.ImportMemoryWin32HandleInfoKhr,
++                PNext = &dedicated,
++                HandleType = ExternalMemoryHandleTypeFlags.D3D11TextureBit,
++                Handle = (nint)importHandle,
++            };
++
++            MemoryAllocateInfo allocate = new()
++            {
++                SType = StructureType.MemoryAllocateInfo,
++                PNext = imported ? &import : &dedicated,
++                AllocationSize = requirements.Size,
++                MemoryTypeIndex = FindMemoryType(requirements.MemoryTypeBits, MemoryPropertyFlags.DeviceLocalBit),
++            };
++
++            api.AllocateMemory(_device, in allocate, null, out slot.Memory).ThrowOnError();
++            api.BindImageMemory(_device, slot.Image, slot.Memory, 0).ThrowOnError();
++        }
++
++        private uint FindMemoryType(uint typeBits, MemoryPropertyFlags wanted, MemoryPropertyFlags fallback = 0)
++        {
++            _gd.Api.GetPhysicalDeviceMemoryProperties(_physicalDevice, out PhysicalDeviceMemoryProperties memory);
++
++            foreach (MemoryPropertyFlags flags in new[] { wanted, fallback })
++            {
++                if (flags == 0)
++                {
++                    continue;
++                }
++
++                for (uint i = 0; i < memory.MemoryTypeCount; i++)
++                {
++                    if ((typeBits & (1u << (int)i)) != 0 && memory.MemoryTypes[(int)i].PropertyFlags.HasFlag(flags))
++                    {
++                        return i;
++                    }
++                }
++            }
++
++            throw new VulkanException("no suitable memory type for a shared picture");
++        }
++
++        /// <summary>
++        /// Starts copying the picture <paramref name="texture"/> (scaled to the stream's size) into a free slot.
++        /// The commands are submitted here, in order with the emulator's own; a thread publishes the slot once the GPU is done.
++        /// </summary>
++        public void Export(CommandBufferScoped cbs, TextureView texture, ImageCrop crop, int windowWidth, int windowHeight, long presentTicks)
++        {
++            if (_failed || _disposed || OverlanFrames.Stopped)
++            {
++                return;
++            }
++
++            try
++            {
++                if (_usePixels && _mode == OverlanFrames.ModeTexture)
++                {
++                    SwitchToPixels("Overlan Play cannot use shared textures");
++                }
++
++                if (_mode == OverlanFrames.ModeTexture && !_texturesReady && !ImportTextures())
++                {
++                    return;
++                }
++
++                ExportFrame(cbs, texture, crop, windowWidth, windowHeight, presentTicks);
++            }
++            catch (Exception exception)
++            {
++                _failed = true;
++
++                Logger.Warning?.Print(LogClass.Gpu, $"Overlan frames: stopped ({exception.Message})");
++                OverlanFrames.Send(OverlanFrames.Message(OverlanFrames.MessageStopped, []));
++            }
++        }
++
++        /// <summary>Imports Overlan Play's textures once all have arrived; false while they have not (or could not be imported).</summary>
++        private bool ImportTextures()
++        {
++            if (_handles.Count < _slots.Length)
++            {
++                return false;
++            }
++
++            try
++            {
++                for (int i = 0; i < _slots.Length; i++)
++                {
++                    CreateImage(_slots[i], _handles[i]);
++                    CloseHandle((nint)_handles[i]);
++                }
++
++                _texturesReady = true;
++
++                Logger.Info?.Print(LogClass.Gpu, "Overlan frames: handing over shared textures");
++
++                return true;
++            }
++            catch (Exception exception)
++            {
++                SwitchToPixels($"the textures cannot be imported ({exception.Message})");
++
++                return false;
++            }
++        }
++
++        private void SwitchToPixels(string why)
++        {
++            Logger.Info?.Print(LogClass.Gpu, $"Overlan frames: {why}, handing pixels over");
++
++            _gd.Api.DeviceWaitIdle(_device);
++            DrainJobs();
++            TearDown();
++            _usePixels = false;
++            SetUpPixels();
++        }
++
++        private void DrainJobs()
++        {
++            while (_jobs.TryTake(out _))
++            {
++            }
++
++            // Jobs in the worker's hands finish quickly: the GPU is idle.
++            Thread.Sleep(20);
++        }
++
++        private void ExportFrame(CommandBufferScoped cbs, TextureView texture, ImageCrop crop, int windowWidth, int windowHeight, long presentTicks)
++        {
++            int index = ClaimSlot();
++
++            if (index < 0)
++            {
++                // The worker is behind (or Overlan Play holds the slots): skip this picture.
++                _skipped++;
++
++                return;
++            }
++
++            Slot slot = _slots[index];
++            Vk api = _gd.Api;
++
++            // The part of the game picture to show and the size it is shown at.
++            int srcX0 = crop.Left == 0 && crop.Right == 0 ? 0 : crop.Left;
++            int srcX1 = crop.Left == 0 && crop.Right == 0 ? texture.Width : crop.Right;
++            int srcY0 = crop.Top == 0 && crop.Bottom == 0 ? 0 : crop.Top;
++            int srcY1 = crop.Top == 0 && crop.Bottom == 0 ? texture.Height : crop.Bottom;
++
++            (int width, int height) = StreamSize(crop, windowWidth, windowHeight, srcX1 - srcX0, srcY1 - srcY0);
++
++            Image source = texture.GetImage().Get(cbs).Value;
++            CommandBuffer commands = slot.Commands;
++
++            api.ResetCommandBuffer(commands, 0).ThrowOnError();
++
++            CommandBufferBeginInfo begin = new()
++            {
++                SType = StructureType.CommandBufferBeginInfo,
++                Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
++            };
++
++            api.BeginCommandBuffer(commands, in begin).ThrowOnError();
++
++            // The game's own work (earlier in this queue) is done and visible to the copy.
++            MemoryBarrier memoryBarrier = new()
++            {
++                SType = StructureType.MemoryBarrier,
++                SrcAccessMask = AccessFlags.MemoryWriteBit,
++                DstAccessMask = AccessFlags.TransferReadBit,
++            };
++
++            ImageMemoryBarrier toTarget = ImageBarrier(slot.Image, 0, AccessFlags.TransferWriteBit, ImageLayout.Undefined, ImageLayout.TransferDstOptimal);
++
++            api.CmdPipelineBarrier(commands, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, 0, 1, &memoryBarrier, 0, null, 1, &toTarget);
++
++            ImageBlit blit = new()
++            {
++                SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
++                DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
++            };
++
++            blit.SrcOffsets.Element0 = new Offset3D(crop.FlipX ? srcX1 : srcX0, crop.FlipY ? srcY1 : srcY0, 0);
++            blit.SrcOffsets.Element1 = new Offset3D(crop.FlipX ? srcX0 : srcX1, crop.FlipY ? srcY0 : srcY1, 1);
++            blit.DstOffsets.Element0 = new Offset3D(0, 0, 0);
++            blit.DstOffsets.Element1 = new Offset3D(width, height, 1);
++
++            api.CmdBlitImage(commands, source, ImageLayout.General, slot.Image, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);
++
++            if (_mode == OverlanFrames.ModePixels)
++            {
++                ImageMemoryBarrier toSource = ImageBarrier(slot.Image, AccessFlags.TransferWriteBit, AccessFlags.TransferReadBit, ImageLayout.TransferDstOptimal, ImageLayout.TransferSrcOptimal);
++
++                api.CmdPipelineBarrier(commands, PipelineStageFlags.TransferBit, PipelineStageFlags.TransferBit, 0, 0, null, 0, null, 1, &toSource);
++
++                BufferImageCopy copy = new()
++                {
++                    ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
++                    ImageExtent = new Extent3D((uint)width, (uint)height, 1),
++                };
++
++                api.CmdCopyImageToBuffer(commands, slot.Image, ImageLayout.TransferSrcOptimal, slot.Buffer, 1, &copy);
++
++                MemoryBarrier toHost = new()
++                {
++                    SType = StructureType.MemoryBarrier,
++                    SrcAccessMask = AccessFlags.TransferWriteBit,
++                    DstAccessMask = AccessFlags.HostReadBit,
++                };
++
++                api.CmdPipelineBarrier(commands, PipelineStageFlags.TransferBit, PipelineStageFlags.HostBit, 0, 1, &toHost, 0, null, 0, null);
++            }
++            else
++            {
++                // Done with the image: whoever opens the shared texture sees the blit.
++                ImageMemoryBarrier release = ImageBarrier(slot.Image, AccessFlags.TransferWriteBit, 0, ImageLayout.TransferDstOptimal, ImageLayout.General);
++
++                api.CmdPipelineBarrier(commands, PipelineStageFlags.TransferBit, PipelineStageFlags.BottomOfPipeBit, 0, 0, null, 0, null, 1, &release);
++            }
++
++            api.EndCommandBuffer(commands).ThrowOnError();
++
++            SubmitInfo submit = new()
++            {
++                SType = StructureType.SubmitInfo,
++                CommandBufferCount = 1,
++                PCommandBuffers = &commands,
++            };
++
++            slot.InFlight = true;
++
++            lock (_gd.QueueLock)
++            {
++                api.QueueSubmit(_gd.Queue, 1, in submit, slot.Fence).ThrowOnError();
++            }
++
++            _jobs.Add(new Job(index, ++_sequence, width, height, presentTicks));
++        }
++
++        private static ImageMemoryBarrier ImageBarrier(Image image, AccessFlags src, AccessFlags dst, ImageLayout oldLayout, ImageLayout newLayout)
++        {
++            return new ImageMemoryBarrier
++            {
++                SType = StructureType.ImageMemoryBarrier,
++                SrcAccessMask = src,
++                DstAccessMask = dst,
++                OldLayout = oldLayout,
++                NewLayout = newLayout,
++                SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
++                DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
++                Image = image,
++                SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1),
++            };
++        }
++
++        /// <summary>A slot that is neither being copied into, nor the newest picture, nor being read by Overlan Play.</summary>
++        private int ClaimSlot()
++        {
++            for (int n = 0; n < _slots.Length; n++)
++            {
++                int index = (_next + n) % _slots.Length;
++
++                if (_slots[index].InFlight || index == (int)_block.LatestSlot)
++                {
++                    continue;
++                }
++
++                // The old picture in the slot goes away first, then Overlan Play is asked:
++                // one of the two always notices.
++                _block.Begin(index);
++                Thread.MemoryBarrier();
++
++                if (_block.Reading == (uint)index)
++                {
++                    continue;
++                }
++
++                _next = (index + 1) % _slots.Length;
++
++                return index;
++            }
++
++            return -1;
++        }
++
++        /// <summary>The size a picture is streamed at: its aspect ratio, as big as the largest picture allows.</summary>
++        internal static (int Width, int Height) StreamSize(ImageCrop crop, int windowWidth, int windowHeight, int sourceWidth, int sourceHeight)
++        {
++            double aspect;
++
++            if (crop.IsStretched || crop.AspectRatioX <= 0 || crop.AspectRatioY <= 0)
++            {
++                aspect = windowWidth > 0 && windowHeight > 0 ? (double)windowWidth / windowHeight : (double)Math.Max(1, sourceWidth) / Math.Max(1, sourceHeight);
++            }
++            else
++            {
++                aspect = (double)crop.AspectRatioX / crop.AspectRatioY;
++            }
++
++            aspect = Math.Clamp(aspect, 0.25, 4.0);
++
++            int width = OverlanFrames.MaxWidth;
++            int height = (int)Math.Round(width / aspect);
++
++            if (height > OverlanFrames.MaxHeight)
++            {
++                height = OverlanFrames.MaxHeight;
++                width = (int)Math.Round(height * aspect);
++            }
++
++            // Video encoders want even sizes.
++            width = Math.Clamp(width & ~1, 16, OverlanFrames.MaxWidth);
++            height = Math.Clamp(height & ~1, 16, OverlanFrames.MaxHeight);
++
++            return (width, height);
++        }
++
++        private void Work()
++        {
++            Vk api = _gd.Api;
++
++            try
++            {
++                foreach (Job job in _jobs.GetConsumingEnumerable())
++                {
++                    Slot slot = _slots[job.Slot];
++                    Fence fence = slot.Fence;
++
++                    api.WaitForFences(_device, 1, in fence, true, ulong.MaxValue).ThrowOnError();
++                    api.ResetFences(_device, 1, in fence).ThrowOnError();
++
++                    int stride = job.Width * 4;
++
++                    if (_mode == OverlanFrames.ModePixels)
++                    {
++                        System.Buffer.MemoryCopy(slot.Mapped, _block.Pixels(job.Slot), (long)stride * job.Height, (long)stride * job.Height);
++                    }
++
++                    long ready = Stopwatch.GetTimestamp();
++
++                    _block.Publish(job.Slot, job.Sequence, job.Width, job.Height, stride, job.PresentTicks, ready);
++                    slot.InFlight = false;
++                    _exported++;
++
++                    LogSometimes(ready);
++                }
++            }
++            catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException or VulkanException or NullReferenceException)
++            {
++                // Shutting down, or the slots were replaced under it.
++            }
++        }
++
++        private void LogSometimes(long now)
++        {
++            if (now - _lastLog < Stopwatch.Frequency * 30)
++            {
++                return;
++            }
++
++            Logger.Info?.Print(LogClass.Gpu, $"Overlan frames: {_exported} pictures handed over ({(_mode == OverlanFrames.ModeTexture ? "texture" : "pixels")}), {_skipped} skipped");
++            _lastLog = now;
++        }
++
++        private void TearDown()
++        {
++            Vk api = _gd.Api;
++
++            _block?.Dispose();
++            _block = null;
++
++            for (int i = 0; i < _slots.Length; i++)
++            {
++                Slot slot = _slots[i];
++
++                if (slot == null)
++                {
++                    continue;
++                }
++
++                if (slot.Fence.Handle != 0)
++                {
++                    api.DestroyFence(_device, slot.Fence, null);
++                }
++
++                if (slot.Mapped != null)
++                {
++                    api.UnmapMemory(_device, slot.BufferMemory);
++                }
++
++                if (slot.Buffer.Handle != 0)
++                {
++                    api.DestroyBuffer(_device, slot.Buffer, null);
++                    api.FreeMemory(_device, slot.BufferMemory, null);
++                }
++
++                if (slot.Image.Handle != 0)
++                {
++                    api.DestroyImage(_device, slot.Image, null);
++                    api.FreeMemory(_device, slot.Memory, null);
++                }
++
++                _slots[i] = null;
++            }
++
++            _next = 0;
++        }
++
++        [DllImport("kernel32.dll", SetLastError = true)]
++        private static extern bool CloseHandle(nint handle);
++
++        public void Dispose()
++        {
++            if (_disposed)
++            {
++                return;
++            }
++
++            _disposed = true;
++            _jobs.CompleteAdding();
++            _worker.Join(500);
++            _gd.Api.DeviceWaitIdle(_device);
++            TearDown();
++            _gd.Api.DestroyCommandPool(_device, _pool, null);
++        }
++    }
++}
+diff --git a/src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs b/src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs
+index 9cd8f90..8eaae31 100644
+--- a/src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs
++++ b/src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs
+@@ -1,3 +1,4 @@
++using Ryujinx.Common.Overlan;
+ using Ryujinx.Common.Configuration;
+ using Ryujinx.Common.Logging;
+ using Ryujinx.Graphics.GAL;
+@@ -50,6 +51,14 @@ namespace Ryujinx.Graphics.Vulkan
+             "VK_EXT_attachment_feedback_loop_dynamic_state"
+         ];
+ 
++        private static readonly string[] _overlanExtensions =
++        [
++            "VK_KHR_external_memory",
++            "VK_KHR_external_memory_win32",
++            "VK_KHR_dedicated_allocation",
++            "VK_KHR_get_memory_requirements2",
++        ];
++
+         private static readonly string[] _requiredExtensions =
+         [
+             KhrSwapchain.ExtensionName
+@@ -592,6 +601,14 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+             string[] enabledExtensions = _requiredExtensions.Union(_desirableExtensions.Intersect(physicalDevice.DeviceExtensions)).ToArray();
+ 
++            if (OverlanFrames.Enabled)
++            {
++                // Pictures for Overlan Play are shared with Direct3D 11 through exported memory (see OverlanFrameExporter).
++                enabledExtensions = enabledExtensions
++                    .Union(_overlanExtensions.Intersect(physicalDevice.DeviceExtensions))
++                    .ToArray();
++            }
++
+             nint* ppEnabledExtensions = stackalloc nint[enabledExtensions.Length];
+ 
+             for (int i = 0; i < enabledExtensions.Length; i++)
+diff --git a/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs b/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
+index 62fa4b4..41aaac7 100644
+--- a/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
++++ b/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
+@@ -47,6 +47,7 @@ namespace Ryujinx.Graphics.Vulkan
+         internal ExtAttachmentFeedbackLoopDynamicState DynamicFeedbackLoopApi { get; private set; }
+ 
+         internal uint QueueFamilyIndex { get; private set; }
++        internal bool HasDeviceExtension(string name) => _physicalDevice.IsDeviceExtensionPresent(name);
+         internal Queue Queue { get; private set; }
+         internal Queue BackgroundQueue { get; private set; }
+         internal Lock BackgroundQueueLock { get; private set; }
+diff --git a/src/Ryujinx.Graphics.Vulkan/Window.cs b/src/Ryujinx.Graphics.Vulkan/Window.cs
+index eb8d433..59998f9 100644
+--- a/src/Ryujinx.Graphics.Vulkan/Window.cs
++++ b/src/Ryujinx.Graphics.Vulkan/Window.cs
+@@ -1,9 +1,11 @@
+ using Ryujinx.Common.Configuration;
++using Ryujinx.Common.Overlan;
+ using Ryujinx.Graphics.GAL;
+ using Ryujinx.Graphics.Vulkan.Effects;
+ using Silk.NET.Vulkan;
+ using Silk.NET.Vulkan.Extensions.KHR;
+ using System;
++using System.Diagnostics;
+ using System.Linq;
+ using VkFormat = Silk.NET.Vulkan.Format;
+ 
+@@ -42,6 +44,8 @@ namespace Ryujinx.Graphics.Vulkan
+         private bool _updateScalingFilter;
+         private ScalingFilter _currentScalingFilter;
+         private bool _colorSpacePassthroughEnabled;
++        private OverlanFrameExporter _overlanFrames;
++        private bool _overlanFramesTried;
+ 
+         public unsafe Window(VulkanRenderer gd, SurfaceKHR surface, PhysicalDevice physicalDevice, Device device)
+         {
+@@ -311,6 +315,8 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+         public unsafe override void Present(ITexture texture, ImageCrop crop, Action swapBuffersCallback)
+         {
++            long presentTicks = Stopwatch.GetTimestamp();
++
+             _gd.PipelineInternal.AutoFlush.Present();
+ 
+             uint nextImage = 0;
+@@ -356,6 +362,18 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+             TextureView view = (TextureView)texture;
+ 
++            if (OverlanFrames.Enabled)
++            {
++                // Overlan Play gets the game's own picture (before post-processing and window scaling).
++                if (!_overlanFramesTried)
++                {
++                    _overlanFramesTried = true;
++                    _overlanFrames = OverlanFrameExporter.TryCreate(_gd, _device, _physicalDevice);
++                }
++
++                _overlanFrames?.Export(cbs, view, crop, _width, _height, presentTicks);
++            }
++
+             UpdateEffect();
+ 
+             if (_effect != null)
+@@ -672,6 +690,7 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+                 _effect?.Dispose();
+                 _scalingFilter?.Dispose();
++                _overlanFrames?.Dispose();
+             }
+         }
+ 
 diff --git a/src/Ryujinx.Input/HLE/NpadManager.cs b/src/Ryujinx.Input/HLE/NpadManager.cs
 index fcc527c..38816df 100644
 --- a/src/Ryujinx.Input/HLE/NpadManager.cs
@@ -376,13 +1572,14 @@ index 0000000..472b61d
 +}
 diff --git a/src/Ryujinx.Input/Overlan/RemotePads.cs b/src/Ryujinx.Input/Overlan/RemotePads.cs
 new file mode 100644
-index 0000000..6c58f80
+index 0000000..3ec8926
 --- /dev/null
 +++ b/src/Ryujinx.Input/Overlan/RemotePads.cs
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,297 @@
 +using Ryujinx.Common.Configuration.Hid;
 +using Ryujinx.Common.Configuration.Hid.Controller;
 +using Ryujinx.Common.Logging;
++using Ryujinx.Common.Overlan;
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -408,10 +1605,14 @@ index 0000000..6c58f80
 +    ///
 +    /// Protocol (little endian):
 +    /// <list type="bullet">
-+    /// <item>emulator to Overlan Play, once: <c>"OLRP"</c>, version (1), token length (u8), token (ASCII);</item>
++    /// <item>emulator to Overlan Play, once: <c>"OLRP"</c>, version (1, or 2 when Overlan Play also asked for
++    /// pictures with <c>--overlan-frames</c>), token length (u8), token (ASCII);</item>
 +    /// <item>Overlan Play to emulator, any number of 16-byte records: player number (2 to 8),
 +    /// flags (bit 0: connected), buttons (u32, see <see cref="RemoteButton"/>), left X, left Y,
-+    /// right X, right Y (i16, up is positive), two reserved bytes.</item>
++    /// right X, right Y (i16, up is positive), two reserved bytes. A record whose player number is 0 is a command
++    /// instead (byte 1: see <see cref="OverlanFrames.CommandUsePixels"/>), sent on version 2 only;</item>
++    /// <item>version 2 only, emulator to Overlan Play, any number of messages: type (u8), reserved (u8), payload
++    /// length (u16), payload (see <see cref="OverlanFrames"/> and <c>OverlanFrameExporter</c>).</item>
 +    /// </list>
 +    /// </remarks>
 +    public static class RemotePads
@@ -428,6 +1629,7 @@ index 0000000..6c58f80
 +
 +        private static readonly byte[] _magic = "OLRP"u8.ToArray();
 +        private const byte Version = 1;
++        private const byte VersionWithFrames = 2;
 +        private static readonly TimeSpan _retryDelay = TimeSpan.FromMilliseconds(500);
 +
 +        private static RemoteGamepadDriver _driver;
@@ -565,7 +1767,10 @@ index 0000000..6c58f80
 +
 +        private static void Run(IPEndPoint endpoint, string token)
 +        {
-+            byte[] hello = [.. _magic, Version, (byte)token.Length, .. Encoding.ASCII.GetBytes(token)];
++            // An Overlan Play from before the pictures only knows version 1, which is used unless
++            // pictures were asked for (only an Overlan Play that knows version 2 does).
++            byte version = OverlanFrames.Enabled ? VersionWithFrames : Version;
++            byte[] hello = [.. _magic, version, (byte)token.Length, .. Encoding.ASCII.GetBytes(token)];
 +            byte[] record = new byte[RecordSize];
 +
 +            while (true)
@@ -580,9 +1785,36 @@ index 0000000..6c58f80
 +
 +                    Logger.Info?.Print(LogClass.Hid, "Overlan remote controllers connected");
 +
-+                    while (ReadExactly(socket, record))
++                    using CancellationTokenSource done = new();
++
++                    if (version == VersionWithFrames)
 +                    {
-+                        _driver.Apply(record);
++                        Thread sender = new(() => SendMessages(socket, done.Token))
++                        {
++                            Name = "Overlan.FrameControl",
++                            IsBackground = true,
++                        };
++
++                        sender.Start();
++                    }
++
++                    try
++                    {
++                        while (ReadExactly(socket, record))
++                        {
++                            if (record[0] == 0)
++                            {
++                                OverlanFrames.Command(record);
++                            }
++                            else
++                            {
++                                _driver.Apply(record);
++                            }
++                        }
++                    }
++                    finally
++                    {
++                        done.Cancel();
 +                    }
 +                }
 +                catch (SocketException)
@@ -593,6 +1825,31 @@ index 0000000..6c58f80
 +                _driver.DisconnectAll();
 +
 +                Thread.Sleep(_retryDelay);
++            }
++        }
++
++        /// <summary>Sends what the picture side announces; the setup goes again on every new connection.</summary>
++        private static void SendMessages(Socket socket, CancellationToken done)
++        {
++            bool fresh = true;
++
++            try
++            {
++                while (!done.IsCancellationRequested)
++                {
++                    foreach (byte[] message in OverlanFrames.TakeOutbox(fresh))
++                    {
++                        socket.Send(message);
++                    }
++
++                    fresh = false;
++
++                    WaitHandle.WaitAny([OverlanFrames.OutboxReady, done.WaitHandle], 500);
++                }
++            }
++            catch (Exception exception) when (exception is SocketException or ObjectDisposedException)
++            {
++                // The connection ended; the reading side notices too.
 +            }
 +        }
 +
@@ -644,20 +1901,21 @@ index db490f3..a2f08b2 100644
                  _ = this.GetObservable(IsActiveProperty).Subscribe(it => ViewModel.IsActive = it);
                  this.ScalingChanged += OnScalingChanged;
 diff --git a/src/Ryujinx/Utilities/CommandLineState.cs b/src/Ryujinx/Utilities/CommandLineState.cs
-index a4e6cd8..e122eca 100644
+index a4e6cd8..774cf4d 100644
 --- a/src/Ryujinx/Utilities/CommandLineState.cs
 +++ b/src/Ryujinx/Utilities/CommandLineState.cs
-@@ -29,6 +29,9 @@ namespace Ryujinx.Ava.Utilities
+@@ -29,6 +29,10 @@ namespace Ryujinx.Ava.Utilities
          public static bool StartFullscreenArg { get; private set; }
          public static bool HideAvailableUpdates { get; private set; }
          public static bool OnlyLocalAmiibo { get; private set; }
 +        public static int? OverlanPadsPort { get; private set; }
 +        public static string OverlanPadsToken { get; private set; }
 +        public static int OverlanPlayers { get; private set; } = 4;
++        public static string OverlanFramesName { get; private set; }
  
          public static void ParseArguments(string[] args)
          {
-@@ -208,6 +211,35 @@ namespace Ryujinx.Ava.Utilities
+@@ -208,6 +212,41 @@ namespace Ryujinx.Ava.Utilities
                          break;
                      case "--software-gui":
                          OverrideHardwareAcceleration = false;
@@ -665,6 +1923,7 @@ index a4e6cd8..e122eca 100644
 +                    case "--overlan-pads":
 +                    case "--overlan-token":
 +                    case "--overlan-players":
++                    case "--overlan-frames":
 +                        if (i + 1 >= args.Length)
 +                        {
 +                            Logger.Error?.Print(LogClass.Application, $"Invalid option '{arg}'");
@@ -677,6 +1936,11 @@ index a4e6cd8..e122eca 100644
 +                        if (arg == "--overlan-token")
 +                        {
 +                            OverlanPadsToken = value;
++                        }
++                        else if (arg == "--overlan-frames")
++                        {
++                            OverlanFramesName = value;
++                            Ryujinx.Common.Overlan.OverlanFrames.Start(value);
 +                        }
 +                        else if (int.TryParse(value, out int number))
 +                        {

@@ -6,6 +6,7 @@
 
 mod convert;
 mod ipc_server;
+mod lanes;
 pub mod platform;
 pub mod runtime;
 pub mod store;

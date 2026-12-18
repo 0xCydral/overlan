@@ -1,34 +1,84 @@
-//! Real encoder worker, loopback transport and independent guest decoders.
+//! Real host and encoder, loopback transport and independent guest decoders.
 
-use std::net::UdpSocket;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use overlan_lobby::{Joiner, Mode, NO_GAME, Room, Table};
 
+use super::ShareHost;
+use super::quality::Quality;
 use super::repair::{Assembled, Repair};
-use super::sender::{Raw, VideoSender, ViewerRef};
 use super::video::VideoDecoder;
-use super::wire::Packet;
+use super::wire::{Binding, Packet};
 use super::{exact, roomy};
 use crate::libretro::host::Frame;
+use crate::pad::Pad;
 
 struct Guest {
     socket: UdpSocket,
     repair: Repair,
     decoder: VideoDecoder,
+    /// The seat in the room: the host lets the viewer go when it closes.
+    _seat: TcpStream,
 }
 
 impl Guest {
-    fn new(host: &UdpSocket) -> Result<Self> {
+    fn new(room: &Room, host: SocketAddr) -> Result<Self> {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
-        socket.connect(host.local_addr()?)?;
+        socket.connect(host)?;
         roomy(&socket);
+        let joiner = Joiner {
+            game: NO_GAME,
+            core: "-",
+            udp_port: socket.local_addr()?.port(),
+            name: "Guest",
+        };
+        let (_, seat) = overlan_lobby::join(
+            SocketAddr::from(([127, 0, 0, 1], room.port())),
+            joiner,
+            Duration::ZERO,
+        )?;
         Ok(Self {
             socket,
             repair: Repair::default(),
             decoder: VideoDecoder::new()?,
+            _seat: seat,
         })
+    }
+
+    /// The seat handshake: offer, echo the host's challenge with bound
+    /// controls, wait for the confirmation.
+    fn bind(&self, host: &mut ShareHost, client: u64) -> Result<()> {
+        let input = |binding| Packet::Input {
+            binding,
+            seq: 1,
+            pad: Pad::default(),
+            stamp: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut binding = Binding::Offer(client);
+        let mut bytes = [0; 2048];
+        self.socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+        loop {
+            anyhow::ensure!(Instant::now() < deadline, "the host never confirmed the seat");
+            self.socket.send(&input(binding).encode())?;
+            host.poll();
+            while let Ok(n) = self.socket.recv(&mut bytes) {
+                match Packet::decode(&bytes[..n]) {
+                    Some(Packet::Challenge { client: c, seat }) if c == client => {
+                        binding = Binding::Bound { client, seat };
+                    }
+                    Some(Packet::Confirmed { client: c, seat })
+                        if c == client && binding == (Binding::Bound { client, seat }) =>
+                    {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn receive(&mut self, id: u32) -> Result<Assembled> {
@@ -43,8 +93,9 @@ impl Guest {
                 .socket
                 .recv(&mut bytes)
                 .with_context(|| format!("receiving picture {id}"))?;
+            // The host's other packets (hello, ping) are not pictures.
             let Some(Packet::Video { fragment, data }) = Packet::decode(&bytes[..n]) else {
-                anyhow::bail!("invalid video packet for picture {id}");
+                continue;
             };
             let now = Instant::now();
             self.repair.push(&fragment, data, now);
@@ -91,13 +142,34 @@ impl Guest {
 
 #[test]
 fn both_guests_decode_exact_rgb_then_h264_motion_and_key_recovery() -> Result<()> {
-    let host = UdpSocket::bind("127.0.0.1:0")?;
-    let mut sender = VideoSender::default();
-    let mut guests = [Guest::new(&host)?, Guest::new(&host)?];
-    let viewers = [
-        Arc::new(guests[0].socket.local_addr()?),
-        Arc::new(guests[1].socket.local_addr()?),
-    ];
+    let room = Room::open(
+        0,
+        Table {
+            title: "test".into(),
+            console: None,
+            game: "-".into(),
+            size: 0,
+            core: "-".into(),
+            mode: Mode::Share,
+            udp_port: 0,
+            delay: 0,
+            options: BTreeMap::new(),
+            seats: 2,
+            host_name: "Host".into(),
+        },
+    )?;
+    // A free port for the host (UDP on loopback).
+    let port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let guests = [Guest::new(&room, address)?, Guest::new(&room, address)?];
+    let mut host = ShareHost::start(room, port, Quality::Auto, "Host")?;
+    host.set_probe_limit(Duration::MAX);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.poll() < 3 {
+        anyhow::ensure!(Instant::now() < deadline, "the guests never sat down");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut guests = guests;
     let (width, height) = (160, 144);
     let mut motion = Frame {
         width,
@@ -121,29 +193,24 @@ fn both_guests_decode_exact_rgb_then_h264_motion_and_key_recovery() -> Result<()
             .collect(),
     };
 
-    // Prime H.264 before RGB: a new encoder would produce a key even if
-    // the sender forgot to force one when resuming the old stream.
+    // H.264 before the seats are confirmed: exact RGB only goes to viewers
+    // that read it; then a key picture must resume H.264 after RGB.
     for id in 1..=7 {
+        if id == 2 {
+            guests[0].bind(&mut host, 11)?;
+            guests[1].bind(&mut host, 22)?;
+        }
+        if id == 6 {
+            // A guest that lost a picture for good asks for a key one (no
+            // sooner than the host's gap after the last key picture).
+            std::thread::sleep(Duration::from_millis(350));
+            guests[0].socket.send(&Packet::KeyRequest.encode())?;
+            std::thread::sleep(Duration::from_millis(20));
+            host.poll();
+        }
         motion.pixels.rotate_left(width as usize + 2);
-        let source = Arc::new(if id == 2 { stripes.clone() } else { motion.clone() });
-        let raw = Raw {
-            frame: Arc::clone(&source),
-            exact: id != 1,
-            aspect: 0.0,
-            scale: 1.0,
-            group: 8,
-            submitted: Instant::now(),
-            captured: None,
-            probe_limit: Duration::MAX,
-            viewers: viewers
-                .iter()
-                .map(|addr| ViewerRef {
-                    addr: Arc::downgrade(addr),
-                    seat: 1,
-                })
-                .collect(),
-        };
-        sender.submit(&host, raw, id == 6)?;
+        let source = if id == 2 { stripes.clone() } else { motion.clone() };
+        host.send_media(Some((&source, 0.0)), 48_000.0, &[])?;
         let left = guests[0].receive(id)?;
         let right = guests[1].receive(id)?;
         assert!(left == right, "guests received different streams on picture {id}");
@@ -152,9 +219,5 @@ fn both_guests_decode_exact_rgb_then_h264_motion_and_key_recovery() -> Result<()
         guests[0].decode(&left, &source)?;
         guests[1].decode(&right, &source)?;
     }
-    sender.check()?;
-    let figures = sender.figures();
-    assert_eq!(figures.fallbacks, 1);
-    assert_eq!(figures.replaced, 0);
     Ok(())
 }

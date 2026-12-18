@@ -82,6 +82,7 @@ The plaintext is empty (keepalive) or starts with a one-byte kind:
 | `0x01` | one control message (see below) |
 | `0x02` | `u32 node_id` + a peer datagram to pass on to `node_id` (shortcut request, peer sessions only) |
 | `0x03` | `u32 node_id` + a peer datagram that `node_id` sent through the sender (shortcut delivery) |
+| `0x04` | `u32 probe_id` + zero padding: a path MTU probe, sent only to members that announced bit 1 of `Hello`; the receiver answers with `MtuAck` on the same path |
 
 A member passes on only `Transport` datagrams, only over its direct path to
 the receiver, never forwarded traffic again, and within a rate budget per
@@ -250,9 +251,10 @@ Peer ↔ peer:
 |---|---|
 | `Ping { id: u32 }` / `Pong { id: u32 }` | path latency, answered on the path it came from |
 | `Move(SignedMoveNotice)` | gossip of the latest move notice |
-| `Hello { features: u32 }` | supported features (bit 0: shortcuts), sent on every new session |
+| `Hello { features: u32 }` | supported features (bit 0: shortcuts, bit 1: path MTU probes), sent on every new session |
 | `Routes(Vec<RouteReport>)` | the sender's direct round trips to other members (max 100) |
 | `OpenDoors` | the sender starts a "many doors" attempt now |
+| `MtuAck(u32)` | answer to a kind `0x04` probe with this id |
 
 ## Liveness
 
@@ -332,3 +334,32 @@ one.
 Per-packet overhead on a direct IPv4 path: IP 20 + UDP 8 + header 13 + kind 1
 + tag 16 = 58 bytes (78 over IPv6, +5 when relayed). The overlay interface MTU
 is 1380, which fits common PPPoE and IPv6 paths without fragmentation.
+
+### Path MTU
+
+Members that announce `Hello` bit 1 probe each path (direct, relay,
+shortcut) with padded kind `0x04` payloads whose size equals an inner packet
+of 1380, 1300, 1232, 1180, 1100, 1000, 900, 750 and 576 bytes, three tries
+per size, 400 ms apart, largest first; the first size answered with `MtuAck`
+is the path's limit. A full path is re-checked every minute, a limited one
+every 30 s, and all are probed again after a network change.
+
+An inner packet over the limit of its path goes on another path that carries
+it; otherwise it is split into IPv4 fragments (RFC 791) when it may be, or,
+with the DF bit set, dropped and answered to the local operating system with
+an ICMP "fragmentation needed" (RFC 1191) naming the limit, so that TCP
+and path-aware programs shrink their packets. Members without bit 1 are
+assumed to carry 1380.
+
+## Priority
+
+The engine and the service never let small latency-critical packets wait
+behind bulk traffic. An inner packet is a *game input* when its DSCP is CS5
+or higher (EF, 46, is what Overlan Play sets) and *small* when it is UDP and
+at most 256 bytes. An outer datagram of at most 320 bytes is sent with
+DSCP EF and read from the socket and the virtual interface before bulk
+datagrams. Small inner packets to one member (unicast, at most 512 bytes)
+also travel a second path when one is available, within a budget of
+24 KiB/s per member and 96 KiB/s in all; the receiver drops the second copy
+as a replay. This needs nothing from the peer: a version that does not know
+about it drops the duplicates like those of path racing.

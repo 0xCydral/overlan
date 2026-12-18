@@ -20,16 +20,23 @@ mod app;
 mod audio;
 mod bot;
 mod cli;
+mod clock;
 mod gamepad;
 mod gba;
 mod gl;
 mod guide;
+mod i18n;
 mod input;
+mod lagtest;
 mod libretro;
+mod nerd;
+mod net_priority;
 mod overlay;
 mod pad;
 mod pairtest;
 mod pointer;
+mod route;
+mod runahead;
 mod save;
 mod session;
 mod settings;
@@ -106,6 +113,7 @@ fn main() -> ExitCode {
         };
     }
     let args = Args::parse();
+    i18n::init(args.lang);
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -150,14 +158,22 @@ fn player_name(args: &Args) -> String {
 fn host_name(args: &Args) -> String {
     let name = player_name(args);
     if name.is_empty() {
-        "Jugador 1".to_owned()
+        crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, 1)
     } else {
         name
     }
 }
 
+/// The video encoders' crash notes go beside the settings.
+fn encoder_notes_beside(args: &Args) {
+    if let Some(folder) = args.settings.as_deref().and_then(std::path::Path::parent) {
+        share::encoder::set_data_dir(folder);
+    }
+}
+
 fn run(args: &Args) -> Result<()> {
     let settings = Settings::load(args.settings.as_deref());
+    encoder_notes_beside(args);
     // Joining happens before the core starts: the host's options apply, and
     // a shared screen needs no core at all.
     let joined = match args.join {
@@ -232,6 +248,12 @@ fn run(args: &Args) -> Result<()> {
     }
     host::reset(&system_dir, &save_dir, &player_name(args), options);
     let mut core = Core::load(core_path, game, args.console.as_deref())?;
+    if let Some(script) = &args.lag_test {
+        let label = game
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        return lagtest::run(&mut core, script, &label);
+    }
     let save_path = args
         .save
         .clone()
@@ -268,6 +290,8 @@ fn play(
     window: app::Window,
     save: Option<PathBuf>,
 ) -> Result<()> {
+    // Steady frames: 1 ms timer ticks, no power throttling, MMCSS (see `clock`).
+    let _timing = clock::init();
     let event_loop = EventLoop::new().context("cannot open a window")?;
     if let Session::View(viewer) = &session {
         // Pictures are shown as soon as they are decoded.

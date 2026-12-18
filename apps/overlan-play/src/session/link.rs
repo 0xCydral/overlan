@@ -26,6 +26,7 @@ use super::Status;
 use super::speed::{self, Rates, SpeedView};
 use crate::libretro::host::{self, Packet};
 use crate::libretro::{Core, netpacket};
+use crate::nerd::{Cable, Insight, Kind, Peer};
 use crate::pad::Pad;
 
 /// Largest packet the libretro interface allows (64 KiB).
@@ -97,6 +98,9 @@ struct Connection {
     /// Packets received and sent, counted by the reader and writer threads.
     received: Arc<AtomicU64>,
     sent: Arc<AtomicU64>,
+    /// Heartbeats received and sent.
+    beats_in: Arc<AtomicU64>,
+    beats_out: Arc<AtomicU64>,
     /// Milliseconds since `opened` when the last packet arrived.
     heard: Arc<AtomicU64>,
     opened: Instant,
@@ -132,8 +136,16 @@ impl Link {
             connection: None,
             left: false,
             names: (
-                if name.is_empty() { "Jugador 2" } else { name }.to_owned(),
-                if host.is_empty() { "Anfitrión" } else { host }.to_owned(),
+                if name.is_empty() {
+                    crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, 2)
+                } else {
+                    name.to_owned()
+                },
+                if host.is_empty() {
+                    crate::i18n::t(crate::i18n::Key::DefaultHostName).to_owned()
+                } else {
+                    host.to_owned()
+                },
             ),
             own_rate: None,
         })
@@ -211,7 +223,7 @@ impl Link {
             End::Host(room) => match room.guest() {
                 Some(guest) if netpacket::connected(GUEST_ID) => {
                     self.names.1 = if guest.name.is_empty() {
-                        format!("Jugador {}", guest.player)
+                        crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, guest.player)
                     } else {
                         guest.name
                     };
@@ -266,6 +278,40 @@ impl Link {
         }
     }
 
+    /// What the advanced panel shows about the cable.
+    pub(crate) fn insight(&self) -> Insight {
+        let (_, other) = self.numbers();
+        let name = &self.names.1;
+        let cable = match &self.connection {
+            Some(connection) => Cable {
+                connected: true,
+                sent: connection.sent.load(Ordering::Relaxed),
+                received: connection.received.load(Ordering::Relaxed),
+                beats_out: connection.beats_out.load(Ordering::Relaxed),
+                beats_in: connection.beats_in.load(Ordering::Relaxed),
+                heard_ms_ago: Some(
+                    millis_since(connection.opened).saturating_sub(connection.heard.load(Ordering::Relaxed)),
+                ),
+            },
+            None => Cable::default(),
+        };
+        Insight {
+            kind: Kind::Link,
+            peers: vec![Peer {
+                number: other,
+                name: name.clone(),
+                addr: self
+                    .connection
+                    .as_ref()
+                    .and_then(|c| c.stream.peer_addr().ok())
+                    .map(|a| a.ip()),
+                ..Peer::default()
+            }],
+            cable: Some(cable),
+            ..Insight::default()
+        }
+    }
+
     pub(crate) fn status(&self) -> Status {
         match (&self.connection, &self.end) {
             (Some(connection), _) if connection.silent() => Status::Unstable,
@@ -295,6 +341,8 @@ impl Connection {
         let received = Arc::new(AtomicU64::new(0));
         let sent = Arc::new(AtomicU64::new(0));
         let heard = Arc::new(AtomicU64::new(0));
+        let beats_in = Arc::new(AtomicU64::new(0));
+        let beats_out = Arc::new(AtomicU64::new(0));
         let report = Arc::new(Mutex::new(None));
         let rates = Arc::new(Mutex::new(Rates::default()));
         let opened = Instant::now();
@@ -304,8 +352,10 @@ impl Connection {
         let count = received.clone();
         let last = heard.clone();
         let hearing = rates.clone();
+        let beating = beats_in.clone();
         thread::spawn(move || {
             let mut heard = |beat: &[u8]| {
+                beating.fetch_add(1, Ordering::Relaxed);
                 last.store(millis_since(opened), Ordering::Relaxed);
                 if let Some(rate) = decode_rate(beat, other) {
                     hearing
@@ -322,6 +372,7 @@ impl Connection {
         let flag = alive.clone();
         let count = sent.clone();
         let reporting = report.clone();
+        let beats = beats_out.clone();
         thread::spawn(move || {
             let mut last_report = Instant::now();
             loop {
@@ -347,7 +398,9 @@ impl Connection {
                         flag.store(false, Ordering::Relaxed);
                         return;
                     }
-                    if id != HEARTBEAT_ID {
+                    if id == HEARTBEAT_ID {
+                        beats.fetch_add(1, Ordering::Relaxed);
+                    } else {
                         count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -360,6 +413,8 @@ impl Connection {
                 outbound,
                 received,
                 sent,
+                beats_in,
+                beats_out,
                 frames: 0,
                 heard,
                 opened,

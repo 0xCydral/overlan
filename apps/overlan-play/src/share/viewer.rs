@@ -16,16 +16,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use overlan_lobby::{FrameRate, Heard, Listener, Member, Notice};
 
+use super::adpcm;
+use super::decoder::{Surface, ViewerDecoder};
+use super::exact;
+use super::opus;
+use super::preference::{Preference, State};
 use super::repair::{Counts, Repair};
 use super::stats::{self, Spread, Timing};
-use super::video::VideoDecoder;
+use super::stream::Which;
 use super::wire::{self, Binding, Packet};
-use super::{adpcm, exact};
+use crate::i18n::{Key, t, tf, tn};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
+use crate::nerd::{Insight, Kind, Peer, Watching};
 use crate::pad::Pad;
 use crate::session::speed::{Rates, SpeedView};
-use crate::session::{PlayerView, Signal, Status};
+use crate::session::{News, PlayerView, Signal, Status};
 
 /// Announce ourselves this often (keeps the host's seat and NAT mapping).
 const HELLO_EVERY: Duration = Duration::from_secs(1);
@@ -45,6 +51,19 @@ const REPORT_EVERY: Duration = Duration::from_millis(500);
 const RECEIVE_WAIT: Duration = Duration::from_millis(4);
 /// Ping assumed before it is measured.
 const DEFAULT_PING_MS: u32 = 100;
+/// A long-term reference mark is sent this many times, this far apart: it
+/// is the only way the host learns the viewer holds it, and it travels over
+/// UDP.
+const MARK_COPIES: u8 = 3;
+const MARK_GAP: Duration = Duration::from_millis(80);
+/// A request to go on from a long-term reference is asked for this many
+/// times before a key frame is asked for instead.
+const RECOVER_TRIES: u32 = 1;
+
+/// The choice of quality is sent again this often until the host holds it.
+const PREFER_EVERY: (Duration, Duration) = (Duration::from_millis(80), Duration::from_millis(300));
+/// Pictures a second and bit rate are measured over this long.
+const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
 /// Wakes the window when a picture is ready.
 pub(crate) type Waker = Box<dyn Fn() + Send>;
@@ -53,6 +72,9 @@ pub(crate) type Waker = Box<dyn Fn() + Send>;
 #[derive(Debug, Default)]
 struct Picture {
     frame: Frame,
+    /// The picture itself, when the graphics card holds it (`frame` has
+    /// only the size then).
+    surface: Option<Surface>,
     aspect_milli: u16,
     /// When the host made it ([`wire::wall_ms`]).
     stamp: u32,
@@ -77,6 +99,47 @@ struct Inbox {
     waker: Option<Waker>,
     /// Pictures decoded but replaced by a newer one before being shown.
     skipped: u32,
+    /// Counters since the start, for the advanced panel.
+    totals: Watching,
+    quality: QualityView,
+    /// The choice this viewer wants the host to hold, and its number.
+    want: (Preference, u8),
+    /// Notices about the quality, for the window to show.
+    notes: Vec<String>,
+}
+
+/// What this viewer knows about the picture quality it gets.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct QualityView {
+    /// The choice this viewer made.
+    pub(crate) pref: Preference,
+    /// Whether the host can honour a choice (`None`: it has not been heard yet).
+    pub(crate) supported: Option<bool>,
+    /// What the host says this viewer gets.
+    pub(crate) state: Option<State>,
+    /// The host holds the choice this viewer made.
+    pub(crate) acked: bool,
+    /// The picture on screen, in pixels.
+    pub(crate) size: Option<(u16, u16)>,
+    /// Pictures a second shown and the video the host sends, in megabits a
+    /// second, over the last second or so.
+    pub(crate) fps: f64,
+    pub(crate) mbps: f64,
+}
+
+impl QualityView {
+    /// The choice and the stream, in a few words (the advanced panel).
+    pub(crate) fn summary(&self) -> String {
+        if self.supported == Some(false) {
+            return t(Key::QualityHostOldShort).to_owned();
+        }
+        let stream = match self.state.map(|s| s.stream) {
+            Some(Which::Low) => t(Key::StreamLight),
+            Some(Which::Main) => t(Key::StreamMain),
+            None => t(Key::StreamWaiting),
+        };
+        format!("{} \u{b7} {stream}", self.pref.label())
+    }
 }
 
 /// Watching a shared game.
@@ -91,6 +154,8 @@ pub(crate) struct ShareViewer {
     last_offer_retry: Option<Instant>,
     seq: u32,
     joining_buttons: u16,
+    /// What this viewer announces it can do (see [`wire::CAP_OPUS`]).
+    caps: u8,
     rate: u32,
     status: Status,
     /// The seat in the host's room: closes when the host stops sharing.
@@ -108,6 +173,8 @@ pub(crate) struct ShareViewer {
     /// stream sends (from the host).
     own_rate: Option<FrameRate>,
     stream: Option<FrameRate>,
+    /// The picture may be shown by OpenGL (the card's decoder is wanted).
+    gl: bool,
     /// The host's speed.
     rates: Rates,
 }
@@ -118,6 +185,21 @@ impl std::fmt::Debug for ShareViewer {
             .field("host", &self.host)
             .field("status", &self.status)
             .finish_non_exhaustive()
+    }
+}
+
+/// The Opus decoder, unless it cannot start or the test knob
+/// `OVERLAN_PLAY_SHARE_ADPCM` says this viewer is to behave like v0.14.x.
+fn new_opus() -> Option<opus::Receiver> {
+    if std::env::var_os("OVERLAN_PLAY_SHARE_ADPCM").is_some() {
+        return None;
+    }
+    match opus::Receiver::new() {
+        Ok(receiver) => Some(receiver),
+        Err(error) => {
+            tracing::warn!(%error, "no Opus sound, asking for the old one");
+            None
+        }
     }
 }
 
@@ -132,6 +214,7 @@ impl ShareViewer {
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
         super::roomy(&socket);
+        crate::net_priority::mark_inputs(&socket);
         let receiving = socket.try_clone()?;
         receiving.set_read_timeout(Some(RECEIVE_WAIT))?;
         tracing::info!(%host, port, "watching a shared game");
@@ -140,12 +223,22 @@ impl ShareViewer {
             ..Inbox::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
+        let opus = new_opus();
+        let caps = wire::CAP_QUALITY
+            | (if opus.is_some() { wire::CAP_OPUS } else { 0 })
+            | if super::keys_only() {
+                0
+            } else {
+                wire::CAP_RECOVER | wire::CAP_PROFILES
+            };
+        let gl;
         let worker = {
             let (inbox, stop) = (inbox.clone(), stop.clone());
-            let decoder = VideoDecoder::new()?;
+            let decoder = ViewerDecoder::new()?;
+            gl = decoder.wants_gl();
             thread::Builder::new()
                 .name("share-viewer".into())
-                .spawn(move || Receiver::new(receiving, host, decoder, inbox).run(&stop))?
+                .spawn(move || Receiver::new(receiving, host, decoder, opus, inbox, caps).run(&stop))?
         };
         Ok(Self {
             socket,
@@ -158,6 +251,7 @@ impl ShareViewer {
             last_offer_retry: None,
             seq: 0,
             joining_buttons: 0,
+            caps,
             rate: 0,
             status: Status::Connecting,
             seat: Listener::new(seat)
@@ -171,19 +265,58 @@ impl ShareViewer {
             own_rate: None,
             stream: None,
             rates: Rates::default(),
+            gl,
         })
     }
 
     /// Who shares the screen and who watches it here (player `number`).
     pub(crate) fn with_players(mut self, host: &str, me: &str, number: u8) -> Self {
-        let host = if host.is_empty() { "Anfitrión" } else { host };
+        let host = if host.is_empty() {
+            t(Key::DefaultHostName)
+        } else {
+            host
+        };
         let me = if me.is_empty() {
-            format!("Jugador {number}")
+            tn(Key::DefaultPlayerName, number)
         } else {
             me.to_owned()
         };
         self.names = (host.to_owned(), me, number);
         self
+    }
+
+    /// Whether the window should be one OpenGL draws (the card's video
+    /// decoder gives pictures that only OpenGL shows without a copy).
+    pub(crate) fn wants_gl(&self) -> bool {
+        self.gl
+    }
+
+    /// Chooses the picture quality this viewer gets (the host is told until
+    /// it confirms).
+    pub(crate) fn set_preference(&self, pref: Preference) {
+        let mut inbox = lock(&self.inbox);
+        if inbox.want.0 != pref {
+            inbox.want = (pref, inbox.want.1.wrapping_add(1));
+            // Until the host says it holds this one, the last answer is stale.
+            inbox.quality.acked = false;
+        }
+    }
+
+    /// What this viewer gets now.
+    pub(crate) fn quality(&self) -> QualityView {
+        let inbox = lock(&self.inbox);
+        QualityView {
+            pref: inbox.want.0,
+            ..inbox.quality
+        }
+    }
+
+    /// Notices about the quality since the last call.
+    pub(crate) fn take_news(&mut self) -> Vec<News> {
+        std::mem::take(&mut lock(&self.inbox).notes)
+            .into_iter()
+            .map(News::Quality)
+            .collect()
     }
 
     /// Wakes the window whenever a new picture is ready.
@@ -321,7 +454,7 @@ impl ShareViewer {
             .is_none_or(|t| now.duration_since(t) >= HELLO_EVERY)
         {
             self.last_hello = Some(now);
-            self.send(&Packet::Hello);
+            self.send(&Packet::Hello { caps: self.caps });
         }
         self.watch_seat(now);
         self.collect();
@@ -372,6 +505,7 @@ impl ShareViewer {
         self.latency.add(f64::from(latency));
         host::with(|h| {
             std::mem::swap(&mut h.frame, &mut picture.frame);
+            h.surface = picture.surface.take();
             h.frame_ready = true;
             let (width, height) = (h.frame.width, h.frame.height);
             h.geometry = Some(GameGeometry {
@@ -480,6 +614,30 @@ impl ShareViewer {
     pub(crate) fn status(&self) -> Status {
         self.status.clone()
     }
+
+    /// What the advanced panel shows about the shared screen being watched.
+    pub(crate) fn insight(&self) -> Insight {
+        let (host, _, _) = &self.names;
+        let quality = self.quality();
+        let (ping_ms, mut watching) = {
+            let inbox = lock(&self.inbox);
+            (inbox.ping_ms, inbox.totals.clone())
+        };
+        watching.latency_ms = self.latency.avg_max();
+        watching.quality = Some(quality.summary());
+        Insight {
+            kind: Kind::ShareView,
+            peers: vec![Peer {
+                number: 1,
+                name: host.clone(),
+                ping_ms,
+                addr: Some(self.host.ip()),
+                ..Peer::default()
+            }],
+            watching: Some(watching),
+            ..Insight::default()
+        }
+    }
 }
 
 impl Drop for ShareViewer {
@@ -499,7 +657,7 @@ impl Drop for ShareViewer {
 struct Receiver {
     socket: UdpSocket,
     host: SocketAddr,
-    decoder: VideoDecoder,
+    decoder: ViewerDecoder,
     repair: Repair,
     inbox: Arc<Mutex<Inbox>>,
     epoch: Instant,
@@ -510,12 +668,92 @@ struct Receiver {
     broken: bool,
     /// Exact pictures are independent, never references for an H.264 delta.
     need_h264_key: bool,
+    /// What the host said it can do ([`wire::CAP_RECOVER`]...).
+    host_caps: u8,
+    /// What this viewer announces it can do.
+    caps: u8,
+    /// A request to go on from a long-term reference: when it was last made
+    /// and how many times.
+    recovering: Option<(Instant, u32)>,
+    /// The newest long-term reference mark decoded, still to be sent again.
+    mark: Option<(Packet<'static>, u8, Instant)>,
     /// How late pictures arrive (see [`Delays`]).
     delays: Delays,
     sound: Gaps,
+    /// Decodes Opus sound (none: this viewer announced it cannot).
+    opus: Option<opus::Receiver>,
+    audio: AudioFigures,
     last_report: Instant,
     reported: Counts,
     figures: Figures,
+    /// The counters the window can read (see `Inbox::totals`) and when
+    /// they were last handed over.
+    totals: Watching,
+    published: Instant,
+    /// The number of the choice sent to the host, and when it was last sent.
+    prefer_sent: Option<Instant>,
+    /// The picture on screen and what the last second showed and received.
+    live: Live,
+    /// The change of quality being timed (for the log), and the number of the
+    /// choice it is about.
+    change: Option<Change>,
+    change_seq: u8,
+}
+
+/// A change of quality, timed from the moment it was asked for.
+#[derive(Debug)]
+struct Change {
+    asked: Instant,
+    pref: Preference,
+    acked: Option<Duration>,
+    /// When the first key picture came after it.
+    key: Option<Duration>,
+    /// The longest wait between two pictures since.
+    max_gap: Duration,
+    last_picture: Option<Instant>,
+}
+
+/// A change of quality is judged over this long.
+const CHANGE_WINDOW: Duration = Duration::from_millis(1500);
+
+/// What the picture quality figures are made from.
+#[derive(Debug)]
+struct Live {
+    size: Option<(u16, u16)>,
+    since: Instant,
+    shown: u32,
+    video_bytes: u64,
+    /// When the last picture was decoded.
+    last_picture: Option<Instant>,
+    fps: f64,
+    mbps: f64,
+}
+
+/// What the viewer logs about the sound every [`stats::EVERY`].
+#[derive(Debug, Default)]
+struct AudioFigures {
+    packets: u32,
+    bytes: u64,
+    /// Sound packets that did not arrive and were not made up.
+    lost: u32,
+    /// Lost packets whose sound came again in the next one (Opus).
+    recovered: u32,
+    /// Lost frames Opus made up.
+    concealed: u32,
+    /// From the host making the sound to it being decoded, in milliseconds
+    /// (only meaningful when both clocks agree, as in tests on one PC).
+    latency: Spread,
+    /// From the host making the sound to it being heard: the above plus the
+    /// queue and the device. Against the picture's display latency this is the
+    /// sound's offset from the picture (one figure per burst, its first block).
+    play: Spread,
+    /// The stamp of the last burst counted in `play`.
+    last_stamp: Option<u32>,
+    /// The loudest sample decoded: tells sound from silence in a muted test.
+    peak: u16,
+    /// Whether Opus or ADPCM was heard in this window.
+    opus_heard: bool,
+    adpcm_heard: bool,
 }
 
 /// What the viewer logs every [`stats::EVERY`].
@@ -525,6 +763,9 @@ struct Figures {
     shown: u32,
     key_requests: u32,
     nacks: u32,
+    /// Requests to go on from a long-term reference, and pictures that did.
+    recover_requests: u32,
+    recovered: u32,
     bytes: u64,
     decode: Timing,
     /// Time between two pictures decoded, in milliseconds.
@@ -540,6 +781,8 @@ impl Figures {
             shown: 0,
             key_requests: 0,
             nacks: 0,
+            recover_requests: 0,
+            recovered: 0,
             bytes: 0,
             decode: Timing::default(),
             gaps: Spread::default(),
@@ -633,7 +876,14 @@ impl Gaps {
 }
 
 impl Receiver {
-    fn new(socket: UdpSocket, host: SocketAddr, decoder: VideoDecoder, inbox: Arc<Mutex<Inbox>>) -> Self {
+    fn new(
+        socket: UdpSocket,
+        host: SocketAddr,
+        decoder: ViewerDecoder,
+        opus: Option<opus::Receiver>,
+        inbox: Arc<Mutex<Inbox>>,
+        caps: u8,
+    ) -> Self {
         let now = Instant::now();
         Self {
             socket,
@@ -647,15 +897,37 @@ impl Receiver {
             last_key_request: None,
             broken: false,
             need_h264_key: true,
+            host_caps: 0,
+            caps,
+            recovering: None,
+            mark: None,
             delays: Delays::default(),
             sound: Gaps::default(),
+            opus,
+            audio: AudioFigures::default(),
             last_report: now,
             reported: Counts::default(),
             figures: Figures::new(now, Counts::default(), None),
+            totals: Watching::default(),
+            published: now,
+            prefer_sent: None,
+            change: None,
+            change_seq: 0,
+            live: Live {
+                size: None,
+                since: now,
+                shown: 0,
+                video_bytes: 0,
+                last_picture: None,
+                fps: 0.0,
+                mbps: 0.0,
+            },
         }
     }
 
     fn run(mut self, stop: &AtomicBool) {
+        // The card's decoder is started on the thread that uses it.
+        self.decoder.start();
         let mut buffer = [0u8; 2048];
         while !stop.load(Ordering::Relaxed) {
             match self.socket.recv_from(&mut buffer) {
@@ -671,6 +943,7 @@ impl Receiver {
     fn handle(&mut self, datagram: &[u8]) {
         let now = Instant::now();
         self.figures.bytes += datagram.len() as u64;
+        self.totals.bytes += datagram.len() as u64;
         lock(&self.inbox).last_packet = Some(now);
         match Packet::decode(datagram) {
             Some(Packet::Challenge { client, seat }) => {
@@ -690,6 +963,7 @@ impl Receiver {
                 if fragment.exact && lock(&self.inbox).challenge.is_none() {
                     return;
                 }
+                self.live.video_bytes += datagram.len() as u64;
                 if fragment.index == 0 && !fragment.resent {
                     // A frame's first piece: how long the way takes now.
                     self.delays.add(fragment.stamp, now);
@@ -703,14 +977,50 @@ impl Receiver {
                     tracing::debug!("sound block lost");
                     return;
                 }
-                let mut inbox = lock(&self.inbox);
-                inbox.rate = rate;
-                self.sound.receive(seq, &block, &mut inbox.sound);
-                // Never let sound pile up while the window is not reading.
-                let excess = inbox.sound.len().saturating_sub(48_000);
-                inbox.sound.drain(..excess - excess % 2);
+                self.audio.packets += 1;
+                self.audio.bytes += datagram.len() as u64;
+                self.audio.adpcm_heard = true;
+                let mut sound = Vec::with_capacity(block.len() * 2);
+                self.sound.receive(seq, &block, &mut sound);
+                self.deliver(rate, &sound);
+            }
+            Some(Packet::AudioOpus { seq, stamp, frames }) => {
+                let Some(opus) = &mut self.opus else {
+                    return; // not announced, so not expected
+                };
+                let mut sound = Vec::with_capacity(opus::FRAME * 4);
+                let outcome = opus.receive(seq, &frames, &mut sound);
+                #[allow(clippy::cast_possible_wrap)] // a small difference, either sign
+                let latency = wire::wall_ms().wrapping_sub(stamp) as i32;
+                let audio = &mut self.audio;
+                audio.packets += 1;
+                audio.bytes += datagram.len() as u64;
+                audio.lost += outcome.lost;
+                audio.recovered += outcome.recovered;
+                audio.concealed += outcome.concealed;
+                audio.opus_heard = true;
+                audio.latency.add(f64::from(latency));
+                let fresh = audio.last_stamp.replace(stamp) != Some(stamp);
+                if let Some(ahead) = self.deliver(opus::RATE, &sound)
+                    && fresh
+                {
+                    self.audio.play.add(f64::from(latency) + ahead);
+                }
             }
             Some(Packet::Ping { stamp }) => self.send(&Packet::Pong { stamp }),
+            Some(Packet::Hello { caps }) => {
+                // The host tells what it can do in its own hello.
+                self.host_caps = caps;
+                self.repair.set_recoverable(self.recovers());
+                lock(&self.inbox).quality.supported = Some(caps & wire::CAP_QUALITY != 0);
+            }
+            Some(Packet::StreamState {
+                pref,
+                seq,
+                stream,
+                quality,
+                flags,
+            }) => self.hear_state(State::from_wire(pref, seq, stream, quality, flags)),
             Some(Packet::Pong { stamp }) => {
                 let ping = self.stamp(now).wrapping_sub(stamp);
                 self.ping_ms = Some(ping);
@@ -720,12 +1030,39 @@ impl Receiver {
         }
     }
 
+    /// Plays `sound` (interleaved stereo at `rate` Hz): straight into the
+    /// sound queue, so it does not wait for the window's next frame; or, with
+    /// no sound device to take it, to the window to drop.
+    /// Returns how long until the sound is heard (milliseconds) when the
+    /// device took it.
+    fn deliver(&mut self, rate: u32, sound: &[i16]) -> Option<f64> {
+        let peak = sound.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        self.audio.peak = self.audio.peak.max(peak);
+        let live = if sound.is_empty() {
+            None
+        } else {
+            crate::audio::push_live(f64::from(rate), sound)
+        };
+        let mut inbox = lock(&self.inbox);
+        inbox.rate = rate;
+        if sound.is_empty() || live.is_some() {
+            return live;
+        }
+        inbox.sound.extend_from_slice(sound);
+        // Never let sound pile up while the window is not reading.
+        let excess = inbox.sound.len().saturating_sub(48_000);
+        inbox.sound.drain(..excess - excess % 2);
+        None
+    }
+
     /// Decodes every frame that is complete and next in line; the newest
     /// picture goes to the window.
     fn decode_ready(&mut self, now: Instant) {
         let mut shown = None;
         while let Some(frame) = self.repair.pop(now) {
-            if !frame.key && (self.need_h264_key || self.broken) {
+            // A delta needs the H.264 pictures before it; a recovery
+            // picture goes on from a long-term reference the decoder holds.
+            if !frame.key && !frame.recovery && (self.need_h264_key || self.broken) {
                 self.request_key(now);
                 continue;
             }
@@ -733,6 +1070,7 @@ impl Receiver {
                 pixels: std::mem::take(&mut lock(&self.inbox).spare),
                 ..Frame::default()
             };
+            let mut surface = None;
             let begun = Instant::now();
             let decoded = if frame.exact {
                 self.need_h264_key = true;
@@ -744,15 +1082,32 @@ impl Receiver {
                 }
                 Ok(true)
             } else {
-                self.decoder.decode(&frame.bitstream, &mut target)
+                self.decoder.decode(&frame.bitstream, &mut target, &mut surface)
             };
             self.figures.decode.add(begun.elapsed());
+            self.totals.decode_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(0);
+            self.totals.decodes += 1;
             match decoded {
                 Ok(true) => {
                     self.broken = false;
                     self.need_h264_key = frame.exact;
+                    if frame.key || frame.recovery {
+                        // Back on track: nothing more to ask for.
+                        self.recovering = None;
+                        if frame.recovery {
+                            self.figures.recovered += 1;
+                        }
+                    }
+                    // An exact RGB picture never went through the decoder.
+                    if !frame.exact {
+                        self.note_marking(frame.frame, now);
+                    }
+                    self.live.size = Some((frame.picture.width, frame.picture.height));
+                    self.live.shown += 1;
+                    self.note_picture(now, frame.key);
                     shown = Some(Picture {
                         frame: target,
+                        surface,
                         aspect_milli: frame.picture.aspect_milli,
                         stamp: frame.stamp,
                     });
@@ -768,6 +1123,10 @@ impl Receiver {
         }
         let Some(picture) = shown else { return };
         self.figures.shown += 1;
+        self.totals.shown += 1;
+        if self.totals.shown == 1 {
+            tracing::info!("share viewer: first picture");
+        }
         if let Some(last) = self.figures.last_shown {
             self.figures
                 .gaps
@@ -789,16 +1148,32 @@ impl Receiver {
         // Ask again after about a round trip; give up on a frame after a
         // few round trips (a key frame then costs about one more).
         let retry = (ping.mul_f64(1.2) + Duration::from_millis(5)).max(Duration::from_millis(15));
-        let patience = (ping.mul_f64(2.5) + Duration::from_millis(30))
-            .clamp(Duration::from_millis(100), Duration::from_millis(350));
+        // A repair that needs no key frame costs little, so it is tried sooner:
+        // a second round of requests rarely makes it before a recovery would.
+        let patience = if self.recovers() {
+            (ping.mul_f64(1.8) + Duration::from_millis(20))
+                .clamp(Duration::from_millis(100), Duration::from_millis(300))
+        } else {
+            (ping.mul_f64(2.5) + Duration::from_millis(30))
+                .clamp(Duration::from_millis(100), Duration::from_millis(350))
+        };
         let requests = self.repair.requests(now, retry, patience);
         for (frame, missing) in requests.nacks {
             self.figures.nacks += 1;
+            self.totals.nacks += 1;
             self.send(&Packet::Nack { frame, missing });
         }
+        if let Some(newest) = requests.recover {
+            self.ask_to_recover(newest, now);
+        }
+        self.keep_recovering(now);
         if requests.key || ((self.repair.needs_key() || self.broken) && self.key_request_due(now)) {
             self.request_key(now);
         }
+        self.repeat_mark(now);
+        self.prefer(now);
+        self.measure(now);
+        self.settle_change(now);
         if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
             self.last_ping = Some(now);
             let stamp = self.stamp(now);
@@ -808,7 +1183,236 @@ impl Receiver {
             self.last_report = now;
             self.report();
         }
+        self.publish(now);
         self.log_figures(now);
+    }
+
+    /// The host says what this viewer gets: keeps it, and tells the player
+    /// what changed beyond their own doing.
+    fn hear_state(&mut self, state: State) {
+        let mut inbox = lock(&self.inbox);
+        let before = inbox.quality.state;
+        inbox.quality.state = Some(state);
+        inbox.quality.acked = state.pref == inbox.want.0 && state.seq == inbox.want.1;
+        if inbox.quality.acked
+            && let Some(change) = self.change.as_mut().filter(|c| c.acked.is_none())
+        {
+            change.acked = Some(change.asked.elapsed());
+        }
+        let Some(before) = before else { return };
+        if before.quality != state.quality {
+            tracing::info!(quality = ?state.quality, "the host changed the picture quality");
+            inbox.notes.push(tf(
+                Key::ToastHostChangedQuality,
+                &[("quality", state.quality.label())],
+            ));
+        }
+        if state.limited && !before.limited && inbox.quality.acked {
+            inbox.notes.push(t(Key::ToastNoLightStream).to_owned());
+        }
+        // Moved by the host's own judgement (the choice is the automatic one
+        // and did not change).
+        if before.stream != state.stream && before.pref == state.pref && state.pref == Preference::Auto {
+            inbox.notes.push(
+                t(if state.stream == Which::Low {
+                    Key::ToastQualityLowered
+                } else {
+                    Key::ToastQualityRestored
+                })
+                .to_owned(),
+            );
+        }
+    }
+
+    /// A picture was decoded: times the change of quality being followed.
+    fn note_picture(&mut self, now: Instant, key: bool) {
+        let before = self.live.last_picture.replace(now);
+        let Some(change) = &mut self.change else { return };
+        if let Some(last) = change.last_picture.or(before) {
+            change.max_gap = change.max_gap.max(now.duration_since(last));
+        }
+        change.last_picture = Some(now);
+        if key && change.key.is_none() {
+            change.key = Some(now.duration_since(change.asked));
+        }
+    }
+
+    /// Logs a change of quality once its effects have been seen.
+    fn settle_change(&mut self, now: Instant) {
+        if self
+            .change
+            .as_ref()
+            .is_none_or(|c| now.duration_since(c.asked) < CHANGE_WINDOW)
+        {
+            return;
+        }
+        let Some(change) = self.change.take() else { return };
+        let ms = |d: Option<Duration>| d.map(|d| d.as_secs_f64() * 1000.0);
+        tracing::info!(
+            pref = ?change.pref,
+            acked_ms = ?ms(change.acked),
+            first_key_ms = ?ms(change.key),
+            longest_gap_ms = ms(Some(change.max_gap)),
+            "quality change settled"
+        );
+    }
+
+    /// Tells the host the choice of quality until it says it holds it.
+    fn prefer(&mut self, now: Instant) {
+        let (pref, seq, acked, supported) = {
+            let inbox = lock(&self.inbox);
+            (
+                inbox.want.0,
+                inbox.want.1,
+                inbox.quality.acked,
+                inbox.quality.supported,
+            )
+        };
+        if seq != self.change_seq {
+            self.change_seq = seq;
+            tracing::info!(?pref, "quality change asked");
+            self.change = Some(Change {
+                asked: now,
+                pref,
+                acked: None,
+                key: None,
+                max_gap: Duration::ZERO,
+                last_picture: self.live.last_picture,
+            });
+        }
+        // Nothing to say to a host that cannot hear it, or that holds it
+        // already; before the host is heard, only a choice worth sending.
+        if acked || supported == Some(false) || (pref == Preference::Auto && supported.is_none()) {
+            return;
+        }
+        // Again after about a round trip: the choice should not wait on a lost packet.
+        let ping = Duration::from_millis(u64::from(self.ping_ms.unwrap_or(DEFAULT_PING_MS)));
+        let retry = (ping.mul_f64(1.3) + Duration::from_millis(20)).clamp(PREFER_EVERY.0, PREFER_EVERY.1);
+        if self.prefer_sent.is_some_and(|t| now.duration_since(t) < retry) {
+            return;
+        }
+        self.prefer_sent = Some(now);
+        self.send(&Packet::Prefer {
+            pref: pref.byte(),
+            seq,
+        });
+    }
+
+    /// Once a second: pictures shown a second and the video the host sends.
+    fn measure(&mut self, now: Instant) {
+        let live = &mut self.live;
+        let elapsed = now.duration_since(live.since);
+        if elapsed < MEASURE_EVERY {
+            return;
+        }
+        let seconds = elapsed.as_secs_f64();
+        let fps = f64::from(live.shown) / seconds;
+        #[allow(clippy::cast_precision_loss)] // a few megabits
+        let mbps = live.video_bytes as f64 * 8.0 / 1e6 / seconds;
+        // Smoothed a little: one second is a handful of key pictures.
+        live.fps = if live.fps == 0.0 {
+            fps
+        } else {
+            live.fps * 0.5 + fps * 0.5
+        };
+        live.mbps = if live.mbps == 0.0 {
+            mbps
+        } else {
+            live.mbps * 0.5 + mbps * 0.5
+        };
+        live.since = now;
+        live.shown = 0;
+        live.video_bytes = 0;
+        let mut inbox = lock(&self.inbox);
+        inbox.quality.size = live.size;
+        inbox.quality.fps = live.fps;
+        inbox.quality.mbps = live.mbps;
+        let stream = inbox.quality.state.map(|s| s.stream);
+        tracing::info!(
+            pref = ?inbox.want.0,
+            ?stream,
+            size = ?live.size,
+            fps = format!("{:.1}", live.fps),
+            mbps = format!("{:.2}", live.mbps),
+            "share viewer quality"
+        );
+    }
+
+    /// Whether this viewer and the host can repair a loss without a key frame.
+    fn recovers(&self) -> bool {
+        self.caps & wire::CAP_RECOVER != 0 && self.host_caps & wire::CAP_RECOVER != 0
+    }
+
+    /// The picture `frame` was decoded: when it marked a long-term reference
+    /// the host is told, so that it can refer to it once every viewer holds it.
+    fn note_marking(&mut self, frame: u32, now: Instant) {
+        if !self.recovers() {
+            return;
+        }
+        let marking = self.decoder.marking();
+        if let Some(num) = marking.marked {
+            let packet = Packet::LtrMark {
+                frame,
+                idr: marking.idr,
+                num,
+            };
+            self.send(&packet);
+            self.mark = Some((packet, MARK_COPIES - 1, now + MARK_GAP));
+        }
+    }
+
+    /// Sends the newest mark again, a few times: the host needs every viewer's.
+    fn repeat_mark(&mut self, now: Instant) {
+        let Some((packet, left, at)) = self.mark.take() else {
+            return;
+        };
+        if now < at {
+            self.mark = Some((packet, left, at));
+            return;
+        }
+        self.send(&packet);
+        if left > 1 {
+            self.mark = Some((packet, left - 1, now + MARK_GAP));
+        }
+    }
+
+    /// Pictures stayed missing: asks the host for one that refers to a
+    /// long-term reference (the newest picture heard of is `newest`).
+    fn ask_to_recover(&mut self, newest: u32, now: Instant) {
+        self.recovering = Some((now, 1));
+        self.figures.recover_requests += 1;
+        self.send(&Packet::Recover { newest });
+    }
+
+    /// While a recovery is awaited: asks again after a while, and in the end
+    /// for a key frame, which always works.
+    fn keep_recovering(&mut self, now: Instant) {
+        let Some((asked, tries)) = self.recovering else {
+            return;
+        };
+        if !self.repair.waiting_for_recovery() {
+            self.recovering = None;
+            return;
+        }
+        let ping = Duration::from_millis(u64::from(self.ping_ms.unwrap_or(DEFAULT_PING_MS)));
+        // A round trip, the host's next picture and some jitter: after that
+        // the recovery is not coming (it or the request got lost) and waiting
+        // longer only adds to the freeze: the key frame, which always works.
+        let wait = (ping + Duration::from_millis(30)).max(Duration::from_millis(70));
+        if now.duration_since(asked) < wait {
+            return;
+        }
+        if tries >= RECOVER_TRIES {
+            tracing::debug!("no recovery came: asking for a key frame");
+            self.recovering = None;
+            self.repair.give_up_to_key();
+            self.request_key(now);
+            return;
+        }
+        let newest = self.repair.newest_frame().unwrap_or(0);
+        self.figures.recover_requests += 1;
+        self.send(&Packet::Recover { newest });
+        self.recovering = Some((now, tries + 1));
     }
 
     fn key_request_due(&self, now: Instant) -> bool {
@@ -822,6 +1426,7 @@ impl Receiver {
         }
         self.last_key_request = Some(now);
         self.figures.key_requests += 1;
+        self.totals.key_requests += 1;
         self.send(&Packet::KeyRequest);
     }
 
@@ -844,6 +1449,21 @@ impl Receiver {
         });
     }
 
+    /// Hands the counters to the window, a few times a second.
+    fn publish(&mut self, now: Instant) {
+        if now.duration_since(self.published) < stats::PUBLISH_EVERY {
+            return;
+        }
+        self.published = now;
+        let counts = self.repair.counts;
+        self.totals.decoder = Some(self.decoder.name().to_owned());
+        self.totals.missed = u64::from(counts.missed);
+        self.totals.rebuilt = u64::from(counts.rebuilt);
+        self.totals.repaired = u64::from(counts.resent);
+        self.totals.lost = u64::from(counts.given_up);
+        lock(&self.inbox).totals = self.totals.clone();
+    }
+
     fn log_figures(&mut self, now: Instant) {
         let figures = &self.figures;
         if !stats::due(figures.since, now) {
@@ -859,12 +1479,36 @@ impl Receiver {
             lost = counts.given_up - before.given_up,
             nacks = figures.nacks,
             key_requests = figures.key_requests,
+            recover_requests = figures.recover_requests,
+            recovered = figures.recovered,
             kbps = stats::kbps(figures.bytes, figures.since, now),
             decode_ms = figures.decode.show(),
+            decoder = self.decoder.name(),
             gap_ms = figures.gaps.show(),
             ping_ms = ?self.ping_ms,
             "share viewer figures"
         );
+        let audio = std::mem::take(&mut self.audio);
+        if audio.packets > 0 {
+            tracing::info!(
+                codec = if audio.opus_heard && audio.adpcm_heard {
+                    "mixed"
+                } else if audio.opus_heard {
+                    "opus"
+                } else {
+                    "adpcm"
+                },
+                packets = audio.packets,
+                kbps = stats::kbps(audio.bytes, figures.since, now),
+                lost = audio.lost,
+                recovered = audio.recovered,
+                concealed = audio.concealed,
+                latency_ms = audio.latency.show(),
+                play_ms = audio.play.show(),
+                peak = audio.peak,
+                "share audio"
+            );
+        }
         self.figures = Figures::new(now, counts, figures.last_shown);
     }
 

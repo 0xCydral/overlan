@@ -18,3 +18,8 @@ the other PC went silent for 8 s).
 
 Examples, docs and the logo were left out. Drop this copy once a GGRS
 release carries the fix.
+
+# Second change: `UdpNonBlockingSocket::socket`
+
+A getter for the underlying `UdpSocket`, so Overlan Play can set the DSCP of
+the game inputs it sends (`apps/overlan-play/src/net_priority.rs`).

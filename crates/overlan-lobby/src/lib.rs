@@ -1054,7 +1054,7 @@ mod tests {
             r#"{"title":"t","console":null,"game":"g","size":1,"core":"c","mode":"rollback","open":true}"#;
         let offer: Offer = serde_json::from_str(old).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((offer.version, offer.players, offer.started), (1, 0, false));
-        assert!(offer.members.is_empty());
+        assert_eq!(offer.members, [] as [Member; 0]);
     }
 
     #[test]

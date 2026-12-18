@@ -24,6 +24,7 @@ use super::speed::{self, Rates, SpeedView};
 use super::timing::{self, Ahead, Debt, DelayControl};
 use super::{News, PlayerView, Signal, Status, netsim};
 use crate::libretro::{Core, host};
+use crate::nerd::{Insight, Kind, Peer, Rewinds};
 use crate::pad::Pad;
 
 /// Frames of input delay: a little delay means fewer, smaller rewinds.
@@ -87,6 +88,10 @@ pub(crate) struct Rollback {
     /// paid by running slower.
     debt: Debt,
     stats: Stats,
+    /// Counters since the start, for the advanced panel.
+    totals: Rewinds,
+    /// The last step replayed old frames (a guess about another player was wrong).
+    rewound: bool,
     news: Vec<News>,
     /// The host keeps its room open so others see the game is on.
     room: Option<Room>,
@@ -133,7 +138,10 @@ const LOCKSTEP_MAX_OWED: u32 = 8;
 const LOCKSTEP_START_DELAY: usize = 3;
 /// Longest input delay of a lockstep game (frames).
 const LOCKSTEP_MAX_DELAY: usize = 15;
-/// Frames between two looks at the ping in lockstep.
+/// Frames between two looks at the ping in lockstep, to grow the delay
+/// (a short delay makes the game wait on every frame, so it grows soon).
+const LOCKSTEP_GROW_EVERY: u32 = 6;
+/// Frames between two looks at the ping that may shrink the delay.
 const LOCKSTEP_CHECK_EVERY: u32 = 60;
 /// Checks in a row that must agree before the delay shrinks (it grows at
 /// once).
@@ -191,7 +199,10 @@ impl std::fmt::Debug for Rollback {
 impl Rollback {
     /// Takes the local UDP port for a session.
     pub(crate) fn bind(port: u16) -> Result<UdpNonBlockingSocket> {
-        UdpNonBlockingSocket::bind_to_port(port).with_context(|| format!("cannot use UDP port {port}"))
+        let socket = UdpNonBlockingSocket::bind_to_port(port)
+            .with_context(|| format!("cannot use UDP port {port}"))?;
+        crate::net_priority::mark_inputs(socket.socket());
+        Ok(socket)
     }
 
     /// Starts a session with `players` (index = player handle; exactly one
@@ -268,6 +279,8 @@ impl Rollback {
             started: Instant::now(),
             debt: Debt::default(),
             stats: Stats::default(),
+            totals: Rewinds::default(),
+            rewound: false,
             news: Vec::new(),
             room: None,
             ahead: vec![Ahead::default(); count],
@@ -303,7 +316,53 @@ impl Rollback {
 
     /// Runs this tick's frame (or two, catching up in lockstep); returns
     /// how many ran.
+    /// Whether the last step replayed old frames: the game went back and
+    /// forward, so a picture predicted before it cannot be trusted.
+    pub(crate) fn rewound(&self) -> bool {
+        self.rewound
+    }
+
+    /// What the advanced panel shows about this session.
+    pub(crate) fn insight(&self) -> Insight {
+        let mut peers = Vec::new();
+        for (handle, player) in self.players.iter().enumerate() {
+            if handle == self.local || self.reach[handle] == Reach::Left {
+                continue;
+            }
+            let stats = self.session.network_stats(handle).ok();
+            peers.push(Peer {
+                number: handle + 1,
+                name: player.name.clone(),
+                addr: player.address.map(|a| a.ip()),
+                ping_ms: stats.and_then(|s| u32::try_from(s.ping).ok()),
+                loss_permille: None,
+                send_queue: stats.map(|s| s.send_queue_len),
+                behind: stats.map(|s| (s.local_frames_behind, s.remote_frames_behind)),
+            });
+        }
+        let mut totals = self.totals.clone();
+        totals.input_delay = self.lockstep.map_or(self.delay.delay, |l| l.delay);
+        totals.jitter_ms = self
+            .stats
+            .pings
+            .filter(|p| p.3 > 1)
+            .map(|(low, high, _, _)| f64::from(u32::try_from(high - low).unwrap_or(u32::MAX)) / 2.0);
+        totals.checks = u64::try_from(self.session.confirmed_frame().max(0) / CHECK_EVERY).unwrap_or(0);
+        totals.desync = self.desynced;
+        Insight {
+            kind: if self.lockstep.is_some() {
+                Kind::Lockstep
+            } else {
+                Kind::Rollback
+            },
+            peers,
+            rewinds: Some(totals),
+            ..Insight::default()
+        }
+    }
+
     pub(crate) fn step(&mut self, core: &mut Core, local: Pad) -> Result<u32> {
+        self.rewound = false;
         self.watch_seats();
         self.session.poll_remote_clients();
         self.handle_events();
@@ -374,6 +433,7 @@ impl Rollback {
                 if advances == 0 {
                     // Too far ahead of the others: GGRS holds this frame.
                     self.stats.stalled += 1;
+                    self.totals.stalled += 1;
                     return Ok(false);
                 }
                 let replayed = u32::try_from(advances - 1).unwrap_or(u32::MAX);
@@ -383,6 +443,7 @@ impl Rollback {
             // Older GGRS versions say "too far ahead" this way.
             Err(GgrsError::PredictionThreshold) => {
                 self.stats.stalled += 1;
+                self.totals.stalled += 1;
                 Ok(false)
             }
             Err(error) => Err(error.into()),
@@ -422,9 +483,11 @@ impl Rollback {
         // the frames a longer delay adds from the last input added, so a
         // second change before the next input leaves a frame the other
         // PCs never get, and the game waits for it forever.
-        if frame == lockstep.checked_at || frame % i32::try_from(LOCKSTEP_CHECK_EVERY).unwrap_or(60) != 0 {
+        let every = |frames: u32| frame % i32::try_from(frames).unwrap_or(60) == 0;
+        if frame == lockstep.checked_at || !every(LOCKSTEP_GROW_EVERY) {
             return;
         }
+        let may_shrink = every(LOCKSTEP_CHECK_EVERY);
         lockstep.checked_at = frame;
         self.lockstep = Some(lockstep);
         let ping = (0..self.players.len())
@@ -440,6 +503,7 @@ impl Rollback {
         let roomy = lockstep_delay(ping.saturating_add(LOCKSTEP_SHRINK_ROOM_MS), self.frame_rate);
         let change = match wanted.cmp(&lockstep.delay) {
             std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less if !may_shrink => false,
             std::cmp::Ordering::Less if roomy >= lockstep.delay => {
                 lockstep.calmer = 0;
                 false
@@ -449,7 +513,9 @@ impl Rollback {
                 lockstep.calmer >= LOCKSTEP_CALM_CHECKS
             }
             std::cmp::Ordering::Equal => {
-                lockstep.calmer = 0;
+                if may_shrink {
+                    lockstep.calmer = 0;
+                }
                 false
             }
         };
@@ -677,13 +743,18 @@ impl Rollback {
     }
 
     fn record(&mut self, replayed: u32, took: Duration) {
+        self.rewound |= replayed > 0;
         let stats = &mut self.stats;
+        self.totals.frames += 1;
         stats.frames += 1;
         stats.busy += took;
         stats.worst = stats.worst.max(took);
         if replayed > 0 {
             stats.rewinds += 1;
             stats.replayed += replayed;
+            self.totals.rewinds += 1;
+            self.totals.replayed += u64::from(replayed);
+            self.totals.deepest = self.totals.deepest.max(replayed);
             stats.deepest = stats.deepest.max(replayed);
         }
         if stats.frames >= STATS_EVERY {
@@ -963,7 +1034,7 @@ fn run(core: &mut Core, request: GgrsRequest<Netplay>, check_every: i32) {
 }
 
 /// A fast 128-bit fingerprint of a save state, to notice desyncs.
-fn checksum(state: &[u8]) -> u128 {
+pub(crate) fn checksum(state: &[u8]) -> u128 {
     const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
     let (mut a, mut b) = (0u64, 0x9E37_79B9_7F4A_7C15u64);
     let (words, rest) = state.as_chunks::<8>();

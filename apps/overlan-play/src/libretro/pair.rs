@@ -795,7 +795,7 @@ fn distinct_names(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(names.len());
     for (index, name) in names.iter().enumerate() {
         let mut name = if name.trim().is_empty() {
-            format!("Jugador {}", index + 1)
+            crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, index + 1)
         } else {
             name.clone()
         };

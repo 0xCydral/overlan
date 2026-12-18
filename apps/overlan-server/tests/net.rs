@@ -136,9 +136,7 @@ async fn udp_handshake_and_persistence() {
 #[tokio::test]
 async fn tcp_fallback_handshake() {
     let server = start(true).await;
-    let mut stream = TcpStream::connect(server.addr)
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
+    let mut stream = connect(server.addr).await;
     let (initiator, datagram, index) = owner_init(&server);
     let mut frame = Vec::new();
     encode_frame(&mut frame, &datagram).unwrap_or_else(|e| panic!("{e}"));
@@ -165,9 +163,7 @@ async fn tcp_fallback_handshake() {
 #[tokio::test]
 async fn tcp_garbage_closes_the_connection() {
     let server = start(true).await;
-    let mut stream = TcpStream::connect(server.addr)
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
+    let mut stream = connect(server.addr).await;
     stream
         .write_all(&[0xFF, 0xFF, 1, 2, 3])
         .await
@@ -179,4 +175,17 @@ async fn tcp_garbage_closes_the_connection() {
         "hostile framing must close the stream: {read:?}"
     );
     server.stop().await;
+}
+
+/// Connects over TCP, retrying while the server's listener is still coming
+/// up (a slow CI machine may take longer than the start-up pause).
+async fn connect(addr: SocketAddr) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return stream,
+            Err(error) if Instant::now() >= deadline => panic!("{error}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
 }

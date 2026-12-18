@@ -19,18 +19,25 @@ use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 
 use crate::audio::Audio;
 use crate::bot::Bot;
-use crate::gamepad::Controller;
+use crate::clock::{self, Percentiles, Spread, Waiter};
+use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
+use crate::i18n::{Key, t, tf};
 use crate::input::Input;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
-use crate::overlay::{self, Facts, Item, Menu, Overlay};
+use crate::nerd::{self, Nerd};
+use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page, QualityNote};
 use crate::pad::Pad;
 use crate::pointer::{Mouse, Touch};
+use crate::route::Watcher;
+use crate::runahead::{Ran, RunAhead};
 use crate::save;
 use crate::session::speed::Meter;
 use crate::session::{News, Session, Status};
 use crate::settings::Settings;
+use crate::share::preference::Preference;
+use crate::share::quality::Quality;
 use crate::video::Presenter;
 
 /// How the picture reaches the window.
@@ -106,6 +113,8 @@ pub(crate) struct App {
     screen: Option<Screen>,
     window: Option<Arc<OsWindow>>,
     frame_time: Duration,
+    /// Catches a core that reports twice the frame rate it makes sound for.
+    rate_watch: RateWatch,
     next_frame: Instant,
     title: String,
     last_status: Option<Status>,
@@ -120,7 +129,24 @@ pub(crate) struct App {
     slow_warned: Option<Instant>,
     /// The test player (see [`Bot`]).
     bot: Option<Bot>,
+    /// Run-ahead (see `runahead.rs`).
+    ahead: RunAhead,
+    /// Precise waits for the next frame.
+    waiter: Waiter,
+    /// The advanced "stats for nerds" panel (see `nerd.rs`); idle unless on.
+    nerd: Nerd,
+    /// How Overlan carries the traffic to each player (see `route.rs`); it
+    /// only runs while the advanced panel is shown.
+    routes: Watcher,
+    /// The console's short id.
+    console: Option<String>,
+    /// Control is held (Ctrl+F3 is the advanced panel, F3 alone the speeds).
+    ctrl: bool,
     error: Option<anyhow::Error>,
+    /// For tests: changes of the viewer's picture quality at given seconds
+    /// (`OVERLAN_PLAY_TEST_QUALITY=8:max,16:saver,24:auto`), the time since
+    /// the window opened, and how many were made.
+    quality_script: (Vec<(Duration, Step)>, Instant, usize),
 }
 
 /// Frames run and the time they took, logged every few seconds; and this
@@ -133,6 +159,12 @@ struct Speed {
     /// The slowest frame.
     worst: Duration,
     meter: Meter,
+    /// How late frames started (after the time they were due) and how old
+    /// the buttons were when the frame began, this window.
+    late: Spread,
+    age: Spread,
+    /// Frames that showed a picture from ahead.
+    ahead: u32,
 }
 
 impl Speed {
@@ -145,6 +177,9 @@ impl Speed {
             busy: Duration::ZERO,
             worst: Duration::ZERO,
             meter: Meter::new(Instant::now()),
+            late: Spread::default(),
+            age: Spread::default(),
+            ahead: 0,
         }
     }
 
@@ -156,8 +191,9 @@ impl Speed {
 
     /// Counts a frame; every few seconds, returns how many frames a second
     /// really ran.
-    fn frame(&mut self, took: Duration, audio: &Audio) -> Option<f64> {
+    fn frame(&mut self, took: Duration, audio: &Audio, ahead: bool) -> Option<f64> {
         self.frames += 1;
+        self.ahead += u32::from(ahead);
         self.busy += took;
         self.worst = self.worst.max(took);
         let elapsed = self.since.elapsed();
@@ -166,7 +202,13 @@ impl Speed {
             let per_frame = self.busy.as_secs_f64() * 1000.0 / f64::from(self.frames.max(1));
             let (new, same) = host::with(|h| std::mem::take(&mut h.pictures));
             let (underruns, breaks, queued_ms) = audio.take_stats();
+            let late = self.late.take().unwrap_or(Percentiles::ZERO);
+            let age = self.age.take().unwrap_or(Percentiles::ZERO);
             tracing::info!(
+                late_us = format!("{}/{}/{}", late.p50, late.p95, late.p99),
+                late_max_us = late.max,
+                input_age_us = format!("{}/{}/{}", age.p50, age.p95, age.p99),
+                ahead = self.ahead,
                 fps = format!("{fps:.1}"),
                 ms_per_frame = format!("{per_frame:.1}"),
                 worst_ms = format!("{:.1}", self.worst.as_secs_f64() * 1000.0),
@@ -207,19 +249,36 @@ impl App {
         {
             tracing::warn!(%error, "playing without the save");
         }
+        let mut window = window;
+        if let Some(view) = std::env::var("OVERLAN_PLAY_NERD")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+        {
+            // For tests: the panel on from the start (not saved).
+            window.settings.nerd = true;
+            window.settings.nerd_compact = view == "compact";
+        }
         let fps = av.timing.fps;
         let mut audio = Audio::new(av.timing.sample_rate, fps);
         audio.set_gain(window.settings.gain());
         let mut session = session;
+        let ahead = RunAhead::new(
+            window.console.as_deref(),
+            core.as_ref().is_some_and(Core::can_run_ahead),
+            window.settings.run_ahead,
+        );
         if let Some(share) = session.share_host() {
             share.set_quality(window.settings.quality);
+        }
+        if let Some(viewer) = session.share_viewer() {
+            viewer.set_preference(window.settings.watch_quality);
         }
         tracing::debug!(console = ?window.console, "window ready");
         Self {
             session,
             core,
             av,
-            input: Input::new(),
+            input: Input::new(&window.settings.pad_mappings),
             mouse: Mouse::default(),
             audio,
             game: window.title,
@@ -233,6 +292,7 @@ impl App {
             screen: None,
             window: None,
             frame_time: frame_time(fps),
+            rate_watch: RateWatch::default(),
             next_frame: Instant::now(),
             title: String::new(),
             last_status: None,
@@ -241,7 +301,14 @@ impl App {
             presented: 0,
             slow_warned: None,
             bot: Bot::from_env(),
+            ahead,
+            waiter: Waiter::new(),
+            nerd: Nerd::new(),
+            routes: Watcher::new(),
+            console: window.console,
+            ctrl: false,
             error: None,
+            quality_script: (quality_script(), Instant::now(), 0),
         }
     }
 
@@ -281,6 +348,21 @@ impl App {
         }
     }
 
+    /// The size of the OpenGL framebuffer when this viewer is to be drawn
+    /// by OpenGL.
+    fn viewer_gl(&self) -> Option<(u32, u32)> {
+        let Session::View(viewer) = &self.session else {
+            return None;
+        };
+        let geometry = self.av.geometry;
+        viewer.wants_gl().then(|| {
+            (
+                geometry.max_width.max(geometry.base_width),
+                geometry.max_height.max(geometry.base_height),
+            )
+        })
+    }
+
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let geometry = self.av.geometry;
         let (width, height) = (
@@ -312,7 +394,25 @@ impl App {
             self.window = Some(window);
             // The context exists: the core may set up its graphics now.
             hw::context_reset();
+        } else if let Some(max) = self.viewer_gl() {
+            // A viewer with the graphics card's video decoder: its pictures
+            // are shown by OpenGL, without a copy. Without OpenGL it goes on
+            // with the plain window and the card's pictures are read back.
+            match GlPresenter::open_viewer(event_loop, attributes.clone(), max) {
+                Ok((window, presenter)) => {
+                    self.screen = Some(Screen::Gl(Box::new(presenter)));
+                    self.window = Some(window);
+                }
+                Err(error) => {
+                    tracing::info!("no OpenGL window for the viewer: {error:#}");
+                    crate::share::decoder::set_interop(false);
+                    let window = Arc::new(event_loop.create_window(attributes)?);
+                    self.screen = Some(Screen::Soft(Presenter::new(&window)?));
+                    self.window = Some(window);
+                }
+            }
         } else {
+            crate::share::decoder::set_interop(false);
             let window = Arc::new(event_loop.create_window(attributes)?);
             self.screen = Some(Screen::Soft(Presenter::new(&window)?));
             self.window = Some(window);
@@ -322,12 +422,29 @@ impl App {
     }
 
     /// Runs every frame that is due.
+    #[allow(clippy::too_many_lines)]
     fn tick(&mut self, event_loop: &ActiveEventLoop) {
-        let now = Instant::now();
+        let precise = clock::enabled();
+        let mut now = Instant::now();
+        if precise && now < self.next_frame && self.next_frame - now <= clock::WAKE_EARLY {
+            // Woken a little early (see `clock`): the last stretch is
+            // waited for exactly, so the frame starts on time.
+            self.waiter.wait_until(self.next_frame);
+            now = Instant::now();
+        }
         let mut ran = false;
         let mut frames = 0;
         while now >= self.next_frame && frames < MAX_BEHIND {
+            let late = if frames == 0 {
+                now - self.next_frame
+            } else {
+                Duration::ZERO
+            };
+            if frames == 0 {
+                self.speed.late.add(late);
+            }
             let pad = self.input.poll();
+            let mut polled = Instant::now();
             for nav in self.pad_navigation(pad) {
                 self.navigate(nav, event_loop);
             }
@@ -335,6 +452,16 @@ impl App {
             let paused = self.menu.is_some() && self.session.can_pause();
             let mut counted = None;
             if !paused {
+                self.update_touch();
+                // The buttons are read as late as possible: right before
+                // the frame, not at the start of the tick.
+                let pad = if precise {
+                    let fresh = self.input.poll();
+                    polled = Instant::now();
+                    fresh
+                } else {
+                    pad
+                };
                 let pad = match &mut self.bot {
                     Some(bot) => {
                         let auto = bot.next();
@@ -346,8 +473,8 @@ impl App {
                     None => pad,
                 };
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
-                self.update_touch();
                 let started = Instant::now();
+                self.speed.age.add(started - polled);
                 let frames_run = match self.session.step(self.core.as_mut(), local) {
                     Ok(count) => count,
                     Err(error) => {
@@ -357,12 +484,28 @@ impl App {
                         return;
                     }
                 };
-                if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio) {
+                let real = started.elapsed();
+                let ahead = frames_run > 0 && self.run_ahead(real, frames_run);
+                if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio, ahead) {
                     self.warn_if_slow(fps, now);
                 }
                 let sound = self.after_frame();
+                self.watch_rate(frames_run, sound.len() / 2);
+                // Show the picture before the work of sharing it.
+                if precise && !(self.session.shares() && matches!(self.screen, Some(Screen::Gl(_)))) {
+                    self.present_now();
+                }
                 if let Err(error) = self.share_frame(&sound) {
                     tracing::warn!(%error, "sharing the picture failed");
+                }
+                if self.settings.nerd {
+                    self.nerd.frame(
+                        started,
+                        late,
+                        started - polled,
+                        started.elapsed(),
+                        self.frame_time,
+                    );
                 }
                 // A viewer runs no game: its frames are the pictures it shows.
                 counted = Some(frames_run + std::mem::take(&mut self.presented));
@@ -395,6 +538,9 @@ impl App {
             return;
         }
         self.follow_session();
+        self.follow_pads();
+        self.run_quality_script(now);
+        self.follow_session();
         if let Some(window) = self.window.clone() {
             let overlay_changed = self.update_overlay(&window, now);
             if (ran && host::with(|h| h.frame_ready)) || overlay_changed {
@@ -406,7 +552,40 @@ impl App {
                 self.title = title;
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        let wake = if precise {
+            self.next_frame
+                .checked_sub(clock::WAKE_EARLY)
+                .unwrap_or(self.next_frame)
+        } else {
+            self.next_frame
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+
+    /// Runs the extra frames of run-ahead after a real frame; true when the
+    /// picture now comes from ahead.
+    fn run_ahead(&mut self, took: Duration, frames: u32) -> bool {
+        let Some(core) = &mut self.core else {
+            return false;
+        };
+        if !self.session.allows_run_ahead() || !core.can_run_ahead() {
+            return false;
+        }
+        let ran = Ran {
+            took,
+            slot: self.frame_time,
+            frames,
+            rewound: self.session.rewound(),
+        };
+        self.ahead.after_frame(core, ran)
+    }
+
+    /// Draws the newest picture at once, instead of when the window asks
+    /// for it.
+    fn present_now(&mut self) {
+        if host::with(|h| h.frame_ready) {
+            self.redraw();
+        }
     }
 
     /// Tells the player, at most once a minute, when the game runs well below
@@ -427,9 +606,9 @@ impl App {
         self.slow_warned = Some(now);
         let fps = fps.round();
         let text = if matches!(self.session, Session::Link(_)) {
-            format!("El juego va a {fps} fps: la conexi\u{f3}n es lenta para jugar enlazados")
+            tf(Key::ToastSlowLink, &[("fps", &fps.to_string())])
         } else {
-            format!("El juego va a {fps} fps: esta PC no alcanza la velocidad normal")
+            tf(Key::ToastSlowPc, &[("fps", &fps.to_string())])
         };
         tracing::warn!(fps, target, "the game runs slowly");
         self.overlay.toast(text);
@@ -439,9 +618,10 @@ impl App {
     fn follow_session(&mut self) {
         for news in self.session.take_news() {
             let text = match news {
-                News::Joined(name) => format!("{name} entró"),
-                News::Left(name) => format!("{name} salió de la partida"),
-                News::HostClosed => "El anfitrión cerró la sala".to_owned(),
+                News::Joined(name) => tf(Key::ToastJoined, &[("name", &name)]),
+                News::Left(name) => tf(Key::ToastLeft, &[("name", &name)]),
+                News::HostClosed => t(Key::ToastHostClosed).to_owned(),
+                News::Quality(text) => text,
             };
             self.overlay.toast(text);
         }
@@ -453,20 +633,55 @@ impl App {
         let started = matches!(previous, Some(Status::Lobby { .. } | Status::Connecting))
             && matches!(status, Status::Playing { .. });
         if started {
-            self.overlay.toast("¡A jugar!".to_owned());
+            self.overlay.toast(t(Key::ToastGo).to_owned());
         }
     }
 
     fn update_overlay(&mut self, window: &OsWindow, now: Instant) -> bool {
         let size = window.inner_size();
         let sharing = self.session.shares();
+        let watching = self.session.watches();
+        let nerd = if self.settings.nerd {
+            if self.nerd.due(now) {
+                let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
+                let speeds = self.session.speeds();
+                let insight = self.session.insight();
+                // Ask the service for routes only while the panel shows
+                // them and there is somebody to ask about.
+                let ask_routes =
+                    !self.settings.nerd_compact && insight.peers.iter().any(|p| p.addr.is_some());
+                if ask_routes {
+                    self.routes.want();
+                }
+                let routes = ask_routes.then(|| self.routes.current()).flatten();
+                let sources = nerd::Sources {
+                    console: self.console.as_deref(),
+                    core: self
+                        .core
+                        .as_ref()
+                        .map(|c| (c.info.name.as_str(), c.info.version.as_str())),
+                    game: &self.game,
+                    resolution: (width, height),
+                    target_fps: 1.0 / self.frame_time.as_secs_f64(),
+                    audio: self.audio.stats(),
+                    run_ahead: self.core.is_some().then(|| self.ahead.state()),
+                    insight,
+                    routes: routes.as_deref(),
+                    speeds: &speeds,
+                };
+                self.nerd.refresh(now, &sources, self.settings.nerd_compact);
+            }
+            self.nerd.view()
+        } else {
+            None
+        };
         let facts = Facts {
             title: self.game.clone(),
             status: self.session.status(),
             players: self.session.players(),
             speeds: self.session.speeds(),
             settings: self.settings.clone(),
-            items: overlay::items(sharing),
+            items: overlay::items(sharing, watching),
             menu: self.menu,
             fullscreen: window.fullscreen().is_some(),
             paused: self.menu.is_some() && self.session.can_pause(),
@@ -475,6 +690,23 @@ impl App {
                 .input
                 .controllers()
                 .map(|pads| pads.iter().map(Controller::label).collect()),
+            pads: self
+                .input
+                .controllers()
+                .unwrap_or_default()
+                .iter()
+                .map(|pad| PadRow {
+                    label: pad.label(),
+                    custom: pad.custom,
+                })
+                .collect(),
+            wizard: self.input.wizard_view(),
+            nerd,
+            quality: if self.menu.is_some() {
+                self.quality_note()
+            } else {
+                QualityNote::default()
+            },
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -517,22 +749,40 @@ impl App {
 
     /// Carries out a menu command.
     fn navigate(&mut self, nav: Nav, event_loop: &ActiveEventLoop) {
-        let items = overlay::items(self.session.shares());
+        let items = overlay::items(self.session.shares(), self.session.watches());
         let Some(menu) = &mut self.menu else {
             if nav == Nav::Toggle {
                 self.input.release_keys();
                 self.menu = Some(Menu {
                     selected: 0,
-                    controls: false,
+                    page: Page::Entries,
+                    action: 0,
                 });
             }
             return;
         };
-        if menu.controls {
-            if matches!(nav, Nav::Back | Nav::Accept | Nav::Toggle) {
-                menu.controls = false;
+        match menu.page {
+            Page::Controls => {
+                if matches!(nav, Nav::Back | Nav::Accept | Nav::Toggle) {
+                    menu.page = Page::Entries;
+                }
+                return;
             }
-            return;
+            Page::Pads => {
+                self.navigate_pads(nav, &items);
+                return;
+            }
+            Page::Learn => {
+                match nav {
+                    Nav::Left => self.input.wizard_select(false),
+                    Nav::Right => self.input.wizard_select(true),
+                    Nav::Accept => self.input.wizard_accept(),
+                    Nav::Back | Nav::Toggle => self.input.wizard_cancel(),
+                    Nav::Up | Nav::Down => {}
+                }
+                return;
+            }
+            Page::Entries => {}
         }
         let count = items.len();
         let item = items.get(menu.selected).copied();
@@ -544,6 +794,74 @@ impl App {
                 let Some(item) = item else { return };
                 self.use_item(item, nav, event_loop);
             }
+        }
+    }
+
+    /// Commands on the controllers page: pick a pad, then set it up or take
+    /// it back to its default buttons.
+    fn navigate_pads(&mut self, nav: Nav, items: &[Item]) {
+        let pads = self.input.controllers().unwrap_or_default().to_vec();
+        let Some(menu) = &mut self.menu else { return };
+        // The pads and a last row, "Volver".
+        let rows = pads.len() + 1;
+        let custom = pads.get(menu.selected).is_some_and(|pad| pad.custom);
+        let leave = |menu: &mut Menu| {
+            menu.page = Page::Entries;
+            menu.selected = items.iter().position(|item| *item == Item::PadSetup).unwrap_or(0);
+            menu.action = 0;
+        };
+        match nav {
+            Nav::Toggle | Nav::Back => leave(menu),
+            Nav::Up => {
+                menu.selected = (menu.selected + rows - 1) % rows;
+                menu.action = 0;
+            }
+            Nav::Down => {
+                menu.selected = (menu.selected + 1) % rows;
+                menu.action = 0;
+            }
+            Nav::Left | Nav::Right if custom => menu.action = 1 - menu.action.min(1),
+            Nav::Left | Nav::Right => {}
+            Nav::Accept if menu.selected >= pads.len() => leave(menu),
+            Nav::Accept => {
+                let index = menu.selected;
+                if custom && menu.action == 1 {
+                    menu.action = 0;
+                    self.input.reset_pad(index);
+                } else if self.input.start_wizard(index) {
+                    menu.page = Page::Learn;
+                }
+            }
+        }
+    }
+
+    /// Notices and saved buttons for what happened to the controllers, and
+    /// back to the list when the wizard ends.
+    fn follow_pads(&mut self) {
+        for event in self.input.take_events() {
+            let text = match event {
+                PadEvent::Connected(label) => tf(Key::ToastPadConnected, &[("name", &label)]),
+                PadEvent::Disconnected(label) => tf(Key::ToastPadDisconnected, &[("name", &label)]),
+                PadEvent::Configured { label, guid, mapping } => {
+                    self.settings.pad_mappings.insert(guid, mapping);
+                    self.settings_changed();
+                    tf(Key::ToastPadConfigured, &[("name", &label)])
+                }
+                PadEvent::Reset { label, guid } => {
+                    self.settings.pad_mappings.remove(&guid);
+                    self.settings_changed();
+                    tf(Key::ToastPadReset, &[("name", &label)])
+                }
+                PadEvent::Aborted { idle: true, .. } => t(Key::ToastPadNoButton).to_owned(),
+                PadEvent::Aborted { label, idle: false } => tf(Key::ToastPadUnchanged, &[("name", &label)]),
+            };
+            self.overlay.toast(text);
+        }
+        if let Some(menu) = &mut self.menu
+            && menu.page == Page::Learn
+            && !self.input.wizard_active()
+        {
+            menu.page = Page::Pads;
         }
     }
 
@@ -567,7 +885,22 @@ impl App {
             }
             Item::Quality => {
                 self.settings.quality = overlay::next_quality(self.settings.quality, forward);
+                self.overlay.toast(tf(
+                    Key::ToastQuality,
+                    &[("quality", self.settings.quality.label())],
+                ));
                 self.settings_changed();
+            }
+            Item::WatchQuality => {
+                let unavailable = self
+                    .session
+                    .share_viewer()
+                    .is_some_and(|v| v.quality().supported == Some(false));
+                if unavailable {
+                    self.overlay.toast(t(Key::ToastHostOld).to_owned());
+                } else {
+                    self.choose_preference(self.settings.watch_quality.step(forward));
+                }
             }
             Item::ShowPlayers => {
                 self.settings.show_players = !self.settings.show_players;
@@ -577,23 +910,119 @@ impl App {
                 self.settings.show_fps = !self.settings.show_fps;
                 self.settings_changed();
             }
+            Item::Nerd => {
+                self.cycle_nerd(forward);
+                self.settings_changed();
+            }
+            Item::RunAhead => {
+                self.settings.run_ahead = !self.settings.run_ahead;
+                self.settings_changed();
+            }
             Item::Fullscreen => self.toggle_fullscreen(),
             Item::Controls if nav == Nav::Accept => {
                 if let Some(menu) = &mut self.menu {
-                    menu.controls = true;
+                    menu.page = Page::Controls;
+                }
+            }
+            Item::PadSetup if nav == Nav::Accept => {
+                if let Some(menu) = &mut self.menu {
+                    menu.page = Page::Pads;
+                    menu.selected = 0;
+                    menu.action = 0;
                 }
             }
             Item::Quit if nav == Nav::Accept => event_loop.exit(),
-            Item::Resume | Item::Controls | Item::Quit => {}
+            Item::Resume | Item::Controls | Item::PadSetup | Item::Quit => {}
         }
+    }
+
+    /// Off, compact, full: the next one (or the one before).
+    fn cycle_nerd(&mut self, forward: bool) {
+        let state = match (self.settings.nerd, self.settings.nerd_compact) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        };
+        let next = if forward { (state + 1) % 3 } else { (state + 2) % 3 };
+        self.set_nerd(next != 0, next == 1);
+    }
+
+    /// Shows or hides the advanced panel.
+    fn set_nerd(&mut self, on: bool, compact: bool) {
+        if on && !self.settings.nerd {
+            self.nerd.reset();
+        }
+        self.settings.nerd = on;
+        self.settings.nerd_compact = compact;
+    }
+
+    /// The viewer picks a quality: kept, sent to the host and told to the player.
+    fn choose_preference(&mut self, pref: Preference) {
+        if pref == self.settings.watch_quality {
+            return;
+        }
+        tracing::info!(?pref, "picture quality chosen");
+        self.settings.watch_quality = pref;
+        self.overlay
+            .toast(tf(Key::ToastQuality, &[("quality", pref.label())]));
+        self.settings_changed();
+    }
+
+    /// Test knob: makes the scripted changes of quality that are due.
+    fn run_quality_script(&mut self, now: Instant) {
+        let (script, born, done) = &self.quality_script;
+        let Some(&(at, step)) = script.get(*done) else {
+            return;
+        };
+        if now.duration_since(*born) < at {
+            return;
+        }
+        self.quality_script.2 += 1;
+        match step {
+            Step::Watch(pref) if self.session.watches() => self.choose_preference(pref),
+            Step::Host(quality) if self.session.shares() => {
+                self.settings.quality = quality;
+                self.overlay
+                    .toast(tf(Key::ToastQuality, &[("quality", quality.label())]));
+                self.settings_changed();
+            }
+            Step::Menu => {
+                let items = overlay::items(self.session.shares(), self.session.watches());
+                let selected = items
+                    .iter()
+                    .position(|i| matches!(i, Item::Quality | Item::WatchQuality))
+                    .unwrap_or(0);
+                self.menu = Some(Menu {
+                    selected,
+                    page: Page::Entries,
+                    action: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// What the menu says about the picture quality.
+    fn quality_note(&mut self) -> QualityNote {
+        if let Some(viewer) = self.session.share_viewer() {
+            return overlay::viewer_note(&viewer.quality());
+        }
+        if let Some(share) = self.session.share_host() {
+            return overlay::host_note(&share.viewer_qualities());
+        }
+        QualityNote::default()
     }
 
     /// Applies and keeps the settings.
     fn settings_changed(&mut self) {
+        self.ahead.set_enabled(self.settings.run_ahead);
         self.audio.set_gain(self.settings.gain());
         let quality = self.settings.quality;
         if let Some(share) = self.session.share_host() {
             share.set_quality(quality);
+        }
+        if let Some(viewer) = self.session.share_viewer() {
+            viewer.set_preference(self.settings.watch_quality);
         }
         if let Some(path) = &self.settings_path {
             self.settings.store(path);
@@ -631,7 +1060,7 @@ impl App {
     /// returns that sound, which a shared game also sends to its viewers.
     fn after_frame(&mut self) -> Vec<i16> {
         let (audio, av_info, geometry) =
-            host::with(|h| (std::mem::take(&mut h.audio), h.av_info.take(), h.geometry.take()));
+            host::with(|h| (host::take_audio(h), h.av_info.take(), h.geometry.take()));
         if let Some(info) = av_info {
             tracing::debug!(?info, "the core changed its timing or picture");
             self.av = info;
@@ -639,6 +1068,9 @@ impl App {
                 core.av = info;
             }
             self.frame_time = frame_time(info.timing.fps);
+            if self.rate_watch.doubled {
+                self.fix_timing();
+            }
             self.audio.set_input_rate(info.timing.sample_rate);
         }
         if let Some(geometry) = geometry {
@@ -649,6 +1081,38 @@ impl App {
         }
         self.audio.push(&audio);
         audio
+    }
+
+    /// A core that reports twice the frame rate it makes sound for (Dolphin
+    /// says 119.88 and mixes 800 frames of sound on every run, a 59.94 Hz
+    /// frame's worth) runs its game at double speed when paced by what it
+    /// reports, and makes twice as much sound as the device can take. The
+    /// sound is the core's own clock: pace by that.
+    fn watch_rate(&mut self, runs: u32, audio_frames: usize) {
+        if self.core.is_none() || !rate_watch_on() {
+            return;
+        }
+        let fps = self.av.timing.fps;
+        let rate = self.av.timing.sample_rate;
+        match self.rate_watch.look(runs, audio_frames, fps, rate) {
+            RateVerdict::Waiting | RateVerdict::Fine => {}
+            RateVerdict::Doubled => {
+                tracing::info!(
+                    fps,
+                    "the core makes sound for half the frame rate it reports; pacing by the sound"
+                );
+                self.fix_timing();
+            }
+        }
+    }
+
+    /// Halves the reported frame rate of a core found to report double.
+    fn fix_timing(&mut self) {
+        self.av.timing.fps /= 2.0;
+        if let Some(core) = &mut self.core {
+            core.av.timing.fps = self.av.timing.fps;
+        }
+        self.frame_time = frame_time(self.av.timing.fps);
     }
 
     /// Sends the frame to the viewers when sharing; an OpenGL picture is
@@ -677,7 +1141,9 @@ impl App {
             let aspect = shown_aspect(geometry, &h.frame);
             match screen {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
-                Screen::Gl(presenter) => presenter.present(window, &h.frame, aspect, layer),
+                Screen::Gl(presenter) => {
+                    presenter.present(window, &h.frame, h.surface.as_ref(), aspect, layer)
+                }
             }
         });
         if let Err(error) = result {
@@ -699,8 +1165,20 @@ impl App {
                     self.toggle_fullscreen();
                     return;
                 }
+                KeyCode::F3 if self.ctrl => {
+                    let (on, compact) = (!self.settings.nerd, self.settings.nerd_compact);
+                    self.set_nerd(on, compact);
+                    self.settings_changed();
+                    return;
+                }
                 KeyCode::F3 => {
                     self.settings.show_fps = !self.settings.show_fps;
+                    self.settings_changed();
+                    return;
+                }
+                KeyCode::F4 if self.settings.nerd => {
+                    let compact = !self.settings.nerd_compact;
+                    self.set_nerd(true, compact);
                     self.settings_changed();
                     return;
                 }
@@ -756,6 +1234,7 @@ impl ApplicationHandler for App {
                     window.request_redraw();
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.ctrl = modifiers.state().control_key(),
             WindowEvent::Focused(false) => {
                 self.input.release_keys();
                 self.mouse.button(false);
@@ -806,6 +1285,62 @@ fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
     }
 }
 
+/// Test knob `OVERLAN_PLAY_RATE_WATCH=off`: pace by what the core reports.
+fn rate_watch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OVERLAN_PLAY_RATE_WATCH").is_none_or(|v| v != "off"))
+}
+
+/// Runs counted before judging a core's frame rate by its sound (about
+/// two seconds at 60 Hz: long enough for a core's start-up bursts to even out).
+const RATE_WATCH_RUNS: u32 = 180;
+/// Frame rates above this are the ones worth checking (screens show 60).
+const RATE_WATCH_FPS: f64 = 90.0;
+
+/// What [`RateWatch::look`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateVerdict {
+    Waiting,
+    /// The sound agrees with the frame rate (or the rate is an ordinary one).
+    Fine,
+    /// Twice as much sound per run as the frame rate says.
+    Doubled,
+}
+
+/// Compares the sound a core makes per run with the frame rate it reports.
+#[derive(Debug, Default)]
+struct RateWatch {
+    runs: u32,
+    frames: u64,
+    done: bool,
+    /// The core was found to report double: its later reports are halved too.
+    doubled: bool,
+}
+
+impl RateWatch {
+    /// One loop's `runs` and the sound frames they made.
+    fn look(&mut self, runs: u32, audio_frames: usize, fps: f64, rate: f64) -> RateVerdict {
+        if self.done || fps < RATE_WATCH_FPS || !rate.is_finite() || rate <= 0.0 {
+            return RateVerdict::Fine;
+        }
+        self.runs += runs;
+        self.frames += audio_frames as u64;
+        if self.runs < RATE_WATCH_RUNS {
+            return RateVerdict::Waiting;
+        }
+        self.done = true;
+        let expected = rate / fps * f64::from(self.runs);
+        #[allow(clippy::cast_precision_loss)] // a few thousand frames
+        let ratio = self.frames as f64 / expected;
+        if (1.8..=2.2).contains(&ratio) {
+            self.doubled = true;
+            RateVerdict::Doubled
+        } else {
+            RateVerdict::Fine
+        }
+    }
+}
+
 fn frame_time(fps: f64) -> Duration {
     let fps = if fps.is_finite() && fps >= 1.0 { fps } else { 60.0 };
     Duration::from_secs_f64(1.0 / fps)
@@ -813,30 +1348,71 @@ fn frame_time(fps: f64) -> Duration {
 
 /// The window title: the game and how the session is going.
 fn title(game: &str, status: &Status) -> String {
+    let with_game = |key| tf(key, &[("game", game)]);
     match status {
-        Status::Solo => format!("{game} · Overlan Play"),
-        Status::Connecting => format!("Conectando… · {game}"),
-        Status::Lobby { players, max, .. } => format!("Sala de espera ({players}/{max}) · {game}"),
-        Status::Waiting => format!("Esperando a tus amigos · {game}"),
+        Status::Solo => with_game(Key::TitleSolo),
+        Status::Connecting => with_game(Key::TitleConnecting),
+        Status::Lobby { players, max, .. } => tf(
+            Key::TitleLobby,
+            &[("game", game), ("n", &format!("{players}/{max}"))],
+        ),
+        Status::Waiting => with_game(Key::TitleWaiting),
         Status::Playing { ping_ms: Some(ms) } | Status::Watching { ping_ms: Some(ms) } => {
-            format!("{game} · Jugando juntos · {ms} ms")
+            tf(Key::TitlePlayingPing, &[("game", game), ("ms", &ms.to_string())])
         }
         Status::Playing { ping_ms: None } | Status::Watching { ping_ms: None } => {
-            format!("{game} · Jugando juntos")
+            with_game(Key::TitlePlaying)
         }
-        Status::Sharing { viewers: 1 } => format!("{game} · Compartiendo con 1 amigo"),
-        Status::Sharing { viewers } => format!("{game} · Compartiendo con {viewers} amigos"),
-        Status::Unstable => format!("{game} · Conexión inestable…"),
-        Status::Left => format!("{game} · Todos salieron de la partida"),
-        Status::Closed => format!("{game} · El anfitrión cerró la sala"),
-        Status::HostLeft => format!("{game} · El anfitrión salió de la partida"),
-        Status::Desynced => format!("{game} · Las partidas dejaron de coincidir: vuelvan a empezar"),
+        Status::Sharing { viewers: 1 } => with_game(Key::TitleSharingOne),
+        Status::Sharing { viewers } => tf(
+            Key::TitleSharingMany,
+            &[("game", game), ("n", &viewers.to_string())],
+        ),
+        Status::Unstable => with_game(Key::TitleUnstable),
+        Status::Left => with_game(Key::TitleLeft),
+        Status::Closed => with_game(Key::TitleClosed),
+        Status::HostLeft => with_game(Key::TitleHostLeft),
+        Status::Desynced => with_game(Key::TitleDesynced),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_core_that_mixes_a_frames_sound_per_double_rate_run_is_caught() {
+        // Dolphin: 119.88 reported, 800 frames of 48 kHz sound a run.
+        let mut watch = RateWatch::default();
+        let mut verdict = RateVerdict::Waiting;
+        for _ in 0..RATE_WATCH_RUNS {
+            verdict = watch.look(1, 800, 119.88, 48_000.0);
+        }
+        assert_eq!(verdict, RateVerdict::Doubled);
+        assert!(watch.doubled);
+    }
+
+    #[test]
+    fn honest_cores_and_ordinary_rates_are_left_alone() {
+        // A real 120 Hz core makes 400 frames a run.
+        let mut watch = RateWatch::default();
+        let mut verdict = RateVerdict::Waiting;
+        for _ in 0..RATE_WATCH_RUNS {
+            verdict = watch.look(1, 400, 119.88, 48_000.0);
+        }
+        assert_eq!(verdict, RateVerdict::Fine);
+        // 60 Hz is never looked at, even with odd sound.
+        let mut watch = RateWatch::default();
+        for _ in 0..1000 {
+            assert_eq!(watch.look(1, 1600, 59.94, 48_000.0), RateVerdict::Fine);
+        }
+        // Frames that run in a burst and then not at all average out.
+        let mut watch = RateWatch::default();
+        for _ in 0..RATE_WATCH_RUNS / 2 {
+            verdict = watch.look(2, 800, 119.88, 48_000.0);
+        }
+        assert_eq!(verdict, RateVerdict::Fine);
+    }
 
     #[test]
     fn only_a_clear_drop_counts_as_slow() {
@@ -871,4 +1447,42 @@ mod tests {
         assert_eq!(frame_time(0.0), Duration::from_secs_f64(1.0 / 60.0));
         assert_eq!(frame_time(f64::NAN), Duration::from_secs_f64(1.0 / 60.0));
     }
+}
+
+/// A scripted change of quality (see [`quality_script`]).
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Watch(Preference),
+    Host(Quality),
+    /// Opens the menu on the quality entry (for screenshots).
+    Menu,
+}
+
+/// Test knob `OVERLAN_PLAY_TEST_QUALITY=<seconds>:<auto|max|saver|host-auto|host-high|host-medium|host-low>,…`:
+/// the viewer's (or the host's) quality changes as if chosen from the menu at
+/// those seconds.
+fn quality_script() -> Vec<(Duration, Step)> {
+    let Ok(text) = std::env::var("OVERLAN_PLAY_TEST_QUALITY") else {
+        return Vec::new();
+    };
+    let mut script: Vec<(Duration, Step)> = text
+        .split(',')
+        .filter_map(|step| {
+            let (seconds, name) = step.split_once(':')?;
+            let step = match name.trim() {
+                "auto" => Step::Watch(Preference::Auto),
+                "max" => Step::Watch(Preference::Max),
+                "saver" => Step::Watch(Preference::Saver),
+                "host-auto" => Step::Host(Quality::Auto),
+                "host-high" => Step::Host(Quality::High),
+                "host-medium" => Step::Host(Quality::Medium),
+                "host-low" => Step::Host(Quality::Low),
+                "menu" => Step::Menu,
+                _ => return None,
+            };
+            Some((Duration::from_secs_f64(seconds.trim().parse().ok()?), step))
+        })
+        .collect();
+    script.sort_by_key(|(at, _)| *at);
+    script
 }

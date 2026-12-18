@@ -4,24 +4,31 @@
 //! driver.
 
 pub(crate) mod adpcm;
-// VideoSender always uses OpenH264 here; Windows may select hardware.
+// The host always encodes with OpenH264 here; Windows may select hardware.
 #[cfg(all(test, not(windows)))]
 mod codec_tests;
+pub(crate) mod decoder;
 pub(crate) mod encoder;
 mod exact;
 pub(crate) mod external;
 mod host;
+#[cfg(test)]
+mod hosted_tests;
 mod input;
+mod ltr;
+pub(crate) mod opus;
+pub(crate) mod preference;
+mod profile;
 pub(crate) mod quality;
 mod repair;
-mod sender;
 mod stats;
+pub(crate) mod stream;
 pub(crate) mod video;
 mod viewer;
 pub(crate) mod wire;
 
-pub(crate) use self::host::ShareHost;
-pub(crate) use self::viewer::ShareViewer;
+pub(crate) use self::host::{ShareHost, ViewerQuality};
+pub(crate) use self::viewer::{QualityView, ShareViewer};
 
 /// Socket buffers for the shared screen: a key frame is dozens of
 /// datagrams sent at once, more than the system's default buffers hold
@@ -39,4 +46,17 @@ fn roomy(socket: &std::net::UdpSocket) {
             tracing::debug!(%error, way, "cannot grow the socket buffer");
         }
     }
+}
+
+/// The last release that only knows ADPCM sound, to test against.
+#[cfg(test)]
+#[path = "wire_v0_14_1.rs"]
+mod wire_v0_14_1;
+
+/// Test knob `OVERLAN_PLAY_SHARE_KEYS_ONLY=1`: neither repair a loss from a
+/// long-term reference nor split viewers into streams, as v0.14.x (a lost
+/// picture costs a key frame), to compare against the same build.
+pub(crate) fn keys_only() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| std::env::var_os("OVERLAN_PLAY_SHARE_KEYS_ONLY").is_some())
 }

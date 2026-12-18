@@ -7,6 +7,8 @@
 //! something on it changes; the presenters then copy just the panels over
 //! the game picture (see [`Layer::rects`]).
 
+pub(crate) mod nerd;
+mod pads;
 #[cfg(test)]
 mod snapshots;
 mod text;
@@ -15,10 +17,14 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use self::text::{Fonts, Weight};
+use crate::i18n::{Key, t, tf, tn};
 use crate::session::speed::{Pace, SpeedView};
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
+use crate::share::preference::Preference;
 use crate::share::quality::Quality;
+use crate::share::stream::Which;
+use crate::share::{QualityView, ViewerQuality};
 
 /// Overlan's colours (`overlan-ui`'s theme).
 mod color {
@@ -68,19 +74,48 @@ pub(crate) enum Item {
     Volume,
     Mute,
     Quality,
+    /// The quality a viewer gets from the host.
+    WatchQuality,
     ShowPlayers,
     ShowFps,
+    Nerd,
+    RunAhead,
     Fullscreen,
     Controls,
+    /// "Configurar mando".
+    PadSetup,
     Quit,
+}
+
+/// What the menu shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// The entries.
+    Entries,
+    /// The keyboard layout and the connected pads.
+    Controls,
+    /// The controllers, to set up or reset one.
+    Pads,
+    /// Asking a controller for its buttons.
+    Learn,
 }
 
 /// The open menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Menu {
     pub(crate) selected: usize,
-    /// The controls page is shown instead of the entries.
-    pub(crate) controls: bool,
+    pub(crate) page: Page,
+    /// On the controllers page: the action of the selected row (0 set up,
+    /// 1 reset).
+    pub(crate) action: usize,
+}
+
+/// A connected controller, for the controllers page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PadRow {
+    pub(crate) label: String,
+    /// The player set its buttons themselves.
+    pub(crate) custom: bool,
 }
 
 /// Everything the overlay shows, gathered by the app every frame.
@@ -104,6 +139,23 @@ pub(crate) struct Facts {
     /// What to call each connected controller, or `None` when gamepads
     /// are unavailable (the controls page lists them).
     pub(crate) controllers: Option<Vec<String>>,
+    /// The controllers, for the page that sets them up.
+    pub(crate) pads: Vec<PadRow>,
+    /// "Configurar mando" asking for a button, when it does.
+    pub(crate) wizard: Option<crate::gamepad::wizard::View>,
+    /// The advanced panel, when it is on (refreshed a few times a second).
+    pub(crate) nerd: Option<std::sync::Arc<nerd::View>>,
+    /// What the menu says about the picture quality (only while it is open).
+    pub(crate) quality: QualityNote,
+}
+
+/// The lines under the menu's entries about the shared picture: what a
+/// viewer gets, or what each viewer gets when sharing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct QualityNote {
+    /// A viewer's entry that cannot be used (the host is too old).
+    pub(crate) unavailable: bool,
+    pub(crate) lines: Vec<String>,
 }
 
 /// What was drawn last, to redraw only on change.
@@ -185,13 +237,13 @@ impl Overlay {
         let facts = &scene.facts;
         let lobby = matches!(facts.status, Status::Lobby { .. });
         if let Some(menu) = facts.menu {
-            painter.menu(facts, menu);
+            painter.menu(facts, menu, scene.toasts.last().map(String::as_str));
         } else if lobby {
             painter.lobby(facts);
         } else if let Some((title, message, tone)) = banner(&facts.status)
             && (facts.fresh || !matches!(facts.status, Status::Left))
         {
-            painter.banner(title, &message, tone);
+            painter.banner(title, message, tone);
         }
         if !lobby && facts.menu.is_none() && facts.settings.show_players && facts.players.len() > 1 {
             painter.players(&facts.players);
@@ -199,46 +251,37 @@ impl Overlay {
         if !lobby && facts.menu.is_none() && facts.settings.show_fps && facts.speeds.len() > 1 {
             painter.speeds(&facts.speeds);
         }
-        painter.toasts(&scene.toasts);
+        if !lobby
+            && facts.menu.is_none()
+            && let Some(view) = &facts.nerd
+        {
+            painter.nerd(view);
+        }
+        // With the menu open the newest notice takes the menu's hint line
+        // instead of covering its last rows.
+        if facts.menu.is_none() {
+            painter.toasts(&scene.toasts);
+        }
     }
 }
 
 /// The message for a status that needs one: title, text and colour.
-fn banner(status: &Status) -> Option<(&'static str, String, u32)> {
+fn banner(status: &Status) -> Option<(&'static str, &'static str, u32)> {
     Some(match status {
-        Status::Connecting => ("Conectando", "Uniendo a los jugadores…".to_owned(), color::ACCENT),
-        Status::Waiting => (
-            "Esperando amigos",
-            "Tus amigos verán tu partida en Overlan y podrán unirse.".to_owned(),
-            color::ACCENT,
-        ),
-        Status::Unstable => (
-            "Conexión inestable",
-            "Esperando a que la conexión se recupere…".to_owned(),
-            color::WARN,
-        ),
-        Status::Left => (
-            "Todos salieron",
-            "Puedes seguir jugando o cerrar la ventana.".to_owned(),
-            color::MUTED,
-        ),
-        Status::Closed => (
-            "La sala se cerró",
-            "El anfitrión cerró la partida antes de empezar.".to_owned(),
-            color::DANGER,
-        ),
-        Status::HostLeft => (
-            "El anfitrión salió",
-            "La partida terminó: ya puedes cerrar la ventana.".to_owned(),
-            color::MUTED,
-        ),
-        Status::Desynced => (
-            "Las partidas dejaron de coincidir",
-            "Cierren y vuelvan a empezar la partida.".to_owned(),
-            color::DANGER,
-        ),
+        Status::Connecting => (t(Key::ConnectingTitle), t(Key::ConnectingBody), color::ACCENT),
+        Status::Waiting => (t(Key::WaitingTitle), t(Key::WaitingBody), color::ACCENT),
+        Status::Unstable => (t(Key::UnstableTitle), t(Key::UnstableBody), color::WARN),
+        Status::Left => (t(Key::LeftTitle), t(Key::LeftBody), color::MUTED),
+        Status::Closed => (t(Key::ClosedTitle), t(Key::ClosedBody), color::DANGER),
+        Status::HostLeft => (t(Key::HostLeftTitle), t(Key::HostLeftBody), color::MUTED),
+        Status::Desynced => (t(Key::DesyncedTitle), t(Key::DesyncedBody), color::DANGER),
         _ => return None,
     })
+}
+
+/// "Yes" or "No".
+fn yes_no(on: bool) -> &'static str {
+    t(if on { Key::Yes } else { Key::No })
 }
 
 /// The text of a menu entry: its name and its value.
@@ -246,68 +289,103 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
     let settings = &facts.settings;
     match item {
         Item::Resume => (
-            if facts.paused {
-                "Continuar"
+            t(if facts.paused {
+                Key::MenuContinue
             } else {
-                "Volver al juego"
-            },
+                Key::MenuResume
+            }),
             String::new(),
         ),
-        Item::Volume => ("Volumen", format!("‹  {} %  ›", settings.volume)),
+        Item::Volume => (t(Key::MenuVolume), format!("‹  {} %  ›", settings.volume)),
         Item::Mute => (
-            "Sonido",
-            if settings.muted { "Silenciado" } else { "Activado" }.to_owned(),
+            t(Key::MenuSound),
+            t(if settings.muted {
+                Key::SoundMuted
+            } else {
+                Key::SoundOn
+            })
+            .to_owned(),
         ),
         Item::Quality => (
-            "Calidad de transmisión",
+            t(Key::MenuPictureQuality),
             format!("‹  {}  ›", settings.quality.label()),
         ),
-        Item::ShowPlayers => (
-            "Mostrar jugadores y ping",
-            if settings.show_players { "Sí" } else { "No" }.to_owned(),
+        Item::WatchQuality => (
+            t(Key::MenuPictureQuality),
+            if facts.quality.unavailable {
+                t(Key::Unavailable).to_owned()
+            } else {
+                format!("‹  {}  ›", settings.watch_quality.label())
+            },
         ),
-        Item::ShowFps => (
-            "Mostrar FPS de cada jugador",
-            if settings.show_fps { "Sí" } else { "No" }.to_owned(),
+        Item::ShowPlayers => (t(Key::MenuShowPlayers), yes_no(settings.show_players).to_owned()),
+        Item::ShowFps => (t(Key::MenuShowFps), yes_no(settings.show_fps).to_owned()),
+        Item::Nerd => (
+            t(Key::MenuAdvancedStats),
+            t(if !settings.nerd {
+                Key::No
+            } else if settings.nerd_compact {
+                Key::StatsCompact
+            } else {
+                Key::StatsFull
+            })
+            .to_owned(),
         ),
-        Item::Fullscreen => (
-            "Pantalla completa",
-            if facts.fullscreen { "Sí" } else { "No" }.to_owned(),
+        Item::RunAhead => (
+            t(Key::MenuRunAhead),
+            t(if settings.run_ahead {
+                Key::RunAheadAutomatic
+            } else {
+                Key::No
+            })
+            .to_owned(),
         ),
-        Item::Controls => ("Controles", String::new()),
-        Item::Quit => ("Salir del juego", String::new()),
+        Item::Fullscreen => (t(Key::MenuFullscreen), yes_no(facts.fullscreen).to_owned()),
+        Item::Controls => (t(Key::MenuControls), String::new()),
+        Item::PadSetup => (
+            t(Key::MenuPadSetup),
+            match facts.pads.len() {
+                0 => t(Key::PadsNone).to_owned(),
+                1 => t(Key::PadsOne).to_owned(),
+                n => tn(Key::PadsMany, n),
+            },
+        ),
+        Item::Quit => (t(Key::MenuQuit), String::new()),
     }
 }
 
-/// The keyboard layout, for the controls page.
-const CONTROLS: [(&str, &str); 11] = [
-    ("Flechas", "Cruceta / stick izquierdo"),
-    ("X  ·  Z", "A  ·  B"),
-    ("S  ·  A", "X  ·  Y"),
-    ("Q  ·  W", "L  ·  R"),
-    ("E  ·  R", "L2  ·  R2"),
-    ("Enter  ·  Retroceso", "Start  ·  Select"),
-    ("I  J  K  L", "Stick derecho"),
-    ("F11", "Pantalla completa"),
-    ("F3", "Mostrar u ocultar los FPS"),
-    ("Esc", "Menú"),
-    ("Mando", "Guide, o Select + Start: menú"),
-];
+/// The keyboard layout, for the controls page: keys and what they do.
+fn controls() -> [(&'static str, &'static str); 12] {
+    [
+        (t(Key::ArrowsRow), t(Key::ActionDpad)),
+        ("X  ·  Z", "A  ·  B"),
+        ("S  ·  A", "X  ·  Y"),
+        ("Q  ·  W", "L  ·  R"),
+        ("E  ·  R", "L2  ·  R2"),
+        (t(Key::EnterBackspaceKeys), "Start  ·  Select"),
+        ("I  J  K  L", t(Key::ActionRightStick)),
+        ("F11", t(Key::MenuFullscreen)),
+        ("F3", t(Key::ActionToggleFps)),
+        ("Ctrl+F3  ·  F4", t(Key::ActionStatsView)),
+        ("Esc", t(Key::HeadingMenu)),
+        (t(Key::ControllerRow), t(Key::ActionGuide)),
+    ]
+}
 
 /// The controllers lines of the controls page (at most four pads).
 fn controller_lines(controllers: Option<&[String]>) -> Vec<String> {
     const MAX: usize = 4;
     match controllers {
-        None => vec!["Mandos no disponibles: solo teclado".to_owned()],
-        Some([]) => vec!["Ningún mando conectado".to_owned()],
+        None => vec![t(Key::ControllersUnavailable).to_owned()],
+        Some([]) => vec![t(Key::ControllersNone).to_owned()],
         Some(names) => {
             let mut lines: Vec<String> = names
                 .iter()
                 .take(MAX)
-                .map(|name| format!("Mando conectado: {}", elide(name, 32)))
+                .map(|name| tf(Key::ControllerConnectedLine, &[("name", &elide(name, 32))]))
                 .collect();
             if names.len() > MAX {
-                lines.push(format!("y {} más", names.len() - MAX));
+                lines.push(tn(Key::AndNMore, names.len() - MAX));
             }
             lines
         }
@@ -597,7 +675,7 @@ impl Painter<'_> {
         self.text(
             left,
             rect.y + self.px(38.0),
-            "Sala de espera",
+            t(Key::WaitingRoom),
             18.0,
             Weight::Bold,
             color::TEXT,
@@ -645,7 +723,7 @@ impl Painter<'_> {
                 Some(player) => {
                     let mut name = elide(&player.name, 28);
                     if player.me {
-                        name.push_str("  (tú)");
+                        name = format!("{name}  {}", t(Key::YouTag));
                     }
                     self.text(
                         line.x + self.px(36.0),
@@ -656,7 +734,7 @@ impl Painter<'_> {
                         color::TEXT,
                     );
                     if slot == 0 {
-                        let tag = "Anfitrión";
+                        let tag = t(Key::HostTag);
                         let tag_w = self.width(tag, 12.0, Weight::Regular);
                         self.text(
                             line.x + line.w - self.px(12.0) - tag_w,
@@ -679,7 +757,7 @@ impl Painter<'_> {
                     self.text(
                         line.x + self.px(36.0),
                         baseline,
-                        "Libre",
+                        t(Key::SlotFree),
                         14.0,
                         Weight::Regular,
                         color::MUTED,
@@ -689,11 +767,11 @@ impl Painter<'_> {
             top += row;
         }
         let hint = match (hosting, players >= 2) {
-            (true, true) => "Pulsa Start (Enter) para empezar".to_owned(),
-            (true, false) => "Tus amigos pueden unirse desde Overlan".to_owned(),
+            (true, true) => t(Key::LobbyStart).to_owned(),
+            (true, false) => t(Key::LobbyInvite).to_owned(),
             (false, _) => {
-                let host = facts.players.first().map_or("el anfitrión", |p| p.name.as_str());
-                format!("Esperando a que {} empiece…", elide(host, 24))
+                let host = facts.players.first().map_or(t(Key::TheHost), |p| p.name.as_str());
+                tf(Key::LobbyWaitingFor, &[("host", &elide(host, 24))])
             }
         };
         let colour = if hosting && players >= 2 {
@@ -706,13 +784,34 @@ impl Painter<'_> {
 
     /// The menu (or its controls page).
     #[allow(clippy::too_many_lines)] // one panel, drawn top to bottom
-    fn menu(&mut self, facts: &Facts, menu: Menu) {
+    fn menu(&mut self, facts: &Facts, menu: Menu, notice: Option<&str>) {
         let (w, h) = self.window();
-        let row = self.px(40.0);
+        match menu.page {
+            Page::Pads => return self.pads_page(facts, menu),
+            Page::Learn => {
+                if let Some(view) = &facts.wizard {
+                    self.learn_page(view);
+                }
+                return;
+            }
+            Page::Entries | Page::Controls => {}
+        }
+        let items = i32::try_from(facts.items.len()).unwrap_or(0);
+        let notes = i32::try_from(facts.quality.lines.len()).unwrap_or(0);
+        let note_h = if notes > 0 {
+            self.px(18.0) * notes + self.px(16.0)
+        } else {
+            0
+        };
+        // A small window closes the rows up so every entry still fits.
+        let row = self
+            .px(40.0)
+            .min((h - self.px(16.0) - self.px(120.0) - note_h) / items.max(1))
+            .max(self.px(26.0));
         let width = self.px(420.0).min(w - self.px(24.0));
-        if menu.controls {
+        if menu.page == Page::Controls {
             let pads = controller_lines(facts.controllers.as_deref());
-            let lines = i32::try_from(CONTROLS.len()).unwrap_or(0);
+            let lines = i32::try_from(controls().len()).unwrap_or(0);
             let pad_lines = i32::try_from(pads.len()).unwrap_or(0);
             // On a small window the rows close up so the page still fits.
             let fixed = self.px(104.0) + self.px(22.0) * pad_lines;
@@ -732,13 +831,13 @@ impl Painter<'_> {
             self.text(
                 left,
                 rect.y + self.px(38.0),
-                "Controles del teclado",
+                t(Key::KeyboardControls),
                 18.0,
                 Weight::Bold,
                 color::TEXT,
             );
             let mut baseline = rect.y + self.px(72.0);
-            for (keys, action) in CONTROLS {
+            for (keys, action) in controls() {
                 self.text(left, baseline, keys, 13.0, Weight::Bold, color::TEXT);
                 self.text(
                     left + self.px(150.0),
@@ -758,15 +857,14 @@ impl Painter<'_> {
             self.text(
                 left,
                 rect.y + rect.h - self.px(14.0),
-                "Esc o B para volver",
+                t(Key::ControlsBack),
                 12.0,
                 Weight::Regular,
                 color::MUTED,
             );
             return;
         }
-        let items = i32::try_from(facts.items.len()).unwrap_or(0);
-        let height = self.px(84.0) + row * items + self.px(36.0);
+        let height = self.px(84.0) + row * items + note_h + self.px(36.0);
         let rect = Rect {
             x: (w - width) / 2,
             y: (h - height) / 2,
@@ -775,7 +873,11 @@ impl Painter<'_> {
         };
         self.panel(rect);
         let left = rect.x + self.px(24.0);
-        let heading = if facts.paused { "Pausa" } else { "Menú" };
+        let heading = t(if facts.paused {
+            Key::HeadingPause
+        } else {
+            Key::HeadingMenu
+        });
         self.text(
             left,
             rect.y + self.px(38.0),
@@ -785,7 +887,7 @@ impl Painter<'_> {
             color::TEXT,
         );
         if !facts.paused {
-            let note = "El juego sigue para los demás";
+            let note = t(Key::GameKeepsRunning);
             let note_w = self.width(note, 12.0, Weight::Regular);
             self.text(
                 rect.x + rect.w - self.px(24.0) - note_w,
@@ -822,7 +924,7 @@ impl Painter<'_> {
             } else {
                 color::TEXT
             };
-            let baseline = line.y + self.px(23.0);
+            let baseline = line.y + line.h / 2 + self.px(5.0);
             self.text(
                 line.x + self.px(14.0),
                 baseline,
@@ -844,13 +946,31 @@ impl Painter<'_> {
             }
             top += row;
         }
+        if notes > 0 {
+            // What the quality entry gives, below the entries.
+            self.fill(
+                Rect {
+                    x: left,
+                    y: top + self.px(2.0),
+                    w: rect.w - self.px(48.0),
+                    h: self.px(1.0).max(1),
+                },
+                color::BORDER,
+            );
+            let mut baseline = top + self.px(24.0);
+            for line in &facts.quality.lines {
+                self.text(left, baseline, line, 12.5, Weight::Regular, color::TEXT_2);
+                baseline += self.px(18.0);
+            }
+        }
+        let (footer, tone) = notice.map_or((t(Key::MenuHint), color::MUTED), |n| (n, color::TEXT));
         self.text(
             left,
             rect.y + rect.h - self.px(16.0),
-            "↑↓ elegir   ←→ cambiar   Enter aceptar   Esc cerrar",
+            footer,
             12.0,
             Weight::Regular,
-            color::MUTED,
+            tone,
         );
     }
 }
@@ -859,16 +979,16 @@ impl Painter<'_> {
 fn player_line(player: &PlayerView) -> (String, String, u32) {
     let mut name = format!("{}  {}", player.number, elide(&player.name, 20));
     if player.me {
-        name.push_str(" (tú)");
+        name = format!("{name} {}", t(Key::YouTag));
     }
     let (ping, colour) = match player.signal {
         Signal::Me => (String::new(), color::ACCENT),
-        Signal::Waiting => ("en la sala".to_owned(), color::MUTED),
-        Signal::Connecting => ("conectando…".to_owned(), color::MUTED),
+        Signal::Waiting => (t(Key::PingInRoom).to_owned(), color::MUTED),
+        Signal::Connecting => (t(Key::PingConnecting).to_owned(), color::MUTED),
         Signal::Good { ping_ms: Some(ms) } => (format!("{ms} ms"), ping_colour(ms)),
         Signal::Good { ping_ms: None } => ("—".to_owned(), color::SUCCESS),
-        Signal::Unstable => ("inestable".to_owned(), color::WARN),
-        Signal::Left => ("salió".to_owned(), color::DANGER),
+        Signal::Unstable => (t(Key::PingUnstable).to_owned(), color::WARN),
+        Signal::Left => (t(Key::PingLeft).to_owned(), color::DANGER),
     };
     (name, ping, colour)
 }
@@ -878,7 +998,7 @@ fn player_line(player: &PlayerView) -> (String, String, u32) {
 fn speed_line(speed: &SpeedView) -> (String, String, u32) {
     let mut name = format!("{}  {}", speed.number, elide(&speed.name, 16));
     if speed.me {
-        name.push_str(" (tú)");
+        name = format!("{name} {}", t(Key::YouTag));
     }
     let Some(fps) = speed.fps else {
         return (name, "— fps".to_owned(), color::MUTED);
@@ -910,20 +1030,85 @@ fn elide(text: &str, max: usize) -> String {
     cut
 }
 
-/// The menu entries for a session: the quality only when sharing.
-pub(crate) fn items(sharing: bool) -> Vec<Item> {
+/// The menu entries for a session: the picture quality only when sharing or
+/// watching a shared screen.
+pub(crate) fn items(sharing: bool, watching: bool) -> Vec<Item> {
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
     if sharing {
         items.push(Item::Quality);
+    } else if watching {
+        items.push(Item::WatchQuality);
     }
     items.extend([
         Item::ShowPlayers,
         Item::ShowFps,
+        Item::Nerd,
+        Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
+        Item::PadSetup,
         Item::Quit,
     ]);
     items
+}
+
+/// The lines under the menu for a viewer: what it gets now and why.
+pub(crate) fn viewer_note(view: &QualityView) -> QualityNote {
+    let received = match view.size {
+        Some((_, height)) if view.fps > 0.0 => format!(
+            "{height}p \u{b7} {:.0} fps \u{b7} {:.1} Mb/s",
+            view.fps, view.mbps
+        ),
+        _ => t(Key::WaitingPicture).to_owned(),
+    };
+    let unavailable = view.supported == Some(false);
+    let state = view.state;
+    let why = t(if unavailable {
+        Key::WhyHostOld
+    } else if state.is_some_and(|s| s.limited) {
+        Key::WhyHostLimited
+    } else if view.supported == Some(true) && !view.acked {
+        Key::WhyNotifying
+    } else {
+        match (view.pref, state.map(|s| s.stream)) {
+            (Preference::Max, _) => Key::WhyAlwaysMain,
+            (Preference::Saver, _) => Key::WhySaver,
+            (Preference::Auto, Some(Which::Low)) => Key::WhyTight,
+            (Preference::Auto, _) => Key::WhyAdapts,
+        }
+    });
+    QualityNote {
+        unavailable,
+        lines: vec![tf(Key::YouReceive, &[("what", &received)]), why.to_owned()],
+    }
+}
+
+/// The lines under the host's menu: what each viewer gets.
+pub(crate) fn host_note(viewers: &[ViewerQuality]) -> QualityNote {
+    const SHOWN: usize = 3;
+    let mut lines: Vec<String> = viewers
+        .iter()
+        .take(SHOWN)
+        .map(|v| {
+            let name = elide(&v.name, 16);
+            if !v.supported {
+                return tf(Key::ViewerOld, &[("name", &name)]);
+            }
+            let stream = t(if v.stream == Which::Low {
+                Key::StreamLight
+            } else {
+                Key::StreamMain
+            });
+            format!("{name}: {} \u{b7} {stream}", v.pref.label())
+        })
+        .collect();
+    if viewers.len() > SHOWN {
+        lines.push(tn(Key::AndNMore, viewers.len() - SHOWN));
+    }
+    QualityNote {
+        unavailable: false,
+        lines,
+    }
 }
 
 /// The quality after `quality`, going `forward` or back (wrapping).
@@ -962,12 +1147,19 @@ mod tests {
             ],
             speeds: Vec::new(),
             settings: Settings::default(),
-            items: items(false),
+            items: items(false, false),
             menu: None,
             fullscreen: false,
             paused: false,
             fresh: true,
             controllers: Some(vec!["DualSense".into()]),
+            pads: vec![PadRow {
+                label: "DualSense".into(),
+                custom: false,
+            }],
+            wizard: None,
+            nerd: None,
+            quality: QualityNote::default(),
         }
     }
 
@@ -1006,7 +1198,8 @@ mod tests {
         let mut menu = facts(Status::Solo);
         menu.menu = Some(Menu {
             selected: 2,
-            controls: false,
+            page: Page::Entries,
+            action: 0,
         });
         menu.paused = true;
         assert!(overlay.update(&menu, (800, 600), 1.0, now));
@@ -1021,6 +1214,32 @@ mod tests {
         assert_eq!(ping_colour(400), color::DANGER);
         assert_eq!(elide("Mario Kart Super Circuit", 10), "Mario Kar…");
         assert_eq!(next_quality(Quality::Auto, false), Quality::Low);
+        // A viewer sees what it gets, and why.
+        let view = QualityView {
+            pref: Preference::Auto,
+            supported: Some(true),
+            acked: true,
+            size: Some((1280, 720)),
+            fps: 59.8,
+            mbps: 4.14,
+            ..QualityView::default()
+        };
+        let note = viewer_note(&view);
+        assert_eq!(note.lines[0], "Recibes 720p · 60 fps · 4.1 Mb/s");
+        assert!(!note.unavailable);
+        let old = viewer_note(&QualityView {
+            supported: Some(false),
+            ..view
+        });
+        assert!(old.unavailable);
+        assert_eq!(old.lines[1], "El anfitrión usa una versión anterior");
+        assert_eq!(
+            viewer_note(&QualityView::default()).lines[0],
+            "Recibes esperando la imagen…"
+        );
+        assert_eq!(items(false, true)[3], Item::WatchQuality);
+        assert_eq!(items(true, false)[3], Item::Quality);
+        assert!(!items(false, false).contains(&Item::WatchQuality));
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 
@@ -1082,7 +1301,8 @@ mod tests {
         let mut page = facts(Status::Solo);
         page.menu = Some(Menu {
             selected: 0,
-            controls: true,
+            page: Page::Controls,
+            action: 0,
         });
         assert!(overlay.update(&page, (800, 600), 1.0, Instant::now()));
     }

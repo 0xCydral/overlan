@@ -25,9 +25,8 @@ jobs:
           version=$(cargo metadata --format-version=1 --no-deps --locked | jq -er '.packages[] | select(.name == "overlan-play") | .version')
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           case "$GITHUB_REF" in
-            "refs/tags/v$version-nightly"|refs/heads/nightly)
-              echo 'features=--features overlan-play/nightly-streaming' >> "$GITHUB_OUTPUT" ;;
-            "refs/tags/v$version"|refs/heads/*)
+            # Nightly and Stable build the same player features.
+            "refs/tags/v$version-nightly"|"refs/tags/v$version"|refs/heads/*)
               echo 'features=' >> "$GITHUB_OUTPUT" ;;
             *) echo "Unexpected release ref for $version" >&2; exit 1 ;;
           esac

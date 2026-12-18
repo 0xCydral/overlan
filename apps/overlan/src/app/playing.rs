@@ -484,7 +484,16 @@ impl App {
             return self.start_switch(game, way);
         }
         let me = self.player_name();
-        let child = match launch::start(&player, &data, game, way, launch::Player { name: &me }) {
+        let child = match launch::start(
+            &player,
+            &data,
+            game,
+            way,
+            launch::Player {
+                name: &me,
+                lang: self.lang,
+            },
+        ) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "cannot start Overlan Play");
@@ -539,7 +548,16 @@ impl App {
         };
         let me = self.player_name();
         self.last_start = None;
-        match launch::watch(&player, &data, address, &title, launch::Player { name: &me }) {
+        match launch::watch(
+            &player,
+            &data,
+            address,
+            &title,
+            launch::Player {
+                name: &me,
+                lang: self.lang,
+            },
+        ) {
             Ok(child) => {
                 self.running = Some(Running::new(child, title));
                 Task::none()

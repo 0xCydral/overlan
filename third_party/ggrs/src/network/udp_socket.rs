@@ -21,6 +21,11 @@ pub struct UdpNonBlockingSocket {
 }
 
 impl UdpNonBlockingSocket {
+    /// The underlying socket (to set options the session does not).
+    pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
     /// Binds an UDP Socket to 0.0.0.0:port and set it to non-blocking mode.
     ///
     /// # Errors

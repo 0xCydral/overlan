@@ -11,13 +11,23 @@
 // Panicking is how tests fail.
 #![allow(clippy::expect_used)]
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::{Facts, Item, Layer, Menu, Overlay, items};
+use super::{Facts, Item, Layer, Menu, Overlay, PadRow, Page, QualityNote, host_note, items, viewer_note};
+use crate::gamepad::mapping::Role;
+use crate::gamepad::wizard::{Action, STEPS, View};
+use crate::i18n::{Key, Lang, t, tf, with_lang};
+use crate::nerd::{AudioStats, Cable, Hosting, Insight, Kind, Nerd, Peer, Rewinds, Sources, Watching};
+use crate::route::{Route, Routes, Way};
 use crate::session::speed::SpeedView;
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
+use crate::share::preference::{Preference, State};
+use crate::share::quality::Quality;
+use crate::share::stream::Which;
+use crate::share::{QualityView, ViewerQuality};
 
 /// Window sizes (and scale factors): a small window, the default ones and
 /// full HD at 150 %.
@@ -51,24 +61,51 @@ fn facts(status: Status) -> Facts {
         ],
         speeds: vec![speed(1, "Jean", Some(60.0)), speed(2, "Ana", Some(59.7))],
         settings: Settings::default(),
-        items: items(false),
+        items: items(false, false),
         menu: None,
         fullscreen: false,
         paused: false,
         fresh: true,
         controllers: Some(vec!["Xbox Wireless Controller".into()]),
+        pads: vec![PadRow {
+            label: "Xbox Wireless Controller".into(),
+            custom: false,
+        }],
+        wizard: None,
+        nerd: None,
+        quality: QualityNote::default(),
+    }
+}
+
+/// What a viewer that chose `pref` and follows `stream` sees about it.
+fn view(pref: Preference, stream: Which, limited: bool) -> QualityView {
+    QualityView {
+        pref,
+        supported: Some(true),
+        state: Some(State {
+            pref,
+            seq: 1,
+            stream,
+            quality: Quality::Auto,
+            limited,
+        }),
+        acked: true,
+        size: Some((1280, 720)),
+        fps: 59.8,
+        mbps: 4.1,
     }
 }
 
 fn menu(mut facts: Facts, selected: usize) -> Facts {
     facts.menu = Some(Menu {
         selected,
-        controls: false,
+        page: Page::Entries,
+        action: 0,
     });
     facts
 }
 
-type Scene = (&'static str, Facts, Vec<&'static str>);
+type Scene = (&'static str, Facts, Vec<String>);
 
 #[allow(clippy::too_many_lines)] // one list of scenes
 fn scenes() -> Vec<Scene> {
@@ -76,17 +113,105 @@ fn scenes() -> Vec<Scene> {
     solo_menu.paused = true;
     solo_menu.players.truncate(1);
     let mut share_menu = menu(facts(Status::Sharing { viewers: 2 }), 3);
-    share_menu.items = items(true);
+    share_menu.items = items(true, false);
+    share_menu.quality = host_note(&[
+        ViewerQuality {
+            player: 2,
+            name: "Ana".into(),
+            pref: Preference::Auto,
+            stream: Which::Main,
+            supported: true,
+        },
+        ViewerQuality {
+            player: 3,
+            name: "Bruno".into(),
+            pref: Preference::Saver,
+            stream: Which::Low,
+            supported: true,
+        },
+        ViewerQuality {
+            player: 4,
+            name: "Carla".into(),
+            pref: Preference::Auto,
+            stream: Which::Main,
+            supported: false,
+        },
+    ]);
+    let mut watch_menu = menu(facts(Status::Watching { ping_ms: Some(60) }), 3);
+    watch_menu.items = items(false, true);
+    watch_menu.settings.watch_quality = Preference::Max;
+    watch_menu.quality = viewer_note(&view(Preference::Max, Which::Main, false));
+    let mut watch_saver = watch_menu.clone();
+    watch_saver.settings.watch_quality = Preference::Saver;
+    watch_saver.quality = viewer_note(&view(Preference::Saver, Which::Low, false));
+    let mut watch_old = watch_menu.clone();
+    watch_old.quality = viewer_note(&QualityView {
+        supported: Some(false),
+        size: Some((640, 480)),
+        fps: 60.0,
+        mbps: 3.2,
+        ..QualityView::default()
+    });
     let mut controls = menu(facts(Status::Solo), 0);
     controls.menu = Some(Menu {
         selected: 0,
-        controls: true,
+        page: Page::Controls,
+        action: 0,
     });
     let mut many_pads = controls.clone();
-    many_pads.controllers = Some(
-        (1..=6)
-            .map(|n| format!("Mando de juego genérico número {n}"))
-            .collect(),
+    many_pads.controllers = Some((1..=6).map(|n| format!("Generic gamepad number {n}")).collect());
+    let page = |page, selected, action| Menu {
+        selected,
+        page,
+        action,
+    };
+    let pad = |label: &str, custom| PadRow {
+        label: label.into(),
+        custom,
+    };
+    let mut pads_list = facts(Status::Solo);
+    pads_list.paused = true;
+    pads_list.menu = Some(page(Page::Pads, 1, 1));
+    pads_list.pads = vec![
+        pad("DualSense", false),
+        pad(t(Key::PadGeneric), true),
+        pad("8BitDo SN30 Pro", false),
+    ];
+    let mut pads_none = pads_list.clone();
+    pads_none.pads.clear();
+    pads_none.menu = Some(page(Page::Pads, 0, 0));
+    let wizard = |role, learned: &[Role], step| {
+        let mut scene = facts(Status::Solo);
+        scene.paused = true;
+        scene.menu = Some(page(Page::Learn, 0, 0));
+        scene.wizard = Some(View {
+            pad: t(Key::PadGeneric).into(),
+            step,
+            total: STEPS.len(),
+            role,
+            learned: learned.to_vec(),
+            seconds_left: 6,
+            selected: Action::Skip,
+        });
+        scene
+    };
+    let wizard_face = wizard(Role::South, &[Role::East], 1);
+    let wizard_stick = wizard(
+        Role::LeftY,
+        &[
+            Role::East,
+            Role::South,
+            Role::North,
+            Role::West,
+            Role::LeftShoulder,
+            Role::LeftX,
+        ],
+        15,
+    );
+    let wizard_dpad = wizard(
+        Role::DpadLeft,
+        &[Role::East, Role::DpadUp, Role::DpadRight, Role::DpadDown],
+        13,
     );
     let mut four = facts(Status::Playing { ping_ms: Some(140) });
     four.players = vec![
@@ -136,12 +261,29 @@ fn scenes() -> Vec<Scene> {
     ];
     let mut fps_players_hidden = fps_slow.clone();
     fps_players_hidden.settings.show_players = false;
-    vec![
+    let mut all = vec![
         ("solo", facts(Status::Solo), vec![]),
         ("menu-solo", solo_menu, vec![]),
         ("menu-sharing", share_menu, vec![]),
+        ("menu-watching", watch_menu, vec![]),
+        ("menu-watching-saver", watch_saver, vec![]),
+        ("menu-watching-old-host", watch_old, vec![]),
+        (
+            "toast-quality",
+            facts(Status::Watching { ping_ms: Some(60) }),
+            vec![tf(Key::ToastQuality, &[("quality", Preference::Max.label())])],
+        ),
         ("menu-controls", controls, vec![]),
         ("menu-controls-pads", many_pads, vec![]),
+        ("menu-pads", pads_list, vec![]),
+        ("menu-pads-none", pads_none, vec![]),
+        ("pad-wizard-face", wizard_face, vec![]),
+        ("pad-wizard-stick", wizard_stick, vec![]),
+        (
+            "pad-wizard-dpad",
+            wizard_dpad,
+            vec![tf(Key::ToastPadConnected, &[("name", t(Key::PadGeneric))])],
+        ),
         (
             "lobby-host",
             facts(Status::Lobby {
@@ -171,9 +313,16 @@ fn scenes() -> Vec<Scene> {
         (
             "playing-2",
             facts(Status::Playing { ping_ms: Some(38) }),
-            vec!["¡A jugar!"],
+            vec![t(Key::ToastGo).to_owned()],
         ),
-        ("playing-4", four, vec!["Bruno entró", "Ana salió de la partida"]),
+        (
+            "playing-4",
+            four,
+            vec![
+                tf(Key::ToastJoined, &[("name", "Bruno")]),
+                tf(Key::ToastLeft, &[("name", "Ana")]),
+            ],
+        ),
         ("fps-slow", fps_slow, vec![]),
         ("fps-hidden", fps_hidden, vec![]),
         ("fps-guest", fps_guest, vec![]),
@@ -181,20 +330,25 @@ fn scenes() -> Vec<Scene> {
         (
             "toast-slow",
             facts(Status::Solo),
-            vec!["El juego va a 41 fps: esta PC no alcanza la velocidad normal"],
+            vec![tf(Key::ToastSlowPc, &[("fps", "41")])],
         ),
         (
             "toast-slow-link",
             facts(Status::Playing { ping_ms: Some(25) }),
-            vec!["El juego va a 48 fps: la conexión es lenta para jugar enlazados"],
+            vec![tf(Key::ToastSlowLink, &[("fps", "48")])],
         ),
         (
             "sharing",
             facts(Status::Sharing { viewers: 3 }),
-            vec!["Ana entró", "Bruno entró", "Carla entró"],
+            vec!["Ana", "Bruno", "Carla"]
+                .into_iter()
+                .map(|name| tf(Key::ToastJoined, &[("name", name)]))
+                .collect(),
         ),
         ("watching", facts(Status::Watching { ping_ms: Some(60) }), vec![]),
-    ]
+    ];
+    all.extend(nerd_scenes());
+    all
 }
 
 /// The stand-in game: large flat blocks, bright and dark, so the panels
@@ -258,31 +412,52 @@ fn every_overlay_state_draws_inside_the_window() {
     if wanted.is_some() {
         std::fs::create_dir_all(&dir).expect("the snapshot folder is created");
     }
-    for (name, facts, toasts) in scenes() {
-        for (width, height, scale) in SIZES {
-            let mut overlay = Overlay::new();
-            for toast in &toasts {
-                overlay.toast((*toast).to_owned());
+    for (lang, code) in [(Lang::Es, "es"), (Lang::En, "en")] {
+        with_lang(lang, || {
+            for (name, facts, toasts) in scenes() {
+                for (width, height, scale) in SIZES {
+                    let mut overlay = Overlay::new();
+                    for toast in &toasts {
+                        overlay.toast(toast.clone());
+                    }
+                    assert!(overlay.update(&facts, (width, height), scale, Instant::now()));
+                    let layer = overlay.layer();
+                    for rect in &layer.rects {
+                        assert!(
+                            rect.x >= 0
+                                && rect.y >= 0
+                                && rect.x + rect.w <= i32::try_from(width).unwrap_or(i32::MAX)
+                                && rect.y + rect.h <= i32::try_from(height).unwrap_or(i32::MAX),
+                            "{code} {name} at {width}x{height}: a panel leaves the window: {rect:?}"
+                        );
+                    }
+                    if wanted
+                        .as_deref()
+                        .is_some_and(|filter| filter == "1" || name.contains(filter))
+                    {
+                        save(
+                            &dir.join(format!("play-{name}-{code}-{width}x{height}.png")),
+                            layer,
+                        );
+                    }
+                }
             }
-            assert!(overlay.update(&facts, (width, height), scale, Instant::now()));
-            let layer = overlay.layer();
-            for rect in &layer.rects {
-                assert!(
-                    rect.x >= 0
-                        && rect.y >= 0
-                        && rect.x + rect.w <= i32::try_from(width).unwrap_or(i32::MAX)
-                        && rect.y + rect.h <= i32::try_from(height).unwrap_or(i32::MAX),
-                    "{name} at {width}x{height}: a panel leaves the window: {rect:?}"
-                );
-            }
-            if wanted
-                .as_deref()
-                .is_some_and(|filter| filter == "1" || name.contains(filter))
-            {
-                save(&dir.join(format!("play-{name}-{width}x{height}.png")), layer);
-            }
-        }
+        });
     }
+}
+
+#[test]
+fn the_languages_draw_different_text() {
+    let draw = |lang| {
+        with_lang(lang, || {
+            let mut overlay = Overlay::new();
+            let mut scene = menu(facts(Status::Solo), 2);
+            scene.paused = true;
+            assert!(overlay.update(&scene, (800, 600), 1.0, Instant::now()));
+            overlay.layer().pixels.clone()
+        })
+    };
+    assert_ne!(draw(Lang::En), draw(Lang::Es));
 }
 
 #[test]
@@ -293,12 +468,311 @@ fn every_menu_item_has_a_label() {
         Item::Volume,
         Item::Mute,
         Item::Quality,
+        Item::WatchQuality,
         Item::ShowPlayers,
         Item::ShowFps,
+        Item::Nerd,
+        Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
         Item::Quit,
     ] {
         assert_ne!(super::item_text(item, &facts).0, "");
     }
+}
+
+/// A panel of the advanced statistics for a way of playing, from frames
+/// that mostly ran on time with a few hitches.
+fn nerd_facts(base: Facts, insight: Insight, compact: bool) -> Facts {
+    nerd_facts_routed(base, insight, compact, None)
+}
+
+fn nerd_facts_routed(base: Facts, insight: Insight, compact: bool, routes: Option<&Routes>) -> Facts {
+    let mut nerd = Nerd::new();
+    let start = Instant::now();
+    let slot = Duration::from_micros(16_639);
+    let mut at = start;
+    let mut feed = |nerd: &mut Nerd, range: std::ops::Range<u64>| {
+        for i in range {
+            // A hitch now and then: one slow frame, then a quick one.
+            let (gap, work) = match i % 97 {
+                40 => (slot * 2, Duration::from_micros(9_000)),
+                41 => (slot / 2, Duration::from_micros(1_200)),
+                _ => (slot, Duration::from_micros(2_400 + (i % 7) * 150)),
+            };
+            at += gap;
+            nerd.frame(
+                at,
+                Duration::from_micros(40 + (i % 11) * 9),
+                Duration::from_micros(700 + (i % 5) * 60),
+                work,
+                slot,
+            );
+        }
+    };
+    feed(&mut nerd, 0..180);
+    let speeds = base.speeds.clone();
+    // A second of counters before, so the rates have a window.
+    let mut earlier = insight.clone();
+    if let Some(r) = &mut earlier.rewinds {
+        r.rewinds = r.rewinds.saturating_sub(31);
+        r.replayed = r.replayed.saturating_sub(52);
+        r.stalled = r.stalled.saturating_sub(1);
+    }
+    if let Some(h) = &mut earlier.hosting {
+        h.pictures -= 60;
+        h.keys -= 1;
+        h.bytes -= 262_000;
+        h.encode_us -= 60 * 2_300;
+        h.encodes -= 60;
+    }
+    if let Some(w) = &mut earlier.watching {
+        w.shown -= 60;
+        w.bytes -= 262_000;
+        w.decode_us -= 60 * 1_100;
+        w.decodes -= 60;
+    }
+    if let Some(c) = &mut earlier.cable {
+        c.sent -= 120;
+        c.received -= 118;
+        c.beats_out -= 1;
+        c.beats_in -= 1;
+    }
+    let audio = AudioStats {
+        rate_hz: 48_000,
+        queue_ms: 53.0,
+        target_ms: 50.1,
+        underruns: 0,
+        breaks: 0,
+        bend_ppm: Some(-180),
+    };
+    let sources = |insight: Insight| Sources {
+        console: Some("snes"),
+        core: Some(("Snes9x", "1.62.3")),
+        game: "Super Bomberman 3",
+        resolution: (256, 224),
+        target_fps: 60.1,
+        audio,
+        run_ahead: Some(crate::runahead::State::On(1)),
+        insight,
+        routes,
+        speeds: &speeds,
+    };
+    nerd.refresh(start, &sources(earlier), compact);
+    // The next second: sixty frames and the counters it moved.
+    feed(&mut nerd, 180..240);
+    // Fill the round trip history.
+    for step in 0..40u64 {
+        let mut with_ping = insight.clone();
+        for peer in &mut with_ping.peers {
+            peer.ping_ms =
+                Some(36 + u32::try_from((step * 7) % 23).unwrap_or(0) + if step == 30 { 70 } else { 0 });
+        }
+        nerd.refresh(start + Duration::from_millis(step), &sources(with_ping), compact);
+    }
+    nerd.refresh(start + Duration::from_secs(1), &sources(insight), compact);
+    let mut facts = base;
+    facts.settings.nerd = true;
+    facts.settings.nerd_compact = compact;
+    facts.nerd = nerd.view();
+    facts
+}
+
+fn peer(number: usize, name: &str, ping: u32) -> Peer {
+    Peer {
+        number,
+        name: name.into(),
+        ping_ms: Some(ping),
+        ..Peer::default()
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one list of scenes
+fn nerd_scenes() -> Vec<Scene> {
+    let rewinds = Rewinds {
+        frames: 3_600,
+        rewinds: 412,
+        replayed: 655,
+        deepest: 5,
+        stalled: 3,
+        input_delay: 2,
+        jitter_ms: Some(5.0),
+        checks: 60,
+        desync: false,
+    };
+    let rollback = Insight {
+        kind: Kind::Rollback,
+        peers: vec![peer(1, "Jean", 38)],
+        rewinds: Some(rewinds),
+        ..Insight::default()
+    };
+    // Three other players, each reached another way.
+    let ip = |last| IpAddr::V4(Ipv4Addr::new(10, 77, 0, last));
+    let mixed = Insight {
+        kind: Kind::Rollback,
+        peers: vec![
+            Peer {
+                addr: Some(ip(1)),
+                ..peer(1, "Jean", 38)
+            },
+            Peer {
+                addr: Some(ip(3)),
+                ..peer(3, "Bruno", 62)
+            },
+            Peer {
+                addr: Some(ip(4)),
+                ..peer(4, "Marta", 131)
+            },
+        ],
+        rewinds: rollback.rewinds.clone(),
+        ..Insight::default()
+    };
+    let routes = Routes::of([
+        (
+            Ipv4Addr::new(10, 77, 0, 1),
+            Route {
+                way: Way::Direct,
+                rtt_ms: Some(23),
+            },
+        ),
+        (
+            Ipv4Addr::new(10, 77, 0, 3),
+            Route {
+                way: Way::Via(Some("Luis".into())),
+                rtt_ms: Some(48),
+            },
+        ),
+        (
+            Ipv4Addr::new(10, 77, 0, 4),
+            Route {
+                way: Way::Server { tcp: true },
+                rtt_ms: Some(112),
+            },
+        ),
+    ]);
+    let mut guest = facts(Status::Playing { ping_ms: Some(38) });
+    guest.players = vec![
+        PlayerView {
+            number: 1,
+            name: "Jean".into(),
+            me: false,
+            signal: Signal::Good { ping_ms: Some(38) },
+        },
+        PlayerView {
+            number: 2,
+            name: "Ana".into(),
+            me: true,
+            signal: Signal::Me,
+        },
+    ];
+    guest.speeds = vec![
+        SpeedView::new(1, "Jean", false, Some(60.0), Some(60.1)),
+        SpeedView::new(2, "Ana", true, Some(59.8), Some(60.1)),
+    ];
+    let host = Insight {
+        kind: Kind::ShareHost,
+        peers: vec![
+            Peer {
+                loss_permille: Some(8),
+                ..peer(2, "Ana", 41)
+            },
+            Peer {
+                loss_permille: Some(0),
+                ..peer(3, "Bruno", 77)
+            },
+        ],
+        hosting: Some(Hosting {
+            pictures: 4_000,
+            keys: 9,
+            key_requests: 4,
+            nacks: 31,
+            resent: 24,
+            bytes: 9_000_000,
+            encode_us: 4_000 * 2_300,
+            encodes: 4_000,
+            encoder: Some("H264 Encoder MFT (AMD)".into()),
+            scale: 1.0,
+        }),
+        ..Insight::default()
+    };
+    let viewer = Insight {
+        kind: Kind::ShareView,
+        peers: vec![peer(1, "Jean", 45)],
+        watching: Some(Watching {
+            shown: 3_900,
+            missed: 51,
+            rebuilt: 40,
+            repaired: 9,
+            lost: 1,
+            nacks: 12,
+            key_requests: 2,
+            bytes: 9_000_000,
+            decode_us: 3_900 * 1_100,
+            decodes: 3_900,
+            decoder: Some("GPU (D3D11VA)".to_owned()),
+            latency_ms: Some((38.0, 61.0)),
+            quality: Some(format!("{} · {}", Quality::Auto.label(), t(Key::StreamMain))),
+        }),
+        ..Insight::default()
+    };
+    let mut host_facts = facts(Status::Sharing { viewers: 2 });
+    host_facts
+        .players
+        .push(player(3, "Bruno", Signal::Good { ping_ms: Some(77) }));
+    host_facts.speeds = vec![
+        speed(1, "Jean", Some(60.0)),
+        speed(2, "Ana", Some(59.7)),
+        speed(3, "Bruno", Some(58.2)),
+    ];
+    let mut view_facts = facts(Status::Watching { ping_ms: Some(45) });
+    view_facts.speeds = vec![
+        SpeedView::new(1, "Jean", false, Some(60.0), Some(60.1)),
+        SpeedView::new(2, "Ana", true, Some(59.2), Some(60.1)),
+    ];
+    let mut link_facts = facts(Status::Playing { ping_ms: None });
+    link_facts.players.clear();
+    let link = Insight {
+        kind: Kind::Link,
+        peers: vec![peer(2, "Ana", 0)],
+        cable: Some(Cable {
+            connected: true,
+            sent: 9_000,
+            received: 8_900,
+            beats_out: 120,
+            beats_in: 119,
+            heard_ms_ago: Some(14),
+        }),
+        ..Insight::default()
+    };
+    let mut link_insight = link;
+    link_insight.peers[0].ping_ms = None;
+    let mut solo = facts(Status::Solo);
+    solo.players.clear();
+    solo.speeds.clear();
+    vec![
+        (
+            "nerd-solo",
+            nerd_facts(solo.clone(), Insight::default(), false),
+            vec![],
+        ),
+        (
+            "nerd-solo-compact",
+            nerd_facts(solo, Insight::default(), true),
+            vec![],
+        ),
+        (
+            "nerd-rollback",
+            nerd_facts(guest.clone(), rollback.clone(), false),
+            vec![],
+        ),
+        (
+            "nerd-rollback-routes",
+            nerd_facts_routed(guest.clone(), mixed, false, Some(&routes)),
+            vec![],
+        ),
+        ("nerd-rollback-compact", nerd_facts(guest, rollback, true), vec![]),
+        ("nerd-share-host", nerd_facts(host_facts, host, false), vec![]),
+        ("nerd-share-viewer", nerd_facts(view_facts, viewer, false), vec![]),
+        ("nerd-link", nerd_facts(link_facts, link_insight, false), vec![]),
+    ]
 }

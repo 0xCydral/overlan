@@ -52,3 +52,7 @@ Next: measure high-motion gameplay on real devices. These synthetic results do n
   - Retransmission cache entries are keyed by the original seat generation as well as codec capability, so a replacement viewer cannot request pictures captured before its seat.
   - Video worker shutdown waits at most 500 ms; an in-flight encode that exceeds it is detached, checked before publishing and exits when the codec returns.
   - Local verification: `cargo test -p overlan-play` passed 111 unit, 4 fidelity and 41 loopback tests; `cargo clippy -p overlan-play --all-targets -- -D warnings` and formatting are clean. Windows cross-checking was unavailable here because the build script needs `lib.exe`; the Windows-only external status path was not compiled locally.
+- [x] M5. Merge upstream v0.16.0.
+  - Upstream's synchronous two-stream pipeline (lower stream for weak viewers, long-term reference repair, native encoders) is the base. The video worker (`sender.rs`), its media report and the `nightly-streaming` per-viewer congestion policy were dropped; their worker-only loopback tests went with them.
+  - Kept on top: the seat handshake, legacy rejection after an offer, the roster relay, seat input pulses, per-seat resend cache, and exact RGB on the main stream when every viewer of it confirmed its seat (forcing an H.264 key afterwards, 30-picture cooldown after a failed probe).
+  - Nightly wire kinds moved to 0x80..0x84; upstream's 11..15 (Opus, LTR, recovery, quality) are released in v0.16.0.

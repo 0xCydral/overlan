@@ -7,21 +7,26 @@
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use overlan_lobby::{FrameRate, Heard, Listener, Member, Notice, Room};
 
 use super::adpcm;
+use super::encoder::{Request, VideoEncoder};
 use super::exact;
 use super::input::SeatInput;
-use super::quality::{self, Quality, REPORT_FRESH, Rate};
-use super::sender::{MediaReport, Raw, VideoSender};
-use super::stats::{self, Spread};
-use super::wire::{self, Binding, Packet};
+use super::ltr::{self, Action};
+use super::opus;
+use super::preference::{self, Preference, State};
+use super::profile::{self, Candidate, Health, Move};
+use super::quality::{self, Quality, Rate};
+use super::stats::{self, Spread, Timing};
+use super::stream::{Kept, Stream, Which};
+use super::wire::{self, Binding, Kind as PictureKind, Packet, Picture};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
+use crate::nerd::{Hosting, Insight, Kind, Peer};
 use crate::pad::Pad;
 use crate::session::speed::{self, Rates, SpeedView};
 use crate::session::{News, PlayerView, Signal, Status};
@@ -38,33 +43,90 @@ const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// How often the host measures each viewer's ping.
 const PING_EVERY: Duration = Duration::from_secs(1);
+/// A viewer's report older than this no longer counts.
+const REPORT_FRESH: Duration = Duration::from_secs(3);
+/// The lighter stream's bitrate scale at most.
+const LOW_SCALE: f64 = 0.5;
+/// A frame of the game, in milliseconds (the budget of both encoders).
+const FRAME_MS: f64 = 1000.0 / 60.0;
+/// Screens show at most this many pictures a second; a game running faster
+/// (GameCube at 119.88) gets one picture out of every few sent.
+const SCREEN_HZ: f64 = 60.0;
+/// A game this much over the screen rate still counts as the screen rate.
+const SCREEN_SLACK: f64 = 0.25;
+/// How often viewers are reassigned to streams.
+const BALANCE_EVERY: Duration = Duration::from_millis(500);
+/// After the PC proved unable to encode two streams, the lighter one is not
+/// tried again for this long.
+const LOW_BAN: Duration = Duration::from_secs(60);
+/// Data fragments per parity fragment in the key picture a viewer that just
+/// moved to a stream starts on (at most).
+const MOVE_PARITY_GROUP: usize = 3;
+/// A lighter stream nobody follows is dropped after this long.
+const LOW_IDLE: Duration = Duration::from_secs(5);
 /// Key requests this soon after a viewer's first key frame went out may
 /// have crossed it on the way: not counted as loss.
 const KEY_SETTLE: Duration = Duration::from_secs(1);
+/// After exact RGB gives way to H.264, pictures stay on H.264 this many
+/// times (half a second at 60 Hz): a noisy scene must not cause repeated
+/// key picture bursts.
+const EXACT_COOLDOWN: u32 = 30;
 
 #[derive(Debug)]
 struct Viewer {
     /// Where their UDP packets come from (the room tells; they may first
     /// show up from elsewhere, see [`ShareHost::receive`]).
-    addr: Arc<SocketAddr>,
-    joined: Instant,
+    addr: SocketAddr,
     player: u8,
     name: String,
+    /// Their accepted controls between emulator samples.
     input: SeatInput,
+    /// This seat's challenge: an upgraded viewer echoes it with its
+    /// controls, so nothing from a previous occupant of the same address
+    /// counts (and it names the seat generation of cached pictures).
     challenge: u64,
+    /// How the controls heard from this seat are bound (none heard yet).
     binding: Option<Binding>,
+    /// The viewer said goodbye for this seat.
     left: bool,
     seen: Instant,
     ping_ms: Option<u32>,
     /// Their last report: fragments lost per thousand, and when.
     loss: Option<(u16, Instant)>,
-    #[cfg(feature = "nightly-streaming")]
-    feedback: quality::ViewerRate,
     /// When the first key frame since they sat down went out: before it
     /// they cannot show anything, and asking for it is no sign of loss.
     keyed: Option<Instant>,
     /// Their seat in the room: closes when they quit.
     seat: Option<Listener>,
+    /// They announced they can play Opus sound; until then (and always for a
+    /// v0.14.x viewer, which cannot) they get ADPCM.
+    opus: bool,
+    /// What they announced they can do beyond v0.14.x (see [`wire::CAP_RECOVER`]).
+    caps: u8,
+    /// The stream they follow, since when, and how well it goes for them.
+    stream: Which,
+    since: Instant,
+    health: Health,
+    /// Times they went back to the main stream and struggled again, and when
+    /// they last went back.
+    strikes: u32,
+    returned: Option<Instant>,
+    /// Their choice of picture quality and its number (see [`Preference`]),
+    /// and what they were last told they get.
+    pref: Preference,
+    pref_seq: u8,
+    told: Option<State>,
+}
+
+/// What a viewer asked for and gets, for the host's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViewerQuality {
+    pub(crate) player: u8,
+    pub(crate) name: String,
+    pub(crate) pref: Preference,
+    pub(crate) stream: Which,
+    /// The viewer can choose (v0.15.0 and older ones cannot).
+    pub(crate) supported: bool,
 }
 
 /// A shared game.
@@ -73,14 +135,27 @@ pub(crate) struct ShareHost {
     room: Room,
     socket: UdpSocket,
     viewers: Vec<Viewer>,
-    video: VideoSender,
-    rate: Rate,
+    /// The main stream and the lighter one (see [`Which`]).
+    streams: [Stream; 2],
+    /// Whether the lighter stream is in use, and since when it has had no
+    /// viewer; it is not started again before `low_banned`.
+    low_empty: Option<Instant>,
+    low_banned: Option<Instant>,
+    /// The last time viewers were reassigned to streams.
+    last_balance: Option<Instant>,
+    /// Pixels of the last picture (to guess what encoding costs).
+    pixels: u32,
+    frame: u32,
     /// Frames run, to send every other one at low quality.
     shown: u32,
-    key: bool,
-    last_key: Option<Instant>,
+    /// The speed of the game the pictures come from (pictures a second; 0:
+    /// not known), to send no more than a screen can show.
+    source_fps: f64,
     audio: adpcm::Encoder,
     audio_seq: u32,
+    /// Opus sound, for the viewers that can play it (none: it was not
+    /// started, or could not be).
+    opus: Option<opus::Sender>,
     last_alive: Option<Instant>,
     last_ping: Option<Instant>,
     epoch: Instant,
@@ -89,12 +164,18 @@ pub(crate) struct ShareHost {
     name: String,
     news: Vec<News>,
     figures: Figures,
+    /// The same counts since the start (the advanced panel).
+    totals: Hosting,
     /// How fast the host's game runs.
     own_rate: Option<FrameRate>,
-    /// Wall-time budget an exact RGB probe may spend before H.264 takes over.
-    probe_limit: Duration,
     /// How many pictures a second each viewer shows (by player number).
     rates: Rates,
+    /// Wall-time budget an exact RGB probe may spend before H.264 takes over.
+    probe_limit: Duration,
+    /// Pictures to stay on H.264 before trying exact RGB again.
+    exact_cooldown: u32,
+    /// An exact RGB picture went out: the next H.264 one is a key picture.
+    exact_idr: bool,
     /// Whether viewers need to hear who is in the room again.
     roster_dirty: bool,
     /// Pictures sent since `stream_since`, and the pictures a second the
@@ -107,26 +188,120 @@ pub(crate) struct ShareHost {
 #[derive(Debug)]
 struct Figures {
     since: Instant,
+    pictures: u32,
+    keys: u32,
+    /// Pictures sent as exact RGB, and exact probes that fell back to H.264.
+    exact: u32,
+    fallbacks: u32,
     key_requests: u32,
+    recover_requests: u32,
+    recoveries: u32,
+    /// Viewers moved between the main and the lower stream.
+    moves: u32,
+    /// Largest picture of any kind, of a key picture, of a recovery (bytes).
+    biggest: usize,
+    biggest_key: usize,
+    biggest_recovery: usize,
     nacks: u32,
     /// Fragments sent again.
     resent: u32,
-    /// Bytes sent on the host thread (audio, retransmits and control).
+    /// Bytes sent to all viewers (pictures, sound and the rest).
     bytes: u64,
+    /// Of which sound.
+    audio_bytes: u64,
+    encode: Timing,
     /// Viewer controls: from being read there to being played here (only
     /// meaningful when both clocks agree, as in tests on one PC).
     input: Spread,
+    parity_group: usize,
 }
 
 impl Figures {
     fn new(now: Instant) -> Self {
         Self {
             since: now,
+            pictures: 0,
+            keys: 0,
+            exact: 0,
+            fallbacks: 0,
             key_requests: 0,
+            recover_requests: 0,
+            recoveries: 0,
+            moves: 0,
+            biggest: 0,
+            biggest_key: 0,
+            biggest_recovery: 0,
             nacks: 0,
             resent: 0,
             bytes: 0,
+            audio_bytes: 0,
+            encode: Timing::default(),
             input: Spread::default(),
+            parity_group: 0,
+        }
+    }
+}
+
+/// Whether a viewer that announced `caps` gets Opus: it must say it can play it
+/// (a v0.14.x viewer says nothing) and this host must have an Opus encoder.
+/// Send one picture out of this many for a game running at `fps` (0: not
+/// known): screens show 60 a second, so a game at 120 sends every other one
+/// and the encoder, the link and the viewers do half the work for the same
+/// picture on screen.
+fn thin_by(fps: f64) -> u32 {
+    if !fps.is_finite() || fps <= SCREEN_HZ {
+        return 1;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
+    let every = (fps / SCREEN_HZ - SCREEN_SLACK).ceil().max(1.0) as u32;
+    every.min(4)
+}
+
+/// What a picture of `frame` looks like on the wire: its size (`mask`ed) and
+/// its display aspect ratio (`aspect`, 0 when its pixels are square).
+fn picture_of(frame: &Frame, aspect: f32, mask: u32) -> Picture {
+    let aspect = if aspect > 0.0 {
+        aspect
+    } else {
+        #[allow(clippy::cast_precision_loss)] // picture sizes are small
+        let ratio = frame.width as f32 / frame.height.max(1) as f32;
+        ratio
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
+    let picture = Picture {
+        width: u16::try_from(frame.width & mask).unwrap_or(u16::MAX),
+        height: u16::try_from(frame.height & mask).unwrap_or(u16::MAX),
+        aspect_milli: (aspect * 1000.0).round() as u16,
+    };
+    picture
+}
+
+fn plays_opus(caps: u8, host_has_opus: bool) -> bool {
+    caps & wire::CAP_OPUS != 0 && host_has_opus
+}
+
+/// The Opus sender, unless it cannot start or the test knob `OVERLAN_PLAY_SHARE_ADPCM`
+/// asks for the old sound only.
+fn new_opus() -> Option<opus::Sender> {
+    if std::env::var_os("OVERLAN_PLAY_SHARE_ADPCM").is_some() {
+        return None;
+    }
+    // Test knob: the frame length in milliseconds.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few hundred samples
+    let frame = std::env::var("OVERLAN_PLAY_OPUS_MS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or(opus::FRAME, |ms| (ms * 48.0).max(0.0) as usize);
+    let made = if frame == opus::FRAME {
+        opus::Sender::new()
+    } else {
+        opus::Sender::with_frame(frame)
+    };
+    match made {
+        Ok(sender) => Some(sender),
+        Err(error) => {
+            tracing::warn!(%error, "no Opus sound, using the old one");
+            None
         }
     }
 }
@@ -143,13 +318,17 @@ impl ShareHost {
             room,
             socket,
             viewers: Vec::new(),
-            video: VideoSender::default(),
-            rate: Rate::new(quality),
+            streams: [Stream::new(quality), Stream::new(Quality::Auto)],
+            low_empty: None,
+            low_banned: None,
+            last_balance: None,
+            pixels: 0,
+            frame: 0,
             shown: 0,
-            key: true,
-            last_key: None,
+            source_fps: 0.0,
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
+            opus: new_opus(),
             last_alive: None,
             last_ping: None,
             epoch: Instant::now(),
@@ -157,9 +336,12 @@ impl ShareHost {
             name: name.to_owned(),
             news: Vec::new(),
             figures: Figures::new(Instant::now()),
+            totals: Hosting::default(),
             own_rate: None,
-            probe_limit: exact::PROBE_LIMIT,
             rates: Rates::default(),
+            probe_limit: exact::PROBE_LIMIT,
+            exact_cooldown: 0,
+            exact_idr: false,
             roster_dirty: false,
             stream: (0, Instant::now(), None),
         })
@@ -167,14 +349,13 @@ impl ShareHost {
 
     /// Changes the picture quality.
     pub(crate) fn set_quality(&mut self, quality: Quality) {
-        if quality != self.rate.quality() {
+        if quality != self.streams[0].rate.quality() {
             tracing::info!(?quality, "shared picture quality changed");
-            self.rate = Rate::new(quality);
-            #[cfg(feature = "nightly-streaming")]
-            for viewer in &mut self.viewers {
-                viewer.feedback = quality::ViewerRate::default();
-                viewer.loss = None;
-            }
+            self.streams[0].rate = Rate::new(quality);
+            // Viewers see it at once, and a lighter stream that the new
+            // quality makes pointless (or possible) is settled now.
+            self.last_balance = None;
+            self.tell_all(true);
         }
     }
 
@@ -186,11 +367,77 @@ impl ShareHost {
         self.probe_limit = limit;
     }
 
-    /// Worker encoding and completion totals since the last read, for the
-    /// external sharing status line.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn take_media_report(&mut self) -> MediaReport {
-        self.video.take_report()
+    /// What each viewer gets, for the host's menu (by player number).
+    pub(crate) fn viewer_qualities(&self) -> Vec<ViewerQuality> {
+        let mut views: Vec<ViewerQuality> = self
+            .viewers
+            .iter()
+            .map(|v| ViewerQuality {
+                player: v.player,
+                name: v.name.clone(),
+                pref: v.pref,
+                stream: v.stream,
+                supported: v.caps & wire::CAP_QUALITY != 0,
+            })
+            .collect();
+        views.sort_by_key(|v| v.player);
+        views
+    }
+
+    /// What `viewer` gets, as the host holds it.
+    fn state_of(&self, viewer: &Viewer) -> State {
+        State {
+            pref: viewer.pref,
+            seq: viewer.pref_seq,
+            stream: viewer.stream,
+            quality: self.streams[0].rate.quality(),
+            // The lighter stream was asked for and the viewer is on the main
+            // one for want of it (nothing is lacking when the host's own
+            // quality is already the light one).
+            limited: viewer.pref == Preference::Saver
+                && viewer.stream != Which::Low
+                && self.streams[0].rate.quality() != Quality::Low,
+        }
+    }
+
+    /// Tells viewer `index` what it gets when that changed (or `force`d), if
+    /// it can read it.
+    fn tell(&mut self, index: usize, force: bool) {
+        let state = self.state_of(&self.viewers[index]);
+        let viewer = &mut self.viewers[index];
+        if viewer.caps & wire::CAP_QUALITY == 0 || (!force && viewer.told == Some(state)) {
+            return;
+        }
+        viewer.told = Some(state);
+        let _ = self.socket.send_to(&state.packet().encode(), viewer.addr);
+    }
+
+    fn tell_all(&mut self, force: bool) {
+        for index in 0..self.viewers.len() {
+            self.tell(index, force);
+        }
+    }
+
+    /// Puts viewer `index` on the stream its choice calls for, now (a lighter
+    /// stream starts from a key picture on the next frame).
+    fn apply_preference(&mut self, index: usize, now: Instant) {
+        let viewer = &self.viewers[index];
+        let (player, pref, stream) = (viewer.player, viewer.pref, viewer.stream);
+        let can_follow = viewer.caps & wire::CAP_PROFILES != 0;
+        let allowed = can_follow && self.low_allowed(now);
+        let to = match preference::wanted_stream(pref, allowed) {
+            Some((to, _)) => to,
+            // The automatic choice: the lighter stream was the viewer's own
+            // wish, so it leaves it now; the balance moves it again if its
+            // link needs that.
+            None => Which::Main,
+        };
+        // Choosing is not struggling: the automatic hold starts afresh.
+        self.viewers[index].strikes = 0;
+        if to != stream {
+            self.move_viewer(player, to, now);
+        }
+        self.tell(index, true);
     }
 
     /// Runs one frame of the game with the host's and every viewer's
@@ -217,16 +464,6 @@ impl ShareHost {
     /// Follows the room and the viewers' packets; returns the controller
     /// ports needed (enough for the highest seat taken).
     pub(crate) fn poll(&mut self) -> usize {
-        let (pictures, last_key) = self.video.progress();
-        self.stream.0 += pictures;
-        if let Some((submitted, sent)) = last_key {
-            self.last_key = Some(sent);
-            for viewer in &mut self.viewers {
-                if viewer.joined <= submitted {
-                    viewer.keyed.get_or_insert(sent);
-                }
-            }
-        }
         let now = Instant::now();
         self.seat_newcomers(now);
         self.receive(now);
@@ -246,8 +483,9 @@ impl ShareHost {
 
     /// Whether a viewer waits for a key frame (a picture source that only
     /// sends changes should then send its last picture again).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn wants_key(&self) -> bool {
-        !self.viewers.is_empty() && (self.key || self.video.retry_key())
+        self.streams.iter().any(|s| s.key) && !self.viewers.is_empty()
     }
 
     /// Every viewer's controls by player number, about to be played.
@@ -276,7 +514,7 @@ impl ShareHost {
     fn seat_newcomers(&mut self, now: Instant) {
         while let Some(guest) = self.room.guest() {
             let name = if guest.name.is_empty() {
-                format!("Jugador {}", guest.player)
+                crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, guest.player)
             } else {
                 guest.name.clone()
             };
@@ -287,8 +525,7 @@ impl ShareHost {
             self.viewers.retain(|v| v.player != guest.player);
             self.news.push(News::Joined(name.clone()));
             self.viewers.push(Viewer {
-                addr: Arc::new(guest.udp),
-                joined: now,
+                addr: guest.udp,
                 player: guest.player,
                 name,
                 input: SeatInput::default(),
@@ -298,13 +535,22 @@ impl ShareHost {
                 seen: now,
                 ping_ms: None,
                 loss: None,
-                #[cfg(feature = "nightly-streaming")]
-                feedback: quality::ViewerRate::default(),
                 keyed: None,
                 seat,
+                opus: false,
+                caps: 0,
+                stream: Which::Main,
+                since: now,
+                health: Health::new(now),
+                strikes: 0,
+                returned: None,
+                pref: Preference::Auto,
+                pref_seq: 0,
+                told: None,
             });
+            // A newcomer starts on the main stream, from a key picture.
+            self.streams[0].key = true;
             self.roster_dirty = true;
-            self.key = true;
         }
     }
 
@@ -439,46 +685,29 @@ impl ShareHost {
     pub(crate) fn send(&mut self, core: &Core, sound: &[i16]) -> Result<()> {
         let aspect = core.av.geometry.aspect_ratio;
         let sample_rate = core.av.timing.sample_rate;
-        // The core retains its display buffer. Borrow it only for the
-        // snapshot, and only on ticks that actually submit video.
-        let snapshot = || host::with(|h| Arc::new(h.frame.clone()));
-        self.send_media(Some((snapshot, aspect)), sample_rate, sound)
+        self.source_fps = core.av.timing.fps;
+        host::with(|h| self.send_media(Some((&h.frame, aspect)), sample_rate, sound))
     }
 
     /// Streams a new `picture` (with its display aspect ratio, 0 when its
     /// pixels are square), if there is one, and `sound` to every viewer.
     pub(crate) fn send_media(
         &mut self,
-        picture: Option<(impl FnOnce() -> Arc<Frame>, f32)>,
+        picture: Option<(&Frame, f32)>,
         sample_rate: f64,
         sound: &[i16],
     ) -> Result<()> {
-        self.send_media_from(None, picture, sample_rate, sound)
-    }
-
-    /// Like [`ShareHost::send_media`], with the capture instant the worker
-    /// correlates with its completion time.
-    pub(crate) fn send_media_from(
-        &mut self,
-        captured: Option<Instant>,
-        picture: Option<(impl FnOnce() -> Arc<Frame>, f32)>,
-        sample_rate: f64,
-        sound: &[i16],
-    ) -> Result<()> {
-        let mut video = self.video.check();
-        if video.is_err() {
-            self.key = true;
-        }
         if self.viewers.is_empty() {
-            return video;
+            return Ok(());
         }
+        // The sound first: it is small, and encoding the picture takes
+        // longer than the sound should wait.
         self.send_sound(sample_rate, sound);
-        if video.is_ok()
-            && let Some((snapshot, aspect)) = picture
-        {
+        if let Some((frame, aspect)) = picture {
             self.shown = self.shown.wrapping_add(1);
-            if self.shown.is_multiple_of(self.rate.send_every()) || self.wants_key() {
-                video = self.send_picture(snapshot(), aspect, captured);
+            let every = self.streams[0].rate.send_every() * thin_by(self.source_fps);
+            if self.shown.is_multiple_of(every) || self.streams[0].key {
+                self.send_picture(frame, aspect)?;
             }
         }
         let now = Instant::now();
@@ -487,7 +716,9 @@ impl ShareHost {
             .is_none_or(|t| now.duration_since(t) >= ALIVE_EVERY)
         {
             self.last_alive = Some(now);
-            self.broadcast(&Packet::Hello.encode());
+            let caps = self.caps();
+            self.broadcast(&Packet::Hello { caps }.encode());
+            self.tell_all(true);
         }
         if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
             self.last_ping = Some(now);
@@ -495,7 +726,7 @@ impl ShareHost {
             self.broadcast(&Packet::Ping { stamp }.encode());
         }
         self.log_figures(now);
-        video
+        Ok(())
     }
 
     fn log_figures(&mut self, now: Instant) {
@@ -505,23 +736,30 @@ impl ShareHost {
         }
         let pings: Vec<Option<u32>> = self.viewers.iter().map(|v| v.ping_ms).collect();
         let losses: Vec<Option<u16>> = self.viewers.iter().map(|v| v.loss.map(|l| l.0)).collect();
-        let video = self.video.figures();
         tracing::info!(
-            pictures = video.pictures,
-            replaced = video.replaced,
-            keys = video.keys,
-            exact_rgb = video.exact,
-            rgb_fallbacks = video.fallbacks,
+            pictures = figures.pictures,
+            keys = figures.keys,
+            exact_rgb = figures.exact,
+            rgb_fallbacks = figures.fallbacks,
             key_requests = figures.key_requests,
+            recover_requests = figures.recover_requests,
+            recoveries = figures.recoveries,
+            moves = figures.moves,
+            biggest_kb = figures.biggest / 1024,
+            biggest_key_kb = figures.biggest_key / 1024,
+            biggest_recovery_kb = figures.biggest_recovery / 1024,
+            low_viewers = self.viewers.iter().filter(|v| v.stream == Which::Low).count(),
             nacks = figures.nacks,
             resent = figures.resent,
-            kbps = stats::kbps(figures.bytes + video.bytes, figures.since, now),
-            encode_ms = video.encode.show(),
-            submit_to_sent_ms = video.submit_to_sent.show(),
-            encoder = video.encoder.as_str(),
+            kbps = stats::kbps(figures.bytes, figures.since, now),
+            audio_kbps = stats::kbps(figures.audio_bytes, figures.since, now),
+            opus_viewers = self.viewers.iter().filter(|v| v.opus).count(),
+            encode_ms = figures.encode.show(),
+            encoder = self.streams[0].encoder.as_ref().map_or("-", VideoEncoder::label),
             input_ms = figures.input.show(),
-            parity_group = video.parity_group,
-            scale = format!("{:.2}", self.rate.current()),
+            parity_group = figures.parity_group,
+            scale = format!("{:.2}", self.streams[0].rate.current()),
+            low_scale = format!("{:.2}", self.streams[1].rate.current()),
             ?pings,
             ?losses,
             "share host figures"
@@ -534,7 +772,7 @@ impl ShareHost {
         u32::try_from(now.duration_since(self.epoch).as_millis()).unwrap_or(u32::MAX)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)] // one arm per kind of packet
     fn receive(&mut self, now: Instant) {
         let mut buffer = [0u8; 2048];
         loop {
@@ -548,104 +786,170 @@ impl ShareHost {
             let Some(packet) = Packet::decode(&buffer[..len]) else {
                 continue;
             };
-            let Some(index) = self.viewers.iter().position(|v| *v.addr == from && !v.left) else {
+            let Some(index) = self.viewers.iter().position(|v| v.addr == from && !v.left) else {
                 continue; // only seated players are heard
             };
+            // The seat's own packets: controls are bound to this seat, and
+            // only a goodbye for it counts.
             match packet {
                 Packet::Input {
                     binding: Binding::Offer(client),
                     ..
-                } => self.receive_offer(index, from, client, now),
+                } => {
+                    self.receive_offer(index, from, client, now);
+                    continue;
+                }
                 Packet::Input {
                     binding: Binding::Bound { client, seat },
                     seq,
                     pad,
                     stamp,
-                } => self.receive_bound(index, from, client, seat, seq, pad, stamp, now),
+                } => {
+                    self.receive_bound(index, from, client, seat, seq, pad, stamp, now);
+                    continue;
+                }
                 Packet::Input {
                     binding: Binding::Legacy,
                     seq,
                     pad,
                     stamp,
-                } => self.receive_legacy(index, seq, pad, stamp, now),
+                } => {
+                    self.receive_legacy(index, seq, pad, stamp, now);
+                    continue;
+                }
                 Packet::Leave { seat } => {
                     let viewer = &mut self.viewers[index];
-                    if seat != viewer.challenge {
-                        continue;
+                    if seat == viewer.challenge {
+                        viewer.seen = now;
+                        viewer.left = true;
                     }
-                    viewer.seen = now;
-                    viewer.left = true;
+                    continue;
                 }
                 // A previous occupant's untagged goodbye may still be in
                 // flight. Until we see legacy input, rely on the room seat.
                 Packet::Bye => {
                     let viewer = &mut self.viewers[index];
-                    if viewer.binding != Some(Binding::Legacy) {
-                        continue;
+                    if viewer.binding == Some(Binding::Legacy) {
+                        viewer.seen = now;
+                        viewer.left = true;
                     }
-                    viewer.seen = now;
-                    viewer.left = true;
+                    continue;
                 }
-                Packet::KeyRequest => {
-                    let viewer = &mut self.viewers[index];
-                    viewer.seen = now;
+                _ => {}
+            }
+            self.viewers[index].seen = now;
+            let packet = Some(packet);
+            let viewer_counts = matches!(
+                packet,
+                Some(Packet::KeyRequest | Packet::Recover { .. } | Packet::Report { .. })
+            ) && self.speaks_for_stream(index, now);
+            let mut apply = None;
+            let viewer = &mut self.viewers[index];
+            match packet {
+                Some(Packet::KeyRequest) => {
                     self.figures.key_requests += 1;
-                    if self
+                    self.totals.key_requests += 1;
+                    let which = viewer.stream;
+                    let stream = &mut self.streams[which.index()];
+                    if stream
                         .last_key
                         .is_none_or(|t| now.duration_since(t) > KEY_REQUEST_GAP)
                     {
-                        self.key = true;
+                        stream.key = true;
                         // A picture lost for good (not the first one a new
                         // viewer waits for): the network may be struggling.
                         if viewer
                             .keyed
                             .is_some_and(|sent| now.duration_since(sent) > KEY_SETTLE)
                         {
-                            #[cfg(feature = "nightly-streaming")]
-                            viewer.feedback.loss(now);
-                            #[cfg(not(feature = "nightly-streaming"))]
-                            self.rate.loss(now);
+                            viewer.health.trouble(now);
+                            if viewer_counts {
+                                stream.rate.loss(now);
+                            }
                         }
                     }
                 }
-                Packet::Nack { frame, missing } => {
-                    let viewer = &mut self.viewers[index];
-                    viewer.seen = now;
-                    self.figures.nacks += 1;
-                    // On a full connection copies only add to the queue;
-                    // the viewer skips to a key frame instead.
-                    #[cfg(feature = "nightly-streaming")]
-                    let congested = viewer.feedback.congested(now);
-                    #[cfg(not(feature = "nightly-streaming"))]
-                    let congested = self.rate.congested(now);
-                    if !congested {
-                        let bound = matches!(viewer.binding, Some(Binding::Bound { .. }));
-                        let seat = viewer.challenge;
-                        self.resend(frame, &missing, from, bound, seat);
+                Some(Packet::Recover { newest }) => {
+                    self.figures.recover_requests += 1;
+                    let which = viewer.stream;
+                    let stream = &mut self.streams[which.index()];
+                    // A recovery already on its way (sent after what the
+                    // viewer has heard of) is what it is waiting for.
+                    let served = stream
+                        .last_recovery
+                        .is_some_and(|sent| newest < sent && self.frame.wrapping_sub(sent) < 30);
+                    if !served {
+                        stream.recover = true;
+                        if viewer
+                            .keyed
+                            .is_some_and(|sent| now.duration_since(sent) > KEY_SETTLE)
+                        {
+                            viewer.health.trouble(now);
+                            if viewer_counts {
+                                stream.rate.loss(now);
+                            }
+                        }
                     }
                 }
-                Packet::Report {
+                Some(Packet::LtrMark { frame, idr, num }) => {
+                    let player = viewer.player;
+                    self.streams[viewer.stream.index()]
+                        .gate
+                        .hear(player, ltr::Mark { frame, idr, num }, now);
+                }
+                Some(Packet::Nack { frame, missing }) => {
+                    self.figures.nacks += 1;
+                    self.totals.nacks += 1;
+                    // On a full connection copies only add to the queue;
+                    // the viewer skips to a key frame instead.
+                    let which = viewer.stream;
+                    let bound = matches!(viewer.binding, Some(Binding::Bound { .. }));
+                    let seat = viewer.challenge;
+                    if !self.streams[which.index()].rate.congested(now) {
+                        self.resend(which, frame, &missing, from, bound, seat);
+                    }
+                }
+                Some(Packet::Report {
                     loss_permille,
                     queued_ms,
-                } => {
-                    let viewer = &mut self.viewers[index];
-                    viewer.seen = now;
+                }) => {
                     viewer.loss = Some((loss_permille, now));
-                    #[cfg(feature = "nightly-streaming")]
-                    viewer.feedback.report(loss_permille, queued_ms, now);
-                    #[cfg(not(feature = "nightly-streaming"))]
-                    self.rate.report(loss_permille, queued_ms, now);
+                    viewer.health.report(loss_permille, queued_ms, now);
+                    // A viewer judged on its own does not drag the stream it
+                    // shares down while others do fine; it moves instead.
+                    if viewer_counts {
+                        self.streams[viewer.stream.index()]
+                            .rate
+                            .report(loss_permille, queued_ms, now);
+                    }
                 }
-                Packet::Ping { stamp } => {
-                    self.viewers[index].seen = now;
+                Some(Packet::Ping { stamp }) => {
                     let _ = self.socket.send_to(&Packet::Pong { stamp }.encode(), from);
                 }
-                Packet::Pong { stamp } => {
-                    let viewer = &mut self.viewers[index];
-                    viewer.seen = now;
+                Some(Packet::Hello { caps }) => {
+                    viewer.opus = plays_opus(caps, self.opus.is_some());
+                    viewer.caps = caps;
+                }
+                Some(Packet::Prefer { pref, seq }) => {
+                    let pref = Preference::from_byte(pref);
+                    // Whoever asks can read the answer.
+                    viewer.caps |= wire::CAP_QUALITY;
+                    apply = Some((index, viewer.pref != pref));
+                    viewer.pref = pref;
+                    viewer.pref_seq = seq;
+                }
+                Some(Packet::Pong { stamp }) => {
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
                 }
                 _ => {}
+            }
+            match apply {
+                Some((index, true)) => {
+                    tracing::info!(player = self.viewers[index].player, pref = ?self.viewers[index].pref, "a viewer chose its picture quality");
+                    self.apply_preference(index, now);
+                }
+                Some((index, false)) => self.tell(index, true),
+                None => {}
             }
         }
     }
@@ -784,10 +1088,16 @@ impl ShareHost {
         viewer.input.receive(seq, pad, stamp);
     }
 
-    /// Sends fragments of a recent frame again to one viewer (`missing`
-    /// empty: all of it).
-    fn resend(&mut self, frame: u32, missing: &[u16], to: SocketAddr, bound: bool, seat: u64) {
-        let Some(datagrams) = self.video.cached(frame, bound, seat) else {
+    /// Sends fragments of a recent frame of stream `which` again to one
+    /// viewer (`missing` empty: all of it).
+    /// Only to the seat it went out to, and raw RGB only to a viewer that
+    /// confirmed its seat (`bound`).
+    fn resend(&mut self, which: Which, frame: u32, missing: &[u16], to: SocketAddr, bound: bool, seat: u64) {
+        let Some(Kept { datagrams, .. }) = self.streams[which.index()]
+            .sent
+            .iter()
+            .find(|kept| kept.frame == frame && (!kept.exact || bound) && kept.seats.contains(&seat))
+        else {
             return; // too old: the viewer will ask for a key frame
         };
         let indices: Vec<usize> = if missing.is_empty() {
@@ -807,13 +1117,17 @@ impl ShareHost {
             }
         }
         self.figures.resent += resent;
+        self.totals.resent += u64::from(resent);
         self.figures.bytes += bytes;
+        self.totals.bytes += bytes;
     }
 
-    /// The worst loss viewers reported lately, per thousand.
-    fn worst_loss(&self, now: Instant) -> u16 {
+    /// The worst loss the viewers of stream `which` reported lately, per
+    /// thousand.
+    fn worst_loss(&self, which: Which, now: Instant) -> u16 {
         self.viewers
             .iter()
+            .filter(|v| v.stream == which)
             .filter_map(|v| v.loss)
             .filter(|(_, at)| now.duration_since(*at) < REPORT_FRESH)
             .map(|(loss, _)| loss)
@@ -821,43 +1135,410 @@ impl ShareHost {
             .unwrap_or(0)
     }
 
-    fn send_picture(&mut self, frame: Arc<Frame>, aspect: f32, captured: Option<Instant>) -> Result<()> {
+    /// What the host announces it can do (see [`wire::CAP_RECOVER`]).
+    fn caps(&self) -> u8 {
+        let recovers = !super::keys_only()
+            && self.streams[0]
+                .encoder
+                .as_ref()
+                .is_some_and(VideoEncoder::recovers);
+        (if recovers { wire::CAP_RECOVER } else { 0 }) | wire::CAP_QUALITY
+    }
+
+    /// Whether a viewer's reports speak for the stream it follows: not when
+    /// it struggles while another viewer of the same stream does not, and
+    /// can move to the lighter one.
+    fn speaks_for_stream(&mut self, index: usize, now: Instant) -> bool {
+        if super::keys_only() {
+            return true;
+        }
+        let me = &mut self.viewers[index];
+        // A viewer that wants the best picture is not moved aside: the stream
+        // follows its link as it would a lone viewer's.
+        if me.pref == Preference::Max {
+            return true;
+        }
+        if me.stream != Which::Main || me.caps & wire::CAP_PROFILES == 0 || !me.health.struggling(now) {
+            return true;
+        }
+        let which = me.stream;
+        let others_fine = self
+            .viewers
+            .iter_mut()
+            .enumerate()
+            .any(|(i, v)| i != index && v.stream == which && !v.health.struggling(now));
+        !others_fine
+    }
+
+    fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
         let now = Instant::now();
-        #[cfg(feature = "nightly-streaming")]
-        let scale = self
-            .rate
-            .shared_scale(self.viewers.iter_mut().map(|v| &mut v.feedback), now);
-        #[cfg(not(feature = "nightly-streaming"))]
-        let scale = self.rate.scale(now);
-        #[cfg(feature = "nightly-streaming")]
-        let congested = self.viewers.iter().any(|v| v.feedback.congested(now));
-        #[cfg(not(feature = "nightly-streaming"))]
-        let congested = self.rate.congested(now);
-        let loss = if congested { 0 } else { self.worst_loss(now) };
-        let raw = Raw {
-            frame,
-            exact: self
-                .viewers
-                .iter()
-                .all(|viewer| matches!(viewer.binding, Some(Binding::Bound { .. }))),
-            aspect,
-            scale,
-            group: quality::parity_group(loss),
-            submitted: now,
-            captured,
-            probe_limit: self.probe_limit,
-            viewers: self
-                .viewers
-                .iter()
-                .map(|v| super::sender::ViewerRef {
-                    addr: Arc::downgrade(&v.addr),
-                    seat: v.challenge,
-                })
-                .collect(),
-        };
-        self.video.submit(&self.socket, raw, self.key)?;
-        self.key = false;
+        self.pixels = frame.width * frame.height;
+        self.settle(now);
+        let number = self.frame.wrapping_add(1);
+        if !self.send_stream(Which::Main, frame, aspect, number, now)? {
+            return Ok(());
+        }
+        self.frame = number;
+        self.figures.pictures += 1;
+        self.totals.pictures += 1;
+        self.stream.0 += 1;
+        // The lighter stream gets every picture too (a viewer on a poor link
+        // keeps its rate; what drops is the bit rate), from the same source.
+        if self.viewers.iter().any(|v| v.stream == Which::Low) {
+            self.send_stream(Which::Low, frame, aspect, number, now)?;
+        }
         Ok(())
+    }
+
+    /// Encodes `frame` as picture `number` of stream `which` and sends it to
+    /// the viewers that follow it; `false` when nothing came out.
+    fn send_stream(
+        &mut self,
+        which: Which,
+        frame: &Frame,
+        aspect: f32,
+        number: u32,
+        now: Instant,
+    ) -> Result<bool> {
+        let index = which.index();
+        let low = which == Which::Low;
+        if !low && self.send_exact(frame, aspect, number, now) {
+            return Ok(true);
+        }
+        let scale = if low {
+            // Lighter than the main stream, whatever that is.
+            let own = self.streams[index].rate.scale(now);
+            own.min(LOW_SCALE)
+        } else {
+            self.streams[index].rate.scale(now)
+        };
+        let stream = &mut self.streams[index];
+        stream.encoder = VideoEncoder::for_stream(stream.encoder.take(), frame, scale, low)?;
+        let Some(encoder) = &mut stream.encoder else {
+            return Ok(false);
+        };
+        // After an exact RGB picture the viewers' decoder must start over.
+        let request = if stream.key || (!low && self.exact_idr) {
+            Request::Key
+        } else if stream.recover {
+            Request::Recover
+        } else {
+            Request::Next
+        };
+        let begun = Instant::now();
+        let output = encoder.encode_with(frame, request, number)?;
+        let took = begun.elapsed();
+        stream.encode.add(took);
+        stream.note_encode_time(took);
+        if !low {
+            self.figures.encode.add(took);
+            self.totals.encode_us += u64::try_from(took.as_micros()).unwrap_or(0);
+            self.totals.encodes += 1;
+        }
+        if output.bitstream.is_empty() {
+            return Ok(false);
+        }
+        stream.recover = false;
+        // H.264 crops to even dimensions for its chroma planes.
+        let picture = picture_of(frame, aspect, !1);
+        let size = output.bitstream.len();
+        self.figures.biggest = self.figures.biggest.max(size);
+        if output.key {
+            stream.key = false;
+            if !low {
+                self.exact_idr = false;
+            }
+            stream.last_key = Some(now);
+            stream.gate.reset(number);
+            for viewer in self.viewers.iter_mut().filter(|v| v.stream == which) {
+                viewer.keyed.get_or_insert(now);
+            }
+            self.figures.keys += 1;
+            self.totals.keys += 1;
+            self.figures.biggest_key = self.figures.biggest_key.max(size);
+        }
+        if output.recovery {
+            stream.last_recovery = Some(number);
+            self.figures.recoveries += 1;
+            self.figures.biggest_recovery = self.figures.biggest_recovery.max(size);
+        }
+        // Key frames are big and everything after them needs them, and a
+        // recovery is what a viewer that lost pictures waits for: more
+        // parity for them.
+        // On a full connection more parity only adds to what is dropped.
+        let congested = self.streams[index].rate.congested(now);
+        let loss = if congested { 0 } else { self.worst_loss(which, now) };
+        let group = quality::parity_group(loss);
+        let group = if output.key || output.recovery {
+            group.div_ceil(2)
+        } else {
+            group
+        };
+        let group = if output.key && std::mem::take(&mut self.streams[index].sure_key) {
+            group.min(MOVE_PARITY_GROUP)
+        } else {
+            group
+        };
+        if !low {
+            self.figures.parity_group = group;
+        }
+        let parity = wire::parity_for(output.bitstream.len().div_ceil(wire::CHUNK).max(1), group);
+        let kind = PictureKind {
+            key: output.key,
+            recovery: output.recovery,
+            half: false,
+            exact: false,
+        };
+        let datagrams = wire::fragments(number, kind, picture, wire::wall_ms(), &output.bitstream, parity);
+        for datagram in &datagrams {
+            self.broadcast_stream(which, datagram);
+        }
+        let seats = self.seats_of(which);
+        self.streams[index].keep(Kept {
+            frame: number,
+            exact: false,
+            seats,
+            datagrams,
+        });
+        Ok(true)
+    }
+
+    /// The seat generations of the viewers that follow stream `which`.
+    fn seats_of(&self, which: Which) -> Vec<u64> {
+        self.viewers
+            .iter()
+            .filter(|v| v.stream == which)
+            .map(|v| v.challenge)
+            .collect()
+    }
+
+    /// Sends `frame` as exact RGB picture `number` of the main stream when
+    /// every viewer of it confirmed its seat (so reads raw RGB) and the
+    /// picture fits the budget; `false` when H.264 should carry it.
+    fn send_exact(&mut self, frame: &Frame, aspect: f32, number: u32, now: Instant) -> bool {
+        let mut main = self.viewers.iter().filter(|v| v.stream == Which::Main).peekable();
+        let bound = main.peek().is_some() && main.all(|v| matches!(v.binding, Some(Binding::Bound { .. })));
+        if !bound {
+            return false;
+        }
+        if self.exact_cooldown > 0 {
+            self.exact_cooldown -= 1;
+            return false;
+        }
+        let bps = super::video::bits_per_second((frame.width, frame.height), self.streams[0].rate.scale(now));
+        let begun = Instant::now();
+        let Some(bytes) = exact::encode_within(frame, exact::budget(bps), self.probe_limit) else {
+            self.figures.fallbacks += 1;
+            self.exact_cooldown = EXACT_COOLDOWN;
+            return false;
+        };
+        self.figures.encode.add(begun.elapsed());
+        // Independent of every picture before it: it serves a key or a
+        // recovery request too.
+        let stream = &mut self.streams[0];
+        stream.key = false;
+        stream.recover = false;
+        stream.last_key = Some(now);
+        self.exact_idr = true;
+        for viewer in self.viewers.iter_mut().filter(|v| v.stream == Which::Main) {
+            viewer.keyed.get_or_insert(now);
+        }
+        self.figures.exact += 1;
+        self.figures.biggest = self.figures.biggest.max(bytes.len());
+        let loss = if self.streams[0].rate.congested(now) {
+            0
+        } else {
+            self.worst_loss(Which::Main, now)
+        };
+        let group = quality::parity_group(loss).div_ceil(2);
+        self.figures.parity_group = group;
+        let parity = wire::parity_for(bytes.len().div_ceil(wire::CHUNK).max(1), group);
+        // No even-size crop: every pixel goes as it is.
+        let picture = picture_of(frame, aspect, u32::MAX);
+        let datagrams = wire::fragments(
+            number,
+            PictureKind::EXACT,
+            picture,
+            wire::wall_ms(),
+            &bytes,
+            parity,
+        );
+        for datagram in &datagrams {
+            self.broadcast_stream(Which::Main, datagram);
+        }
+        let seats = self.seats_of(Which::Main);
+        self.streams[0].keep(Kept {
+            frame: number,
+            exact: true,
+            seats,
+            datagrams,
+        });
+        true
+    }
+
+    /// Before a picture: tells each encoder what viewers confirmed, and moves
+    /// viewers between streams.
+    fn settle(&mut self, now: Instant) {
+        for which in Which::BOTH {
+            let players: Vec<u8> = self
+                .viewers
+                .iter()
+                .filter(|v| v.stream == which && v.caps & wire::CAP_RECOVER != 0)
+                .map(|v| v.player)
+                .collect();
+            let stream = &mut self.streams[which.index()];
+            for action in stream.gate.actions(&players, now) {
+                let Some(encoder) = &mut stream.encoder else {
+                    continue;
+                };
+                match action {
+                    Action::Confirm(mark) => encoder.ltr_confirmed(mark.frame, mark.idr, mark.num),
+                    Action::Fail(mark) => encoder.ltr_failed(mark.frame, mark.idr, mark.num),
+                }
+            }
+        }
+        self.balance(now);
+    }
+
+    /// Whether a lighter stream may run: the PC has time to encode it, and
+    /// the host did not choose a quality that makes it pointless.
+    fn low_allowed(&self, now: Instant) -> bool {
+        if super::keys_only()
+            || self.streams[0].rate.quality() == Quality::Low
+            || self.low_banned.is_some_and(|until| now < until)
+        {
+            return false;
+        }
+        profile::affordable(self.streams[0].encode_ms(), self.low_cost_ms(), FRAME_MS)
+    }
+
+    /// What encoding a picture of the lighter stream takes, measured or
+    /// guessed.
+    fn low_cost_ms(&self) -> f64 {
+        let low = &self.streams[1];
+        if low.encoder.is_some() && low.encode_ms() > 0.0 {
+            low.encode_ms()
+        } else {
+            profile::guess_encode_ms(self.pixels)
+        }
+    }
+
+    /// Reassigns viewers to streams (a few times a second at most).
+    fn balance(&mut self, now: Instant) {
+        if self
+            .last_balance
+            .is_some_and(|t| now.duration_since(t) < BALANCE_EVERY)
+        {
+            return;
+        }
+        self.last_balance = Some(now);
+        // A lighter stream the PC cannot keep up with is dropped.
+        let low_in_use = self.viewers.iter().any(|v| v.stream == Which::Low);
+        if low_in_use
+            && self.streams[1].encoder.is_some()
+            && !profile::affordable(self.streams[0].encode_ms(), self.low_cost_ms(), FRAME_MS)
+        {
+            tracing::warn!(
+                main_ms = self.streams[0].encode_ms(),
+                low_ms = self.low_cost_ms(),
+                "the PC cannot encode two streams: everyone follows the main one"
+            );
+            self.low_banned = Some(now + LOW_BAN);
+            let players: Vec<u8> = self
+                .viewers
+                .iter()
+                .filter(|v| v.stream == Which::Low)
+                .map(|v| v.player)
+                .collect();
+            for player in players {
+                self.move_viewer(player, Which::Main, now);
+            }
+        }
+        let allowed = self.low_allowed(now);
+        // Viewers that chose a stream stay on it (the lighter one when the PC
+        // can encode it, else the main one, which they are told).
+        let wanted: Vec<(u8, Which)> = self
+            .viewers
+            .iter()
+            .filter_map(|v| {
+                let (to, _) = preference::wanted_stream(v.pref, allowed && v.caps & wire::CAP_PROFILES != 0)?;
+                (to != v.stream).then_some((v.player, to))
+            })
+            .collect();
+        for (player, to) in wanted {
+            self.move_viewer(player, to, now);
+        }
+        let candidates: Vec<Candidate> = self
+            .viewers
+            .iter_mut()
+            .map(|v| Candidate {
+                player: v.player,
+                stream: v.stream,
+                can_split: v.caps & wire::CAP_PROFILES != 0,
+                pinned: v.pref != Preference::Auto,
+                struggling: v.health.struggling(now),
+                calm_for: v.health.calm_for(now),
+                on_stream_for: now.duration_since(v.since),
+                hold: profile::hold_for(v.strikes),
+            })
+            .collect();
+        match profile::decide(&candidates, allowed) {
+            Some(Move::ToLow(player)) => self.move_viewer(player, Which::Low, now),
+            Some(Move::ToMain(player)) => self.move_viewer(player, Which::Main, now),
+            None => {}
+        }
+        self.tell_all(false);
+        // A lighter stream nobody follows is not worth an encoder.
+        if self.viewers.iter().any(|v| v.stream == Which::Low) {
+            self.low_empty = None;
+        } else if self.streams[1].encoder.is_some() {
+            let since = *self.low_empty.get_or_insert(now);
+            if now.duration_since(since) >= LOW_IDLE {
+                tracing::info!("the lighter stream is no longer needed");
+                self.streams[1] = Stream::new(Quality::Auto);
+                self.low_empty = None;
+            }
+        }
+    }
+
+    /// Moves a viewer to stream `to`; the stream starts from a key picture.
+    fn move_viewer(&mut self, player: u8, to: Which, now: Instant) {
+        let Some(viewer) = self.viewers.iter_mut().find(|v| v.player == player) else {
+            return;
+        };
+        if viewer.stream == to {
+            return;
+        }
+        match to {
+            Which::Low => {
+                // Struggling again soon after coming back: stay longer.
+                viewer.strikes = if viewer
+                    .returned
+                    .is_some_and(|back| now.duration_since(back) < Duration::from_secs(120))
+                {
+                    viewer.strikes + 1
+                } else {
+                    0
+                };
+            }
+            Which::Main => viewer.returned = Some(now),
+        }
+        tracing::info!(
+            player,
+            name = %viewer.name,
+            ?to,
+            strikes = viewer.strikes,
+            "a viewer follows another stream"
+        );
+        viewer.stream = to;
+        viewer.since = now;
+        viewer.keyed = None;
+        viewer.health.restart(now);
+        let stream = &mut self.streams[to.index()];
+        stream.key = true;
+        stream.sure_key = true;
+        stream.recover = false;
+        self.figures.moves += 1;
     }
 
     /// Sends `samples` (interleaved stereo). The caller hands them over: the
@@ -869,24 +1550,65 @@ impl ShareHost {
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // sample rates fit
         let rate = sample_rate.round() as u32;
-        // One block per datagram.
-        for chunk in samples.chunks((wire::MAX_PAYLOAD - 16) * 2) {
-            let block = self.audio.encode(chunk);
-            self.audio_seq = self.audio_seq.wrapping_add(1);
-            let packet = Packet::Audio {
-                seq: self.audio_seq,
-                rate,
-                data: &block,
+        if self.viewers.iter().any(|v| !v.opus) {
+            // Viewers that did not announce Opus (v0.14.x ones) get ADPCM,
+            // one block per datagram.
+            for chunk in samples.chunks((wire::MAX_PAYLOAD - 16) * 2) {
+                let block = self.audio.encode(chunk);
+                self.audio_seq = self.audio_seq.wrapping_add(1);
+                let packet = Packet::Audio {
+                    seq: self.audio_seq,
+                    rate,
+                    data: &block,
+                }
+                .encode();
+                self.broadcast_to(&packet, false);
             }
-            .encode();
-            self.broadcast(&packet);
         }
+        if self.viewers.iter().any(|v| v.opus) {
+            let Some(sender) = &mut self.opus else {
+                return;
+            };
+            let now = wire::wall_ms();
+            for datagram in sender.push(rate, samples) {
+                let packet = Packet::AudioOpus {
+                    seq: datagram.seq,
+                    stamp: now,
+                    frames: datagram.frames.iter().map(Vec::as_slice).collect(),
+                }
+                .encode();
+                self.broadcast_to(&packet, true);
+            }
+        }
+    }
+
+    /// Sends `datagram` to the viewers that play Opus (`opus`) or those that
+    /// do not, counting it as sound.
+    fn broadcast_to(&mut self, datagram: &[u8], opus: bool) {
+        let mut sent = 0u64;
+        for viewer in self.viewers.iter().filter(|v| v.opus == opus) {
+            let _ = self.socket.send_to(datagram, viewer.addr);
+            sent += datagram.len() as u64;
+        }
+        self.figures.bytes += sent;
+        self.figures.audio_bytes += sent;
+    }
+
+    /// Sends `datagram` to the viewers that follow stream `which`.
+    fn broadcast_stream(&mut self, which: Which, datagram: &[u8]) {
+        let mut count = 0;
+        for viewer in self.viewers.iter().filter(|v| v.stream == which) {
+            let _ = self.socket.send_to(datagram, viewer.addr);
+            count += 1;
+        }
+        self.figures.bytes += (datagram.len() * count) as u64;
     }
 
     fn broadcast(&mut self, datagram: &[u8]) {
         self.figures.bytes += (datagram.len() * self.viewers.len()) as u64;
+        self.totals.bytes += (datagram.len() * self.viewers.len()) as u64;
         for viewer in &self.viewers {
-            let _ = self.socket.send_to(datagram, *viewer.addr);
+            let _ = self.socket.send_to(datagram, viewer.addr);
         }
     }
 
@@ -926,5 +1648,67 @@ impl ShareHost {
 
     pub(crate) fn take_news(&mut self) -> Vec<News> {
         std::mem::take(&mut self.news)
+    }
+
+    /// What the advanced panel shows about the shared screen.
+    pub(crate) fn insight(&self) -> Insight {
+        let mut hosting = self.totals.clone();
+        hosting.encoder = self.streams[0].encoder.as_ref().map(|e| e.label().to_owned());
+        hosting.scale = self.streams[0].rate.current();
+        let mut viewers: Vec<&Viewer> = self.viewers.iter().collect();
+        viewers.sort_by_key(|v| v.player);
+        Insight {
+            kind: Kind::ShareHost,
+            peers: viewers
+                .into_iter()
+                .map(|v| Peer {
+                    number: usize::from(v.player),
+                    name: v.name.clone(),
+                    ping_ms: v.ping_ms,
+                    loss_permille: v.loss.map(|l| l.0),
+                    addr: Some(v.addr.ip()),
+                    ..Peer::default()
+                })
+                .collect(),
+            hosting: Some(hosting),
+            ..Insight::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fast_game_sends_only_what_a_screen_shows() {
+        assert_eq!(thin_by(0.0), 1);
+        assert_eq!(thin_by(50.0), 1);
+        assert_eq!(thin_by(59.94), 1);
+        assert_eq!(thin_by(75.0), 1);
+        assert_eq!(thin_by(119.88), 2);
+        assert_eq!(thin_by(144.0), 3);
+        assert_eq!(thin_by(f64::NAN), 1);
+    }
+
+    #[test]
+    fn only_viewers_that_announce_opus_get_it() {
+        // A v0.14.x viewer's hello carries nothing: it keeps getting ADPCM.
+        assert!(!plays_opus(0, true));
+        assert!(plays_opus(wire::CAP_OPUS, true));
+        // Capabilities this version does not know are ignored.
+        assert!(plays_opus(wire::CAP_OPUS | 0x80, true));
+        assert!(!plays_opus(0x80, true));
+        // A host that could not start its encoder falls back for everyone.
+        assert!(!plays_opus(wire::CAP_OPUS, false));
+    }
+
+    #[test]
+    fn a_viewer_without_opus_support_is_asked_for_nothing_new() {
+        // What a v0.14.x viewer sends is what a new host reads as "no Opus".
+        let hello = Packet::Hello { caps: 0 }.encode();
+        assert_eq!(Packet::decode(&hello), Some(Packet::Hello { caps: 0 }));
+        let old_style = &hello[..4]; // the Hello kind with no body at all
+        assert_eq!(Packet::decode(old_style), Some(Packet::Hello { caps: 0 }));
     }
 }

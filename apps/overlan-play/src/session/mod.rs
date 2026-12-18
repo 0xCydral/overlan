@@ -11,12 +11,13 @@ mod timing;
 use anyhow::{Result, bail};
 
 use crate::libretro::{Core, host};
+use crate::nerd::Insight;
 use crate::pad::Pad;
 use crate::share::{ShareHost, ShareViewer};
 
 pub(crate) use self::link::Link;
 pub(crate) use self::lobby::Lobby;
-pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest};
+pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest, checksum};
 
 /// How the session is going, in a word.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,8 @@ pub(crate) enum News {
     Joined(String),
     Left(String),
     HostClosed,
+    /// A notice about the picture quality, already worded.
+    Quality(String),
 }
 
 /// One player, as the overlay shows them.
@@ -147,6 +150,20 @@ impl Session {
         }
     }
 
+    /// Whether run-ahead may follow the frames of this session: alone, as
+    /// the host of a shared screen (every viewer benefits) and in rollback
+    /// (the extra frame starts after the session's own step and goes back
+    /// before the next one, so the session never sees it). Not on a link
+    /// cable, whose packets must not be sent twice.
+    pub(crate) fn allows_run_ahead(&self) -> bool {
+        matches!(self, Self::Solo | Self::Share(_) | Self::Rollback(_))
+    }
+
+    /// Whether the last step replayed old frames (rollback only).
+    pub(crate) fn rewound(&self) -> bool {
+        matches!(self, Self::Rollback(rollback) if rollback.rewound())
+    }
+
     /// Whether this game waits for the other players' (rollback): their
     /// slowness then shows up as waiting here, see [`speed::Meter`].
     pub(crate) fn waits_for_others(&self) -> bool {
@@ -174,6 +191,17 @@ impl Session {
             Self::Share(share) => share.speeds(),
             Self::View(viewer) => viewer.speeds(),
             Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Vec::new(),
+        }
+    }
+
+    /// What the advanced panel shows about the way of playing.
+    pub(crate) fn insight(&self) -> Insight {
+        match self {
+            Self::Rollback(rollback) => rollback.insight(),
+            Self::Link(link) => link.insight(),
+            Self::Share(share) => share.insight(),
+            Self::View(viewer) => viewer.insight(),
+            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Insight::default(),
         }
     }
 
@@ -206,7 +234,8 @@ impl Session {
             Self::Lobby(lobby) => lobby.take_news(),
             Self::Rollback(rollback) => rollback.take_news(),
             Self::Share(share) => share.take_news(),
-            Self::Solo | Self::Link(_) | Self::SyncTest(_) | Self::View(_) => Vec::new(),
+            Self::View(viewer) => viewer.take_news(),
+            Self::Solo | Self::Link(_) | Self::SyncTest(_) => Vec::new(),
         }
     }
 
@@ -243,6 +272,19 @@ impl Session {
         match self {
             Self::View(viewer) => viewer.collect(),
             _ => false,
+        }
+    }
+
+    /// Whether this session watches a shared screen.
+    pub(crate) fn watches(&self) -> bool {
+        matches!(self, Self::View(_))
+    }
+
+    /// The shared screen being watched.
+    pub(crate) fn share_viewer(&self) -> Option<&ShareViewer> {
+        match self {
+            Self::View(viewer) => Some(viewer),
+            _ => None,
         }
     }
 

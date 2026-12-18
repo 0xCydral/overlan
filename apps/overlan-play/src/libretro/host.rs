@@ -10,10 +10,11 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender};
 
 use crate::pad::Pad;
@@ -28,7 +29,16 @@ pub(crate) const MAX_PORTS: usize = 5;
 
 thread_local! {
     static HOST: RefCell<Host> = RefCell::new(Host::default());
+    /// Whether a core runs on this thread (see [`reset`]).
+    static CORE_THREAD: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Sound a core hands over from a thread of its own (Dolphin mixes on its
+/// emulation thread), kept until the thread that runs the core takes it
+/// with the frame (see [`take_audio`]).
+static FOREIGN_AUDIO: Mutex<Vec<i16>> = Mutex::new(Vec::new());
+/// At most a second of stereo sound waits there (if nothing takes it).
+const FOREIGN_AUDIO_MAX: usize = 2 * 48_000;
 
 /// The last picture of the core, as `0x00RRGGBB` pixels.
 #[derive(Debug, Default, Clone)]
@@ -47,8 +57,14 @@ pub(crate) type Packet = (u16, Vec<u8>);
 pub(crate) struct Host {
     pixel_format: i32,
     pub(crate) frame: Frame,
+    /// The picture is in the graphics card, not in `frame` (a viewer whose
+    /// video decoder is the card's).
+    pub(crate) surface: Option<crate::share::decoder::Surface>,
     /// A new picture arrived since the flag was last cleared.
     pub(crate) frame_ready: bool,
+    /// Pictures the core has handed over so far (a counter: tells whether a
+    /// frame drew anything new).
+    pub(crate) serial: u64,
     /// Pictures handed over, and "same as last time" calls (debug log).
     pub(crate) pictures: (u32, u32),
     /// Interleaved stereo samples produced since the buffer was last drained.
@@ -90,7 +106,9 @@ impl Default for Host {
         Self {
             pixel_format: pixel::RGB1555,
             frame: Frame::default(),
+            surface: None,
             frame_ready: false,
+            serial: 0,
             pictures: (0, 0),
             audio: Vec::new(),
             inputs: [Pad::default(); MAX_PORTS],
@@ -124,6 +142,7 @@ struct Options {
 
 /// Resets the state for a new core.
 pub(crate) fn reset(system_dir: &Path, save_dir: &Path, username: &str, overrides: BTreeMap<String, String>) {
+    CORE_THREAD.set(true);
     let path = |p: &Path| CString::new(p.to_string_lossy().into_owned()).unwrap_or_default();
     HOST.with_borrow_mut(|host| {
         *host = Host {
@@ -436,7 +455,10 @@ pub(crate) unsafe extern "C" fn video_refresh(
         try_with((), |host| host.pictures.1 += 1);
         return;
     }
-    try_with((), |host| host.pictures.0 += 1);
+    try_with((), |host| {
+        host.pictures.0 += 1;
+        host.serial += 1;
+    });
     // -1: the picture is in the OpenGL framebuffer.
     if data as usize == usize::MAX {
         try_with((), |host| {
@@ -496,22 +518,51 @@ fn convert(bytes: &[u8], width: usize, height: usize, pitch: usize, format: i32,
 }
 
 pub(crate) unsafe extern "C" fn audio_sample(left: i16, right: i16) {
-    try_with((), |host| host.audio.extend_from_slice(&[left, right]));
+    push_audio(&[left, right]);
 }
 
 pub(crate) unsafe extern "C" fn audio_sample_batch(data: *const i16, frames: usize) -> usize {
     if data.is_null() {
         return 0;
     }
-    try_with(0, |host| {
-        // SAFETY: the core passes `frames` stereo frames.
-        let samples = unsafe { std::slice::from_raw_parts(data, frames * 2) };
-        host.audio.extend_from_slice(samples);
-        frames
-    })
+    // SAFETY: the core passes `frames` stereo frames.
+    let samples = unsafe { std::slice::from_raw_parts(data, frames * 2) };
+    push_audio(samples);
+    frames
 }
 
-pub(crate) unsafe extern "C" fn input_poll() {}
+pub(crate) unsafe extern "C" fn input_poll() {
+    if trace_inputs() {
+        log_input_changes();
+    }
+}
+
+/// Test knob: with a fake controller on (`OVERLAN_PLAY_FAKE_PAD`) every change
+/// of what the core is handed, per player, is logged.
+fn trace_inputs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OVERLAN_PLAY_FAKE_PAD").is_some())
+}
+
+fn log_input_changes() {
+    thread_local! {
+        static LAST: Cell<[u16; MAX_PORTS]> = const { Cell::new([0; MAX_PORTS]) };
+    }
+    try_with((), |host| {
+        let mut last = LAST.get();
+        for (port, pad) in host.inputs.iter().enumerate() {
+            if last[port] != pad.buttons {
+                last[port] = pad.buttons;
+                tracing::info!(
+                    port,
+                    buttons = format!("{:016b}", pad.buttons),
+                    "game input changed"
+                );
+            }
+        }
+        LAST.set(last);
+    });
+}
 
 /// The core's log, formatted with its first few arguments.
 unsafe extern "C" fn core_log(level: c_uint, format: *const c_char, a: usize, b: usize, c: usize, d: usize) {
@@ -666,6 +717,30 @@ pub(crate) unsafe fn string(ptr: *const c_char) -> String {
         // SAFETY: guaranteed by the caller.
         unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
     }
+}
+
+/// Keeps sound from the core: on the thread that runs it, with the frame;
+/// from any other thread, aside until [`take_audio`].
+fn push_audio(samples: &[i16]) {
+    if CORE_THREAD.get() {
+        try_with((), |host| host.audio.extend_from_slice(samples));
+    } else if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
+        && waiting.len() + samples.len() <= FOREIGN_AUDIO_MAX
+    {
+        waiting.extend_from_slice(samples);
+    }
+}
+
+/// The sound of the last frame (see [`push_audio`]), including what the
+/// core's own threads handed over meanwhile.
+pub(crate) fn take_audio(host: &mut Host) -> Vec<i16> {
+    let mut audio = std::mem::take(&mut host.audio);
+    if let Ok(mut waiting) = FOREIGN_AUDIO.lock()
+        && !waiting.is_empty()
+    {
+        audio.append(&mut waiting);
+    }
+    audio
 }
 
 #[cfg(test)]
