@@ -774,6 +774,8 @@ enum Notice {
 struct Member {
     player: u8,
     name: String,
+    #[allow(dead_code)]
+    screen: bool,
 }
 #[derive(Debug)]
 enum Heard {

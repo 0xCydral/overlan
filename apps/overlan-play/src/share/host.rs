@@ -716,6 +716,7 @@ impl ShareHost {
         let mut players = vec![Member {
             player: 1,
             name: self.name.clone(),
+            screen: false,
         }];
         let mut members: Vec<Member> = self
             .viewers
@@ -723,6 +724,7 @@ impl ShareHost {
             .map(|v| Member {
                 player: v.player,
                 name: v.name.clone(),
+                screen: false,
             })
             .collect();
         members.sort_by_key(|member| member.player);

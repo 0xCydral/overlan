@@ -28,6 +28,7 @@ fn new_table() -> new::Table {
         options: BTreeMap::new(),
         seats: 1,
         host_name: "New".into(),
+        screens: false,
     }
 }
 
@@ -92,6 +93,7 @@ fn a_new_guest_reports_rates_to_a_v0_14_0_host_that_keeps_the_seat() {
         name: "New",
         caps: 0,
         token: 0,
+        way: new::JoinWay::Play,
     };
     let (seat, stream) =
         new::join(local(room.port()), joiner, Duration::from_secs(2)).unwrap_or_else(|e| panic!("{e}"));
@@ -157,4 +159,75 @@ fn a_new_host_reports_rates_to_a_v0_14_0_guest_that_keeps_the_seat() {
     // The v0.14.0 guest's plain `Alive`s carry no rates and are not handed
     // over either.
     assert_eq!(within(Duration::from_millis(2500), || host.next()), None);
+}
+
+#[test]
+fn a_v0_14_0_player_reads_and_joins_a_room_with_a_screen_player() {
+    let mut table = new_table();
+    table.seats = 2;
+    table.screens = true;
+    let room = new::Room::open(0, table).unwrap_or_else(|e| panic!("{e}"));
+    let watcher = new::Joiner {
+        game: new::NO_GAME,
+        core: "",
+        udp_port: 1,
+        name: "Screen",
+        caps: new::CAP_REJOIN,
+        token: 7,
+        way: new::JoinWay::Screen,
+    };
+    let (seat, _) =
+        new::join(local(room.port()), watcher, Duration::from_secs(2)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(seat.screen.is_some());
+    let helper =
+        within(Duration::from_secs(2), || room.screen_guest()).unwrap_or_else(|| panic!("no helper"));
+    let proxy = new::Joiner {
+        game: GAME,
+        core: CORE,
+        udp_port: 2,
+        name: "helper",
+        caps: new::CAP_REJOIN,
+        token: helper.proxy,
+        way: new::JoinWay::Proxy(helper.proxy),
+    };
+    let (_, _proxy) =
+        new::join(local(room.port()), proxy, Duration::from_secs(2)).unwrap_or_else(|e| panic!("{e}"));
+
+    let offer = old::query(local(room.port())).unwrap_or_else(|e| panic!("{e}"));
+    assert!(offer.open && offer.players == 2);
+    let joiner = old::Joiner {
+        game: GAME,
+        core: CORE,
+        udp_port: 3,
+        name: "Old",
+    };
+    let (seat, old_stream) =
+        old::join(local(room.port()), joiner, Duration::from_secs(2)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(seat.player, 3);
+    let _helper = within(Duration::from_secs(2), || room.guest()).unwrap_or_else(|| panic!("no helper"));
+    let host_stream = within(Duration::from_secs(2), || room.guest())
+        .unwrap_or_else(|| panic!("no guest"))
+        .stream;
+    let guest = old::Listener::new(old_stream).unwrap_or_else(|e| panic!("{e}"));
+    let mut host = new::Listener::new(host_stream).unwrap_or_else(|e| panic!("{e}"));
+    // The flag on the screen player is news to v0.14.0: it reads past it.
+    let member = |player, name: &str, screen| new::Member {
+        player,
+        name: name.into(),
+        screen,
+    };
+    host.send(&new::Notice::Roster {
+        players: vec![
+            member(1, "New", false),
+            member(2, "Screen", true),
+            member(3, "Old", false),
+        ],
+        max_players: 3,
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    let heard = within(Duration::from_secs(2), || guest.next());
+    let Some(old::Heard::Notice(old::Notice::Roster { players, .. })) = heard else {
+        panic!("v0.14.0 did not read the roster: {heard:?}");
+    };
+    assert_eq!(players[1].name, "Screen");
 }

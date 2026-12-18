@@ -987,6 +987,7 @@ mod tests {
         let member = |name: &str| overlan_lobby::Member {
             player: 2,
             name: name.into(),
+            screen: false,
         };
         running.querying = true;
         running.heard(game.wrapping_add(1), Some(vec![member("Old")]));
@@ -1095,6 +1096,7 @@ mod tests {
             options: BTreeMap::new(),
             seats: 1,
             host_name: "Jean".into(),
+            screens: false,
         };
         let room = Room::open(overlan_lobby::ROOM_PORT, table)?;
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);

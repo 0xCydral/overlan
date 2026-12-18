@@ -274,6 +274,7 @@ fn hosting_game(app: &mut App, names: &[&str]) {
         .map(|(i, name)| overlan_lobby::Member {
             player: u8::try_from(i + 1).unwrap_or(1),
             name: (*name).into(),
+            screen: false,
         })
         .collect();
     app.running = Some(running);

@@ -62,6 +62,10 @@ pub const CAP_REJOIN: u32 = 1;
 /// version (they say so and offer to update) instead of leaving them with
 /// a seat they cannot use. Every [`query`] and [`join`] announces it.
 pub const CAP_LAN: u32 = 2;
+/// The player can play any room by watching the host's screen
+/// ([`JoinWay::Screen`]): a helper on the host's PC plays their seat and
+/// shows them its screen (see [`ScreenSeat`]).
+pub const CAP_SCREEN: u32 = 4;
 
 /// How long a seat whose player dropped is kept for them: they get it back
 /// when they return (see [`Who`]).
@@ -108,6 +112,10 @@ impl Mode {
 
 /// What a room offers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of a protocol message"
+)]
 pub struct Offer {
     /// The game's name, for people.
     pub title: String,
@@ -142,6 +150,10 @@ pub struct Offer {
     /// seat: those that announce [`CAP_REJOIN`] may join.
     #[serde(default)]
     pub rejoin: bool,
+    /// Friends may play by watching the host's screen ([`JoinWay::Screen`]);
+    /// false from older hosts and from rooms that cannot.
+    #[serde(default)]
+    pub screens: bool,
 }
 
 const fn first_version() -> u32 {
@@ -171,6 +183,18 @@ pub struct Seat {
     /// ([`Notice::Resume`]) instead of the start.
     #[serde(default)]
     pub late: bool,
+    /// Set for a player who joined by [`JoinWay::Screen`]: where to watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenSeat>,
+}
+
+/// Where a player who joined by [`JoinWay::Screen`] watches: a room on the
+/// host's PC, of [`Mode::Share`], run by the helper that plays their seat.
+/// They join it like any shared screen, with [`NO_GAME`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSeat {
+    /// The helper's room port, at the host's address.
+    pub room_port: u16,
 }
 
 /// Why a room turned a player away.
@@ -225,6 +249,13 @@ enum Request {
         /// address (see [`Who`]); an older one says nothing.
         #[serde(default)]
         token: u64,
+        /// Plays by watching the host's screen (needs no copy of the game).
+        #[serde(default)]
+        screen: bool,
+        /// A host's helper taking the seat kept for a screen player: the
+        /// token the room handed out for it (see [`ScreenGuest::proxy`]).
+        #[serde(default)]
+        proxy: u64,
     },
 }
 
@@ -310,6 +341,23 @@ pub struct Joiner<'a> {
     /// stays the same for as long as their Overlan Play runs (see
     /// [`new_token`]); 0: no token.
     pub token: u64,
+    /// How they take part.
+    pub way: JoinWay,
+}
+
+/// How a player takes part in a room.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JoinWay {
+    /// With their own copy of the game (or by watching, in a
+    /// [`Mode::Share`] room).
+    #[default]
+    Play,
+    /// By watching the host's screen, in any room that offers it
+    /// ([`Offer::screens`]): the answer's [`Seat::screen`] says where.
+    Screen,
+    /// As the host's helper for a screen player, with the token the room
+    /// handed out ([`ScreenGuest::proxy`]).
+    Proxy(u64),
 }
 
 /// Takes a seat in the room at `room`, retrying until `patience` runs out
@@ -333,8 +381,13 @@ pub fn join(room: SocketAddr, joiner: Joiner<'_>, patience: Duration) -> Result<
             core: joiner.core.to_owned(),
             udp_port: joiner.udp_port,
             name: joiner.name.to_owned(),
-            caps: joiner.caps | CAP_LAN,
+            caps: joiner.caps | CAP_LAN | CAP_SCREEN,
             token: joiner.token,
+            screen: joiner.way == JoinWay::Screen,
+            proxy: match joiner.way {
+                JoinWay::Proxy(token) => token,
+                JoinWay::Play | JoinWay::Screen => 0,
+            },
         },
     )?;
     // Read the answer without a buffer: the host may send more right after
@@ -369,10 +422,28 @@ pub struct Guest {
     pub late: bool,
 }
 
+/// A friend who joined by [`JoinWay::Screen`]: the host starts a helper
+/// that plays their seat and shows them its screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenGuest {
+    /// The seat kept for the helper (1-based player number).
+    pub player: u8,
+    /// The friend's name: the helper plays under it.
+    pub name: String,
+    /// What the helper joins with ([`JoinWay::Proxy`]); the seat is the
+    /// helper's only with it.
+    pub proxy: u64,
+    /// Where the helper opens its shared screen (the friend was told).
+    pub room_port: u16,
+    /// The friend joined after the game started.
+    pub late: bool,
+}
+
 /// An open room. Dropping it stops answering new players.
 #[derive(Debug)]
 pub struct Room {
     guests: Receiver<Guest>,
+    screens: Receiver<ScreenGuest>,
     shared: Arc<Shared>,
     port: u16,
 }
@@ -414,6 +485,20 @@ struct SeatState {
     /// When that player dropped from it: it is kept for them for
     /// [`HOLD_SEAT`].
     dropped: Option<Instant>,
+    /// Set when the seat's player plays by watching the host's screen: the
+    /// host's helper holds it for them.
+    screen: Option<ScreenHold>,
+}
+
+/// A seat played by the host's helper for a friend who watches its screen.
+#[derive(Debug, Clone)]
+struct ScreenHold {
+    /// The friend.
+    viewer: Who,
+    /// What the helper joins with ([`JoinWay::Proxy`]).
+    proxy: u64,
+    /// Where the helper shows its screen.
+    room_port: u16,
 }
 
 impl SeatState {
@@ -442,7 +527,13 @@ impl Shared {
         let usable = self.usable(seats);
         let kept = |keep: &dyn Fn(&Who) -> bool| usable.iter().position(|s| s.held_for().is_some_and(keep));
         kept(&|held| who.token != 0 && held.token == who.token)
-            .or_else(|| kept(&|held| held.ip == who.ip && held.name == who.name))
+            .or_else(|| {
+                usable.iter().position(|s| {
+                    s.screen.is_none()
+                        && s.held_for()
+                            .is_some_and(|held| held.ip == who.ip && held.name == who.name)
+                })
+            })
             .or_else(|| usable.iter().position(|s| !s.taken && s.held_for().is_none()))
     }
 
@@ -476,8 +567,73 @@ impl Shared {
             taken: true,
             who: Some(who),
             dropped: None,
+            screen: None,
         };
         u8::try_from(index + 2).ok()
+    }
+
+    /// The screen seat of `viewer` whose helper still plays it: its player
+    /// number and where it shows its screen.
+    fn screen_of(&self, viewer: &Who) -> Option<(u8, u16)> {
+        let seats = self.seats();
+        let index = self.usable(&seats).iter().position(|s| {
+            s.taken
+                && s.screen.as_ref().is_some_and(|hold| {
+                    let held = &hold.viewer;
+                    (viewer.token != 0 && held.token == viewer.token)
+                        || (held.ip == viewer.ip && held.name == viewer.name)
+                })
+        })?;
+        Some((
+            u8::try_from(index + 2).ok()?,
+            seats[index].screen.as_ref()?.room_port,
+        ))
+    }
+
+    /// Keeps a seat for the helper that will play it for `viewer`, who
+    /// watches its screen on `room_port`. Returns the player number and the
+    /// helper's token, or `None` when full.
+    fn keep_for_screen(&self, viewer: Who, room_port: u16) -> Option<(u8, u64)> {
+        let mut seats = self.seats();
+        let index = self.free_seat(&seats, &viewer)?;
+        let proxy = new_token();
+        seats[index] = SeatState {
+            taken: false,
+            who: Some(Who {
+                ip: viewer.ip,
+                name: viewer.name.clone(),
+                token: proxy,
+            }),
+            // Kept like the seat of a player who dropped: the helper has
+            // [`HOLD_SEAT`] to come.
+            dropped: Some(Instant::now()),
+            screen: Some(ScreenHold {
+                viewer,
+                proxy,
+                room_port,
+            }),
+        };
+        Some((u8::try_from(index + 2).ok()?, proxy))
+    }
+
+    /// Gives the helper with `proxy` the seat kept for it (again, after it
+    /// dropped): the player number and the friend's name.
+    fn take_screen_seat(&self, proxy: u64, ip: IpAddr) -> Option<(u8, String)> {
+        let mut seats = self.seats();
+        let usable = self.usable(&seats).len();
+        let index = seats[..usable].iter().position(|s| {
+            s.screen.as_ref().is_some_and(|hold| hold.proxy == proxy) && (s.taken || s.held_for().is_some())
+        })?;
+        let seat = &mut seats[index];
+        let name = seat.screen.as_ref()?.viewer.name.clone();
+        seat.taken = true;
+        seat.dropped = None;
+        seat.who = Some(Who {
+            ip,
+            name: name.clone(),
+            token: proxy,
+        });
+        Some((u8::try_from(index + 2).ok()?, name))
     }
 }
 
@@ -497,9 +653,26 @@ pub struct Table {
     pub seats: u8,
     /// The host's name, for the others.
     pub host_name: String,
+    /// Friends may play by watching the host's screen ([`JoinWay::Screen`]):
+    /// the host starts a helper for each (see [`Room::screen_guest`]).
+    pub screens: bool,
 }
 
 impl Table {
+    /// The seat answer for `player`.
+    fn seat(&self, player: u8, late: bool, screen: Option<ScreenSeat>) -> Seat {
+        Seat {
+            mode: self.mode,
+            player,
+            udp_port: self.udp_port,
+            delay: self.delay,
+            options: self.options.clone(),
+            host_name: self.host_name.clone(),
+            late,
+            screen,
+        }
+    }
+
     /// Players the room takes, the host included.
     pub fn max_players(&self) -> u8 {
         self.seats.saturating_add(1)
@@ -512,7 +685,12 @@ impl Room {
     pub fn open(port: u16, table: Table) -> io::Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         let port = listener.local_addr()?.port();
-        let (found, guests) = mpsc::channel();
+        let (guests_found, guests) = mpsc::channel();
+        let (screens_found, screens) = mpsc::channel();
+        let found = Found {
+            guests: guests_found,
+            screens: screens_found,
+        };
         let shared = Arc::new(Shared {
             seats: Mutex::new(vec![SeatState::default(); usize::from(table.seats)]),
             limit: AtomicUsize::new(usize::from(table.seats)),
@@ -537,7 +715,12 @@ impl Room {
             }
         });
         tracing::info!(port, "game room open");
-        Ok(Self { guests, shared, port })
+        Ok(Self {
+            guests,
+            screens,
+            shared,
+            port,
+        })
     }
 
     /// The TCP port the room listens on.
@@ -548,6 +731,12 @@ impl Room {
     /// The next player who took a seat, if any.
     pub fn guest(&self) -> Option<Guest> {
         self.guests.try_recv().ok()
+    }
+
+    /// The next friend who joined to play by watching the host's screen:
+    /// start a helper for them (see [`ScreenGuest`]).
+    pub fn screen_guest(&self) -> Option<ScreenGuest> {
+        self.screens.try_recv().ok()
     }
 
     /// Player `player` left: their seat is free again.
@@ -616,12 +805,14 @@ fn members(shared: &Shared) -> Vec<Member> {
     let mut members = vec![Member {
         player: 1,
         name: shared.table.host_name.clone(),
+        screen: false,
     }];
     members.extend(shared.seats().iter().enumerate().filter_map(|(index, seat)| {
         let who = seat.who.as_ref().filter(|_| seat.taken)?;
         Some(Member {
             player: u8::try_from(index + 2).ok()?,
             name: who.name.clone(),
+            screen: seat.screen.is_some(),
         })
     }));
     members
@@ -646,7 +837,88 @@ const fn understands(mode: Mode, caps: u32) -> bool {
     }
 }
 
-fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Result<(), Error> {
+/// Where the room hands over the players that took a seat.
+#[derive(Clone)]
+struct Found {
+    guests: Sender<Guest>,
+    screens: Sender<ScreenGuest>,
+}
+
+/// A free TCP port for a helper's room: the system picks one, and it is
+/// let go for the helper to take a moment later.
+fn free_port() -> io::Result<u16> {
+    Ok(TcpListener::bind(("0.0.0.0", 0))?.local_addr()?.port())
+}
+
+/// What the room offers a player asking from `ip`.
+fn offer(shared: &Shared, ip: IpAddr, started: bool, rejoin: bool) -> Offer {
+    Offer {
+        title: shared.table.title.clone(),
+        console: shared.table.console.clone(),
+        game: shared.table.game.clone(),
+        size: shared.table.size,
+        core: shared.table.core.clone(),
+        mode: shared.table.mode,
+        open: (!started || rejoin) && shared.open_for(&shared.seats(), ip),
+        version: VERSION,
+        players: players(shared),
+        max_players: shared.table.max_players(),
+        started,
+        members: members(shared),
+        rejoin,
+        screens: shared.table.screens,
+    }
+}
+
+/// Seats a friend who plays by watching the host's screen, in a room that
+/// is `shut` to new players or not: `None` once they have their seat, else
+/// the refusal to send.
+fn seat_screen_player(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    found: &Found,
+    viewer: Who,
+    shut: bool,
+) -> Result<Option<Answer>, Error> {
+    let table = &shared.table;
+    let late = shared.started.load(Ordering::SeqCst);
+    // Their helper still plays: they come back to its screen.
+    if let Some((player, room_port)) = shared.screen_of(&viewer) {
+        send(
+            stream,
+            &Answer::Seat(table.seat(player, late, Some(ScreenSeat { room_port }))),
+        )?;
+        tracing::info!(player, "a screen player came back");
+        return Ok(None);
+    }
+    if shut {
+        return Ok(Some(Answer::Refused {
+            reason: Refusal::Started,
+        }));
+    }
+    let room_port = free_port()?;
+    let name = viewer.name.clone();
+    let Some((player, proxy)) = shared.keep_for_screen(viewer, room_port) else {
+        return Ok(Some(Answer::Refused {
+            reason: Refusal::Full,
+        }));
+    };
+    send(
+        stream,
+        &Answer::Seat(table.seat(player, late, Some(ScreenSeat { room_port }))),
+    )?;
+    tracing::info!(player, room_port, "a screen player took a seat");
+    let _ = found.screens.send(ScreenGuest {
+        player,
+        name,
+        proxy,
+        room_port,
+        late,
+    });
+    Ok(None)
+}
+
+fn serve(mut stream: TcpStream, shared: &Shared, found: &Found) -> Result<(), Error> {
     let table = &shared.table;
     let started = shared.started.load(Ordering::SeqCst);
     let rejoin = started && shared.rejoin.load(Ordering::SeqCst);
@@ -663,23 +935,31 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
                 reason: Refusal::Version,
             }
         }
-        Request::Query { .. } => Answer::Offer(Offer {
-            title: table.title.clone(),
-            console: table.console.clone(),
-            game: table.game.clone(),
-            size: table.size,
-            core: table.core.clone(),
-            mode: table.mode,
-            open: (!started || rejoin) && shared.open_for(&shared.seats(), from.ip()),
-            version: VERSION,
-            players: players(shared),
-            max_players: table.max_players(),
-            started,
-            members: members(shared),
-            rejoin,
-        }),
+        Request::Query { .. } => Answer::Offer(offer(shared, from.ip(), started, rejoin)),
         Request::Join { version, .. } if version != VERSION => Answer::Refused {
             reason: Refusal::Version,
+        },
+        // A friend who plays by watching the host's screen needs no copy of
+        // the game: the host's helper plays their seat.
+        Request::Join {
+            screen: true,
+            name,
+            token,
+            ..
+        } if table.screens => {
+            let viewer = Who {
+                ip: from.ip(),
+                name: clean_name(&name),
+                token,
+            };
+            match seat_screen_player(&mut stream, shared, found, viewer, started && !rejoin)? {
+                Some(refused) => refused,
+                None => return Ok(()),
+            }
+        }
+        // A room that cannot show its screen has no seat for them.
+        Request::Join { screen: true, .. } => Answer::Refused {
+            reason: Refusal::DifferentGame,
         },
         Request::Join { game, .. } if table.mode.needs_game() && game != table.game => Answer::Refused {
             reason: Refusal::DifferentGame,
@@ -700,34 +980,34 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
             name,
             caps,
             token,
+            proxy,
             ..
         } => {
-            let name = clean_name(&name);
-            let who = Who {
-                ip: from.ip(),
-                name: name.clone(),
-                token,
+            let taken = if proxy == 0 {
+                let name = clean_name(&name);
+                let who = Who {
+                    ip: from.ip(),
+                    name: name.clone(),
+                    token,
+                };
+                // A shared screen's viewer that lost its connection and comes
+                // back before the host noticed gets its seat again, not
+                // another one.
+                shared
+                    .take_seat(who, table.mode == Mode::Share)
+                    .map(|player| (player, name))
+            } else {
+                // The host's helper plays under the name of the friend it
+                // plays for.
+                shared.take_screen_seat(proxy, from.ip())
             };
-            // A shared screen's viewer that lost its connection and comes back
-            // before the host noticed gets its seat again, not another one.
-            if let Some(player) = shared.take_seat(who, table.mode == Mode::Share) {
-                send(
-                    &mut stream,
-                    &Answer::Seat(Seat {
-                        mode: table.mode,
-                        player,
-                        udp_port: table.udp_port,
-                        delay: table.delay,
-                        options: table.options.clone(),
-                        host_name: table.host_name.clone(),
-                        late: started,
-                    }),
-                )?;
+            if let Some((player, name)) = taken {
+                send(&mut stream, &Answer::Seat(table.seat(player, started, None)))?;
                 stream.set_read_timeout(None)?;
                 stream.set_write_timeout(None)?;
                 tracing::info!(%from, player, "a player took a seat");
                 let udp = SocketAddr::new(from.ip(), udp_port);
-                let _ = found.send(Guest {
+                let _ = found.guests.send(Guest {
                     stream,
                     udp,
                     player,
@@ -744,6 +1024,11 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
         }
     };
     send(&mut stream, &answer)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Longest player name kept.
@@ -765,6 +1050,9 @@ pub struct Member {
     /// 1-based player number.
     pub player: u8,
     pub name: String,
+    /// They play by watching the host's screen.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub screen: bool,
 }
 
 /// Where a player's game listens, for players who talk to each other
@@ -1179,6 +1467,7 @@ mod tests {
             options: BTreeMap::from([("gpsp_serial".into(), "auto".into())]),
             seats: 1,
             host_name: "Jean".into(),
+            screens: false,
         }
     }
 
@@ -1194,6 +1483,7 @@ mod tests {
             name: "Akira\u{7}Rub ",
             caps: 0,
             token: 0,
+            way: JoinWay::Play,
         }
     }
 
@@ -1244,6 +1534,7 @@ mod tests {
             players: vec![Member {
                 player: 1,
                 name: "Jean".into(),
+                screen: false,
             }],
             max_players: 4,
         };
@@ -1391,7 +1682,7 @@ mod tests {
         assert_eq!(seat.player, 2, "back in the seat that was theirs");
         let guest = next_guest(&room);
         assert!(guest.late);
-        assert_eq!(guest.caps, CAP_REJOIN | CAP_LAN);
+        assert_eq!(guest.caps, CAP_REJOIN | CAP_LAN | CAP_SCREEN);
         assert!(matches!(
             join(local(&room), who_back(4), Duration::ZERO),
             Err(Error::Refused(Refusal::Full))
@@ -1473,6 +1764,179 @@ mod tests {
         Ok(())
     }
 
+    fn next_screen_guest(room: &Room) -> ScreenGuest {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(guest) = room.screen_guest() {
+                return guest;
+            }
+            assert!(Instant::now() < deadline, "no screen guest");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A rollback room whose friends may also play by watching its screen.
+    fn screen_room(seats: u8) -> Result<Room, Error> {
+        let mut table = table(Mode::Rollback);
+        table.seats = seats;
+        table.screens = true;
+        Ok(Room::open(0, table)?)
+    }
+
+    fn viewer(name: &'static str, token: u64) -> Joiner<'static> {
+        Joiner {
+            way: JoinWay::Screen,
+            ..friend(name, token, 9)
+        }
+    }
+
+    fn helper(proxy: u64) -> Joiner<'static> {
+        Joiner {
+            way: JoinWay::Proxy(proxy),
+            name: "helper",
+            token: proxy,
+            ..who("aa", "cc", 8)
+        }
+    }
+
+    #[test]
+    fn a_screen_player_needs_no_copy_and_their_helper_plays_their_seat() -> Result<(), Error> {
+        let room = screen_room(1)?;
+        assert!(query(local(&room))?.screens);
+        // No game, no core: the host's helper has both.
+        let watcher = Joiner {
+            game: NO_GAME,
+            core: "",
+            ..viewer("Akira", 5)
+        };
+        let (seat, _) = join(local(&room), watcher, Duration::ZERO)?;
+        let screen = seat.screen.ok_or(Error::Protocol)?;
+        assert_eq!(seat.player, 2);
+        let guest = next_screen_guest(&room);
+        assert_eq!(
+            (guest.player, guest.name.as_str(), guest.room_port, guest.late),
+            (2, "Akira", screen.room_port, false)
+        );
+        assert!(room.guest().is_none(), "nobody plays the seat yet");
+        // The seat waits for the helper: nobody else gets it.
+        assert!(matches!(
+            join(local(&room), friend("Bo", 7, 2), Duration::ZERO),
+            Err(Error::Refused(Refusal::Full))
+        ));
+        assert!(matches!(
+            join(local(&room), helper(guest.proxy ^ 1), Duration::ZERO),
+            Err(Error::Refused(Refusal::Full))
+        ));
+        let (taken, _helper) = join(local(&room), helper(guest.proxy), Duration::ZERO)?;
+        assert_eq!((taken.player, taken.screen), (2, None));
+        let played = next_guest(&room);
+        assert_eq!((played.player, played.name.as_str()), (2, "Akira"));
+        let members = query(local(&room))?.members;
+        assert!(members[1].screen && members[1].name == "Akira" && !members[0].screen);
+        Ok(())
+    }
+
+    #[test]
+    fn a_screen_player_who_comes_back_finds_their_helper_still_playing() -> Result<(), Error> {
+        let room = screen_room(2)?;
+        let (first, _) = join(local(&room), viewer("Akira", 5), Duration::ZERO)?;
+        let guest = next_screen_guest(&room);
+        let (_, _helper) = join(local(&room), helper(guest.proxy), Duration::ZERO)?;
+        let _ = next_guest(&room);
+        room.start();
+        // The game started without taking players back, but their seat is
+        // still theirs.
+        let (again, _) = join(local(&room), viewer("Akira", 6), Duration::ZERO)?;
+        assert_eq!((again.player, again.screen), (first.player, first.screen));
+        assert!(room.screen_guest().is_none(), "no second helper");
+        // A new friend cannot come in by watching either.
+        assert!(matches!(
+            join(local(&room), viewer("Bo", 7), Duration::ZERO),
+            Err(Error::Refused(Refusal::Started))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_helper_that_dropped_takes_its_seat_back() -> Result<(), Error> {
+        let room = screen_room(1)?;
+        let _ = join(local(&room), viewer("Akira", 5), Duration::ZERO)?;
+        let guest = next_screen_guest(&room);
+        let (_, _helper) = join(local(&room), helper(guest.proxy), Duration::ZERO)?;
+        let _ = next_guest(&room);
+        room.start();
+        room.allow_rejoin(2);
+        room.release_held(2);
+        assert!(matches!(
+            join(local(&room), friend("Akira", 5, 2), Duration::ZERO),
+            Err(Error::Refused(Refusal::Full))
+        ));
+        let (back, _) = join(
+            local(&room),
+            Joiner {
+                caps: CAP_REJOIN,
+                ..helper(guest.proxy)
+            },
+            Duration::ZERO,
+        )?;
+        assert!(back.late && back.player == 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_screen_player_joins_a_game_that_takes_players_back() -> Result<(), Error> {
+        let room = screen_room(2)?;
+        room.start();
+        room.allow_rejoin(3);
+        let (seat, _) = join(local(&room), viewer("Akira", 5), Duration::ZERO)?;
+        assert!(seat.late && seat.screen.is_some());
+        assert!(next_screen_guest(&room).late);
+        Ok(())
+    }
+
+    #[test]
+    fn a_room_without_a_screen_to_show_turns_screen_players_away() -> Result<(), Error> {
+        let room = Room::open(0, table(Mode::Rollback))?;
+        assert!(!query(local(&room))?.screens);
+        assert!(matches!(
+            join(local(&room), viewer("Akira", 5), Duration::ZERO),
+            Err(Error::Refused(Refusal::DifferentGame))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn older_players_read_screen_rooms_and_members() -> Result<(), Error> {
+        // What an older host sends: no screens, members without the flag.
+        let offer: Offer = serde_json::from_str(
+            r#"{"title":"t","console":null,"game":"g","size":1,"core":"c","mode":"rollback","open":true,
+                "version":3,"members":[{"player":1,"name":"Jean"}]}"#,
+        )
+        .map_err(|_| Error::Protocol)?;
+        assert!(!offer.screens && !offer.members[0].screen);
+        // What an older player sends: no way to join by screen.
+        let request: Request =
+            serde_json::from_str(r#"{"type":"join","version":3,"game":"g","core":"c","udp_port":1}"#)
+                .map_err(|_| Error::Protocol)?;
+        assert!(matches!(
+            request,
+            Request::Join {
+                screen: false,
+                proxy: 0,
+                ..
+            }
+        ));
+        // A plain member is written the way older players know it.
+        let plain = serde_json::to_string(&Member {
+            player: 2,
+            name: "Bo".into(),
+            screen: false,
+        })
+        .map_err(|_| Error::Protocol)?;
+        assert_eq!(plain, r#"{"player":2,"name":"Bo"}"#);
+        Ok(())
+    }
+
     #[test]
     fn a_late_player_gets_no_seat_the_game_has_no_controller_for() -> Result<(), Error> {
         let mut table = table(Mode::Rollback);
@@ -1520,6 +1984,7 @@ mod tests {
             players: vec![Member {
                 player: 1,
                 name: "Jean".into(),
+                screen: false,
             }],
             peers: Vec::new(),
             ports: vec![0],
@@ -1596,7 +2061,8 @@ mod tests {
             query(local(&room))?.members,
             [Member {
                 player: 1,
-                name: "Jean".into()
+                name: "Jean".into(),
+                screen: false,
             }]
         );
         let _ = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
@@ -1604,6 +2070,7 @@ mod tests {
         let named = |player, name: &str| Member {
             player,
             name: name.into(),
+            screen: false,
         };
         assert_eq!(
             query(local(&room))?.members,
@@ -1693,6 +2160,8 @@ mod tests {
             name: "old".into(),
             caps: CAP_REJOIN,
             token: 0,
+            screen: false,
+            proxy: 0,
         };
         let lan = Room::open(0, table(Mode::Lan))?;
         for request in [&asking, &join] {
@@ -1740,6 +2209,7 @@ mod tests {
                 options: BTreeMap::new(),
                 host_name: String::new(),
                 late: false,
+                screen: None,
             });
             let mut bytes = serde_json::to_vec(&seat).map_err(io::Error::other)?;
             bytes.extend_from_slice(b"\ncable");

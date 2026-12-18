@@ -58,7 +58,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use overlan_lobby::{CAP_REJOIN, Joiner, Listener, Mode, Refusal, Room, Seat, Table};
+use overlan_lobby::{CAP_REJOIN, JoinWay, Joiner, Listener, Mode, Refusal, Room, Seat, Table};
 
 use crate::cli::Args;
 use crate::libretro::{Core, SystemAvInfo, host, netpacket, pair};
@@ -364,6 +364,7 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
             name: &player_name(args),
             caps: CAP_REJOIN,
             token,
+            way: JoinWay::Play,
         };
         match overlan_lobby::join(room, who, JOIN_PATIENCE) {
             // The room may link fewer DS consoles (see `pair::identity_suffix`).
@@ -491,6 +492,7 @@ fn host_session(
         options: args.option_map(),
         seats,
         host_name: host_name(args),
+        screens: false,
     };
     let open = |table| {
         Room::open(args.room_port, table)

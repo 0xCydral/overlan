@@ -429,6 +429,7 @@ mod host {
             options: std::collections::BTreeMap::new(),
             seats: players - 1,
             host_name: shared.host_name.to_owned(),
+            screens: false,
         };
         let room = Room::open(shared.room_port, table)
             .with_context(|| format!("cannot open the game room on port {}", shared.room_port))?;

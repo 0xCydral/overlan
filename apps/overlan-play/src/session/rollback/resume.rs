@@ -428,6 +428,7 @@ impl Rollback {
                 .map(|(seat, _, _, name)| Member {
                     player: *seat,
                     name: name.clone(),
+                    screen: false,
                 })
                 .collect(),
             peers: members

@@ -42,6 +42,7 @@ fn room(seats: u8) -> Result<Room> {
             options: BTreeMap::new(),
             seats,
             host_name: "P1".into(),
+            screens: false,
         },
     )?)
 }
@@ -71,6 +72,7 @@ fn sit_as(room: SocketAddr, port: u16, name: &str, token: u64) -> Result<TcpStre
         name,
         caps: CAP_REJOIN,
         token,
+        way: overlan_lobby::JoinWay::Play,
     };
     Ok(overlan_lobby::join(room, joiner, Duration::ZERO)?.1)
 }

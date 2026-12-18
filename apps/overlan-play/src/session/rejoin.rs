@@ -189,6 +189,7 @@ impl Reconnect {
                 name: &who.name,
                 caps: CAP_REJOIN,
                 token: who.token,
+                way: overlan_lobby::JoinWay::Play,
             };
             let mut refusals = 0;
             let deadline = Instant::now() + RECONNECT_FOR;

@@ -1816,6 +1816,7 @@ mod tests {
         let member = |player, name: &str| Member {
             player,
             name: name.to_owned(),
+            screen: false,
         };
         let roster = Notice::Roster {
             players: vec![member(1, "Host"), member(2, "Ana"), member(3, "Me")],
@@ -1864,14 +1865,17 @@ mod tests {
         let host_member = Member {
             player: 1,
             name: "Host".to_owned(),
+            screen: false,
         };
         let ana = Member {
             player: 2,
             name: "Ana".to_owned(),
+            screen: false,
         };
         let me = Member {
             player: 3,
             name: "Me".to_owned(),
+            screen: false,
         };
         let roster = Notice::Roster {
             players: vec![host_member.clone(), ana, me.clone()],

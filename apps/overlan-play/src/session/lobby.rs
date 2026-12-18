@@ -141,6 +141,7 @@ impl Lobby {
             members: vec![Member {
                 player: 1,
                 name: name.to_owned(),
+                screen: false,
             }],
             max_players,
             start_held: true,
@@ -236,6 +237,7 @@ impl Lobby {
                         member: Member {
                             player: guest.player,
                             name,
+                            screen: false,
                         },
                         address: guest.udp,
                         seat,
