@@ -19,11 +19,11 @@ use crate::overlay::Layer;
 /// Overlan's window background (`#111317`), around the picture.
 const BACKGROUND: u32 = 0x0011_1317;
 
-/// Pictures at least this wide and tall are smoothed when scaled. The
-/// largest classic console picture is 800 pixels wide at most (N64,
-/// GameCube, PS2); a Switch share is 1280x720 or bigger.
-fn smooth(src_w: usize, src_h: usize) -> bool {
-    src_w >= 960 && src_h >= 540
+/// Pictures at least this wide and tall are smoothed when scaled, by both
+/// presenters. The largest classic console picture is 800 pixels wide at
+/// most (N64, GameCube, PS2); a Switch share is 1280x720 or bigger.
+pub(crate) fn smooth<T: Into<i64>>(src_w: T, src_h: T) -> bool {
+    src_w.into() >= 960 && src_h.into() >= 540
 }
 
 /// Presents pictures in a window.
@@ -184,7 +184,7 @@ fn blit(frame: &Frame, rect: &Rect, out_w: usize, buffer: &mut [u32], columns: &
     if src_w == 0 || src_h == 0 || rect.w == 0 || rect.h == 0 || frame.pixels.len() < src_w * src_h {
         return;
     }
-    let smooth = smooth(src_w, src_h) && (rect.w != src_w || rect.h != src_h);
+    let smooth = smooth(frame.width, frame.height) && (rect.w != src_w || rect.h != src_h);
     columns.clear();
     if smooth {
         columns.extend((0..rect.w).map(|x| sample(rect.w, src_w, x)));

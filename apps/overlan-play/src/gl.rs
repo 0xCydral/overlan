@@ -321,7 +321,7 @@ impl GlPresenter {
                         x + w,
                         dst_y1,
                         glow::COLOR_BUFFER_BIT,
-                        if self.filter == Filter::Original {
+                        if self.filter == Filter::Original && !crate::video::smooth(src_w, src_h) {
                             glow::NEAREST
                         } else {
                             glow::LINEAR
