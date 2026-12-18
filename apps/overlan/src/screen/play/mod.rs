@@ -6,6 +6,7 @@
 //! work (folder dialog, scanning, downloads, covers, starting Overlan Play)
 //! and reports back through [`Event`]s.
 
+pub(crate) mod choose;
 mod game;
 mod library;
 pub(crate) mod problem;

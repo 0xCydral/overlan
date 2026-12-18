@@ -199,16 +199,16 @@ pub(crate) fn start(
     spawn(program, data, arguments(data, game, way, player), player)
 }
 
-/// Starts the player to watch the screen shared from `address` (no game
-/// or emulator needed).
-pub(crate) fn watch(
-    program: &Path,
+/// The arguments to watch the screen shared from `address`. With `helper`
+/// the room is one where every player runs the game, and the host's PC
+/// starts a helper that plays this seat (`--screen`).
+pub(crate) fn watch_arguments(
     data: &Path,
     address: IpAddr,
     title: &str,
+    helper: bool,
     player: Player<'_>,
-) -> io::Result<Child> {
-    tracing::info!(%address, "watching a shared screen");
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "--join".into(),
         address.to_string().into(),
@@ -217,10 +217,32 @@ pub(crate) fn watch(
         "--settings".into(),
         settings_file(data).into(),
     ];
+    if helper {
+        args.push("--screen".into());
+    }
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
-    spawn(program, data, args, player)
+    args
+}
+
+/// Starts the player to watch the screen shared from `address` (no game
+/// or emulator needed); see [`watch_arguments`].
+pub(crate) fn watch(
+    program: &Path,
+    data: &Path,
+    address: IpAddr,
+    title: &str,
+    helper: bool,
+    player: Player<'_>,
+) -> io::Result<Child> {
+    tracing::info!(%address, helper, "watching a shared screen");
+    spawn(
+        program,
+        data,
+        watch_arguments(data, address, title, helper, player),
+        player,
+    )
 }
 
 /// The arguments to share the window of `program` (an emulator of its own,
@@ -409,6 +431,22 @@ mod tests {
         assert_eq!(&join[join.len() - 2..], ["--join", "10.88.0.5"]);
         let share = text(&arguments(data, &game(), Way::Share, ME));
         assert_eq!(&share[share.len() - 3..], ["--host", "--mode", "share"]);
+    }
+
+    #[test]
+    fn watching_needs_no_game_and_asks_for_a_helper_only_in_rooms_that_play_on_each_pc() {
+        let data = Path::new("data");
+        let ip: IpAddr = [10, 88, 0, 5].into();
+        let shared = text(&watch_arguments(data, ip, "Kart", false, ME));
+        assert!(shared.windows(2).any(|w| w == ["--join", "10.88.0.5"]));
+        assert!(shared.windows(2).any(|w| w == ["--title", "Kart"]));
+        assert!(shared.windows(2).any(|w| w == ["--name", "Jean"]));
+        assert!(!shared.iter().any(|a| a == "--screen"));
+        let helper = text(&watch_arguments(data, ip, "Kart", true, ME));
+        assert!(helper.iter().any(|a| a == "--screen"));
+        for forbidden in ["--game", "--core", "--host"] {
+            assert!(!helper.iter().any(|a| a == forbidden), "{forbidden}");
+        }
     }
 
     #[test]
