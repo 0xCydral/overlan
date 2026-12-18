@@ -275,6 +275,7 @@ mod tests {
                 role: Role::Owner,
             }),
             transport: Some(Transport::Udp),
+            reports: false,
             server_quality: Quality::default(),
             server_address: Some("130.94.105.228:443".parse().unwrap_or_else(|_| unreachable!())),
             public_address: None,

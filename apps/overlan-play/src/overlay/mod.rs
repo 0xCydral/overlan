@@ -83,6 +83,8 @@ pub(crate) enum Item {
     RunAhead,
     Fullscreen,
     Controls,
+    /// "Report a problem" (only when diagnostics are on).
+    Report,
     /// "Configurar mando".
     PadSetup,
     /// Who plays on which controller (the host's).
@@ -103,6 +105,8 @@ pub(crate) enum Page {
     Learn,
     /// Who plays on which controller.
     Seats,
+    /// One line about a problem, to send to the network's owner.
+    Report,
 }
 
 /// The open menu.
@@ -154,6 +158,8 @@ pub(crate) struct Facts {
     pub(crate) nerd: Option<std::sync::Arc<nerd::View>>,
     /// What the menu says about the picture quality (only while it is open).
     pub(crate) quality: QualityNote,
+    /// What the player has written on the report page.
+    pub(crate) report: String,
 }
 
 /// The lines under the menu's entries about the shared picture: what a
@@ -376,6 +382,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
         ),
         Item::Fullscreen => (t(Key::MenuFullscreen), yes_no(facts.fullscreen).to_owned()),
         Item::Controls => (t(Key::MenuControls), String::new()),
+        Item::Report => (t(Key::MenuReport), String::new()),
         Item::PadSetup => (
             t(Key::MenuPadSetup),
             match facts.pads.len() {
@@ -824,6 +831,75 @@ impl Painter<'_> {
         self.text(left, top + self.px(24.0), &hint, 14.0, Weight::Bold, colour);
     }
 
+    /// "Report a problem": one line of the player's words, sent with the
+    /// numbers of this game to the network's owner.
+    fn report_page(&mut self, facts: &Facts) {
+        let (w, h) = self.window();
+        let width = self.px(480.0).min(w - self.px(24.0));
+        let height = self.px(216.0);
+        let rect = Rect {
+            x: (w - width) / 2,
+            y: ((h - height) / 2).max(0),
+            w: width,
+            h: height,
+        };
+        self.panel(rect);
+        let left = rect.x + self.px(24.0);
+        let inner = rect.w - self.px(48.0);
+        self.text(
+            left,
+            rect.y + self.px(38.0),
+            t(Key::MenuReport),
+            18.0,
+            Weight::Bold,
+            color::TEXT,
+        );
+        self.text(
+            left,
+            rect.y + self.px(62.0),
+            t(Key::ReportHelp),
+            13.0,
+            Weight::Regular,
+            color::TEXT_2,
+        );
+        self.text(
+            left,
+            rect.y + self.px(80.0),
+            t(Key::ReportHelpMore),
+            13.0,
+            Weight::Regular,
+            color::TEXT_2,
+        );
+        let field = Rect {
+            x: left,
+            y: rect.y + self.px(100.0),
+            w: inner,
+            h: self.px(40.0),
+        };
+        self.fill(field, color::RAISED);
+        // The end of what was written is what shows, with a caret.
+        let mut shown = format!("{}|", facts.report);
+        while self.width(&shown, 14.0, Weight::Regular) > field.w - self.px(24.0) {
+            shown.remove(0);
+        }
+        self.text(
+            field.x + self.px(12.0),
+            field.y + self.px(25.0),
+            &shown,
+            14.0,
+            Weight::Regular,
+            color::TEXT,
+        );
+        self.text(
+            left,
+            rect.y + rect.h - self.px(18.0),
+            t(Key::ReportHint),
+            13.0,
+            Weight::Regular,
+            color::MUTED,
+        );
+    }
+
     /// The menu (or its controls page).
     #[allow(clippy::too_many_lines)] // one panel, drawn top to bottom
     fn menu(&mut self, facts: &Facts, menu: Menu, notice: Option<&str>) {
@@ -837,6 +913,7 @@ impl Painter<'_> {
                 }
                 return;
             }
+            Page::Report => return self.report_page(facts),
             Page::Entries | Page::Controls => {}
         }
         let items = i32::try_from(facts.items.len()).unwrap_or(0);
@@ -1084,14 +1161,40 @@ fn elide(text: &str, max: usize) -> String {
     cut
 }
 
-/// The menu entries for a session: the picture quality only when sharing or
-/// watching a shared screen.
-pub(crate) fn items(sharing: bool, watching: bool, seats: bool) -> Vec<Item> {
+/// Where this PC's picture comes from, which decides the quality entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Screen {
+    /// The game runs here and nobody watches it: no quality entry.
+    #[default]
+    Own,
+    /// This PC shares its screen: the picture quality it sends.
+    Sharing,
+    /// This PC watches a shared screen: the picture quality it asks for.
+    Watching,
+}
+
+/// What a session adds to the menu beyond the entries every game has.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Offers {
+    pub(crate) screen: Screen,
+    /// The host can move players between controllers.
+    pub(crate) seats: bool,
+    /// Problems can be reported to the network's owner.
+    pub(crate) reporting: bool,
+}
+
+/// The menu entries for a session.
+pub(crate) fn items(offers: Offers) -> Vec<Item> {
+    let Offers {
+        screen,
+        seats,
+        reporting,
+    } = offers;
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
-    if sharing {
-        items.push(Item::Quality);
-    } else if watching {
-        items.push(Item::WatchQuality);
+    match screen {
+        Screen::Sharing => items.push(Item::Quality),
+        Screen::Watching => items.push(Item::WatchQuality),
+        Screen::Own => {}
     }
     if seats {
         items.push(Item::Seats);
@@ -1103,9 +1206,11 @@ pub(crate) fn items(sharing: bool, watching: bool, seats: bool) -> Vec<Item> {
         Item::RunAhead,
         Item::Fullscreen,
         Item::Controls,
-        Item::PadSetup,
-        Item::Quit,
     ]);
+    if reporting {
+        items.push(Item::Report);
+    }
+    items.extend([Item::PadSetup, Item::Quit]);
     items
 }
 
@@ -1204,7 +1309,7 @@ mod tests {
             ],
             speeds: Vec::new(),
             settings: Settings::default(),
-            items: items(false, false, false),
+            items: items(Offers::default()),
             menu: None,
             fullscreen: false,
             seats: Vec::new(),
@@ -1218,6 +1323,7 @@ mod tests {
             wizard: None,
             nerd: None,
             quality: QualityNote::default(),
+            report: String::new(),
         }
     }
 
@@ -1295,9 +1401,21 @@ mod tests {
             viewer_note(&QualityView::default()).lines[0],
             "Recibes esperando la imagen…"
         );
-        assert_eq!(items(false, true, false)[3], Item::WatchQuality);
-        assert_eq!(items(true, false, false)[3], Item::Quality);
-        assert!(!items(false, false, false).contains(&Item::WatchQuality));
+        assert_eq!(
+            items(Offers {
+                screen: Screen::Watching,
+                ..Offers::default()
+            })[3],
+            Item::WatchQuality
+        );
+        assert_eq!(
+            items(Offers {
+                screen: Screen::Sharing,
+                ..Offers::default()
+            })[3],
+            Item::Quality
+        );
+        assert!(!items(Offers::default()).contains(&Item::WatchQuality));
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 

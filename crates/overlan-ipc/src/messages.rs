@@ -75,6 +75,77 @@ pub enum RequestKind {
         /// The new choices.
         connection: ConnectionPrefs,
     },
+    /// Send a diagnostic report to the network's server (see
+    /// `docs/ARCHITECTURE.md`). Answered when the server has stored it.
+    SubmitReport {
+        /// The report.
+        report: ReportUpload,
+    },
+}
+
+/// What a diagnostic report is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    /// What a game session measured.
+    Session,
+    /// The player stopped unexpectedly.
+    Crash,
+    /// The member described a problem.
+    Problem,
+}
+
+/// A report to send. The document and the dump are exactly what Overlan Play
+/// and the app wrote: the service adds what only it knows and compresses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportUpload {
+    /// The same for every attempt to send this report, so sending it twice
+    /// stores it once.
+    pub id: u64,
+    /// What it is about.
+    pub kind: ReportKind,
+    /// The game's title, for the owner's list.
+    pub game: String,
+    /// The report's JSON document.
+    pub json: String,
+    /// The crash dump (empty for none).
+    #[serde(with = "base64_bytes", default)]
+    pub dump: Vec<u8>,
+}
+
+/// A stored report in the owner's list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportInfo {
+    /// Names the report (for [`AdminCommand::GetReport`]).
+    pub id: String,
+    /// Who sent it.
+    pub node_id: u32,
+    /// That member's name when it arrived.
+    pub member: String,
+    /// Unix seconds when the server got it.
+    pub at: u64,
+    /// What it is about.
+    pub kind: ReportKind,
+    /// The game's title.
+    pub game: String,
+    /// Bytes of crash dump.
+    pub dump_bytes: u32,
+}
+
+/// Bytes as base64 in JSON (a plain list of numbers is four times as big).
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        STANDARD.decode(text).map_err(serde::de::Error::custom)
+    }
 }
 
 /// How the user wants this device to reach the server.
@@ -176,6 +247,17 @@ pub enum AdminCommand {
         /// The new name.
         name: String,
     },
+    /// The diagnostic reports the server holds, newest first, from the
+    /// `skip`th (a page; ask again for more).
+    ListReports {
+        /// Reports to skip.
+        skip: u32,
+    },
+    /// One stored report.
+    GetReport {
+        /// A [`ReportInfo::id`].
+        id: String,
+    },
 }
 
 /// Answer to a [`Request`].
@@ -202,6 +284,23 @@ pub enum Response {
     },
     /// Server statistics.
     Stats(ServerStats),
+    /// A page of the stored reports.
+    Reports {
+        /// Reports on the server.
+        total: u32,
+        /// The page.
+        entries: Vec<ReportInfo>,
+    },
+    /// A stored report: its document (decompressed) and crash dump.
+    Report {
+        /// The report's id.
+        id: String,
+        /// The JSON document.
+        json: String,
+        /// The crash dump (empty for none).
+        #[serde(with = "base64_bytes", default)]
+        dump: Vec<u8>,
+    },
     /// Result of [`RequestKind::CheckForUpdates`]: the newer release, or
     /// `None` when this one is the latest.
     Update {
@@ -251,6 +350,8 @@ pub enum FailureCode {
     UpdateFailed,
     /// The service is busy (joining a network); try again shortly.
     Busy,
+    /// The network's server does not take diagnostic reports (yet).
+    Unsupported,
     /// Anything else.
     Internal,
 }
@@ -570,6 +671,9 @@ pub struct Snapshot {
     /// when UDP is not being tried).
     #[serde(default)]
     pub udp_retry_in_secs: Option<u32>,
+    /// The server takes diagnostic reports.
+    #[serde(default)]
+    pub reports: bool,
 }
 
 /// Something the service pushes to the GUI.
@@ -708,6 +812,7 @@ mod tests {
     fn every_response_variant_serializes() {
         let snapshot = Snapshot {
             service_version: "0.1.0".into(),
+            reports: false,
             status: Status::Connected,
             network_name: Some("Friday".into()),
             me: None,

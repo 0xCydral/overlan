@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::core::{Endpoint, Outgoing, ServerCore};
+use crate::reports::{ReportOutcome, ReportStore};
 use crate::state::StateStore;
 
 /// Maximum concurrent TCP fallback connections.
@@ -38,6 +39,8 @@ const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const TCP_WRITE_QUEUE: usize = 256;
 /// Depth of the shared event queue.
 const EVENT_QUEUE: usize = 4096;
+/// How often old reports are dropped (once more at start).
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// Listening configuration.
 #[derive(Debug, Clone)]
@@ -52,6 +55,8 @@ pub struct ListenConfig {
 
 enum Event {
     Datagram(Endpoint, Vec<u8>),
+    /// A report job finished on the blocking pool.
+    Report(ReportOutcome),
     Probe(SocketAddr, Vec<u8>),
     TcpOpened {
         id: u64,
@@ -93,20 +98,31 @@ pub async fn run(
         info!(%addr, "listening on TCP (fallback)");
         tokio::spawn(tcp_acceptor(listener, events_tx.clone()));
     }
+    // Disk jobs report back through the same queue, so the core stays the only
+    // owner of its state. Kept only while reports are on.
+    let reports = core.report_store().map(|store| (store, events_tx.clone()));
     drop(events_tx);
 
     let mut tcp_writers: HashMap<u64, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut out: Vec<Outgoing> = Vec::with_capacity(64);
+    let mut pruning = tokio::time::interval(PRUNE_EVERY);
+    pruning.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
             () = &mut shutdown => break,
             _ = ticker.tick() => core.tick(Instant::now(), &mut out),
+            _ = pruning.tick() => {
+                if let Some((store, _)) = &reports {
+                    prune_reports(store.clone());
+                }
+            }
             event = events.recv() => match event {
                 Some(Event::Datagram(from, bytes)) => core.handle(from, &bytes, Instant::now(), &mut out),
+                Some(Event::Report(outcome)) => core.report_finished(outcome, Instant::now(), &mut out),
                 Some(Event::Probe(from, bytes)) => core.handle_probe(from, &bytes, Instant::now(), &mut out),
                 Some(Event::TcpOpened { id, peer, writer }) => {
                     debug!(id, %peer, "TCP connection opened");
@@ -118,6 +134,15 @@ pub async fn run(
                 }
                 None => break,
             },
+        }
+        if let Some((store, done)) = &reports {
+            for job in core.take_report_jobs() {
+                let (store, done) = (store.clone(), done.clone());
+                // Disk work never runs on the actor.
+                tokio::task::spawn_blocking(move || {
+                    let _ = done.blocking_send(Event::Report(job.run(&store)));
+                });
+            }
         }
         flush(&udp, &tcp_writers, &mut out).await;
         if core.take_dirty() {
@@ -145,6 +170,16 @@ async fn flush(udp: &UdpSocket, tcp: &HashMap<u64, mpsc::Sender<Vec<u8>>>, out: 
             }
         }
     }
+}
+
+/// Drops old reports on the blocking pool.
+fn prune_reports(store: ReportStore) {
+    tokio::task::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        store.prune(now);
+    });
 }
 
 async fn persist(store: &StateStore, core: &ServerCore) {

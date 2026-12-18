@@ -8,6 +8,7 @@
 pub mod core;
 pub mod limiter;
 pub mod net;
+pub mod reports;
 pub mod state;
 
 pub use core::{Endpoint, Outgoing, ServerCore};

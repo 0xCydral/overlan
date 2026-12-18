@@ -13,7 +13,7 @@ use overlan_ipc::{
 };
 use overlan_ui::icon::Icon;
 use overlan_ui::style::button as button_style;
-use overlan_ui::theme::metrics::{ITEM_HEIGHT, RADIUS, SPACE_SM, TEXT_BASE, TEXT_SMALL};
+use overlan_ui::theme::metrics::{ITEM_HEIGHT, RADIUS, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::button::{Size, Variant, button as ui_button};
 use overlan_ui::widget::field::{select, selectable, slider};
@@ -26,9 +26,11 @@ use overlan_ui::widget::toggle::toggle;
 use super::shell::centered_page;
 use super::{Ctx, play};
 use crate::action::{Action, Dialog, Purpose, Tab};
+use crate::app::MAX_PROBLEM_CHARS;
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::settings::{PlaySettings, Quality};
+use crate::prefs::Prefs;
 use crate::screen::play::Request;
 use crate::validate;
 
@@ -90,6 +92,8 @@ pub(crate) struct State {
     /// The connection choices just asked for, shown at once while the
     /// service applies them (the service's answer wins afterwards).
     asked: Option<ConnectionPrefs>,
+    /// What the member wrote about a problem, not yet sent.
+    problem: String,
 }
 
 /// A labelled quality, for the drop-down.
@@ -134,6 +138,9 @@ pub(crate) enum Msg {
     PickBios(Console),
     SetUpSwitch,
     Covers(bool),
+    Diagnostics(bool),
+    ProblemText(String),
+    SendProblem,
     Volume(f32),
     Muted(bool),
     Quality(Quality),
@@ -217,6 +224,15 @@ impl State {
             Msg::PickBios(console) => Some(Action::Play(vec![Request::PickBios(console)])),
             Msg::SetUpSwitch => Some(Action::Play(vec![Request::SetUpSwitch])),
             Msg::Covers(on) => Some(Action::SetCovers(on)),
+            Msg::Diagnostics(on) => Some(Action::SetDiagnostics(on)),
+            Msg::ProblemText(text) => {
+                self.problem = text.chars().take(MAX_PROBLEM_CHARS).collect();
+                None
+            }
+            Msg::SendProblem => {
+                let description = std::mem::take(&mut self.problem);
+                (!description.trim().is_empty()).then_some(Action::ReportProblem(description))
+            }
             Msg::Volume(volume) => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let volume = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
@@ -277,18 +293,17 @@ pub(crate) fn view<'a>(
     snapshot: &'a Snapshot,
     play: &'a play::State,
     game: &'a PlaySettings,
-    folder: Option<&'a Path>,
-    covers: bool,
+    prefs: &'a Prefs,
 ) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let content = match state.page {
         Page::Profile => profile_page(state, ctx, snapshot),
         Page::Network => network_page(state, ctx, snapshot),
         Page::General => general_page(ctx),
-        Page::Games => games_page(lang, game, folder, covers),
+        Page::Games => games_page(lang, game, prefs.games_dir.as_deref(), prefs.covers),
         Page::Consoles => consoles_page(ctx, play),
         Page::Updates => updates_page(ctx, snapshot.update.as_ref()),
-        Page::Diagnostics => diagnostics_page(ctx),
+        Page::Diagnostics => diagnostics_page(state, ctx, prefs.diagnostics),
         Page::About => about_page(lang, snapshot),
     };
     let nav = nav(state.page, lang);
@@ -893,9 +908,31 @@ fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, M
     ])
 }
 
-fn diagnostics_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+fn diagnostics_page<'a>(state: &'a State, ctx: &Ctx<'_>, diagnostics: bool) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let repairing = ctx.loading(|p| *p == Purpose::Repair);
+    let can_send = !state.problem.trim().is_empty();
+    let problem = column![
+        text(lang.t(Key::ReportProblem))
+            .size(TEXT_BASE)
+            .font(font::MEDIUM)
+            .color(color::TEXT),
+        text(lang.t(Key::ReportProblemHelp))
+            .size(TEXT_SMALL)
+            .color(color::MUTED)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        row![
+            field(lang.t(Key::ReportProblemPlaceholder), &state.problem)
+                .on_input(Msg::ProblemText)
+                .on_submit_maybe(can_send.then_some(Msg::SendProblem)),
+            ui_button(lang.t(Key::ReportProblemSend))
+                .variant(Variant::Primary)
+                .on_press_maybe(can_send.then_some(Msg::SendProblem)),
+        ]
+        .spacing(SPACE_SM)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(SPACE_SM);
     page_blocks(vec![
         section_head(
             lang.t(Key::SettingsTroubleshooting),
@@ -918,6 +955,17 @@ fn diagnostics_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
                     .on_press_maybe(repairing.is_none().then_some(Msg::Repair)),
             ),
         ]),
+        settings_section(
+            lang.t(Key::DiagSection),
+            vec![
+                setting(
+                    lang.t(Key::DiagToggle),
+                    lang.t(Key::DiagToggleHelp),
+                    toggle(diagnostics, Msg::Diagnostics),
+                ),
+                container(problem).padding([SPACE_MD, 14.0]).into(),
+            ],
+        ),
     ])
 }
 
@@ -999,6 +1047,7 @@ mod tests {
                 role,
             }),
             transport: None,
+            reports: false,
             server_quality: LinkQuality::default(),
             server_address: None,
             public_address: None,

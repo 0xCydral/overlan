@@ -20,6 +20,7 @@ use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 use crate::audio::Audio;
 use crate::bot::Bot;
 use crate::clock::{self, Percentiles, Spread, Waiter};
+use crate::diag;
 use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
 use crate::i18n::{Key, t, tf, tn};
@@ -66,6 +67,8 @@ const ICON: &[u8] = include_bytes!("../../../assets/icon/overlan-64.rgba");
 /// Falling this many frames behind (a stall, a dragged window) resets the
 /// clock instead of fast-forwarding to catch up.
 const MAX_BEHIND: u32 = 5;
+/// The most characters of a report of a problem.
+const MAX_REPORT_CHARS: usize = 200;
 /// Initial window scale of the game's native resolution.
 const INITIAL_SCALE: f64 = 3.0;
 /// The first window fits common screens (logical pixels).
@@ -147,6 +150,11 @@ pub(crate) struct App {
     /// (`OVERLAN_PLAY_TEST_QUALITY=8:max,16:saver,24:auto`), the time since
     /// the window opened, and how many were made.
     quality_script: (Vec<(Duration, Step)>, Instant, usize),
+    /// Measures the session for its diagnostic report; none unless the
+    /// member allows diagnostics (see `diag.rs`).
+    diag: Option<diag::Recorder>,
+    /// What the player is writing on the report page.
+    report_text: String,
 }
 
 /// Frames run and the time they took, logged every few seconds; and this
@@ -309,6 +317,8 @@ impl App {
             ctrl: false,
             error: None,
             quality_script: (quality_script(), Instant::now(), 0),
+            diag: diag::Recorder::from_env(),
+            report_text: String::new(),
         }
     }
 
@@ -318,7 +328,42 @@ impl App {
         self.error.take()
     }
 
+    /// Looks at the slow numbers for the diagnostic report, now and then.
+    fn look_for_report(&mut self, now: Instant) {
+        if !self.diag.as_ref().is_some_and(|diag| diag.due(now)) {
+            return;
+        }
+        let insight = self.session.insight();
+        if insight.peers.iter().any(|p| p.addr.is_some()) {
+            self.routes.want();
+        }
+        let routes = self.routes.current();
+        let look = self.report_look();
+        if let Some(diag) = &mut self.diag {
+            diag.look(now, &look, insight, routes.as_deref());
+        }
+    }
+
+    /// What the diagnostic report needs from the player.
+    fn report_look(&self) -> diag::Look {
+        diag::Look {
+            game: self.game.clone(),
+            console: self.console.clone(),
+            core: self
+                .core
+                .as_ref()
+                .map(|c| format!("{} {}", c.info.name, c.info.version)),
+            pads: self
+                .input
+                .controllers()
+                .map(|pads| pads.iter().map(|p| p.name.clone()).collect())
+                .unwrap_or_default(),
+            target_fps: 1.0 / self.frame_time.as_secs_f64(),
+        }
+    }
+
     fn finish(&mut self) {
+        self.write_report();
         if matches!(self.screen, Some(Screen::Gl(_))) {
             hw::context_destroy();
         }
@@ -346,6 +391,16 @@ impl App {
         if let Err(error) = written {
             tracing::error!(%error, "the save could not be written");
         }
+    }
+
+    /// Queues the session's summary for the network's owner.
+    fn write_report(&mut self) {
+        let Some(diag) = self.diag.take() else {
+            return;
+        };
+        let stats = self.audio.stats();
+        let look = self.report_look();
+        diag.finish(&look, &self.session.insight(), (stats.underruns, stats.breaks));
     }
 
     /// The size of the OpenGL framebuffer when this viewer is to be drawn
@@ -475,6 +530,9 @@ impl App {
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
                 let started = Instant::now();
                 self.speed.age.add(started - polled);
+                if let Some(diag) = &mut self.diag {
+                    diag.frame(started);
+                }
                 let frames_run = match self.session.step(self.core.as_mut(), local) {
                     Ok(count) => count,
                     Err(error) => {
@@ -487,6 +545,9 @@ impl App {
                 let real = started.elapsed();
                 let ahead = frames_run > 0 && self.run_ahead(real, frames_run);
                 if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio, ahead) {
+                    if let Some(diag) = &mut self.diag {
+                        diag.speed(fps);
+                    }
                     self.warn_if_slow(fps, now);
                 }
                 let sound = self.after_frame();
@@ -514,6 +575,9 @@ impl App {
             if paused {
                 // A pause is not slowness.
                 self.speed = Speed::new();
+                if let Some(diag) = &mut self.diag {
+                    diag.pause();
+                }
             }
             let pace = self.session.pace();
             self.audio.set_pace(pace);
@@ -525,6 +589,7 @@ impl App {
             self.next_frame += slot;
             frames += 1;
         }
+        self.look_for_report(now);
         if let Some(fps) = self.speed.meter.sample(now) {
             let nominal = 1.0 / self.frame_time.as_secs_f64();
             tracing::debug!(fps = ?fps.map(|f| format!("{f:.1}")), "own speed");
@@ -648,8 +713,6 @@ impl App {
 
     fn update_overlay(&mut self, window: &OsWindow, now: Instant) -> bool {
         let size = window.inner_size();
-        let sharing = self.session.shares();
-        let watching = self.session.watches();
         let nerd = if self.settings.nerd {
             if self.nerd.due(now) {
                 let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
@@ -691,7 +754,7 @@ impl App {
             players: self.session.players(),
             speeds: self.session.speeds(),
             settings: self.settings.clone(),
-            items: overlay::items(sharing, watching, !seats.is_empty()),
+            items: self.menu_items(),
             seats,
             menu: self.menu,
             fullscreen: window.fullscreen().is_some(),
@@ -718,6 +781,7 @@ impl App {
             } else {
                 QualityNote::default()
             },
+            report: self.report_text.clone(),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -758,13 +822,64 @@ impl App {
         navs
     }
 
+    /// The menu's entries: "Report a problem" only when diagnostics are on.
+    fn menu_items(&self) -> Vec<Item> {
+        let screen = if self.session.shares() {
+            overlay::Screen::Sharing
+        } else if self.session.watches() {
+            overlay::Screen::Watching
+        } else {
+            overlay::Screen::Own
+        };
+        overlay::items(overlay::Offers {
+            screen,
+            seats: !self.session.seat_rows().is_empty(),
+            reporting: self.diag.is_some(),
+        })
+    }
+
+    /// Queues what the player wrote on the report page and leaves it.
+    fn send_report(&mut self) {
+        let text = std::mem::take(&mut self.report_text);
+        if let Some(menu) = &mut self.menu {
+            menu.page = Page::Entries;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        let look = self.report_look();
+        let stats = self.audio.stats();
+        let insight = self.session.insight();
+        let Some(diag) = &mut self.diag else {
+            return;
+        };
+        match diag.problem(&text, &look, &insight, (stats.underruns, stats.breaks)) {
+            Ok(()) => self.overlay.toast(t(Key::ToastReportSent).to_owned()),
+            Err(error) => tracing::warn!(%error, "the report of a problem could not be queued"),
+        }
+    }
+
+    /// A key on the report page: letters are typed, Enter sends it.
+    fn type_report(&mut self, event: &KeyEvent) {
+        match event.physical_key {
+            PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => self.send_report(),
+            PhysicalKey::Code(KeyCode::Backspace) => {
+                self.report_text.pop();
+            }
+            _ => {
+                let typed = event.text.iter().flat_map(|text| text.chars());
+                for c in typed.filter(|c| !c.is_control()) {
+                    if self.report_text.chars().count() < MAX_REPORT_CHARS {
+                        self.report_text.push(c);
+                    }
+                }
+            }
+        }
+    }
+
     /// Carries out a menu command.
     fn navigate(&mut self, nav: Nav, event_loop: &ActiveEventLoop) {
-        let items = overlay::items(
-            self.session.shares(),
-            self.session.watches(),
-            !self.session.seat_rows().is_empty(),
-        );
+        let items = self.menu_items();
         let Some(menu) = &mut self.menu else {
             if nav == Nav::Toggle {
                 self.input.release_keys();
@@ -798,6 +913,14 @@ impl App {
                     Nav::Accept => self.input.wizard_accept(),
                     Nav::Back | Nav::Toggle => self.input.wizard_cancel(),
                     Nav::Up | Nav::Down => {}
+                }
+                return;
+            }
+            Page::Report => {
+                match nav {
+                    Nav::Accept => self.send_report(),
+                    Nav::Back | Nav::Toggle => menu.page = Page::Entries,
+                    Nav::Up | Nav::Down | Nav::Left | Nav::Right => {}
                 }
                 return;
             }
@@ -964,6 +1087,12 @@ impl App {
                     menu.page = Page::Controls;
                 }
             }
+            Item::Report if nav == Nav::Accept => {
+                self.report_text.clear();
+                if let Some(menu) = &mut self.menu {
+                    menu.page = Page::Report;
+                }
+            }
             Item::PadSetup if nav == Nav::Accept => {
                 if let Some(menu) = &mut self.menu {
                     menu.page = Page::Pads;
@@ -979,7 +1108,7 @@ impl App {
                 }
             }
             Item::Quit if nav == Nav::Accept => event_loop.exit(),
-            Item::Resume | Item::Controls | Item::PadSetup | Item::Seats | Item::Quit => {}
+            Item::Resume | Item::Controls | Item::Report | Item::PadSetup | Item::Seats | Item::Quit => {}
         }
     }
 
@@ -1034,7 +1163,7 @@ impl App {
                 self.settings_changed();
             }
             Step::Menu => {
-                let items = overlay::items(self.session.shares(), self.session.watches(), false);
+                let items = self.menu_items();
                 let selected = items
                     .iter()
                     .position(|i| matches!(i, Item::Quality | Item::WatchQuality))
@@ -1235,6 +1364,12 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if self.menu.as_ref().is_some_and(|menu| menu.page == Page::Report) {
+            if pressed {
+                self.type_report(event);
+            }
+            return;
         }
         if self.menu.is_some() {
             if pressed {

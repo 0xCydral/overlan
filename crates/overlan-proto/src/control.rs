@@ -16,6 +16,7 @@ use crate::limits::{
     MAX_CANDIDATES, MAX_CHAT_CHARS, MAX_CHAT_HISTORY, MAX_CONTROL_LEN, MAX_MEMBERS, MAX_NETWORK_NAME_LEN,
     MAX_ROUTE_REPORTS, MAX_SERVER_ENDPOINTS,
 };
+use crate::report::{ReportReply, ReportRequest};
 use crate::types::{Hosting, NodeId, Role, validate_name};
 
 /// Encodes a value with postcard.
@@ -321,6 +322,9 @@ pub enum ClientMessage {
         /// The public port depends on the destination.
         hard: bool,
     },
+    /// Diagnostic reports (see [`crate::report`]). Servers before 0.17
+    /// ignore it.
+    Report(ReportRequest),
 }
 
 impl ClientMessage {
@@ -346,6 +350,7 @@ impl ClientMessage {
                 request: AdminRequest::RenameNetwork { name },
                 ..
             } => validate_network_name(name)?,
+            Self::Report(request) => request.validate()?,
             _ => {}
         }
         Ok(msg)
@@ -424,6 +429,9 @@ pub enum ServerMessage {
     /// The app version members last connected with (all of them on a
     /// welcome, one when it changes). Versions before 0.14 ignore it.
     Versions(Vec<(NodeId, String)>),
+    /// Diagnostic reports (see [`crate::report`]). Versions before 0.17
+    /// ignore it.
+    Report(ReportReply),
 }
 
 /// Longest app version the server passes on.
@@ -464,6 +472,7 @@ impl ServerMessage {
                     return Err(DecodeError::Invalid("version too long"));
                 }
             }
+            Self::Report(reply) => reply.validate()?,
             _ => {}
         }
         Ok(msg)

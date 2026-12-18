@@ -229,6 +229,17 @@ catalog! {
         "\u{2190}\u{2192} cambiar mando   Esc volver"
     ),
     SeatsBack => ("Back", "Volver"),
+    MenuReport => ("Report a problem", "Reportar problema"),
+    ReportHelp => ("Say in one line what went wrong.", "Cuenta en una l\u{ed}nea qu\u{e9} fall\u{f3}."),
+    ReportHelpMore => (
+        "The game's numbers and the end of the log go with it.",
+        "Se adjuntan los n\u{fa}meros de la partida y el final del registro."
+    ),
+    ReportHint => ("Enter sends \u{b7} Esc cancels", "Enter env\u{ed}a \u{b7} Esc cancela"),
+    ToastReportSent => (
+        "Report ready for your network's owner",
+        "Informe listo para el due\u{f1}o de tu red"
+    ),
     PadsNone => ("None connected", "Ninguno conectado"),
     PadsOne => ("1 connected", "1 conectado"),
     PadsMany => ("{n} connected", "{n} conectados"),

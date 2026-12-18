@@ -15,7 +15,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Facts, Item, Layer, Menu, Overlay, PadRow, Page, QualityNote, host_note, items, viewer_note};
+use super::{
+    Facts, Item, Layer, Menu, Offers, Overlay, PadRow, Page, QualityNote, Screen, host_note, items,
+    viewer_note,
+};
 use crate::gamepad::mapping::Role;
 use crate::gamepad::wizard::{Action, STEPS, View};
 use crate::i18n::{Key, Lang, t, tf, with_lang};
@@ -61,7 +64,7 @@ fn facts(status: Status) -> Facts {
         ],
         speeds: vec![speed(1, "Jean", Some(60.0)), speed(2, "Ana", Some(59.7))],
         settings: Settings::default(),
-        items: items(false, false, false),
+        items: items(Offers::default()),
         menu: None,
         fullscreen: false,
         seats: Vec::new(),
@@ -75,6 +78,7 @@ fn facts(status: Status) -> Facts {
         wizard: None,
         nerd: None,
         quality: QualityNote::default(),
+        report: String::new(),
     }
 }
 
@@ -114,7 +118,10 @@ fn scenes() -> Vec<Scene> {
     solo_menu.paused = true;
     solo_menu.players.truncate(1);
     let mut share_menu = menu(facts(Status::Sharing { viewers: 2 }), 3);
-    share_menu.items = items(true, false, false);
+    share_menu.items = items(Offers {
+        screen: Screen::Sharing,
+        ..Offers::default()
+    });
     share_menu.quality = host_note(&[
         ViewerQuality {
             player: 2,
@@ -139,7 +146,10 @@ fn scenes() -> Vec<Scene> {
         },
     ]);
     let mut watch_menu = menu(facts(Status::Watching { ping_ms: Some(60) }), 3);
-    watch_menu.items = items(false, true, false);
+    watch_menu.items = items(Offers {
+        screen: Screen::Watching,
+        ..Offers::default()
+    });
     watch_menu.settings.watch_quality = Preference::Max;
     watch_menu.quality = viewer_note(&view(Preference::Max, Which::Main, false));
     let mut watch_saver = watch_menu.clone();
@@ -181,6 +191,10 @@ fn scenes() -> Vec<Scene> {
     let mut pads_none = pads_list.clone();
     pads_none.pads.clear();
     pads_none.menu = Some(page(Page::Pads, 0, 0));
+    let mut report = facts(Status::Solo);
+    report.paused = true;
+    report.menu = Some(page(Page::Report, 0, 0));
+    report.report = "The sound crackles after the second level".into();
     let wizard = |role, learned: &[Role], step| {
         let mut scene = facts(Status::Solo);
         scene.paused = true;
@@ -278,6 +292,7 @@ fn scenes() -> Vec<Scene> {
         ("menu-controls-pads", many_pads, vec![]),
         ("menu-pads", pads_list, vec![]),
         ("menu-pads-none", pads_none, vec![]),
+        ("menu-report", report, vec![]),
         ("pad-wizard-face", wizard_face, vec![]),
         ("pad-wizard-stick", wizard_stick, vec![]),
         (
