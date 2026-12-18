@@ -47,6 +47,11 @@
     runs, and recovery after a CI failure: the tag is still made and
     pushed, and the installer must report the released version).
 
+.PARAMETER Resume
+    Finish a release whose tag is already pushed, after its Build workflow
+    was run again (a CI failure that needed no code change). Nothing is
+    bumped, committed or tagged; the artifacts come from the tag's commit.
+
 .PARAMETER OutDir
     Where the release files are gathered. Default: dist\release-X.Y.Z.
 
@@ -66,6 +71,7 @@ param(
     [string]$OutDir = '',
     [string]$ReleasesRepo = 'Jchnc/overlan-releases',
     [switch]$Nightly,
+    [switch]$Resume,
     [switch]$DryRun
 )
 
@@ -119,7 +125,9 @@ function ConvertTo-VersionKey([string]$text) {
     $p = $text.Split('.')
     return [System.Version]::new([int]$p[0], [int]$p[1], [int]$p[2])
 }
-if ((ConvertTo-VersionKey $Version) -le (ConvertTo-VersionKey $Current)) {
+if ($Resume -and $DryRun) { throw 'A resumed release is a real one: -Resume and -DryRun do not mix.' }
+if ($Resume -and $ArtifactsDir) { throw 'A resumed release takes the artifacts of its tag build: drop -ArtifactsDir.' }
+if (-not $Resume -and (ConvertTo-VersionKey $Version) -le (ConvertTo-VersionKey $Current)) {
     throw "Version $Version is not newer than the current $Current."
 }
 
@@ -134,16 +142,30 @@ if (-not $DryRun) {
     $ahead = [int]((Invoke-Git rev-list --count "origin/$ReleaseBranch..HEAD") | Select-Object -First 1)
     if ($behind -ne 0) { throw "$ReleaseBranch is $behind commit(s) behind origin/$ReleaseBranch; pull first." }
     if ($ahead -ne 0) { throw "$ReleaseBranch has $ahead commit(s) that are not pushed; push or review them first." }
-    # Both channels share one numeric ordering. A Stable promotion must
-    # also reach testers already running the previous Nightly.
-    foreach ($publishedTag in (Invoke-Git tag --list 'v*')) {
-        if ($publishedTag -cmatch '^v([0-9]+\.[0-9]+\.[0-9]+)(-nightly)?$' -and
-            (ConvertTo-VersionKey $Version) -le (ConvertTo-VersionKey $Matches[1])) {
-            throw "Version $Version must be newer than $publishedTag."
+    if ($Resume) {
+        # The tag must be the same commit here and on origin, and that commit
+        # must carry the version being released.
+        $local = (Invoke-Git rev-parse --verify --quiet "refs/tags/$Tag^{commit}") | Select-Object -First 1
+        $remote = (Invoke-Git ls-remote origin "refs/tags/$Tag^{}") | Select-Object -First 1
+        if (-not $remote) { $remote = (Invoke-Git ls-remote --tags origin "refs/tags/$Tag") | Select-Object -First 1 }
+        if (-not $local -or -not $remote -or -not "$remote".StartsWith($local)) {
+            throw "Resuming needs the tag $Tag at the same commit here and on origin."
         }
+        $tagged = (Invoke-Git show "${local}:Cargo.toml") -join "`n"
+        $tagVersion = [regex]::Match($tagged, '(?ms)^\[workspace\.package\]\s*$.*?^version\s*=\s*"(?<v>[^"]+)"').Groups['v'].Value
+        if ($tagVersion -cne $Version) { throw "The tag $Tag carries version $tagVersion, not $Version." }
+    } else {
+        # Both channels share one numeric ordering. A Stable promotion must
+        # also reach testers already running the previous Nightly.
+        foreach ($publishedTag in (Invoke-Git tag --list 'v*')) {
+            if ($publishedTag -cmatch '^v([0-9]+\.[0-9]+\.[0-9]+)(-nightly)?$' -and
+                (ConvertTo-VersionKey $Version) -le (ConvertTo-VersionKey $Matches[1])) {
+                throw "Version $Version must be newer than $publishedTag."
+            }
+        }
+        if (Invoke-Git tag --list $Tag) { throw "The tag $Tag already exists." }
+        if (Invoke-Git ls-remote --tags origin "refs/tags/$Tag") { throw "The tag $Tag already exists on origin." }
     }
-    if (Invoke-Git tag --list $Tag) { throw "The tag $Tag already exists." }
-    if (Invoke-Git ls-remote --tags origin "refs/tags/$Tag") { throw "The tag $Tag already exists on origin." }
 } elseif ($status) {
     Write-Warning 'Dry run on a working tree with changes; Cargo.toml and Cargo.lock are restored afterwards.'
 }
@@ -196,23 +218,27 @@ function Set-ReleaseVersion {
 
 $backupToml = [IO.File]::ReadAllBytes($cargoToml)
 $backupLock = [IO.File]::ReadAllBytes($cargoLock)
-try {
-    Say "Raising the version from $Current to $Version"
-    Set-ReleaseVersion
-    $changed = (Invoke-Git status --porcelain) | ForEach-Object { $_.Substring(3) }
-    $unexpected = @($changed | Where-Object { $_ -notin @('Cargo.toml', 'Cargo.lock') })
-    if (-not $DryRun -and $unexpected.Count -gt 0) { throw "The version bump touched unexpected files: $($unexpected -join ', ')" }
-    if (-not $DryRun) {
-        Invoke-Git add Cargo.toml Cargo.lock
-        Invoke-Git commit --quiet -m "chore: release $Tag"
-        Invoke-Git tag $Tag
-        Say "Pushing $ReleaseBranch and $Tag"
-        Invoke-Git push --atomic origin "refs/heads/$ReleaseBranch" "refs/tags/$Tag"
-    }
-} finally {
-    if ($DryRun) {
-        [IO.File]::WriteAllBytes($cargoToml, $backupToml)
-        [IO.File]::WriteAllBytes($cargoLock, $backupLock)
+if ($Resume) {
+    Say "Resuming ${Tag}: no version change"
+} else {
+    try {
+        Say "Raising the version from $Current to $Version"
+        Set-ReleaseVersion
+        $changed = (Invoke-Git status --porcelain) | ForEach-Object { $_.Substring(3) }
+        $unexpected = @($changed | Where-Object { $_ -notin @('Cargo.toml', 'Cargo.lock') })
+        if (-not $DryRun -and $unexpected.Count -gt 0) { throw "The version bump touched unexpected files: $($unexpected -join ', ')" }
+        if (-not $DryRun) {
+            Invoke-Git add Cargo.toml Cargo.lock
+            Invoke-Git commit --quiet -m "chore: release $Tag"
+            Invoke-Git tag $Tag
+            Say "Pushing $ReleaseBranch and $Tag"
+            Invoke-Git push --atomic origin "refs/heads/$ReleaseBranch" "refs/tags/$Tag"
+        }
+    } finally {
+        if ($DryRun) {
+            [IO.File]::WriteAllBytes($cargoToml, $backupToml)
+            [IO.File]::WriteAllBytes($cargoLock, $backupLock)
+        }
     }
 }
 
@@ -252,7 +278,7 @@ if ($ArtifactsDir) {
     Remove-Item -Recurse -Force $stage
 } else {
     Say 'Waiting for the Build workflow of the tag'
-    $commit = Invoke-Git rev-parse HEAD
+    $commit = (Invoke-Git rev-parse "refs/tags/$Tag^{commit}") | Select-Object -First 1
     $runId = $null
     for ($i = 0; $i -lt 30 -and -not $runId; $i++) {
         $runs = Run gh run list --workflow build.yml --event push --limit 20 --json 'databaseId,headBranch,headSha' | ConvertFrom-Json
@@ -263,7 +289,7 @@ if ($ArtifactsDir) {
     try {
         Run gh run watch $runId --exit-status | Out-Host
     } catch {
-        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). Only if the build failed, fix the problem on $ReleaseBranch and remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
+        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). If it failed for a reason outside the code (a network timeout), run it again (gh run rerun $runId --failed) and finish with -Resume. Only if the build failed, fix the problem on $ReleaseBranch and remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
     }
     Say 'Downloading the build artifacts'
     $download = Join-Path $OutDir 'artifacts'

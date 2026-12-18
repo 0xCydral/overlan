@@ -90,7 +90,9 @@ The publisher waits for the tag build at the release commit (or takes
 versioned prerelease `v0.16.1-nightly`, verifies its assets, then creates
 or updates only `latest.json` on the separate `nightly` prerelease. The
 release repository must allow asset updates on that rolling prerelease.
-Never reuse a versioned tag. If pointer verification fails, inspect both
+If the tag build fails for a reason outside the code (a network timeout),
+run it again with `gh run rerun <id> --failed` and finish with the same
+command plus `-Resume`. Never reuse a versioned tag. If pointer verification fails, inspect both
 public assets before retrying; do not redirect Latest or replace an installer.
 
 The fixed Nightly manifest path in `Jchnc/overlan-releases` is
