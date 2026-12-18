@@ -955,6 +955,9 @@ impl Receiver {
         let Some(picture) = shown else { return };
         self.figures.shown += 1;
         self.totals.shown += 1;
+        if self.totals.shown == 1 {
+            tracing::info!("share viewer: first picture");
+        }
         if let Some(last) = self.figures.last_shown {
             self.figures
                 .gaps
