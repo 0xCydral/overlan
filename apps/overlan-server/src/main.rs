@@ -3,6 +3,7 @@
 //! ```text
 //! overlan-server init  --data-dir DIR --name NAME --endpoint IP:PORT [--subnet 10.88.0.0/16]
 //! overlan-server run   --data-dir DIR [--listen 0.0.0.0:443] [--no-tcp] [--reports-dir DIR | --no-reports]
+//!                      [--report-quota-mib N] [--report-total-mib N] [--report-retention-days N]
 //! overlan-server status --data-dir DIR
 //! overlan-server bootstrap --data-dir DIR
 //! overlan-server set-endpoints --data-dir DIR --endpoint IP:PORT [...]
@@ -74,6 +75,9 @@ enum Command {
         /// Most a member may keep, in MiB.
         #[arg(long, default_value_t = 20)]
         report_quota_mib: u64,
+        /// Most all members together may keep, in MiB.
+        #[arg(long, default_value_t = 1024)]
+        report_total_mib: u64,
         /// Days a report is kept.
         #[arg(long, default_value_t = 30)]
         report_retention_days: u64,
@@ -118,11 +122,13 @@ fn main() -> Result<()> {
             reports_dir,
             no_reports,
             report_quota_mib,
+            report_total_mib,
             report_retention_days,
         } => {
             let reports = (!no_reports).then(|| ReportConfig {
                 dir: reports_dir.unwrap_or_else(|| data_dir.join("reports")),
                 member_quota: report_quota_mib.saturating_mul(1024 * 1024),
+                total_quota: report_total_mib.saturating_mul(1024 * 1024),
                 retention: Duration::from_secs(report_retention_days.saturating_mul(24 * 3600)),
             });
             run(&data_dir, listen, no_tcp, reports)
@@ -222,9 +228,18 @@ fn run(data_dir: &Path, listen: SocketAddr, no_tcp: bool, reports: Option<Report
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async move {
         let mut core = ServerCore::new(state, Instant::now());
+        // Reports are announced only when their folder can be written: a
+        // server that cannot keep them must not tell members it does.
         if let Some(config) = reports {
-            tracing::info!(dir = %config.dir.display(), "taking diagnostic reports");
-            core.enable_reports(config);
+            match std::fs::create_dir_all(&config.dir) {
+                Ok(()) => {
+                    tracing::info!(dir = %config.dir.display(), "taking diagnostic reports");
+                    core.enable_reports(config);
+                }
+                Err(err) => {
+                    tracing::warn!(dir = %config.dir.display(), %err, "not taking diagnostic reports");
+                }
+            }
         }
         // NAT probes arrive on the next port up, on the same address.
         let probe = listen

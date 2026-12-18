@@ -701,7 +701,12 @@ mod reports {
                 ReportRequest::Chunk {
                     id: 5,
                     offset,
-                    data: vec![3; len],
+                    // The summary (the first 10 bytes) starts like gzip does.
+                    data: if offset == 0 {
+                        [&[0x1f, 0x8b][..], &vec![3; len - 2]].concat()
+                    } else {
+                        vec![3; len]
+                    },
                 },
             );
             offset += u32::try_from(len).unwrap_or(u32::MAX);
