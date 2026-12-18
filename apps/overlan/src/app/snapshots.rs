@@ -256,6 +256,25 @@ fn toast_on(app: &mut App, kind: toast::Kind, text: &str) {
     });
 }
 
+/// A shared game running from the app, with `names` seated in its room.
+fn hosting_game(app: &mut App, names: &[&str]) {
+    let child = std::process::Command::new("cmd")
+        .args(["/C", "exit"])
+        .spawn()
+        .expect("a child process");
+    let mut running = super::playing::Running::new(child, "Mario Party Superstars".into());
+    running.hosting = true;
+    running.players = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| overlan_lobby::Member {
+            player: u8::try_from(i + 1).unwrap_or(1),
+            name: (*name).into(),
+        })
+        .collect();
+    app.running = Some(running);
+}
+
 fn chat(n: usize) -> Vec<ChatMessage> {
     let lines = [
         "¿Quién se conecta hoy a las nueve?",
@@ -356,6 +375,16 @@ fn scenes() -> Vec<Scene> {
                     port: None,
                 });
             }
+            app
+        }),
+        scene("hosting-players", || {
+            let mut app = main_app(Lang::Es, 3);
+            hosting_game(&mut app, &["Jean", "Dani"]);
+            app
+        }),
+        scene("hosting-players-en", || {
+            let mut app = main_app(Lang::En, 3);
+            hosting_game(&mut app, &["Jean", "Dani", ""]);
             app
         }),
         scene("members-detail", || {
