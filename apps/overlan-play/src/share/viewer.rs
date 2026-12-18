@@ -1790,15 +1790,14 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn the_roster_from_the_host_lists_every_player_in_the_room() -> Result<()> {
-        use std::io;
+    /// A viewer named "Me" in seat 3, and the host's end of its seat.
+    fn third_seat() -> Result<(std::net::TcpStream, ShareViewer)> {
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let seat = TcpStream::connect(listener.local_addr()?)?;
-        let (mut host_seat, _) = listener.accept()?;
-        let host: SocketAddr = "127.0.0.1:9".parse().map_err(io::Error::other)?;
+        let (host_seat, _) = listener.accept()?;
+        let host = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
         let who = Rejoiner {
             room: host,
             game: String::new(),
@@ -1807,7 +1806,49 @@ mod tests {
             udp_port: 0,
             token: 0,
         };
-        let mut guest = ShareViewer::start(host, 0, seat, who)?.with_players("Host", "Me", 3);
+        let guest = ShareViewer::start(host, 0, seat, who)?.with_players("Host", "Me", 3);
+        Ok((host_seat, guest))
+    }
+
+    #[test]
+    fn the_numbers_follow_the_controllers_the_host_hands_out() -> Result<()> {
+        let (mut host_seat, mut guest) = third_seat()?;
+        let member = |player, name: &str| Member {
+            player,
+            name: name.to_owned(),
+        };
+        let roster = Notice::Roster {
+            players: vec![member(1, "Host"), member(2, "Ana"), member(3, "Me")],
+            max_players: 4,
+        };
+        // This viewer gets the second controller, the other friend watches.
+        let seats = Notice::Seats {
+            frame: 0,
+            ports: vec![0, NO_PORT, 1],
+        };
+        overlan_lobby::send_notice(&mut host_seat, &roster)?;
+        overlan_lobby::send_notice(&mut host_seat, &seats)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while guest.port() != Some(1) {
+            guest.step(Pad::default());
+            assert!(
+                Instant::now() < deadline,
+                "the controllers never reached the viewer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let numbers: Vec<_> = guest.players().iter().map(|p| p.number).collect();
+        assert_eq!(numbers, [1, 0, 2]);
+        let numbers: Vec<_> = guest.speeds().iter().map(|s| s.number).collect();
+        assert_eq!(numbers, [1, 0, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_roster_from_the_host_lists_every_player_in_the_room() -> Result<()> {
+        use std::io;
+
+        let (mut host_seat, mut guest) = third_seat()?;
 
         // Until the host sends a roster, only the host and this viewer are known.
         let fallback: Vec<_> = guest
@@ -1868,32 +1909,6 @@ mod tests {
                 (3, "Me".to_owned(), true),
             ]
         );
-
-        // The host moves this viewer to the second controller and the other
-        // friend to watching: the numbers follow the controllers.
-        let seats = Notice::Seats {
-            frame: 0,
-            ports: vec![0, NO_PORT, 1],
-        };
-        overlan_lobby::send_notice(&mut host_seat, &seats).map_err(io::Error::other)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while guest.port() != Some(1) {
-            guest.step(Pad::default());
-            assert!(
-                Instant::now() < deadline,
-                "the controllers never reached the viewer"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let numbers: Vec<_> = guest.players().iter().map(|p| p.number).collect();
-        assert_eq!(numbers, [1, 0, 2]);
-        let numbers: Vec<_> = guest.speeds().iter().map(|s| s.number).collect();
-        assert_eq!(numbers, [1, 0, 2]);
-        let home = Notice::Seats {
-            frame: 0,
-            ports: vec![0, 1, 2],
-        };
-        overlan_lobby::send_notice(&mut host_seat, &home).map_err(io::Error::other)?;
 
         // Someone leaving updates the viewer's list too.
         let after_leave = Notice::Roster {
