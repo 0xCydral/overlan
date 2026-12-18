@@ -131,14 +131,16 @@ fn has_system(data: &Path, system: Pinned) -> bool {
     fs::read_to_string(system_mark(data, system)).is_ok_and(|mark| mark.trim() == system.sha256)
 }
 
-/// A console's installs and removals run one at a time, so a reinstall started while a
-/// removal is still deleting files waits for it instead of racing it.
+/// A core's installs and removals run one at a time, so a reinstall started while a
+/// removal is still deleting files waits for it instead of racing it. Consoles
+/// that share a core (the GameCube and the Wii) share the lock.
 static CHANGING: [Mutex<()>; Console::ALL.len()] = [const { Mutex::new(()) }; Console::ALL.len()];
 
 fn changing(console: Console) -> MutexGuard<'static, ()> {
+    let file = console.core().file().file;
     let index = Console::ALL
         .iter()
-        .position(|c| *c == console)
+        .position(|c| c.core().file().file == file)
         .unwrap_or_default();
     CHANGING[index].lock().unwrap_or_else(PoisonError::into_inner)
 }

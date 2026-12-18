@@ -486,6 +486,7 @@ impl App {
             launch::Player {
                 name: &me,
                 lang: self.lang,
+                address: self.player_address(),
             },
         ) {
             Ok(child) => child,
@@ -548,6 +549,7 @@ impl App {
             launch::Player {
                 name: &me,
                 lang: self.lang,
+                address: None,
             },
         ) {
             Ok(child) => {
@@ -675,6 +677,14 @@ impl App {
                 self.show_problem(problem)
             }
         }
+    }
+
+    /// This PC's address in the Overlan network, while connected.
+    pub(super) fn player_address(&self) -> Option<IpAddr> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.me.as_ref())
+            .map(|me| IpAddr::V4(me.address))
     }
 
     /// This user's name in the network, shown to the other players.

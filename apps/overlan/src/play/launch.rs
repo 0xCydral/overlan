@@ -76,6 +76,9 @@ pub(crate) struct Player<'a> {
     pub(crate) name: &'a str,
     /// The app's language: the player shows its overlay in it.
     pub(crate) lang: Lang,
+    /// This PC's address in the Overlan network, when it is connected: the
+    /// host of a PSP game runs the ad hoc server there.
+    pub(crate) address: Option<IpAddr>,
 }
 
 /// The environment variable that tells Overlan Play which language to use.
@@ -133,10 +136,14 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     for (key, value) in game.console.core().options {
         args.extend(["--option".into(), format!("{key}={value}").into()]);
     }
-    // Dolphin keeps a whole folder (memory cards, its settings, caches) in
-    // the saves folder, which is otherwise the game's own folder; melonDS DS
-    // would put a "melonDS DS" folder there.
-    if matches!(game.console, Console::GameCube | Console::Ds) {
+    // Dolphin keeps a whole folder (memory cards, its settings, the Wii's
+    // storage, caches) in the saves folder, which is otherwise the game's own
+    // folder; melonDS DS would put a "melonDS DS" folder there and PPSSPP its
+    // memory stick.
+    if matches!(
+        game.console,
+        Console::GameCube | Console::Wii | Console::Ds | Console::Psp
+    ) {
         args.extend([
             "--save-dir".into(),
             data.join("saves").join(game.console.id()).into(),
@@ -146,6 +153,9 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     let sav = game.path.with_extension("sav");
     if sav.is_file() {
         args.extend(["--save".into(), sav.into()]);
+    }
+    if let (Console::Psp, Some(address)) = (game.console, player.address) {
+        args.extend(["--address".into(), address.to_string().into()]);
     }
     match way {
         Way::Alone => {}
@@ -162,13 +172,14 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     args
 }
 
-/// How a hosted room plays: rollback, or the core's own link (the DS's
-/// wireless; each console runs on its own PC).
+/// How a hosted room plays: rollback, the core's own link (the DS's
+/// wireless; each console runs on its own PC) or the game's own network play
+/// (the PSP's ad hoc mode).
 fn host_mode(console: Console) -> &'static str {
-    if console == Console::Ds {
-        "link"
-    } else {
-        "rollback"
+    match console {
+        Console::Ds => "link",
+        Console::Psp => "lan",
+        _ => "rollback",
     }
 }
 
@@ -303,6 +314,7 @@ mod tests {
     const ME: Player<'static> = Player {
         name: "Jean",
         lang: Lang::En,
+        address: None,
     };
 
     #[test]
@@ -377,6 +389,43 @@ mod tests {
         );
         let snes = text(&arguments(data, &game(), Way::Alone, ME));
         assert!(!snes.iter().any(|a| a == "--option" || a == "--save-dir"));
+    }
+
+    #[test]
+    fn a_psp_game_hosts_its_ad_hoc_room_at_this_pcs_address() {
+        let data = Path::new("data");
+        let psp = Game {
+            console: Console::Psp,
+            ..game()
+        };
+        let me = Player {
+            address: Some([10, 88, 0, 5].into()),
+            ..ME
+        };
+        let host = text(&arguments(data, &psp, Way::Host, me));
+        assert!(host.windows(2).any(|w| w == ["--mode", "lan"]));
+        assert!(host.windows(2).any(|w| w == ["--address", "10.88.0.5"]));
+        assert!(host.windows(2).any(|w| w == ["--console", "psp"]));
+        assert!(host.iter().any(|a| a == "--save-dir"));
+        assert!(
+            host.windows(2)
+                .any(|w| w == ["--option", "ppsspp_enable_upnp=disabled"])
+        );
+        let alone = text(&arguments(data, &psp, Way::Alone, me));
+        assert!(!alone.iter().any(|a| a == "--host"));
+    }
+
+    #[test]
+    fn a_wii_game_shares_the_screen_with_its_own_saves() {
+        let wii = Game {
+            console: Console::Wii,
+            ..game()
+        };
+        let args = text(&arguments(Path::new("data"), &wii, Way::Share, ME));
+        assert!(args.windows(2).any(|w| w == ["--mode", "share"]));
+        assert!(args.windows(2).any(|w| w == ["--console", "wii"]));
+        assert!(args.iter().any(|a| a == "--save-dir"));
+        assert!(!args.iter().any(|a| a == "--address"));
     }
 
     #[test]

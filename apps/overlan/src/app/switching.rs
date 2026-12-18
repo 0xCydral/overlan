@@ -252,6 +252,7 @@ impl App {
             launch::Player {
                 name: &me,
                 lang: self.lang,
+                address: None,
             },
         ) {
             Ok(child) => self.run_hosted(child, &game.title),

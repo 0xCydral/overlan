@@ -91,7 +91,7 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             .map(|m| m.len())
             .unwrap_or_default();
         games.push(Game {
-            title: clean_title(&stem),
+            title: title_of(&path, console, &stem),
             path,
             console,
             size,
@@ -105,15 +105,30 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
 /// inside the disc images several consoles share (blocking: it may read
 /// the disc's header).
 pub(crate) fn console_of(path: &Path) -> Option<Console> {
-    match path
+    let by_extension = path
         .extension()
         .and_then(|e| e.to_str())
-        .and_then(Console::for_extension)?
-    {
-        Console::Ps1 if disc::is_gamecube(path) => Some(Console::GameCube),
-        Console::Ps1 if disc::is_ps2(path) => Some(Console::Ps2),
-        console => Some(console),
-    }
+        .and_then(Console::for_extension)?;
+    Some(disc::console(path, by_extension))
+}
+
+/// The title to show for a game file: its name without dump tags, or, for
+/// the consoles whose games say their own name (a PSP's `PARAM.SFO`, a Wii
+/// disc's header), that name when the file's is no help (`EBOOT`, or only
+/// the game's ID).
+fn title_of(path: &Path, console: Console, stem: &str) -> String {
+    let named = clean_title(stem);
+    let own = match console {
+        Console::Psp => disc::psp_title(path),
+        Console::Wii if is_game_id(stem) => disc::nintendo_title(path),
+        _ => None,
+    };
+    own.unwrap_or(named)
+}
+
+/// Whether a file name is only a Wii game's ID (`RMCE01`).
+fn is_game_id(stem: &str) -> bool {
+    stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 /// A game's name from its file name: no bracketed tags, no underscores.

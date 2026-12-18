@@ -67,6 +67,8 @@ const fn repositories(console: Console) -> &'static [&'static str] {
         Console::N64 => &["Nintendo_-_Nintendo_64"],
         Console::GameCube => &["Nintendo_-_GameCube"],
         Console::Ps2 => &["Sony_-_PlayStation_2"],
+        Console::Psp => &["Sony_-_PlayStation_Portable"],
+        Console::Wii => &["Nintendo_-_Wii"],
         // The collection has no Switch games.
         Console::Switch => &[],
     }
@@ -124,15 +126,11 @@ pub(crate) fn wanted(data: &Path, game: &Game) -> bool {
     !recent
 }
 
-/// The names the collection may use for `game`, best guess first.
-///
-/// The file's own name comes first (good dumps are named like the
-/// collection); then its title without tags, with the common regions.
-pub(crate) fn candidates(game: &Game) -> Vec<String> {
-    let own = stem(game);
+/// A name without bracketed tags and underscores.
+fn untagged(name: &str) -> String {
     let mut base = String::new();
     let mut depth = 0u32;
-    for c in own.chars() {
+    for c in name.chars() {
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => depth = depth.saturating_sub(1),
@@ -141,12 +139,25 @@ pub(crate) fn candidates(game: &Game) -> Vec<String> {
             _ => {}
         }
     }
-    let base = base.split_whitespace().collect::<Vec<_>>().join(" ");
+    base.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The names the collection may use for `game`, best guess first.
+///
+/// The file's own name comes first (good dumps are named like the
+/// collection); then its title without tags, with the common regions.
+pub(crate) fn candidates(game: &Game) -> Vec<String> {
+    let own = stem(game);
     let mut names = vec![own.clone()];
-    if !base.is_empty() {
-        names.extend(REGIONS.iter().map(|region| format!("{base} ({region})")));
+    // The game's title too: a file named `EBOOT` or by its ID says nothing.
+    for source in [own.as_str(), game.title.as_str()] {
+        let base = untagged(source);
+        if !base.is_empty() {
+            names.extend(REGIONS.iter().map(|region| format!("{base} ({region})")));
+        }
     }
-    names.dedup();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
     names
         .into_iter()
         .map(|name| {
