@@ -295,7 +295,7 @@ impl Mapping {
         }
         // Without a hat the left stick is the d-pad too (see `input.rs`), so
         // a pad with only two axes still plays.
-        let centered = |first: u8| shape.off_center >> first & 0b11 == 0;
+        let centered = |first: u8| (shape.off_center >> first).trailing_zeros() >= 2;
         if shape.axes >= 2 && centered(0) {
             mapping.set(Role::LeftX, Source::axis(0));
             mapping.set(Role::LeftY, Source::axis(1));
