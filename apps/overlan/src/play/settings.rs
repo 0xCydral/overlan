@@ -22,8 +22,9 @@ impl Quality {
     pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::High, Self::Medium, Self::Low];
 }
 
-/// The player's settings. Unknown fields are kept out; missing ones take
-/// their defaults, as in the player.
+/// The player's settings. Missing fields take their defaults, as in the
+/// player; fields only the player knows (controller mappings, a viewer's
+/// stream choice, the advanced panel...) are kept as they are on save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct PlaySettings {
@@ -33,6 +34,9 @@ pub(crate) struct PlaySettings {
     pub(crate) quality: Quality,
     /// The players and their ping stay on screen while playing.
     pub(crate) show_players: bool,
+    /// Everything else in the file, written back untouched.
+    #[serde(flatten)]
+    pub(crate) others: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for PlaySettings {
@@ -42,6 +46,7 @@ impl Default for PlaySettings {
             muted: false,
             quality: Quality::Auto,
             show_players: true,
+            others: serde_json::Map::new(),
         }
     }
 }
@@ -59,16 +64,33 @@ impl PlaySettings {
             .unwrap_or_default()
     }
 
-    /// Writes the settings through a temporary file.
+    /// Writes the settings through a temporary file. Only the fields this
+    /// app shows are written: the rest is taken from the file as it is now,
+    /// since the player may have changed it meanwhile.
     pub(crate) fn store(&self, data: &Path) -> std::io::Result<()> {
         let path = super::launch::settings_file(data);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        let mut file = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok()
+            })
+            .unwrap_or_else(|| self.others.clone());
+        let ours = Self {
+            others: serde_json::Map::new(),
+            ..self.clone()
+        };
+        if let serde_json::Value::Object(fields) =
+            serde_json::to_value(&ours).map_err(std::io::Error::other)?
+        {
+            file.extend(fields);
+        }
         let temporary = path.with_extension("tmp");
         std::fs::write(
             &temporary,
-            serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?,
+            serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?,
         )?;
         std::fs::rename(&temporary, &path)
     }
@@ -88,6 +110,7 @@ mod tests {
             muted: true,
             quality: Quality::Low,
             show_players: false,
+            ..PlaySettings::default()
         };
         settings.store(&dir)?;
         assert_eq!(PlaySettings::load(&dir), settings);
@@ -103,5 +126,28 @@ mod tests {
             text,
             r#"{"volume":100,"muted":false,"quality":"auto","show_players":true}"#
         );
+    }
+
+    #[test]
+    fn fields_only_the_player_knows_survive_a_save() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("overlan-play-settings-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = super::super::launch::settings_file(&dir);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(
+            &file,
+            br#"{"volume":30,"watch_quality":"saver","pad_mappings":{"0300abcd":"0300abcd,Pad,a:b1"}}"#,
+        )?;
+        let mut settings = PlaySettings::load(&dir);
+        assert_eq!(settings.volume, 30);
+        settings.volume = 80;
+        settings.store(&dir)?;
+        let text = std::fs::read_to_string(&file)?;
+        assert!(text.contains(r#""watch_quality": "saver""#), "{text}");
+        assert!(text.contains("0300abcd,Pad,a:b1"), "{text}");
+        assert!(text.contains(r#""volume": 80"#), "{text}");
+        std::fs::remove_dir_all(&dir)
     }
 }
