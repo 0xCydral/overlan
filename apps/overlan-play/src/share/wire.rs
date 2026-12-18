@@ -36,6 +36,13 @@ const KIND_LTR_MARK: u8 = 12;
 /// A viewer lost pictures and asks for one that refers to a long-term
 /// reference instead of a whole key frame.
 const KIND_RECOVER: u8 = 13;
+/// A viewer's choice of picture quality ([`Packet::Prefer`]). Unknown to
+/// v0.14.x and v0.15.0, which ignore it (and are never sent it: see
+/// [`CAP_QUALITY`]).
+const KIND_PREFER: u8 = 14;
+/// What the host gives a viewer ([`Packet::StreamState`]): the answer to
+/// [`Packet::Prefer`], repeated about every second and whenever it changes.
+const KIND_STREAM_STATE: u8 = 15;
 
 /// What a viewer can do beyond what v0.14.x could, announced in the byte after
 /// [`Packet::Hello`]'s kind (v0.14.x ignores bytes after a `Hello`, and sends
@@ -47,6 +54,14 @@ pub(crate) const CAP_OPUS: u8 = 1;
 pub(crate) const CAP_RECOVER: u8 = 2;
 /// A viewer announcing it follows a lower-rate stream (see [`Fragment::half`]).
 pub(crate) const CAP_PROFILES: u8 = 4;
+/// The sender knows [`Packet::Prefer`] and [`Packet::StreamState`]: a viewer
+/// announcing it can choose its picture quality, a host announcing it honours
+/// the choice and says what each viewer gets.
+pub(crate) const CAP_QUALITY: u8 = 16;
+
+/// [`Packet::StreamState`] flag: the choice cannot be honoured at the moment
+/// (the lighter stream was asked for and the PC cannot encode it).
+pub(crate) const STATE_LIMITED: u8 = 1;
 
 /// Most Opus frames one datagram carries (the newest and the copies of the
 /// ones before it).
@@ -188,6 +203,23 @@ pub(crate) enum Packet<'a> {
         frame: u32,
         missing: Vec<u16>,
     },
+    /// The viewer's choice of picture quality (`pref`, see
+    /// `share::preference::Preference`), numbered by `seq` so the host's
+    /// answer says which choice it is about.
+    Prefer {
+        pref: u8,
+        seq: u8,
+    },
+    /// What a viewer gets, from the host: the choice it holds for them
+    /// (`pref`, numbered `seq`), the stream they follow (0 main, 1 lighter),
+    /// the host's own quality setting and the `STATE_*` flags.
+    StreamState {
+        pref: u8,
+        seq: u8,
+        stream: u8,
+        quality: u8,
+        flags: u8,
+    },
     /// How the pictures are arriving at a viewer (every half second).
     Report {
         /// Fragments that did not arrive, per thousand.
@@ -199,6 +231,7 @@ pub(crate) enum Packet<'a> {
 }
 
 impl Packet<'_> {
+    #[allow(clippy::too_many_lines)] // one arm per kind of packet
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MAX_PAYLOAD + 32);
         out.extend_from_slice(&MAGIC);
@@ -247,6 +280,20 @@ impl Packet<'_> {
             Self::Recover { newest } => {
                 out.push(KIND_RECOVER);
                 out.extend_from_slice(&newest.to_le_bytes());
+            }
+            Self::Prefer { pref, seq } => {
+                out.push(KIND_PREFER);
+                out.extend_from_slice(&[*pref, *seq]);
+            }
+            Self::StreamState {
+                pref,
+                seq,
+                stream,
+                quality,
+                flags,
+            } => {
+                out.push(KIND_STREAM_STATE);
+                out.extend_from_slice(&[*pref, *seq, *stream, *quality, *flags]);
             }
             Self::Hello { caps } => {
                 out.push(KIND_HELLO);
@@ -360,6 +407,17 @@ impl Packet<'_> {
                 num: i32::from_le_bytes(body.get(8..12)?.try_into().ok()?),
             },
             KIND_RECOVER => Packet::Recover { newest: u32_at(0)? },
+            KIND_PREFER => Packet::Prefer {
+                pref: *body.first()?,
+                seq: *body.get(1)?,
+            },
+            KIND_STREAM_STATE => Packet::StreamState {
+                pref: *body.first()?,
+                seq: *body.get(1)?,
+                stream: *body.get(2)?,
+                quality: *body.get(3)?,
+                flags: *body.get(4)?,
+            },
             KIND_HELLO => Packet::Hello {
                 caps: body.first().copied().unwrap_or(0),
             },
@@ -586,6 +644,17 @@ mod tests {
                 num: -2,
             },
             Packet::Recover { newest: 77 },
+            Packet::Prefer { pref: 2, seq: 255 },
+            Packet::StreamState {
+                pref: 1,
+                seq: 7,
+                stream: 1,
+                quality: 3,
+                flags: STATE_LIMITED,
+            },
+            Packet::Hello {
+                caps: CAP_OPUS | CAP_QUALITY | 0x80,
+            },
             Packet::Bye,
             Packet::AudioOpus {
                 seq: 9,
@@ -688,6 +757,31 @@ mod tests {
         ] {
             assert!(old::Packet::decode(&packet.encode()).is_some());
         }
+    }
+
+    #[test]
+    fn quality_packets_are_invisible_to_older_peers_and_truncated_ones_are_refused() {
+        use super::super::wire_v0_14_1 as old;
+        let prefer = Packet::Prefer { pref: 1, seq: 3 }.encode();
+        let state = Packet::StreamState {
+            pref: 1,
+            seq: 3,
+            stream: 0,
+            quality: 0,
+            flags: 0,
+        }
+        .encode();
+        assert!(old::Packet::decode(&prefer).is_none());
+        assert!(old::Packet::decode(&state).is_none());
+        for packet in [&prefer, &state] {
+            assert!(Packet::decode(&packet[..packet.len() - 1]).is_none());
+        }
+        // A capability this version does not know is ignored by both ends.
+        let hello = Packet::Hello {
+            caps: 0x80 | CAP_QUALITY,
+        }
+        .encode();
+        assert!(matches!(old::Packet::decode(&hello), Some(old::Packet::Hello)));
     }
 
     #[test]

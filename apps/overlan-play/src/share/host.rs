@@ -16,6 +16,7 @@ use super::adpcm;
 use super::encoder::{Request, VideoEncoder};
 use super::ltr::{self, Action};
 use super::opus;
+use super::preference::{self, Preference, State};
 use super::profile::{self, Candidate, Health, Move};
 use super::quality::{self, Quality, Rate};
 use super::stats::{self, Spread, Timing};
@@ -56,6 +57,9 @@ const BALANCE_EVERY: Duration = Duration::from_millis(500);
 /// After the PC proved unable to encode two streams, the lighter one is not
 /// tried again for this long.
 const LOW_BAN: Duration = Duration::from_secs(60);
+/// Data fragments per parity fragment in the key picture a viewer that just
+/// moved to a stream starts on (at most).
+const MOVE_PARITY_GROUP: usize = 3;
 /// A lighter stream nobody follows is dropped after this long.
 const LOW_IDLE: Duration = Duration::from_secs(5);
 /// Key requests this soon after a viewer's first key frame went out may
@@ -95,6 +99,22 @@ struct Viewer {
     /// they last went back.
     strikes: u32,
     returned: Option<Instant>,
+    /// Their choice of picture quality and its number (see [`Preference`]),
+    /// and what they were last told they get.
+    pref: Preference,
+    pref_seq: u8,
+    told: Option<State>,
+}
+
+/// What a viewer asked for and gets, for the host's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViewerQuality {
+    pub(crate) player: u8,
+    pub(crate) name: String,
+    pub(crate) pref: Preference,
+    pub(crate) stream: Which,
+    /// The viewer can choose (v0.15.0 and older ones cannot).
+    pub(crate) supported: bool,
 }
 
 /// A shared game.
@@ -284,7 +304,84 @@ impl ShareHost {
         if quality != self.streams[0].rate.quality() {
             tracing::info!(?quality, "shared picture quality changed");
             self.streams[0].rate = Rate::new(quality);
+            // Viewers see it at once, and a lighter stream that the new
+            // quality makes pointless (or possible) is settled now.
+            self.last_balance = None;
+            self.tell_all(true);
         }
+    }
+
+    /// What each viewer gets, for the host's menu (by player number).
+    pub(crate) fn viewer_qualities(&self) -> Vec<ViewerQuality> {
+        let mut views: Vec<ViewerQuality> = self
+            .viewers
+            .iter()
+            .map(|v| ViewerQuality {
+                player: v.player,
+                name: v.name.clone(),
+                pref: v.pref,
+                stream: v.stream,
+                supported: v.caps & wire::CAP_QUALITY != 0,
+            })
+            .collect();
+        views.sort_by_key(|v| v.player);
+        views
+    }
+
+    /// What `viewer` gets, as the host holds it.
+    fn state_of(&self, viewer: &Viewer) -> State {
+        State {
+            pref: viewer.pref,
+            seq: viewer.pref_seq,
+            stream: viewer.stream,
+            quality: self.streams[0].rate.quality(),
+            // The lighter stream was asked for and the viewer is on the main
+            // one for want of it (nothing is lacking when the host's own
+            // quality is already the light one).
+            limited: viewer.pref == Preference::Saver
+                && viewer.stream != Which::Low
+                && self.streams[0].rate.quality() != Quality::Low,
+        }
+    }
+
+    /// Tells viewer `index` what it gets when that changed (or `force`d), if
+    /// it can read it.
+    fn tell(&mut self, index: usize, force: bool) {
+        let state = self.state_of(&self.viewers[index]);
+        let viewer = &mut self.viewers[index];
+        if viewer.caps & wire::CAP_QUALITY == 0 || (!force && viewer.told == Some(state)) {
+            return;
+        }
+        viewer.told = Some(state);
+        let _ = self.socket.send_to(&state.packet().encode(), viewer.addr);
+    }
+
+    fn tell_all(&mut self, force: bool) {
+        for index in 0..self.viewers.len() {
+            self.tell(index, force);
+        }
+    }
+
+    /// Puts viewer `index` on the stream its choice calls for, now (a lighter
+    /// stream starts from a key picture on the next frame).
+    fn apply_preference(&mut self, index: usize, now: Instant) {
+        let viewer = &self.viewers[index];
+        let (player, pref, stream) = (viewer.player, viewer.pref, viewer.stream);
+        let can_follow = viewer.caps & wire::CAP_PROFILES != 0;
+        let allowed = can_follow && self.low_allowed(now);
+        let to = match preference::wanted_stream(pref, allowed) {
+            Some((to, _)) => to,
+            // The automatic choice: the lighter stream was the viewer's own
+            // wish, so it leaves it now; the balance moves it again if its
+            // link needs that.
+            None => Which::Main,
+        };
+        // Choosing is not struggling: the automatic hold starts afresh.
+        self.viewers[index].strikes = 0;
+        if to != stream {
+            self.move_viewer(player, to, now);
+        }
+        self.tell(index, true);
     }
 
     /// Runs one frame of the game with the host's and every viewer's
@@ -374,6 +471,9 @@ impl ShareHost {
                 health: Health::new(now),
                 strikes: 0,
                 returned: None,
+                pref: Preference::Auto,
+                pref_seq: 0,
+                told: None,
             });
             // A newcomer starts on the main stream, from a key picture.
             self.streams[0].key = true;
@@ -509,6 +609,7 @@ impl ShareHost {
             self.last_alive = Some(now);
             let caps = self.caps();
             self.broadcast(&Packet::Hello { caps }.encode());
+            self.tell_all(true);
         }
         if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
             self.last_ping = Some(now);
@@ -580,6 +681,7 @@ impl ShareHost {
                 packet,
                 Some(Packet::KeyRequest | Packet::Recover { .. } | Packet::Report { .. })
             ) && self.speaks_for_stream(index, now);
+            let mut apply = None;
             let viewer = &mut self.viewers[index];
             match packet {
                 Some(Packet::Input { seq, pad, stamp }) => {
@@ -676,11 +778,27 @@ impl ShareHost {
                     viewer.opus = plays_opus(caps, self.opus.is_some());
                     viewer.caps = caps;
                 }
+                Some(Packet::Prefer { pref, seq }) => {
+                    let pref = Preference::from_byte(pref);
+                    // Whoever asks can read the answer.
+                    viewer.caps |= wire::CAP_QUALITY;
+                    apply = Some((index, viewer.pref != pref));
+                    viewer.pref = pref;
+                    viewer.pref_seq = seq;
+                }
                 Some(Packet::Pong { stamp }) => {
                     viewer.ping_ms = Some(stamp_now.wrapping_sub(stamp));
                 }
                 Some(Packet::Bye) => viewer.seen = now.checked_sub(VIEWER_TIMEOUT).unwrap_or(viewer.seen),
                 _ => {}
+            }
+            match apply {
+                Some((index, true)) => {
+                    tracing::info!(player = self.viewers[index].player, pref = ?self.viewers[index].pref, "a viewer chose its picture quality");
+                    self.apply_preference(index, now);
+                }
+                Some((index, false)) => self.tell(index, true),
+                None => {}
             }
         }
     }
@@ -733,7 +851,7 @@ impl ShareHost {
                 .encoder
                 .as_ref()
                 .is_some_and(VideoEncoder::recovers);
-        if recovers { wire::CAP_RECOVER } else { 0 }
+        (if recovers { wire::CAP_RECOVER } else { 0 }) | wire::CAP_QUALITY
     }
 
     /// Whether a viewer's reports speak for the stream it follows: not when
@@ -744,6 +862,11 @@ impl ShareHost {
             return true;
         }
         let me = &mut self.viewers[index];
+        // A viewer that wants the best picture is not moved aside: the stream
+        // follows its link as it would a lone viewer's.
+        if me.pref == Preference::Max {
+            return true;
+        }
         if me.stream != Which::Main || me.caps & wire::CAP_PROFILES == 0 || !me.health.struggling(now) {
             return true;
         }
@@ -864,6 +987,11 @@ impl ShareHost {
         } else {
             group
         };
+        let group = if output.key && std::mem::take(&mut self.streams[index].sure_key) {
+            group.min(MOVE_PARITY_GROUP)
+        } else {
+            group
+        };
         if !low {
             self.figures.parity_group = group;
         }
@@ -960,6 +1088,19 @@ impl ShareHost {
             }
         }
         let allowed = self.low_allowed(now);
+        // Viewers that chose a stream stay on it (the lighter one when the PC
+        // can encode it, else the main one, which they are told).
+        let wanted: Vec<(u8, Which)> = self
+            .viewers
+            .iter()
+            .filter_map(|v| {
+                let (to, _) = preference::wanted_stream(v.pref, allowed && v.caps & wire::CAP_PROFILES != 0)?;
+                (to != v.stream).then_some((v.player, to))
+            })
+            .collect();
+        for (player, to) in wanted {
+            self.move_viewer(player, to, now);
+        }
         let candidates: Vec<Candidate> = self
             .viewers
             .iter_mut()
@@ -967,6 +1108,7 @@ impl ShareHost {
                 player: v.player,
                 stream: v.stream,
                 can_split: v.caps & wire::CAP_PROFILES != 0,
+                pinned: v.pref != Preference::Auto,
                 struggling: v.health.struggling(now),
                 calm_for: v.health.calm_for(now),
                 on_stream_for: now.duration_since(v.since),
@@ -978,6 +1120,7 @@ impl ShareHost {
             Some(Move::ToMain(player)) => self.move_viewer(player, Which::Main, now),
             None => {}
         }
+        self.tell_all(false);
         // A lighter stream nobody follows is not worth an encoder.
         if self.viewers.iter().any(|v| v.stream == Which::Low) {
             self.low_empty = None;
@@ -1026,6 +1169,7 @@ impl ShareHost {
         viewer.health.restart(now);
         let stream = &mut self.streams[to.index()];
         stream.key = true;
+        stream.sure_key = true;
         stream.recover = false;
         self.figures.moves += 1;
     }

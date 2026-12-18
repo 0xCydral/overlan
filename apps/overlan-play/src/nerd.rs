@@ -149,6 +149,8 @@ pub(crate) struct Watching {
     /// Display latency (host makes a picture, window gets it): average and
     /// worst of the last few seconds. Meaningful when both clocks agree.
     pub(crate) latency_ms: Option<(f64, f64)>,
+    /// The picture quality chosen and the stream followed.
+    pub(crate) quality: Option<String>,
 }
 
 /// What a session tells the panel.
@@ -803,6 +805,9 @@ impl Builder<'_> {
                 format!("{} / {}", view.nacks, view.key_requests),
                 Tone::Normal,
             ));
+            if let Some(quality) = &view.quality {
+                rows.push(Row::new("Calidad", quality.clone(), Tone::Normal));
+            }
             rows.push(Row::new(
                 "Latencia",
                 view.latency_ms.map_or_else(

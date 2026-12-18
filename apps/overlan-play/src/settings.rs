@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::share::preference::Preference;
 use crate::share::quality::Quality;
 
 /// Settings the player changes from the in-game menu.
@@ -19,6 +20,8 @@ pub(crate) struct Settings {
     pub(crate) muted: bool,
     /// The quality of a shared screen.
     pub(crate) quality: Quality,
+    /// The quality this player asks for when watching a shared screen.
+    pub(crate) watch_quality: Preference,
     /// Players and their ping stay on screen while playing together.
     pub(crate) show_players: bool,
     /// Every player's frames per second stay on screen while playing
@@ -40,6 +43,7 @@ impl Default for Settings {
             volume: 100,
             muted: false,
             quality: Quality::Auto,
+            watch_quality: Preference::Auto,
             show_players: true,
             show_fps: true,
             run_ahead: true,
@@ -114,6 +118,7 @@ mod tests {
             volume: 40,
             muted: true,
             quality: Quality::Low,
+            watch_quality: Preference::Saver,
             show_players: false,
             show_fps: false,
             run_ahead: false,
@@ -129,6 +134,11 @@ mod tests {
         assert!(
             Settings::load(Some(&path)).show_fps,
             "older settings show the speeds"
+        );
+        assert_eq!(
+            Settings::load(Some(&path)).watch_quality,
+            Preference::Auto,
+            "older settings let the host decide"
         );
         assert!(
             Settings::load(Some(&path)).run_ahead,

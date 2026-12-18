@@ -10,17 +10,18 @@ pub(crate) mod external;
 mod host;
 mod ltr;
 pub(crate) mod opus;
+pub(crate) mod preference;
 mod profile;
 pub(crate) mod quality;
 mod repair;
 mod stats;
-mod stream;
+pub(crate) mod stream;
 pub(crate) mod video;
 mod viewer;
 pub(crate) mod wire;
 
-pub(crate) use self::host::ShareHost;
-pub(crate) use self::viewer::ShareViewer;
+pub(crate) use self::host::{ShareHost, ViewerQuality};
+pub(crate) use self::viewer::{QualityView, ShareViewer};
 
 /// Socket buffers for the shared screen: a key frame is dozens of
 /// datagrams sent at once, more than the system's default buffers hold

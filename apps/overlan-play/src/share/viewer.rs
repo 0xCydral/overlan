@@ -19,15 +19,17 @@ use overlan_lobby::{FrameRate, Heard, Listener};
 use super::adpcm;
 use super::decoder::{Surface, ViewerDecoder};
 use super::opus;
+use super::preference::{Preference, State};
 use super::repair::{Counts, Repair};
 use super::stats::{self, Spread, Timing};
+use super::stream::Which;
 use super::wire::{self, Packet};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
 use crate::nerd::{Insight, Kind, Peer, Watching};
 use crate::pad::Pad;
 use crate::session::speed::{Rates, SpeedView};
-use crate::session::{PlayerView, Signal, Status};
+use crate::session::{News, PlayerView, Signal, Status};
 
 /// Announce ourselves this often (keeps the host's seat and NAT mapping).
 const HELLO_EVERY: Duration = Duration::from_secs(1);
@@ -53,6 +55,11 @@ const MARK_GAP: Duration = Duration::from_millis(80);
 /// A request to go on from a long-term reference is asked for this many
 /// times before a key frame is asked for instead.
 const RECOVER_TRIES: u32 = 1;
+
+/// The choice of quality is sent again this often until the host holds it.
+const PREFER_EVERY: (Duration, Duration) = (Duration::from_millis(80), Duration::from_millis(300));
+/// Pictures a second and bit rate are measured over this long.
+const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
 /// Wakes the window when a picture is ready.
 pub(crate) type Waker = Box<dyn Fn() + Send>;
@@ -86,6 +93,45 @@ struct Inbox {
     skipped: u32,
     /// Counters since the start, for the advanced panel.
     totals: Watching,
+    quality: QualityView,
+    /// The choice this viewer wants the host to hold, and its number.
+    want: (Preference, u8),
+    /// Notices about the quality, for the window to show.
+    notes: Vec<String>,
+}
+
+/// What this viewer knows about the picture quality it gets.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct QualityView {
+    /// The choice this viewer made.
+    pub(crate) pref: Preference,
+    /// Whether the host can honour a choice (`None`: it has not been heard yet).
+    pub(crate) supported: Option<bool>,
+    /// What the host says this viewer gets.
+    pub(crate) state: Option<State>,
+    /// The host holds the choice this viewer made.
+    pub(crate) acked: bool,
+    /// The picture on screen, in pixels.
+    pub(crate) size: Option<(u16, u16)>,
+    /// Pictures a second shown and the video the host sends, in megabits a
+    /// second, over the last second or so.
+    pub(crate) fps: f64,
+    pub(crate) mbps: f64,
+}
+
+impl QualityView {
+    /// The choice and the stream, in a few words (the advanced panel).
+    pub(crate) fn summary(&self) -> String {
+        if self.supported == Some(false) {
+            return "no disponible (anfitri\u{f3}n anterior)".to_owned();
+        }
+        let stream = match self.state.map(|s| s.stream) {
+            Some(Which::Low) => "flujo ligero",
+            Some(Which::Main) => "flujo principal",
+            None => "esperando",
+        };
+        format!("{} \u{b7} {stream}", self.pref.label())
+    }
 }
 
 /// Watching a shared game.
@@ -163,7 +209,8 @@ impl ShareViewer {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let opus = new_opus();
-        let caps = (if opus.is_some() { wire::CAP_OPUS } else { 0 })
+        let caps = wire::CAP_QUALITY
+            | (if opus.is_some() { wire::CAP_OPUS } else { 0 })
             | if super::keys_only() {
                 0
             } else {
@@ -220,6 +267,34 @@ impl ShareViewer {
     /// decoder gives pictures that only OpenGL shows without a copy).
     pub(crate) fn wants_gl(&self) -> bool {
         self.gl
+    }
+
+    /// Chooses the picture quality this viewer gets (the host is told until
+    /// it confirms).
+    pub(crate) fn set_preference(&self, pref: Preference) {
+        let mut inbox = lock(&self.inbox);
+        if inbox.want.0 != pref {
+            inbox.want = (pref, inbox.want.1.wrapping_add(1));
+            // Until the host says it holds this one, the last answer is stale.
+            inbox.quality.acked = false;
+        }
+    }
+
+    /// What this viewer gets now.
+    pub(crate) fn quality(&self) -> QualityView {
+        let inbox = lock(&self.inbox);
+        QualityView {
+            pref: inbox.want.0,
+            ..inbox.quality
+        }
+    }
+
+    /// Notices about the quality since the last call.
+    pub(crate) fn take_news(&mut self) -> Vec<News> {
+        std::mem::take(&mut lock(&self.inbox).notes)
+            .into_iter()
+            .map(News::Quality)
+            .collect()
     }
 
     /// Wakes the window whenever a new picture is ready.
@@ -412,11 +487,13 @@ impl ShareViewer {
     /// What the advanced panel shows about the shared screen being watched.
     pub(crate) fn insight(&self) -> Insight {
         let (host, _, _) = &self.names;
+        let quality = self.quality();
         let (ping_ms, mut watching) = {
             let inbox = lock(&self.inbox);
             (inbox.ping_ms, inbox.totals.clone())
         };
         watching.latency_ms = self.latency.avg_max();
+        watching.quality = Some(quality.summary());
         Insight {
             kind: Kind::ShareView,
             peers: vec![Peer {
@@ -477,6 +554,43 @@ struct Receiver {
     /// they were last handed over.
     totals: Watching,
     published: Instant,
+    /// The number of the choice sent to the host, and when it was last sent.
+    prefer_sent: Option<Instant>,
+    /// The picture on screen and what the last second showed and received.
+    live: Live,
+    /// The change of quality being timed (for the log), and the number of the
+    /// choice it is about.
+    change: Option<Change>,
+    change_seq: u8,
+}
+
+/// A change of quality, timed from the moment it was asked for.
+#[derive(Debug)]
+struct Change {
+    asked: Instant,
+    pref: Preference,
+    acked: Option<Duration>,
+    /// When the first key picture came after it.
+    key: Option<Duration>,
+    /// The longest wait between two pictures since.
+    max_gap: Duration,
+    last_picture: Option<Instant>,
+}
+
+/// A change of quality is judged over this long.
+const CHANGE_WINDOW: Duration = Duration::from_millis(1500);
+
+/// What the picture quality figures are made from.
+#[derive(Debug)]
+struct Live {
+    size: Option<(u16, u16)>,
+    since: Instant,
+    shown: u32,
+    video_bytes: u64,
+    /// When the last picture was decoded.
+    last_picture: Option<Instant>,
+    fps: f64,
+    mbps: f64,
 }
 
 /// What the viewer logs about the sound every [`stats::EVERY`].
@@ -653,6 +767,18 @@ impl Receiver {
             figures: Figures::new(now, Counts::default(), None),
             totals: Watching::default(),
             published: now,
+            prefer_sent: None,
+            change: None,
+            change_seq: 0,
+            live: Live {
+                size: None,
+                since: now,
+                shown: 0,
+                video_bytes: 0,
+                last_picture: None,
+                fps: 0.0,
+                mbps: 0.0,
+            },
         }
     }
 
@@ -678,6 +804,7 @@ impl Receiver {
         lock(&self.inbox).last_packet = Some(now);
         match Packet::decode(datagram) {
             Some(Packet::Video { fragment, data }) => {
+                self.live.video_bytes += datagram.len() as u64;
                 if fragment.index == 0 && !fragment.resent {
                     // A frame's first piece: how long the way takes now.
                     self.delays.add(fragment.stamp, now);
@@ -721,7 +848,15 @@ impl Receiver {
                 // The host tells what it can do in its own hello.
                 self.host_caps = caps;
                 self.repair.set_recoverable(self.recovers());
+                lock(&self.inbox).quality.supported = Some(caps & wire::CAP_QUALITY != 0);
             }
+            Some(Packet::StreamState {
+                pref,
+                seq,
+                stream,
+                quality,
+                flags,
+            }) => self.hear_state(State::from_wire(pref, seq, stream, quality, flags)),
             Some(Packet::Pong { stamp }) => {
                 let ping = self.stamp(now).wrapping_sub(stamp);
                 self.ping_ms = Some(ping);
@@ -775,6 +910,9 @@ impl Receiver {
                         }
                     }
                     self.note_marking(frame.frame, now);
+                    self.live.size = Some((frame.picture.width, frame.picture.height));
+                    self.live.shown += 1;
+                    self.note_picture(now, frame.key);
                     shown = Some(Picture {
                         frame: target,
                         surface,
@@ -838,6 +976,9 @@ impl Receiver {
             self.request_key(now);
         }
         self.repeat_mark(now);
+        self.prefer(now);
+        self.measure(now);
+        self.settle_change(now);
         if self.last_ping.is_none_or(|t| now.duration_since(t) >= PING_EVERY) {
             self.last_ping = Some(now);
             let stamp = self.stamp(now);
@@ -849,6 +990,159 @@ impl Receiver {
         }
         self.publish(now);
         self.log_figures(now);
+    }
+
+    /// The host says what this viewer gets: keeps it, and tells the player
+    /// what changed beyond their own doing.
+    fn hear_state(&mut self, state: State) {
+        let mut inbox = lock(&self.inbox);
+        let before = inbox.quality.state;
+        inbox.quality.state = Some(state);
+        inbox.quality.acked = state.pref == inbox.want.0 && state.seq == inbox.want.1;
+        if inbox.quality.acked
+            && let Some(change) = self.change.as_mut().filter(|c| c.acked.is_none())
+        {
+            change.acked = Some(change.asked.elapsed());
+        }
+        let Some(before) = before else { return };
+        if before.quality != state.quality {
+            tracing::info!(quality = ?state.quality, "the host changed the picture quality");
+            inbox.notes.push(format!(
+                "El anfitri\u{f3}n cambi\u{f3} la calidad: {}",
+                state.quality.label()
+            ));
+        }
+        if state.limited && !before.limited && inbox.quality.acked {
+            inbox
+                .notes
+                .push("El anfitri\u{f3}n no puede enviar el flujo ligero ahora".to_owned());
+        }
+        // Moved by the host's own judgement (the choice is the automatic one
+        // and did not change).
+        if before.stream != state.stream && before.pref == state.pref && state.pref == Preference::Auto {
+            inbox.notes.push(
+                if state.stream == Which::Low {
+                    "Calidad ajustada a tu conexi\u{f3}n"
+                } else {
+                    "Calidad completa de nuevo"
+                }
+                .to_owned(),
+            );
+        }
+    }
+
+    /// A picture was decoded: times the change of quality being followed.
+    fn note_picture(&mut self, now: Instant, key: bool) {
+        let before = self.live.last_picture.replace(now);
+        let Some(change) = &mut self.change else { return };
+        if let Some(last) = change.last_picture.or(before) {
+            change.max_gap = change.max_gap.max(now.duration_since(last));
+        }
+        change.last_picture = Some(now);
+        if key && change.key.is_none() {
+            change.key = Some(now.duration_since(change.asked));
+        }
+    }
+
+    /// Logs a change of quality once its effects have been seen.
+    fn settle_change(&mut self, now: Instant) {
+        if self
+            .change
+            .as_ref()
+            .is_none_or(|c| now.duration_since(c.asked) < CHANGE_WINDOW)
+        {
+            return;
+        }
+        let Some(change) = self.change.take() else { return };
+        let ms = |d: Option<Duration>| d.map(|d| d.as_secs_f64() * 1000.0);
+        tracing::info!(
+            pref = ?change.pref,
+            acked_ms = ?ms(change.acked),
+            first_key_ms = ?ms(change.key),
+            longest_gap_ms = ms(Some(change.max_gap)),
+            "quality change settled"
+        );
+    }
+
+    /// Tells the host the choice of quality until it says it holds it.
+    fn prefer(&mut self, now: Instant) {
+        let (pref, seq, acked, supported) = {
+            let inbox = lock(&self.inbox);
+            (
+                inbox.want.0,
+                inbox.want.1,
+                inbox.quality.acked,
+                inbox.quality.supported,
+            )
+        };
+        if seq != self.change_seq {
+            self.change_seq = seq;
+            tracing::info!(?pref, "quality change asked");
+            self.change = Some(Change {
+                asked: now,
+                pref,
+                acked: None,
+                key: None,
+                max_gap: Duration::ZERO,
+                last_picture: self.live.last_picture,
+            });
+        }
+        // Nothing to say to a host that cannot hear it, or that holds it
+        // already; before the host is heard, only a choice worth sending.
+        if acked || supported == Some(false) || (pref == Preference::Auto && supported.is_none()) {
+            return;
+        }
+        // Again after about a round trip: the choice should not wait on a lost packet.
+        let ping = Duration::from_millis(u64::from(self.ping_ms.unwrap_or(DEFAULT_PING_MS)));
+        let retry = (ping.mul_f64(1.3) + Duration::from_millis(20)).clamp(PREFER_EVERY.0, PREFER_EVERY.1);
+        if self.prefer_sent.is_some_and(|t| now.duration_since(t) < retry) {
+            return;
+        }
+        self.prefer_sent = Some(now);
+        self.send(&Packet::Prefer {
+            pref: pref.byte(),
+            seq,
+        });
+    }
+
+    /// Once a second: pictures shown a second and the video the host sends.
+    fn measure(&mut self, now: Instant) {
+        let live = &mut self.live;
+        let elapsed = now.duration_since(live.since);
+        if elapsed < MEASURE_EVERY {
+            return;
+        }
+        let seconds = elapsed.as_secs_f64();
+        let fps = f64::from(live.shown) / seconds;
+        #[allow(clippy::cast_precision_loss)] // a few megabits
+        let mbps = live.video_bytes as f64 * 8.0 / 1e6 / seconds;
+        // Smoothed a little: one second is a handful of key pictures.
+        live.fps = if live.fps == 0.0 {
+            fps
+        } else {
+            live.fps * 0.5 + fps * 0.5
+        };
+        live.mbps = if live.mbps == 0.0 {
+            mbps
+        } else {
+            live.mbps * 0.5 + mbps * 0.5
+        };
+        live.since = now;
+        live.shown = 0;
+        live.video_bytes = 0;
+        let mut inbox = lock(&self.inbox);
+        inbox.quality.size = live.size;
+        inbox.quality.fps = live.fps;
+        inbox.quality.mbps = live.mbps;
+        let stream = inbox.quality.state.map(|s| s.stream);
+        tracing::info!(
+            pref = ?inbox.want.0,
+            ?stream,
+            size = ?live.size,
+            fps = format!("{:.1}", live.fps),
+            mbps = format!("{:.2}", live.mbps),
+            "share viewer quality"
+        );
     }
 
     /// Whether this viewer and the host can repair a loss without a key frame.

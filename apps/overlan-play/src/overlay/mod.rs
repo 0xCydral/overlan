@@ -19,7 +19,10 @@ use self::text::{Fonts, Weight};
 use crate::session::speed::{Pace, SpeedView};
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
+use crate::share::preference::Preference;
 use crate::share::quality::Quality;
+use crate::share::stream::Which;
+use crate::share::{QualityView, ViewerQuality};
 
 /// Overlan's colours (`overlan-ui`'s theme).
 mod color {
@@ -69,6 +72,8 @@ pub(crate) enum Item {
     Volume,
     Mute,
     Quality,
+    /// The quality a viewer gets from the host.
+    WatchQuality,
     ShowPlayers,
     ShowFps,
     Nerd,
@@ -109,6 +114,17 @@ pub(crate) struct Facts {
     pub(crate) controllers: Option<Vec<String>>,
     /// The advanced panel, when it is on (refreshed a few times a second).
     pub(crate) nerd: Option<std::sync::Arc<nerd::View>>,
+    /// What the menu says about the picture quality (only while it is open).
+    pub(crate) quality: QualityNote,
+}
+
+/// The lines under the menu's entries about the shared picture: what a
+/// viewer gets, or what each viewer gets when sharing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct QualityNote {
+    /// A viewer's entry that cannot be used (the host is too old).
+    pub(crate) unavailable: bool,
+    pub(crate) lines: Vec<String>,
 }
 
 /// What was drawn last, to redraw only on change.
@@ -269,9 +285,14 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
             "Sonido",
             if settings.muted { "Silenciado" } else { "Activado" }.to_owned(),
         ),
-        Item::Quality => (
-            "Calidad de transmisión",
-            format!("‹  {}  ›", settings.quality.label()),
+        Item::Quality => ("Calidad de imagen", format!("‹  {}  ›", settings.quality.label())),
+        Item::WatchQuality => (
+            "Calidad de imagen",
+            if facts.quality.unavailable {
+                "No disponible".to_owned()
+            } else {
+                format!("‹  {}  ›", settings.watch_quality.label())
+            },
         ),
         Item::ShowPlayers => (
             "Mostrar jugadores y ping",
@@ -798,7 +819,13 @@ impl Painter<'_> {
             return;
         }
         let items = i32::try_from(facts.items.len()).unwrap_or(0);
-        let height = self.px(84.0) + row * items + self.px(36.0);
+        let notes = i32::try_from(facts.quality.lines.len()).unwrap_or(0);
+        let note_h = if notes > 0 {
+            self.px(18.0) * notes + self.px(16.0)
+        } else {
+            0
+        };
+        let height = self.px(84.0) + row * items + note_h + self.px(36.0);
         let rect = Rect {
             x: (w - width) / 2,
             y: (h - height) / 2,
@@ -876,6 +903,23 @@ impl Painter<'_> {
             }
             top += row;
         }
+        if notes > 0 {
+            // What the quality entry gives, below the entries.
+            self.fill(
+                Rect {
+                    x: left,
+                    y: top + self.px(2.0),
+                    w: rect.w - self.px(48.0),
+                    h: self.px(1.0).max(1),
+                },
+                color::BORDER,
+            );
+            let mut baseline = top + self.px(24.0);
+            for line in &facts.quality.lines {
+                self.text(left, baseline, line, 12.5, Weight::Regular, color::TEXT_2);
+                baseline += self.px(18.0);
+            }
+        }
         self.text(
             left,
             rect.y + rect.h - self.px(16.0),
@@ -942,11 +986,14 @@ fn elide(text: &str, max: usize) -> String {
     cut
 }
 
-/// The menu entries for a session: the quality only when sharing.
-pub(crate) fn items(sharing: bool) -> Vec<Item> {
+/// The menu entries for a session: the picture quality only when sharing or
+/// watching a shared screen.
+pub(crate) fn items(sharing: bool, watching: bool) -> Vec<Item> {
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
     if sharing {
         items.push(Item::Quality);
+    } else if watching {
+        items.push(Item::WatchQuality);
     }
     items.extend([
         Item::ShowPlayers,
@@ -958,6 +1005,65 @@ pub(crate) fn items(sharing: bool) -> Vec<Item> {
         Item::Quit,
     ]);
     items
+}
+
+/// The lines under the menu for a viewer: what it gets now and why.
+pub(crate) fn viewer_note(view: &QualityView) -> QualityNote {
+    let received = match view.size {
+        Some((_, height)) if view.fps > 0.0 => format!(
+            "{height}p \u{b7} {:.0} fps \u{b7} {:.1} Mb/s",
+            view.fps, view.mbps
+        ),
+        _ => "esperando la imagen\u{2026}".to_owned(),
+    };
+    let unavailable = view.supported == Some(false);
+    let state = view.state;
+    let why = if unavailable {
+        "El anfitri\u{f3}n usa una versi\u{f3}n anterior"
+    } else if state.is_some_and(|s| s.limited) {
+        "El anfitri\u{f3}n no puede enviar el flujo ligero ahora"
+    } else if view.supported == Some(true) && !view.acked {
+        "Avisando al anfitri\u{f3}n\u{2026}"
+    } else {
+        match (view.pref, state.map(|s| s.stream)) {
+            (Preference::Max, _) => "Siempre el flujo principal",
+            (Preference::Saver, _) => "Flujo ligero: menos datos, las mismas im\u{e1}genes por segundo",
+            (Preference::Auto, Some(Which::Low)) => "Tu conexi\u{f3}n va justa: flujo ligero por ahora",
+            (Preference::Auto, _) => "Se ajusta a tu conexi\u{f3}n",
+        }
+    };
+    QualityNote {
+        unavailable,
+        lines: vec![format!("Recibes {received}"), why.to_owned()],
+    }
+}
+
+/// The lines under the host's menu: what each viewer gets.
+pub(crate) fn host_note(viewers: &[ViewerQuality]) -> QualityNote {
+    const SHOWN: usize = 3;
+    let mut lines: Vec<String> = viewers
+        .iter()
+        .take(SHOWN)
+        .map(|v| {
+            let name = elide(&v.name, 16);
+            if !v.supported {
+                return format!("{name}: versi\u{f3}n anterior, sin elecci\u{f3}n");
+            }
+            let stream = if v.stream == Which::Low {
+                "flujo ligero"
+            } else {
+                "flujo principal"
+            };
+            format!("{name}: {} \u{b7} {stream}", v.pref.label())
+        })
+        .collect();
+    if viewers.len() > SHOWN {
+        lines.push(format!("y {} m\u{e1}s", viewers.len() - SHOWN));
+    }
+    QualityNote {
+        unavailable: false,
+        lines,
+    }
 }
 
 /// The quality after `quality`, going `forward` or back (wrapping).
@@ -996,13 +1102,14 @@ mod tests {
             ],
             speeds: Vec::new(),
             settings: Settings::default(),
-            items: items(false),
+            items: items(false, false),
             menu: None,
             fullscreen: false,
             paused: false,
             fresh: true,
             controllers: Some(vec!["DualSense".into()]),
             nerd: None,
+            quality: QualityNote::default(),
         }
     }
 
@@ -1056,6 +1163,32 @@ mod tests {
         assert_eq!(ping_colour(400), color::DANGER);
         assert_eq!(elide("Mario Kart Super Circuit", 10), "Mario Kar…");
         assert_eq!(next_quality(Quality::Auto, false), Quality::Low);
+        // A viewer sees what it gets, and why.
+        let view = QualityView {
+            pref: Preference::Auto,
+            supported: Some(true),
+            acked: true,
+            size: Some((1280, 720)),
+            fps: 59.8,
+            mbps: 4.14,
+            ..QualityView::default()
+        };
+        let note = viewer_note(&view);
+        assert_eq!(note.lines[0], "Recibes 720p · 60 fps · 4.1 Mb/s");
+        assert!(!note.unavailable);
+        let old = viewer_note(&QualityView {
+            supported: Some(false),
+            ..view
+        });
+        assert!(old.unavailable);
+        assert_eq!(old.lines[1], "El anfitrión usa una versión anterior");
+        assert_eq!(
+            viewer_note(&QualityView::default()).lines[0],
+            "Recibes esperando la imagen…"
+        );
+        assert_eq!(items(false, true)[3], Item::WatchQuality);
+        assert_eq!(items(true, false)[3], Item::Quality);
+        assert!(!items(false, false).contains(&Item::WatchQuality));
         assert_eq!(next_quality(Quality::Low, true), Quality::Auto);
     }
 
