@@ -988,7 +988,7 @@ async fn a_real_queue_reaches_the_owner() {
             panic!("no report");
         };
         let parsed: overlan_diag::Report = ok(serde_json::from_str(&json));
-        println!(
+        eprintln!(
             "stored {} ({:?}) game {:?}: {} bytes of document, {} of dump, service facts: {}",
             info.id,
             info.kind,
