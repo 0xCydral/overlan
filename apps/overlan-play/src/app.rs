@@ -67,6 +67,8 @@ const ICON: &[u8] = include_bytes!("../../../assets/icon/overlan-64.rgba");
 /// Falling this many frames behind (a stall, a dragged window) resets the
 /// clock instead of fast-forwarding to catch up.
 const MAX_BEHIND: u32 = 5;
+/// The most characters of a report of a problem.
+const MAX_REPORT_CHARS: usize = 200;
 /// Initial window scale of the game's native resolution.
 const INITIAL_SCALE: f64 = 3.0;
 /// The first window fits common screens (logical pixels).
@@ -151,6 +153,8 @@ pub(crate) struct App {
     /// Measures the session for its diagnostic report; none unless the
     /// member allows diagnostics (see `diag.rs`).
     diag: Option<diag::Recorder>,
+    /// What the player is writing on the report page.
+    report_text: String,
 }
 
 /// Frames run and the time they took, logged every few seconds; and this
@@ -314,6 +318,7 @@ impl App {
             error: None,
             quality_script: (quality_script(), Instant::now(), 0),
             diag: diag::Recorder::from_env(),
+            report_text: String::new(),
         }
     }
 
@@ -699,8 +704,6 @@ impl App {
 
     fn update_overlay(&mut self, window: &OsWindow, now: Instant) -> bool {
         let size = window.inner_size();
-        let sharing = self.session.shares();
-        let watching = self.session.watches();
         let nerd = if self.settings.nerd {
             if self.nerd.due(now) {
                 let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
@@ -741,7 +744,7 @@ impl App {
             players: self.session.players(),
             speeds: self.session.speeds(),
             settings: self.settings.clone(),
-            items: overlay::items(sharing, watching),
+            items: self.menu_items(),
             menu: self.menu,
             fullscreen: window.fullscreen().is_some(),
             paused: self.menu.is_some() && self.session.can_pause(),
@@ -767,6 +770,7 @@ impl App {
             } else {
                 QualityNote::default()
             },
+            report: self.report_text.clone(),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -807,9 +811,53 @@ impl App {
         navs
     }
 
+    /// The menu's entries: "Report a problem" only when diagnostics are on.
+    fn menu_items(&self) -> Vec<Item> {
+        overlay::items(self.session.shares(), self.session.watches(), self.diag.is_some())
+    }
+
+    /// Queues what the player wrote on the report page and leaves it.
+    fn send_report(&mut self) {
+        let text = std::mem::take(&mut self.report_text);
+        if let Some(menu) = &mut self.menu {
+            menu.page = Page::Entries;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        let look = self.report_look();
+        let stats = self.audio.stats();
+        let insight = self.session.insight();
+        let Some(diag) = &mut self.diag else {
+            return;
+        };
+        match diag.problem(&text, &look, &insight, (stats.underruns, stats.breaks)) {
+            Ok(()) => self.overlay.toast(t(Key::ToastReportSent).to_owned()),
+            Err(error) => tracing::warn!(%error, "the report of a problem could not be queued"),
+        }
+    }
+
+    /// A key on the report page: letters are typed, Enter sends it.
+    fn type_report(&mut self, event: &KeyEvent) {
+        match event.physical_key {
+            PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => self.send_report(),
+            PhysicalKey::Code(KeyCode::Backspace) => {
+                self.report_text.pop();
+            }
+            _ => {
+                let typed = event.text.iter().flat_map(|text| text.chars());
+                for c in typed.filter(|c| !c.is_control()) {
+                    if self.report_text.chars().count() < MAX_REPORT_CHARS {
+                        self.report_text.push(c);
+                    }
+                }
+            }
+        }
+    }
+
     /// Carries out a menu command.
     fn navigate(&mut self, nav: Nav, event_loop: &ActiveEventLoop) {
-        let items = overlay::items(self.session.shares(), self.session.watches());
+        let items = self.menu_items();
         let Some(menu) = &mut self.menu else {
             if nav == Nav::Toggle {
                 self.input.release_keys();
@@ -839,6 +887,14 @@ impl App {
                     Nav::Accept => self.input.wizard_accept(),
                     Nav::Back | Nav::Toggle => self.input.wizard_cancel(),
                     Nav::Up | Nav::Down => {}
+                }
+                return;
+            }
+            Page::Report => {
+                match nav {
+                    Nav::Accept => self.send_report(),
+                    Nav::Back | Nav::Toggle => menu.page = Page::Entries,
+                    Nav::Up | Nav::Down | Nav::Left | Nav::Right => {}
                 }
                 return;
             }
@@ -984,6 +1040,12 @@ impl App {
                     menu.page = Page::Controls;
                 }
             }
+            Item::Report if nav == Nav::Accept => {
+                self.report_text.clear();
+                if let Some(menu) = &mut self.menu {
+                    menu.page = Page::Report;
+                }
+            }
             Item::PadSetup if nav == Nav::Accept => {
                 if let Some(menu) = &mut self.menu {
                     menu.page = Page::Pads;
@@ -992,7 +1054,7 @@ impl App {
                 }
             }
             Item::Quit if nav == Nav::Accept => event_loop.exit(),
-            Item::Resume | Item::Controls | Item::PadSetup | Item::Quit => {}
+            Item::Resume | Item::Controls | Item::Report | Item::PadSetup | Item::Quit => {}
         }
     }
 
@@ -1047,7 +1109,7 @@ impl App {
                 self.settings_changed();
             }
             Step::Menu => {
-                let items = overlay::items(self.session.shares(), self.session.watches());
+                let items = self.menu_items();
                 let selected = items
                     .iter()
                     .position(|i| matches!(i, Item::Quality | Item::WatchQuality))
@@ -1248,6 +1310,12 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if self.menu.as_ref().is_some_and(|menu| menu.page == Page::Report) {
+            if pressed {
+                self.type_report(event);
+            }
+            return;
         }
         if self.menu.is_some() {
             if pressed {

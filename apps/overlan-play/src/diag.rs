@@ -42,6 +42,10 @@ const EVERY: Duration = Duration::from_secs(5);
 const MAX_PINGS: usize = 720;
 /// Desyncs kept.
 const MAX_DESYNCS: usize = 8;
+/// The most characters of a player's description of a problem.
+const MAX_PROBLEM: usize = 300;
+/// How much of the log a report of a problem carries.
+const LOG_BYTES: u64 = 16 * 1024;
 
 /// What a report needs to know about the program right now, for a crash
 /// report written by a thread that cannot ask the player.
@@ -371,24 +375,52 @@ impl Recorder {
 
     /// Writes the summary of the session into the queue.
     pub(crate) fn finish(mut self, state: &Look, insight: &Insight, audio: (u64, u64)) {
-        let length = self.started.elapsed();
-        if length < SHORTEST || self.frames == 0 {
+        if self.started.elapsed() < SHORTEST || self.frames == 0 {
             return;
         }
+        let report = self.report(Kind::Session, state, insight, audio);
+        if let Err(error) = self.outbox.push(&report, None) {
+            tracing::warn!(%error, "the diagnostic report could not be queued");
+        }
+    }
+
+    /// Queues a report of a problem the player described, with the numbers
+    /// of the game so far and the end of the log.
+    pub(crate) fn problem(
+        &mut self,
+        description: &str,
+        state: &Look,
+        insight: &Insight,
+        audio: (u64, u64),
+    ) -> std::io::Result<()> {
+        let mut report = self.report(Kind::Problem, state, insight, audio);
+        let description: String = description.trim().chars().take(MAX_PROBLEM).collect();
+        report.problem = Some(scrub::text(&description));
+        report.log_tail = std::env::var_os(overlan_diag::ENV_LOG)
+            .and_then(|log| overlan_diag::log::tail(log.as_ref(), LOG_BYTES))
+            .map(|tail| scrub::text(&tail));
+        self.outbox.push(&report, None)
+    }
+
+    /// A report of `kind` with what this session measured so far.
+    fn report(&mut self, kind: Kind, state: &Look, insight: &Insight, audio: (u64, u64)) -> Report {
         self.add(insight, None);
-        let mut report = base(Kind::Session);
+        let mut report = base(kind);
         report.game.clone_from(&state.game);
         report.console.clone_from(&state.console);
         report.versions.core.clone_from(&state.core);
         report.machine.pads.clone_from(&state.pads);
-        if let Ok(notes) = NOTES.lock() {
-            report.desyncs.clone_from(&notes.desyncs);
-        }
+        let fallbacks = match NOTES.lock() {
+            Ok(notes) => {
+                report.desyncs.clone_from(&notes.desyncs);
+                notes.fallbacks.clone()
+            }
+            Err(_) => Vec::new(),
+        };
         let (median, low) = self.fps();
-        let fallbacks = NOTES.lock().map(|n| n.fallbacks.clone()).unwrap_or_default();
         report.session = Some(Session {
             mode: mode_name(insight.kind).to_owned(),
-            secs: u32::try_from(length.as_secs()).unwrap_or(u32::MAX),
+            secs: u32::try_from(self.started.elapsed().as_secs()).unwrap_or(u32::MAX),
             frames: self.frames,
             target_fps: state.target_fps as f32,
             fps_median: median,
@@ -408,9 +440,7 @@ impl Recorder {
             decoder: insight.watching.as_ref().and_then(|w| w.decoder.clone()),
             fallbacks,
         });
-        if let Err(error) = self.outbox.push(&report, None) {
-            tracing::warn!(%error, "the diagnostic report could not be queued");
-        }
+        report
     }
 
     /// The median frame rate and the rate of the slowest one per cent of
