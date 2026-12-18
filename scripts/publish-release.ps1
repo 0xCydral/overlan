@@ -252,6 +252,15 @@ if ($ArtifactsDir) {
     Copy-Item (Join-Path $download "setup\$SetupName") $SetupPath -Force
     Copy-Item (Join-Path $download "server\$ServerName") $ServerPath -Force
     Copy-Item (Join-Path $download "linux\$LinuxName") $LinuxPath -Force
+    # The symbols stay on this PC only: they turn members' crash reports
+    # into files and lines.
+    $symbols = Join-Path $env:USERPROFILE ".overlan\symbols\$Tag"
+    try {
+        Run gh run download $runId --name overlan-symbols-windows-x86_64 --dir $symbols
+        Say "Symbols kept in $symbols"
+    } catch {
+        Write-Warning "The symbols of $Tag could not be downloaded: $_"
+    }
 }
 
 # A wrong build here would be signed and shipped to every PC.

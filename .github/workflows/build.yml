@@ -58,6 +58,11 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
+      # Line tables go to separate PDB files (the programs stay as they
+      # are): the release script keeps them, so crash reports from members
+      # can be read back to a file and line.
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
       # Official Wintun release, pinned. The zip hash and the amd64 DLL hash
       # are both checked, and the DLL must carry a valid WireGuard signature.
       WINTUN_VERSION: "0.14.1"
@@ -117,3 +122,11 @@ jobs:
         with:
           name: Overlan-Setup
           path: dist/Overlan-Setup.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: overlan-symbols-windows-x86_64
+          path: |
+            target/release/overlan.pdb
+            target/release/overlan_service.pdb
+            target/release/overlan_play.pdb
+          if-no-files-found: error
