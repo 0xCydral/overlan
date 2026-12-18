@@ -70,8 +70,11 @@ const LOW_IDLE: Duration = Duration::from_secs(5);
 const KEY_SETTLE: Duration = Duration::from_secs(1);
 /// After exact RGB gives way to H.264, pictures stay on H.264 this many
 /// times (half a second at 60 Hz): a noisy scene must not cause repeated
-/// key picture bursts.
+/// key picture bursts. Each further miss in a row doubles the wait, up to
+/// [`EXACT_COOLDOWN_MAX`]: a probe costs the game's thread time, and a 3D
+/// scene that never fits should not pay for it twice a second.
 const EXACT_COOLDOWN: u32 = 30;
+const EXACT_COOLDOWN_MAX: u32 = 240;
 
 #[derive(Debug)]
 struct Viewer {
@@ -189,6 +192,8 @@ pub(crate) struct ShareHost {
     probe_limit: Duration,
     /// Pictures to stay on H.264 before trying exact RGB again.
     exact_cooldown: u32,
+    /// Exact RGB probes that failed in a row.
+    exact_misses: u32,
     /// An exact RGB picture went out: the next H.264 one is a key picture.
     exact_idr: bool,
     /// Whether viewers need to hear who is in the room again.
@@ -270,6 +275,12 @@ fn thin_by(fps: f64) -> u32 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a small positive ratio
     let every = (fps / SCREEN_HZ - SCREEN_SLACK).ceil().max(1.0) as u32;
     every.min(4)
+}
+
+/// How many pictures stay on H.264 after `misses` earlier failed probes in a
+/// row (and this one).
+fn exact_cooldown(misses: u32) -> u32 {
+    (EXACT_COOLDOWN << misses.min(3)).min(EXACT_COOLDOWN_MAX)
 }
 
 /// What a picture of `frame` looks like on the wire: its size (`mask`ed) and
@@ -359,6 +370,7 @@ impl ShareHost {
             rates: Rates::default(),
             probe_limit: exact::PROBE_LIMIT,
             exact_cooldown: 0,
+            exact_misses: 0,
             exact_idr: false,
             roster_dirty: false,
             stream: (0, Instant::now(), None),
@@ -1456,9 +1468,11 @@ impl ShareHost {
         let begun = Instant::now();
         let Some(bytes) = exact::encode_within(frame, exact::budget(bps), self.probe_limit) else {
             self.figures.fallbacks += 1;
-            self.exact_cooldown = EXACT_COOLDOWN;
+            self.exact_cooldown = exact_cooldown(self.exact_misses);
+            self.exact_misses = self.exact_misses.saturating_add(1);
             return false;
         };
+        self.exact_misses = 0;
         self.figures.encode.add(begun.elapsed());
         // Independent of every picture before it: it serves a key or a
         // recovery request too.
@@ -1902,6 +1916,12 @@ impl Drop for ShareHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_exact_probes_back_off_to_four_seconds() {
+        let waits: Vec<u32> = (0..6).map(exact_cooldown).collect();
+        assert_eq!(waits, [30, 60, 120, 240, 240, 240]);
+    }
 
     #[test]
     fn a_fast_game_sends_only_what_a_screen_shows() {

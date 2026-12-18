@@ -38,6 +38,9 @@ pub(super) fn encode_within(frame: &Frame, limit: usize, probe: Duration) -> Opt
     if frame.pixels.len() != dimensions(frame.width, frame.height)? {
         return None;
     }
+    if too_colourful(frame) {
+        return None;
+    }
     let mut palette = Vec::with_capacity(COLORS);
     let mut runs = Vec::with_capacity(limit);
     let mut previous = &[][..];
@@ -108,6 +111,29 @@ pub(super) fn encode_within(frame: &Frame, limit: usize, probe: Duration) -> Opt
     }
     out.extend_from_slice(&runs);
     Some(out)
+}
+
+/// A sparse look across the whole picture (every 8th row, every 7th pixel):
+/// a shaded 3D scene shows more colours than one palette holds within a few
+/// dozen samples. Rejecting it here costs microseconds, where the full probe
+/// could spend its whole time budget on flat rows before the first busy one.
+fn too_colourful(frame: &Frame) -> bool {
+    let mut seen = [0u32; COLORS];
+    let mut count = 0;
+    for row in frame.pixels.chunks_exact(frame.width as usize).step_by(8) {
+        for &pixel in row.iter().step_by(7) {
+            let rgb = pixel & 0x00ff_ffff;
+            if seen[..count].contains(&rgb) {
+                continue;
+            }
+            if count == COLORS {
+                return true;
+            }
+            seen[count] = rgb;
+            count += 1;
+        }
+    }
+    false
 }
 
 /// Decode into the viewer's spare display buffer. Discard it on failure.
@@ -185,4 +211,41 @@ pub(super) fn decode(bytes: &[u8], width: u16, height: u16, target: &mut Frame) 
     target.width = width.into();
     target.height = height.into();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::needless_update)] // the integration tests' Frame has more fields
+    fn frame(width: u32, height: u32, pixel: impl Fn(u32, u32) -> u32) -> Frame {
+        Frame {
+            width,
+            height,
+            pixels: (0..width * height).map(|i| pixel(i % width, i / width)).collect(),
+            ..Frame::default()
+        }
+    }
+
+    #[test]
+    fn a_shaded_scene_is_turned_down_before_the_probe() {
+        // Flat rows on top, a smooth gradient below: the full probe would
+        // copy the flat rows first.
+        let scene = frame(320, 240, |x, y| if y < 120 { 0 } else { (x * 3) << 8 | y });
+        assert!(too_colourful(&scene));
+        assert_eq!(encode_within(&scene, MAX_BYTES, Duration::MAX), None);
+    }
+
+    #[test]
+    fn pixel_art_passes_the_look_and_round_trips() -> Result<(), &'static str> {
+        let art = frame(256, 224, |x, y| {
+            [0x0000_0000, 0x00ff_ffff, 0x00d8_2800, 0x0000_58f8][((x / 16 + y / 16) % 4) as usize]
+        });
+        assert!(!too_colourful(&art));
+        let bytes = encode_within(&art, MAX_BYTES, Duration::MAX).ok_or("four colours fit")?;
+        let mut shown = Frame::default();
+        assert!(decode(&bytes, 256, 224, &mut shown));
+        assert_eq!(shown.pixels, art.pixels);
+        Ok(())
+    }
 }
