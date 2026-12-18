@@ -409,8 +409,12 @@ impl Rollback {
 
     /// The game is over for this PC: it stands still and says why.
     pub(super) fn end_game(&mut self, status: Status) {
-        tracing::warn!(?status, "the game is over for this PC");
-        self.over = Some(status);
+        // The first reason stands: a PC that was dropped is not also
+        // "left behind by the host" a moment later.
+        if self.over.is_none() {
+            tracing::warn!(?status, "the game is over for this PC");
+            self.over = Some(status);
+        }
     }
 
     /// A game of three or more cannot go on without its host: the guests
