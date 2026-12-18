@@ -97,8 +97,26 @@ impl Outbox {
             let _ = fs::remove_file(self.dir.join(format!("{stem}.dmp")));
         }
         written?;
+        if report.kind == ReportKind::Session
+            && let Some(path) = self.last_session_path()
+        {
+            // Only a copy for a later "report a problem": a failure costs nothing.
+            let _ = write_atomic(&path, &json);
+        }
         self.prune();
         Ok(())
+    }
+
+    /// Where the newest session summary is kept after it was sent (beside
+    /// the queue, not in it).
+    fn last_session_path(&self) -> Option<PathBuf> {
+        Some(self.dir.parent()?.join("last-session.json"))
+    }
+
+    /// The newest session summary, whether or not it was sent already: a
+    /// report of a problem carries it.
+    pub fn last_session(&self) -> Option<Report> {
+        serde_json::from_slice(&fs::read(self.last_session_path()?).ok()?).ok()
     }
 
     /// The reports waiting, oldest first.
@@ -251,7 +269,7 @@ mod tests {
     fn temp(name: &str) -> Outbox {
         let dir = std::env::temp_dir().join(format!("overlan-outbox-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        Outbox::new(dir)
+        Outbox::new(dir.join("outbox"))
     }
 
     fn report(kind: ReportKind, created: u64) -> Report {
@@ -259,6 +277,24 @@ mod tests {
             created,
             ..Report::new(kind)
         }
+    }
+
+    #[test]
+    fn the_newest_session_is_kept_after_it_is_sent() {
+        let outbox = temp("last");
+        assert_eq!(outbox.last_session(), None);
+        let mut session = report(ReportKind::Session, now_unix());
+        session.game = "Contra".into();
+        outbox.push(&session, None).unwrap_or_else(|e| panic!("{e}"));
+        for entry in outbox.entries() {
+            outbox.remove(&entry);
+        }
+        assert_eq!(outbox.last_session(), Some(session));
+        // A crash report does not replace it.
+        outbox
+            .push(&report(ReportKind::Crash, now_unix()), None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(outbox.last_session().map(|r| r.game), Some("Contra".into()));
     }
 
     #[test]

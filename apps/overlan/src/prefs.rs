@@ -27,6 +27,11 @@ pub(crate) struct Prefs {
     pub(crate) play_picked: bool,
     /// Fetch cover art for the games (only their names go out).
     pub(crate) covers: bool,
+    /// Overlan Play and the app send diagnostics (summaries of games,
+    /// crashes) to the network's owner.
+    pub(crate) diagnostics: bool,
+    /// The one-time notice about diagnostics was seen.
+    pub(crate) diagnostics_noticed: bool,
 }
 
 impl Default for Prefs {
@@ -37,6 +42,8 @@ impl Default for Prefs {
             games_dir: None,
             play_picked: false,
             covers: true,
+            diagnostics: true,
+            diagnostics_noticed: false,
         }
     }
 }
@@ -104,6 +111,8 @@ mod tests {
             games_dir: Some(PathBuf::from("games")),
             play_picked: true,
             covers: false,
+            diagnostics: false,
+            diagnostics_noticed: true,
         };
         prefs.save_to(&path).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(Prefs::load_from(&path), prefs);

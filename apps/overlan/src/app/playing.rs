@@ -486,6 +486,7 @@ impl App {
             launch::Player {
                 name: &me,
                 lang: self.lang,
+                diagnostics: self.prefs.diagnostics,
             },
         ) {
             Ok(child) => child,
@@ -548,6 +549,7 @@ impl App {
             launch::Player {
                 name: &me,
                 lang: self.lang,
+                diagnostics: self.prefs.diagnostics,
             },
         ) {
             Ok(child) => {

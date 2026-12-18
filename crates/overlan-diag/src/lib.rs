@@ -14,6 +14,7 @@
 
 #[cfg(windows)]
 pub mod crash;
+pub mod log;
 mod outbox;
 pub mod pack;
 mod report;

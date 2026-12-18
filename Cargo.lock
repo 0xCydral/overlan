@@ -3676,6 +3676,7 @@ dependencies = [
  "iced",
  "iced_runtime",
  "image",
+ "overlan-diag",
  "overlan-ipc",
  "overlan-lobby",
  "overlan-ui",

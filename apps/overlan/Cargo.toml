@@ -16,6 +16,7 @@ workspace = true
 overlan-ipc.workspace = true
 overlan-ui.workspace = true
 overlan-lobby.workspace = true
+overlan-diag.workspace = true
 overlan-update = { workspace = true, features = ["http"] }
 iced.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }

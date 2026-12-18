@@ -70,6 +70,7 @@ fn snapshot(status: Status) -> Snapshot {
         network_name: Some("Viernes de juegos".into()),
         me: Some(me()),
         transport: (status == Status::Connected).then_some(Transport::Udp),
+        reports: false,
         server_quality: Quality {
             rtt_ms: Some(38),
             loss_pct: Some(0),

@@ -181,7 +181,7 @@ fn write(setup: &Setup) {
     report.log_tail = setup
         .log
         .as_deref()
-        .and_then(|log| tail(log))
+        .and_then(|log| crate::log::tail(log, LOG_TAIL))
         .map(|t| scrub::text(&t));
     let _ = setup.outbox.push(&report, dump.as_deref());
 }
@@ -270,41 +270,14 @@ fn minidump(exception: *mut EXCEPTION_POINTERS) -> Option<Vec<u8>> {
     bytes
 }
 
-/// The end of a log file, from a line start.
-fn tail(path: &std::path::Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL))).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let text = if len > LOG_TAIL {
-        text.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        &text
-    };
-    Some(text.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn an_exception_is_named_and_a_log_is_cut_from_a_line_start() {
-        let dir = std::env::temp_dir().join(format!("overlan-diag-crash-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("log.txt");
-        let lines: String = (0..4000).map(|n| format!("line number {n}\n")).collect();
-        std::fs::write(&log, &lines).unwrap();
-        let cut = tail(&log).unwrap();
-        assert!(cut.len() <= LOG_TAIL as usize);
-        assert!(cut.starts_with("line number"));
-        assert!(cut.ends_with("3999\n"));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn addresses_are_named_by_their_module_and_offset() {
         assert!(module_offset(1).starts_with("0x"));
-        let here = module_offset(tail as fn(&std::path::Path) -> Option<String> as usize);
+        let here = module_offset(describe as fn(*mut EXCEPTION_POINTERS, &mut Crash) as usize);
         assert!(here.contains("+0x"), "{here}");
     }
 }

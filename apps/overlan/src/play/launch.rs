@@ -76,6 +76,9 @@ pub(crate) struct Player<'a> {
     pub(crate) name: &'a str,
     /// The app's language: the player shows its overlay in it.
     pub(crate) lang: Lang,
+    /// The member lets Overlan Play queue diagnostic reports for the
+    /// network's owner.
+    pub(crate) diagnostics: bool,
 }
 
 /// The environment variable that tells Overlan Play which language to use.
@@ -182,7 +185,7 @@ pub(crate) fn start(
 ) -> io::Result<Child> {
     fs::create_dir_all(data.join("system"))?;
     tracing::info!(game = %game.title, ?way, "starting Overlan Play");
-    spawn(program, data, arguments(data, game, way, player), player.lang)
+    spawn(program, data, arguments(data, game, way, player), player)
 }
 
 /// Starts the player to watch the screen shared from `address` (no game
@@ -206,7 +209,7 @@ pub(crate) fn watch(
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
-    spawn(program, data, args, player.lang)
+    spawn(program, data, args, player)
 }
 
 /// The arguments to share the window of `program` (an emulator of its own,
@@ -256,23 +259,33 @@ pub(crate) fn share_program(
         player,
         data,
         share_program_arguments(data, game, program, program_args, me),
-        me.lang,
+        me,
     )
 }
 
-fn spawn(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang) -> io::Result<Child> {
+fn spawn(program: &Path, data: &Path, args: Vec<OsString>, me: Player<'_>) -> io::Result<Child> {
     let logs = data.join("logs");
     fs::create_dir_all(&logs)?;
     let log = File::create(logs.join("overlan-play.log"))?;
-    command(player, data, args, lang).stderr(log).spawn()
+    command(program, data, args, me.lang, me.diagnostics)
+        .stderr(log)
+        .spawn()
 }
 
 /// The player's command line and environment.
-fn command(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang) -> Command {
+fn command(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang, diagnostics: bool) -> Command {
     let mut command = Command::new(player);
+    command.args(args).env(LANGUAGE_VARIABLE, lang.code());
+    if diagnostics {
+        // Variables, like the language: an older player ignores them.
+        command
+            .env(
+                overlan_diag::ENV_DIR,
+                overlan_diag::Outbox::in_data_dir(data).dir(),
+            )
+            .env(overlan_diag::ENV_LOG, data.join("logs").join("overlan-play.log"));
+    }
     command
-        .args(args)
-        .env(LANGUAGE_VARIABLE, lang.code())
         // A folder of the user's, never Overlan's own under Program Files:
         // cores that write next to the working directory would fail there.
         .current_dir(data)
@@ -303,12 +316,19 @@ mod tests {
     const ME: Player<'static> = Player {
         name: "Jean",
         lang: Lang::En,
+        diagnostics: false,
     };
 
     #[test]
     fn the_player_is_told_the_apps_language_in_its_environment() {
         for lang in Lang::ALL {
-            let command = command(Path::new("overlan-play"), Path::new("data"), Vec::new(), lang);
+            let command = command(
+                Path::new("overlan-play"),
+                Path::new("data"),
+                Vec::new(),
+                lang,
+                false,
+            );
             let value = command
                 .get_envs()
                 .find(|(name, _)| *name == "OVERLAN_LANG")
@@ -319,6 +339,34 @@ mod tests {
         // Never as an option: an older player rejects options it does not know.
         let args = text(&arguments(Path::new("data"), &game(), Way::Alone, ME));
         assert!(!args.iter().any(|a| a == "--lang"));
+    }
+
+    #[test]
+    fn the_player_queues_reports_only_when_the_member_allows_it() {
+        let var = |command: &Command, name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        let off = command(
+            Path::new("overlan-play"),
+            Path::new("data"),
+            Vec::new(),
+            Lang::En,
+            false,
+        );
+        assert_eq!(var(&off, "OVERLAN_DIAG_DIR"), None);
+        let on = command(
+            Path::new("overlan-play"),
+            Path::new("data"),
+            Vec::new(),
+            Lang::En,
+            true,
+        );
+        assert!(var(&on, "OVERLAN_DIAG_DIR").is_some_and(|dir| dir.ends_with("outbox")));
+        assert!(var(&on, "OVERLAN_DIAG_LOG").is_some_and(|log| log.ends_with("overlan-play.log")));
     }
 
     #[test]

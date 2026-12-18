@@ -16,6 +16,7 @@ pub(crate) mod onboarding;
 pub(crate) mod palette;
 pub(crate) mod play;
 pub(crate) mod removed;
+pub(crate) mod reports;
 pub(crate) mod settings;
 pub(crate) mod shell;
 pub(crate) mod unavailable;

@@ -117,6 +117,7 @@ pub(crate) const fn failure_key(code: FailureCode) -> Key {
         FailureCode::NoUpdate => Key::FailNoUpdate,
         FailureCode::UpdateFailed => Key::FailUpdateFailed,
         FailureCode::Busy => Key::FailBusy,
+        FailureCode::Unsupported => Key::FailUnsupported,
         FailureCode::Internal => Key::FailInternal,
     }
 }
@@ -890,6 +891,106 @@ catalog! {
     LibraryScanning => ("Looking for games\u{2026}", "Buscando juegos\u{2026}"),
     PlayNeedsConnection => ("Connect to play with friends.", "Con\u{e9}ctate para jugar con amigos."),
     UpdatesNotes => ("What's new in {version}", "Novedades de {version}"),
+
+    // Diagnostic reports
+    FailUnsupported => (
+        "Your network's server can't take reports yet. Ask its owner to update it.",
+        "El servidor de tu red todav\u{ed}a no recibe informes. P\u{ed}dele al due\u{f1}o que lo actualice."
+    ),
+    DiagSection => ("Diagnostics", "Diagn\u{f3}sticos"),
+    DiagToggle => ("Send diagnostics to the network's owner", "Enviar diagn\u{f3}sticos al due\u{f1}o de la red"),
+    DiagToggleHelp => (
+        "Overlan Play sends your network's owner a summary of each game and, if it crashes, a crash report, so they can fix problems. They hold numbers and errors, never your game, screen, voice or chats. They are sent when no game is running.",
+        "Overlan Play env\u{ed}a al due\u{f1}o de tu red un resumen de cada partida y, si falla, un informe del fallo, para que pueda arreglar problemas. Solo llevan n\u{fa}meros y errores, nunca tu juego, tu pantalla, tu voz ni tus chats. Se env\u{ed}an cuando no hay ninguna partida en curso."
+    ),
+    DiagNotice => (
+        "Diagnostics are sent to your network's owner to fix problems.",
+        "Los diagn\u{f3}sticos se env\u{ed}an al due\u{f1}o de tu red para arreglar problemas."
+    ),
+    DiagNoticeOk => ("Got it", "Entendido"),
+    DiagNoticeOff => ("Turn off", "Desactivar"),
+    ReportProblem => ("Report a problem", "Reportar problema"),
+    ReportProblemHelp => (
+        "Say in one line what went wrong. The summary of your last game and the end of the log go with it, to your network's owner.",
+        "Cuenta en una l\u{ed}nea qu\u{e9} fall\u{f3}. Se adjuntan el resumen de tu \u{fa}ltima partida y el final del registro, y le llegan al due\u{f1}o de tu red."
+    ),
+    ReportProblemPlaceholder => ("What went wrong?", "\u{bf}Qu\u{e9} fall\u{f3}?"),
+    ReportProblemSend => ("Send report", "Enviar informe"),
+    ReportQueued => (
+        "Report ready. It reaches your network's owner shortly.",
+        "Informe listo. Le llega al due\u{f1}o de tu red en breve."
+    ),
+    AdminReports => ("Reports", "Informes"),
+    AdminReportsText => (
+        "What your members' computers sent to help fix problems. Only you can read them; the server keeps them for 30 days.",
+        "Lo que enviaron los equipos de tus miembros para ayudar a arreglar problemas. Solo t\u{fa} puedes leerlos; el servidor los guarda 30 d\u{ed}as."
+    ),
+    ReportsEmpty => ("No reports yet", "Todav\u{ed}a no hay informes"),
+    ReportsEmptyText => (
+        "Game summaries and crash reports from your members show up here.",
+        "Aqu\u{ed} aparecen los res\u{fa}menes de partidas y los informes de fallos de tus miembros."
+    ),
+    ReportsMore => ("Show more", "Mostrar m\u{e1}s"),
+    ReportsOpen => ("Open", "Abrir"),
+    ReportsBack => ("All reports", "Todos los informes"),
+    ReportsSave => ("Save to a folder", "Guardar en una carpeta"),
+    ReportSaved => ("Report saved", "Informe guardado"),
+    ReportUnreadable => (
+        "This report is from a newer version of Overlan and can't be shown here. Save it to read it.",
+        "Este informe es de una versi\u{f3}n m\u{e1}s nueva de Overlan y no se puede mostrar aqu\u{ed}. Gu\u{e1}rdalo para leerlo."
+    ),
+    ReportKindSession => ("Game", "Partida"),
+    ReportKindCrash => ("Crash", "Fallo"),
+    ReportKindProblem => ("Problem", "Problema"),
+    RdMember => ("Member", "Miembro"),
+    RdWhen => ("Received", "Recibido"),
+    RdKind => ("Kind", "Tipo"),
+    RdGame => ("Game", "Juego"),
+    RdConsole => ("Console", "Consola"),
+    RdProblem => ("Described", "Descripci\u{f3}n"),
+    RdCrash => ("Crash", "Fallo"),
+    RdCrashAt => ("{what} at {at}", "{what} en {at}"),
+    RdMessage => ("Message", "Mensaje"),
+    RdRan => ("Ran for", "Funcion\u{f3} durante"),
+    RdInDriver => ("Inside a video driver", "Dentro de un controlador de v\u{ed}deo"),
+    RdLastFps => ("Frame rate before", "Fotogramas por segundo antes"),
+    RdBacktrace => ("Backtrace", "Traza"),
+    RdMode => ("Played as", "Modo"),
+    RdLength => ("Length", "Duraci\u{f3}n"),
+    RdFps => ("Frame rate", "Fotogramas por segundo"),
+    RdFpsValue => (
+        "median {median}, slowest 1%: {low} (aimed at {target})",
+        "mediana {median}, el 1% m\u{e1}s lento: {low} (objetivo {target})"
+    ),
+    RdPlayer => ("Player", "Jugador"),
+    RdPing => ("ping {median} ms (worst {worst})", "ping {median} ms (peor {worst})"),
+    RdJitter => ("jitter {ms} ms", "variaci\u{f3}n {ms} ms"),
+    RdLoss => ("loss {permille} per thousand", "p\u{e9}rdida {permille} por mil"),
+    RdRollback => ("Rollback", "Rollback"),
+    RdRollbackValue => (
+        "{rewinds} rewinds, deepest {deepest} frames, {stalled} stalls, input delay {delay}",
+        "{rewinds} retrocesos, el m\u{e1}s hondo de {deepest} fotogramas, {stalled} esperas, retraso de entrada {delay}"
+    ),
+    RdAudio => ("Sound", "Sonido"),
+    RdAudioValue => ("{underruns} underruns, {breaks} breaks", "{underruns} cortes, {breaks} pausas"),
+    RdEncoder => ("Encoder", "Codificador"),
+    RdDecoder => ("Decoder", "Decodificador"),
+    RdFallbacks => ("Encoders that failed", "Codificadores que fallaron"),
+    RdDesync => ("Desync", "Desincronizaci\u{f3}n"),
+    RdDesyncValue => ("frame {frame} ({sums})", "fotograma {frame} ({sums})"),
+    RdOs => ("System", "Sistema"),
+    RdGpu => ("Graphics", "Gr\u{e1}ficos"),
+    RdPads => ("Controllers", "Mandos"),
+    RdFailedEncoders => ("Encoders that crashed", "Codificadores que se cayeron"),
+    RdVersions => ("Versions", "Versiones"),
+    RdVersionsValue => (
+        "player {play}, app {app}, core {core}",
+        "reproductor {play}, app {app}, n\u{fa}cleo {core}"
+    ),
+    RdService => ("Service", "Servicio"),
+    RdNatStrict => ("strict NAT", "NAT estricto"),
+    RdNatOpen => ("open NAT", "NAT abierto"),
+    RdLog => ("End of the log", "Final del registro"),
 }
 
 #[cfg(test)]
@@ -898,7 +999,7 @@ mod tests {
 
     use super::*;
 
-    const FAILURES: [FailureCode; 14] = [
+    const FAILURES: [FailureCode; 15] = [
         FailureCode::InvalidCode,
         FailureCode::CodeRejected,
         FailureCode::Unreachable,
@@ -912,6 +1013,7 @@ mod tests {
         FailureCode::NoUpdate,
         FailureCode::UpdateFailed,
         FailureCode::Busy,
+        FailureCode::Unsupported,
         FailureCode::Internal,
     ];
 
@@ -957,6 +1059,7 @@ mod tests {
             Key::ColumnPing,
             Key::NatEasy,
             Key::Seconds,
+            Key::RdRollback,
         ];
         for &key in Key::ALL {
             if !shared.contains(&key) {
