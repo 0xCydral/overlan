@@ -3793,6 +3793,7 @@ dependencies = [
 name = "overlan-ipc"
 version = "0.16.0"
 dependencies = [
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3919,6 +3920,7 @@ dependencies = [
  "if-addrs",
  "overlan-core",
  "overlan-crypto",
+ "overlan-diag",
  "overlan-ipc",
  "overlan-proto",
  "overlan-server",

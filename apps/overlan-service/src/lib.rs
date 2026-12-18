@@ -8,6 +8,7 @@ mod convert;
 mod ipc_server;
 mod lanes;
 pub mod platform;
+mod reports;
 pub mod runtime;
 pub mod store;
 pub mod updater;

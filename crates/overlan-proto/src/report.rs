@@ -286,6 +286,95 @@ impl ReportReply {
     }
 }
 
+/// A moment in UTC, to the second. Report ids carry one (see [`Utc::stamp`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Utc {
+    /// Year.
+    pub year: u32,
+    /// Month, 1 to 12.
+    pub month: u32,
+    /// Day, 1 to 31.
+    pub day: u32,
+    /// Hour, 0 to 23.
+    pub hour: u32,
+    /// Minute.
+    pub minute: u32,
+    /// Second.
+    pub second: u32,
+}
+
+impl Utc {
+    /// The moment `unix` seconds after 1970 (proleptic Gregorian calendar).
+    pub fn from_unix(unix: u64) -> Self {
+        let (days, secs) = (i64::try_from(unix / 86_400).unwrap_or(0), unix % 86_400);
+        // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        let part = |n: i64| u32::try_from(n).unwrap_or(0);
+        Self {
+            year: part(year),
+            month: part(month),
+            day: part(day),
+            hour: u32::try_from(secs / 3600).unwrap_or(0),
+            minute: u32::try_from(secs % 3600 / 60).unwrap_or(0),
+            second: u32::try_from(secs % 60).unwrap_or(0),
+        }
+    }
+
+    /// Seconds after 1970.
+    pub fn to_unix(self) -> Option<u64> {
+        let (year, month, day) = (i64::from(self.year), i64::from(self.month), i64::from(self.day));
+        let year = if month <= 2 { year - 1 } else { year };
+        let era = year.div_euclid(400);
+        let yoe = year - era * 400;
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let secs = i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second);
+        u64::try_from(days * 86_400 + secs).ok()
+    }
+
+    /// `YYYYMMDDTHHMMSSZ`, the stamp in report ids and file names.
+    pub fn stamp(self) -> String {
+        format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
+    /// The moment a [`Utc::stamp`] names.
+    pub fn from_stamp(stamp: &str) -> Option<Self> {
+        let number = |range: std::ops::Range<usize>| stamp.get(range)?.parse().ok();
+        (stamp.len() == 16 && stamp.as_bytes()[8] == b'T' && stamp.ends_with('Z')).then_some(())?;
+        Some(Self {
+            year: number(0..4)?,
+            month: number(4..6)?,
+            day: number(6..8)?,
+            hour: number(9..11)?,
+            minute: number(11..13)?,
+            second: number(13..15)?,
+        })
+    }
+}
+
+impl std::fmt::Display for Utc {
+    /// `2026-12-18 10:15:00 UTC`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+}
+
 /// Splits a report id into the member's node and the file stem
 /// (`<stamp>_<kind>[_<n>]`), or `None` when it is not one the server hands
 /// out. An id is never anything else than digits, a slash, and a name made of
@@ -434,6 +523,32 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn moments_round_trip_through_unix_time_and_stamps() {
+        assert_eq!(Utc::from_unix(0).stamp(), "19700101T000000Z");
+        assert_eq!(
+            Utc::from_unix(1_766_052_900).to_string(),
+            "2025-12-18 10:15:00 UTC"
+        );
+        for unix in [
+            0,
+            86_399,
+            951_782_400,
+            1_709_251_199,
+            1_766_052_900,
+            4_102_444_800,
+        ] {
+            let moment = Utc::from_unix(unix);
+            assert_eq!(moment.to_unix(), Some(unix));
+            assert_eq!(
+                Utc::from_stamp(&moment.stamp()).and_then(Utc::to_unix),
+                Some(unix)
+            );
+        }
+        assert_eq!(Utc::from_stamp("nonsense"), None);
+        assert_eq!(Utc::from_stamp("2026121XT101500Z"), None);
     }
 
     #[test]

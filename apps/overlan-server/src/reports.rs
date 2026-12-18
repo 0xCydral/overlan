@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use overlan_proto::NodeId;
 use overlan_proto::report::{
     MAX_REPORT_BYTES, REPORT_CHUNK, ReportEntry, ReportHeader, ReportKind, ReportReject, ReportReply,
-    ReportRequest, split_id,
+    ReportRequest, Utc, split_id,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -553,7 +553,7 @@ impl ReportStore {
                 folder
             }
         };
-        let stamp = stamp_of(at);
+        let stamp = Utc::from_unix(at).stamp();
         let kind = header.kind.slug();
         let mut stem = format!("{stamp}_{kind}");
         let mut copy = 0;
@@ -603,7 +603,10 @@ impl ReportStore {
             let reports = Self::reports_in(node, &folder);
             for report in &reports {
                 let stamp = report.stem.split('_').next().unwrap_or_default();
-                if unix_of(stamp).is_some_and(|at| at < oldest) {
+                if Utc::from_stamp(stamp)
+                    .and_then(Utc::to_unix)
+                    .is_some_and(|at| at < oldest)
+                {
                     report.remove();
                     dropped += 1;
                 }
@@ -707,7 +710,7 @@ fn entry_of(found: &Found) -> Option<ReportEntry> {
         id: found.id(),
         node: found.node,
         member: meta.member,
-        at: unix_of(stamp)?,
+        at: Utc::from_stamp(stamp)?.to_unix()?,
         kind,
         game: meta.game,
         summary_len: u32::try_from(fs::metadata(found.file("json.gz")).ok()?.len()).ok()?,
@@ -769,48 +772,6 @@ fn slug(name: &str) -> String {
     }
 }
 
-/// `YYYYMMDDTHHMMSSZ` for a Unix time in seconds.
-fn stamp_of(unix: u64) -> String {
-    let (days, secs) = (unix / 86_400, unix % 86_400);
-    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(0));
-    format!(
-        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-        secs / 3600,
-        secs % 3600 / 60,
-        secs % 60
-    )
-}
-
-/// The Unix time of a stamp made by [`stamp_of`].
-fn unix_of(stamp: &str) -> Option<u64> {
-    let number = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<i64>().ok();
-    let days = days_from_civil(number(0..4)?, number(4..6)?, number(6..8)?);
-    u64::try_from(days * 86_400 + number(9..11)? * 3600 + number(11..13)? * 60 + number(13..15)?).ok()
-}
-
-/// Days since 1970-01-01 of a civil date (proleptic Gregorian).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The civil date of a day count since 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,23 +790,6 @@ mod tests {
             summary_len: u32::try_from(summary).unwrap_or(0),
             dump_len: u32::try_from(dump).unwrap_or(0),
         }
-    }
-
-    #[test]
-    fn stamps_round_trip() {
-        assert_eq!(stamp_of(0), "19700101T000000Z");
-        assert_eq!(stamp_of(1_766_052_900), "20251218T101500Z");
-        for unix in [
-            0,
-            86_399,
-            951_782_400,
-            1_709_251_199,
-            1_766_052_900,
-            4_102_444_800,
-        ] {
-            assert_eq!(unix_of(&stamp_of(unix)), Some(unix));
-        }
-        assert_eq!(unix_of("nonsense"), None);
     }
 
     #[test]

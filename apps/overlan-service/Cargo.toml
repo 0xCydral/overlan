@@ -19,6 +19,7 @@ overlan-core.workspace = true
 overlan-tun.workspace = true
 overlan-sys.workspace = true
 overlan-ipc.workspace = true
+overlan-diag.workspace = true
 overlan-update = { workspace = true, features = ["http"] }
 sha2.workspace = true
 serde.workspace = true
