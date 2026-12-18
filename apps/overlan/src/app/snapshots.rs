@@ -63,7 +63,7 @@ fn me() -> SelfInfo {
     }
 }
 
-fn snapshot(status: Status) -> Snapshot {
+pub(super) fn snapshot(status: Status) -> Snapshot {
     Snapshot {
         service_version: "0.13.0".into(),
         status,
@@ -213,7 +213,7 @@ fn main_app(lang: Lang, members_count: usize) -> App {
     app_with(lang, Some(snapshot))
 }
 
-fn app_with(lang: Lang, snapshot: Option<Snapshot>) -> App {
+pub(super) fn app_with(lang: Lang, snapshot: Option<Snapshot>) -> App {
     let prefs = Prefs {
         language: Some(lang),
         ..Prefs::default()

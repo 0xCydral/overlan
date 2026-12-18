@@ -19,6 +19,11 @@ use super::{App, Message};
 use crate::action::Purpose;
 use crate::i18n::Key;
 
+/// How often the app looks at its queue of reports.
+pub(super) const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// How long to wait after the service said "not now" (a game is open, the
+/// server is busy): the game ends soon, and asking costs a message.
+const SOON: Duration = Duration::from_secs(30);
 /// How long to wait after a report could not be sent.
 const RETRY: Duration = Duration::from_secs(300);
 /// The most characters of a member's description of a problem.
@@ -42,7 +47,9 @@ pub(super) enum Outcome {
     Sent,
     /// It can never be sent (the service refused it as malformed).
     Refused,
-    /// Not now: try again later.
+    /// Not now (a game is open, the server is busy): try again soon.
+    Soon,
+    /// The server or the service failed: try again later.
     Later,
 }
 
@@ -56,11 +63,16 @@ impl Queue {
     }
 
     /// The oldest report to send now, if it is time and none is on its way.
-    fn take(&mut self, now: Instant) -> Option<(Outbox, Entry)> {
+    /// With `automatic` off (the member turned diagnostics off) only what the
+    /// member wrote themselves is sent, and the rest is thrown away.
+    fn take(&mut self, now: Instant, automatic: bool) -> Option<(Outbox, Entry)> {
         if self.busy.is_some() || now < self.next {
             return None;
         }
         let outbox = self.outbox.clone()?;
+        if !automatic {
+            outbox.discard_automatic();
+        }
         let Some(entry) = outbox.entries().into_iter().next() else {
             // Nothing waits: look again in a while.
             self.next = now + Duration::from_secs(30);
@@ -82,6 +94,7 @@ impl Queue {
                 }
                 self.next = now;
             }
+            Outcome::Soon => self.next = now + SOON,
             Outcome::Later => self.next = now + RETRY,
         }
     }
@@ -156,7 +169,7 @@ impl App {
         if !self.reports_may_go() {
             return Task::none();
         }
-        let Some((outbox, entry)) = self.reports.take(Instant::now()) else {
+        let Some((outbox, entry)) = self.reports.take(Instant::now(), self.prefs.diagnostics) else {
             return Task::none();
         };
         Task::perform(
@@ -191,6 +204,14 @@ impl App {
     /// The service answered for the report on its way.
     pub(super) fn report_answered(&mut self, outcome: Outcome) {
         self.reports.finished(outcome, Instant::now());
+    }
+
+    /// The member turned diagnostics off: what was collected for them is
+    /// thrown away now, not when the next report is due.
+    pub(super) fn diagnostics_off(&self) {
+        if let Some(outbox) = self.reports.outbox() {
+            outbox.discard_automatic();
+        }
     }
 
     /// The member's report of a problem goes into the queue.
@@ -296,25 +317,264 @@ mod tests {
         let dir = temp("queue");
         let mut queue = Queue::new(Some(&dir));
         let now = Instant::now();
-        assert!(queue.take(now).is_none(), "nothing waits");
+        assert!(queue.take(now, true).is_none(), "nothing waits");
         queue.push(&session("A")).unwrap_or_else(|e| panic!("{e}"));
         queue.next = now;
-        let Some((outbox, first)) = queue.take(now) else {
+        let Some((outbox, first)) = queue.take(now, true) else {
             panic!("a report waits");
         };
-        assert!(queue.take(now).is_none(), "one at a time");
+        assert!(queue.take(now, true).is_none(), "one at a time");
         let sent = upload(&outbox, &first).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((sent.id, sent.game.as_str()), (first.id, "A"));
         assert_eq!(sent.kind, ReportKind::Session);
 
         queue.finished(Outcome::Later, now);
-        assert!(queue.take(now).is_none(), "waits before trying again");
+        assert!(queue.take(now, true).is_none(), "waits before trying again");
         assert_eq!(outbox.entries().len(), 1, "kept");
 
         queue.next = now;
-        assert!(queue.take(now).is_some(), "again");
+        assert!(queue.take(now, true).is_some(), "again");
+        // "Not now" (a game is open) is asked again much sooner than a failure.
+        queue.finished(Outcome::Soon, now);
+        assert!(queue.take(now + Duration::from_secs(10), true).is_none());
+        assert!(queue.take(now + SOON + Duration::from_secs(1), true).is_some());
+
         queue.finished(Outcome::Sent, now);
         assert!(outbox.entries().is_empty(), "removed once sent");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the hand-over to the service, driven through the app itself ----
+
+    use futures::StreamExt;
+    use overlan_diag::now_unix;
+    use overlan_ipc::{Failure, FailureCode, Request, Response, ServiceMessage, Snapshot};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use crate::app::playing::Running;
+    use crate::app::snapshots::{app_with, snapshot};
+    use crate::ipc::{self, Handle};
+    use crate::play::settings::PlaySettings;
+    use crate::prefs::Prefs;
+
+    /// An app connected to a "service" the test plays, with its own queue.
+    struct Rig {
+        app: App,
+        service: UnboundedReceiver<Request>,
+        outbox: Outbox,
+        dir: PathBuf,
+    }
+
+    fn rig(name: &str, diagnostics: bool) -> Rig {
+        let dir = temp(name);
+        let prefs = Prefs {
+            diagnostics,
+            diagnostics_noticed: true,
+            ..Prefs::default()
+        };
+        let mut app = App::with(prefs, None, Some(dir.clone()), PlaySettings::default());
+        let mut connected: Snapshot = snapshot(Status::Connected);
+        connected.reports = true;
+        app.snapshot = Some(connected);
+        let (handle, service) = Handle::detached();
+        app.handle = Some(handle);
+        Rig {
+            app,
+            service,
+            outbox: Outbox::in_data_dir(&dir),
+            dir,
+        }
+    }
+
+    impl Rig {
+        /// Runs a task of the app until it has nothing more to say.
+        async fn messages(task: Task<Message>) -> Vec<Message> {
+            let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            while let Ok(Some(action)) = tokio::time::timeout(Duration::from_millis(400), stream.next()).await
+            {
+                if let iced_runtime::Action::Output(message) = action {
+                    out.push(message);
+                }
+            }
+            out
+        }
+
+        /// One tick of the app: the report it hands over, if any.
+        async fn tick(&mut self) -> Option<Request> {
+            let task = self.app.update(Message::ReportTick);
+            for message in Self::messages(task).await {
+                // The request's own timeout task is not waited for.
+                drop(self.app.update(message));
+            }
+            self.service.try_recv().ok()
+        }
+
+        /// The service answers a request.
+        fn answer(&mut self, request: &Request, response: Response) {
+            let message = ServiceMessage::Response {
+                id: request.id,
+                response,
+            };
+            drop(self.app.update(Message::Ipc(ipc::Event::Message(message))));
+            // The wait before the next attempt is not part of what is tested.
+            self.app.reports.next = Instant::now();
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn failure(code: FailureCode) -> Response {
+        Response::Error(Failure {
+            code,
+            detail: String::new(),
+        })
+    }
+
+    fn crash_report(game: &str) -> Report {
+        let mut report = Report::new(Kind::Crash);
+        report.game = game.to_owned();
+        report.created = now_unix();
+        report
+    }
+
+    #[tokio::test]
+    async fn a_report_leaves_the_queue_only_after_the_service_stored_it() {
+        let mut rig = rig("handoff", true);
+        let crash = crash_report("Zelda");
+        rig.outbox
+            .push(&crash, Some(b"MDMP dump"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let on_disk = rig.outbox.entries();
+
+        // Handed over once, with exactly what is on disk.
+        let request = rig.tick().await.unwrap_or_else(|| panic!("handed over"));
+        let overlan_ipc::RequestKind::SubmitReport { report } = &request.command else {
+            panic!("{:?}", request.command);
+        };
+        let loaded = rig.outbox.load(&on_disk[0]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.id, crash.id);
+        assert_eq!(report.json.as_bytes(), loaded.json.as_slice());
+        assert_eq!(report.dump, b"MDMP dump");
+        assert_eq!(report.game, "Zelda");
+        assert!(rig.tick().await.is_none(), "one at a time");
+        assert_eq!(
+            rig.outbox.entries().len(),
+            1,
+            "still queued while the service works"
+        );
+
+        // Not now (the server is busy, a game opened): it stays, and is tried again.
+        rig.answer(&request, failure(FailureCode::Busy));
+        assert_eq!(rig.outbox.entries().len(), 1);
+        let again = rig.tick().await.unwrap_or_else(|| panic!("tried again"));
+        rig.answer(&again, failure(FailureCode::Unreachable));
+        assert_eq!(rig.outbox.entries().len(), 1);
+
+        // Stored: only now it goes.
+        let third = rig.tick().await.unwrap_or_else(|| panic!("tried again"));
+        rig.answer(&third, Response::Ok);
+        assert_eq!(rig.outbox.entries(), Vec::new());
+        assert!(rig.tick().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_report_the_service_refuses_as_malformed_is_dropped_and_the_next_goes() {
+        let mut rig = rig("refused", true);
+        let (first, second) = (crash_report("A"), crash_report("B"));
+        rig.outbox.push(&first, None).unwrap_or_else(|e| panic!("{e}"));
+        rig.outbox.push(&second, None).unwrap_or_else(|e| panic!("{e}"));
+        let request = rig.tick().await.unwrap_or_else(|| panic!("handed over"));
+        rig.answer(&request, failure(FailureCode::InvalidInput));
+        assert_eq!(rig.outbox.entries().len(), 1);
+        assert!(rig.tick().await.is_some(), "the next one goes");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_handed_over_while_a_game_runs_or_the_server_cannot_take_it() {
+        let mut rig = rig("waits", true);
+        rig.outbox
+            .push(&crash_report("Zelda"), None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // A game started from the app is running.
+        let child = std::process::Command::new(std::env::current_exe().unwrap_or_default())
+            .arg("--list")
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        rig.app.running = Some(Running::new(child, "Zelda".into()));
+        assert!(rig.tick().await.is_none(), "a game runs");
+        assert_eq!(rig.outbox.entries().len(), 1);
+        rig.app.running = None;
+        // The server does not announce reports (an older one).
+        if let Some(snapshot) = rig.app.snapshot.as_mut() {
+            snapshot.reports = false;
+        }
+        assert!(rig.tick().await.is_none(), "the server does not take reports");
+        // Not connected to the network.
+        if let Some(snapshot) = rig.app.snapshot.as_mut() {
+            snapshot.reports = true;
+            snapshot.status = Status::Connecting;
+        }
+        assert!(rig.tick().await.is_none(), "not connected");
+        if let Some(snapshot) = rig.app.snapshot.as_mut() {
+            snapshot.status = Status::Connected;
+        }
+        assert!(rig.tick().await.is_some(), "now it goes");
+    }
+
+    #[tokio::test]
+    async fn turning_diagnostics_off_stops_and_throws_away_everything_automatic() {
+        let mut rig = rig("off", true);
+        rig.outbox
+            .push(&session("Contra"), None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        rig.outbox
+            .push(&crash_report("Zelda"), Some(b"dump"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut problem = Report::new(Kind::Problem);
+        problem.problem = Some("it froze".into());
+        rig.outbox.push(&problem, None).unwrap_or_else(|e| panic!("{e}"));
+
+        // From the settings toggle: at once, without waiting for a connection.
+        drop(rig.app.perform(crate::action::Action::SetDiagnostics(false)));
+        assert!(!rig.app.prefs.diagnostics);
+        let left = rig.outbox.entries();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].kind, Kind::Problem, "what the member wrote stays");
+        assert_eq!(rig.outbox.last_session(), None);
+
+        // A crash of the app written afterwards (its handler lives until the
+        // next start) is never sent.
+        rig.outbox
+            .push(&crash_report("App"), None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let request = rig.tick().await.unwrap_or_else(|| panic!("the problem goes"));
+        let overlan_ipc::RequestKind::SubmitReport { report } = &request.command else {
+            panic!("{:?}", request.command);
+        };
+        assert_eq!(report.kind, ReportKind::Problem);
+        rig.answer(&request, Response::Ok);
+        assert!(rig.tick().await.is_none());
+        assert_eq!(rig.outbox.entries(), Vec::new(), "the crash was thrown away too");
+    }
+
+    #[test]
+    fn the_one_time_notice_is_shown_once_and_can_turn_diagnostics_off() {
+        let mut app = app_with(crate::i18n::Lang::En, Some(snapshot(Status::Connected)));
+        app.prefs.diagnostics_noticed = false;
+        app.prefs.diagnostics = true;
+        // Got it: kept on, and the notice is gone for good.
+        drop(app.update(Message::DiagnosticsNotice(false)));
+        assert!(app.prefs.diagnostics_noticed && app.prefs.diagnostics);
+        // Turn off, from the notice.
+        app.prefs.diagnostics_noticed = false;
+        drop(app.update(Message::DiagnosticsNotice(true)));
+        assert!(app.prefs.diagnostics_noticed && !app.prefs.diagnostics);
     }
 }

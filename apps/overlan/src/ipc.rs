@@ -74,6 +74,15 @@ pub(crate) struct Handle {
     sender: mpsc::UnboundedSender<Request>,
 }
 
+#[cfg(test)]
+impl Handle {
+    /// A handle whose requests are read by the test instead of a service.
+    pub(crate) fn detached() -> (Self, mpsc::UnboundedReceiver<Request>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self { sender }, receiver)
+    }
+}
+
 impl Handle {
     /// Queues `request`. Returns `false` when the connection is gone.
     pub(crate) fn send(&self, request: Request) -> bool {
