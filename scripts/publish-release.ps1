@@ -164,7 +164,10 @@ if ($NotesFile) {
     $text = $Notes
 } else {
     $pattern = if ($Nightly) { '^v[0-9]+\.[0-9]+\.[0-9]+-nightly$' } else { '^v[0-9]+\.[0-9]+\.[0-9]+$' }
-    $previous = (Invoke-Git tag --merged HEAD --list 'v*' --sort=-v:refname) | Where-Object { $_ -cmatch $pattern } | Select-Object -First 1
+    $merged = Invoke-Git tag --merged HEAD --list 'v*' --sort=-v:refname
+    $previous = $merged | Where-Object { $_ -cmatch $pattern } | Select-Object -First 1
+    # The first Nightly lists what changed since the newest Stable.
+    if (-not $previous) { $previous = $merged | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1 }
     $range = if ($previous) { "$previous..HEAD" } else { 'HEAD' }
     $subjects = (Invoke-Git log $range --no-merges '--pretty=format:%s') | Where-Object { $_ -match '^(feat|fix)(\([^)]*\))?!?: ' }
     $text = ($subjects | ForEach-Object { '- ' + ($_ -replace '^[a-z]+(\([^)]*\))?!?: ', '') }) -join "`n"
@@ -260,7 +263,7 @@ if ($ArtifactsDir) {
     try {
         Run gh run watch $runId --exit-status | Out-Host
     } catch {
-        throw "The Build workflow failed. Inspect $ReleaseBranch at $Tag before retrying."
+        throw "The Build workflow failed. Fix the problem on $ReleaseBranch, then remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
     }
     Say 'Downloading the build artifacts'
     $download = Join-Path $OutDir 'artifacts'
@@ -274,7 +277,8 @@ if ($ArtifactsDir) {
 }
 
 # A wrong build here would be signed and shipped to every PC.
-$fileVersion = (Get-Item -LiteralPath $SetupPath).VersionInfo.FileVersion
+# Windows may pad the version with spaces or a fourth part.
+$fileVersion = "$((Get-Item -LiteralPath $SetupPath).VersionInfo.FileVersion)".Trim() -creplace '^(\d+\.\d+\.\d+)\.0$', '$1'
 if (-not $DryRun -and $fileVersion -cne $Version) {
     throw "$SetupName reports version $fileVersion, expected $Version."
 }

@@ -43,9 +43,22 @@ impl Files {
     }
 
     pub(super) fn channel(&self) -> UpdateChannel {
-        match fs::read(self.dir.join("channel")).as_deref() {
-            Ok(b"nightly") => UpdateChannel::Nightly,
-            _ => UpdateChannel::Stable,
+        let value = match fs::read(self.dir.join("channel")) {
+            Ok(value) => value,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "cannot read the update channel; using Stable");
+                }
+                return UpdateChannel::Stable;
+            }
+        };
+        match value.as_slice() {
+            b"nightly" => UpdateChannel::Nightly,
+            b"stable" => UpdateChannel::Stable,
+            _ => {
+                tracing::warn!("the saved update channel is damaged; using Stable");
+                UpdateChannel::Stable
+            }
         }
     }
 

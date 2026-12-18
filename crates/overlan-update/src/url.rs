@@ -27,7 +27,8 @@ impl UpdateChannel {
 }
 
 /// Checks that `url` is `https://github.com/Jchnc/overlan-releases/releases/
-/// download/v<version>/<file>.exe` with a plain file name: no query,
+/// download/v<version>/<file>.exe` (the tag ends in `-nightly` for the
+/// Nightly channel, and only for it) with a plain file name: no query,
 /// fragment, extra segments or escapes. Binding the tag to the manifest
 /// version stops a manifest for one release from pointing at another's file.
 pub(crate) fn check_installer_url(url: &str, version: Version, channel: UpdateChannel) -> Result<(), Error> {
