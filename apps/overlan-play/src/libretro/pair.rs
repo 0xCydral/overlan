@@ -420,6 +420,9 @@ pub(crate) struct DsPair {
     hash: [u8; 16],
     /// How the consoles took turns in the last [`REPORT_EVERY`] frames.
     report: Stats,
+    /// Test knob (`OVERLAN_PLAY_TEST_DS_HASH`): log the memory fingerprint
+    /// every this many frames (0: off), to compare PCs closely.
+    hash_every: u64,
 }
 
 impl std::fmt::Debug for DsPair {
@@ -491,6 +494,10 @@ impl DsPair {
             copies: copies.clone(),
             hash: [0; 16],
             report: Stats::default(),
+            hash_every: std::env::var("OVERLAN_PLAY_TEST_DS_HASH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         };
         for (index, name) in names.into_iter().enumerate() {
             let copy = copies.join(format!("melondsds_libretro-{}.dll", index + 1));
@@ -556,6 +563,10 @@ impl DsPair {
             sched.inputs.pop_front();
         }
         let view = sched.view;
+        if self.hash_every != 0 && frame.is_multiple_of(self.hash_every) {
+            let memory = sched.memory_fingerprint();
+            tracing::debug!(frame, memory = format_args!("{memory:032x}"), "DS memory");
+        }
         let picture = std::mem::take(&mut sched.fresh[view]).then(|| sched.pictures[view].clone());
         let audio = std::mem::take(&mut sched.audio);
         let geometry = sched.geometry.take();

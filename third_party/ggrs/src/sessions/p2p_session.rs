@@ -155,6 +155,9 @@ where
 
     /// With desync detection, the session will compare checksums for all peers to detect discrepancies / desyncs between peers
     desync_detection: DesyncDetection,
+    /// Overlan: never ask for a rewind when a player drops (see
+    /// `SessionBuilder::with_never_rewind`).
+    never_rewind: bool,
     /// Desync detection over the network
     local_checksum_history: HashMap<Frame, u128>,
     /// The last frame we sent a checksum for
@@ -174,6 +177,7 @@ impl<T: Config> P2PSession<T> {
         desync_detection: DesyncDetection,
         input_delay: usize,
         fps: usize,
+        never_rewind: bool,
     ) -> Self {
         // local connection status
         let mut local_connect_status = Vec::new();
@@ -228,6 +232,7 @@ impl<T: Config> P2PSession<T> {
             outgoing_local_inputs: BTreeMap::new(),
             last_sent_outgoing_input_frame: NULL_FRAME,
             desync_detection,
+            never_rewind,
             local_checksum_history: HashMap::new(),
             last_sent_checksum_frame: NULL_FRAME,
         }
@@ -763,7 +768,7 @@ impl<T: Config> P2PSession<T> {
                 // Overlan: `> last_frame + 1`, not `> last_frame`: at exactly
                 // `last_frame + 1` no frame ran on a guess (always so in lockstep),
                 // and the rewind to the current frame failed an assert.
-                if self.sync_layer.current_frame() > last_frame + 1 {
+                if !self.never_rewind && self.sync_layer.current_frame() > last_frame + 1 {
                     // remember to adjust simulation to account for the fact that the player disconnected a few frames ago,
                     // resimulating with correct disconnect flags (to account for user having some AI kick in).
                     self.disconnect_frame = last_frame + 1;

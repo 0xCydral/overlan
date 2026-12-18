@@ -30,3 +30,12 @@ Wraps an already bound `UdpSocket` (a `try_clone` of an earlier session's), so
 a session that starts again from a saved state (a player came back, see
 `apps/overlan-play/src/session/rollback/resume.rs`) keeps the UDP port the
 other players know.
+
+# Fourth change: `SessionBuilder::with_never_rewind`
+
+A lockstep game never runs a frame on a guess, so it cannot rewind, yet
+dropping a player (by this PC or, through the shared connection status, by
+another PC) asks GGRS to rewind to the frame after the player's last input.
+With `with_never_rewind(true)` the session never does: Overlan Play's DS link
+decides itself from which frame a dropped player's buttons are neutral
+(`apps/overlan-play/src/session/rollback/drops.rs`), the same on every PC.

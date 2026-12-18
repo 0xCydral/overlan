@@ -537,12 +537,32 @@ lockstep. Two to four players; each PC shows its own console.
   two-player rooms.
 - **Latency.** The input delay adapts to the slowest peer's ping and jitter,
   like the other lockstep modes.
-- **A player who leaves.** The others wait a short while (a little over
-  twice the worst ping, between 0.3 and 1.5 s, after the seat closes; five
-  seconds if the connection just goes quiet), with a banner that says who
-  and for how long. Then every PC drops the player at the same moment and
-  their console carries on with neutral input, so nobody freezes. A toast
-  tells who left.
+- **A player who leaves** (three or four players). Each PC runs a frame as
+  soon as it has everyone's buttons, so when someone quits the last frames
+  of their buttons may have reached some PCs and not others, and a console
+  cannot take a frame back. The host decides where they end and every PC
+  follows it. The host notices (the seat closed, or five seconds without a
+  packet from them, with a banner that says who and for how long) and tells
+  the guests; each PC stands still at the frame it is at and answers with
+  that frame and the leaver's buttons in the frames it ran last; the host
+  takes the furthest frame any PC reached as the end (`DropAt`), and sends
+  it with the leaver's buttons from the slowest PC's frame on. From then on
+  every PC takes that player's buttons from the agreement (the recorded ones
+  up to that frame, neutral from it on), whatever GGRS knows or guesses, so
+  their console carries on idle the same way everywhere. A PC that does not
+  answer within 3 s is dropped as well. GGRS's own timeout (60 s) is only a
+  backstop: it never decides a drop by itself (`never_rewind` in
+  `third_party/ggrs`), and one that fires on a guest ends its game. A player
+  dropped while their connection was only quiet is told and ends their game
+  ("You were disconnected"). The messages are `Dropping`, `Frozen` and
+  `DropAt` notices over the seat connections (`session/rollback/drops.rs`).
+  In a two-player room the one left plays on without any of this.
+- **The host leaves** (three or four players). Nobody is left to decide where
+  players end, and the guests have no connection to each other besides the
+  game's UDP, so the game ends for the guests with "The host left" instead of
+  guessing. (Electing another host over UDP would be one more protocol to get
+  right for a case where the room, which lives in the host's process, is gone
+  anyway.)
 - **Stats for nerds** show a Consoles row: milliseconds each console held
   the turn per frame, and microseconds per handover. It turns yellow when
   the sum no longer fits the frame.

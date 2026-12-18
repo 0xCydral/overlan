@@ -183,6 +183,11 @@ catalog! {
         "The game is over: you can close the window.",
         "La partida termin\u{f3}: ya puedes cerrar la ventana."
     ),
+    DroppedTitle => ("You were disconnected", "Te desconectaste"),
+    DroppedBody => (
+        "The others went on without you. You can close the window.",
+        "Los dem\u{e1}s siguieron sin ti. Ya puedes cerrar la ventana."
+    ),
     DesyncedTitle => ("The games went out of sync", "Las partidas dejaron de coincidir"),
     DesyncedBody => (
         "Close the game and start again.",
@@ -343,6 +348,10 @@ catalog! {
     TitleLeft => ("{game} \u{b7} Everyone left the game", "{game} \u{b7} Todos salieron de la partida"),
     TitleClosed => ("{game} \u{b7} The host closed the room", "{game} \u{b7} El anfitri\u{f3}n cerr\u{f3} la sala"),
     TitleHostLeft => ("{game} \u{b7} The host left the game", "{game} \u{b7} El anfitri\u{f3}n sali\u{f3} de la partida"),
+    TitleDropped => (
+        "{game} \u{b7} You were disconnected from the game",
+        "{game} \u{b7} Te desconectaste de la partida"
+    ),
     TitleDesynced => (
         "{game} \u{b7} The games went out of sync: start again",
         "{game} \u{b7} Las partidas dejaron de coincidir: vuelvan a empezar"

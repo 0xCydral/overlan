@@ -332,6 +332,7 @@ fn scenes() -> Vec<Scene> {
         ("left", left, vec![]),
         ("closed", facts(Status::Closed), vec![]),
         ("host-left", facts(Status::HostLeft), vec![]),
+        ("dropped", facts(Status::Dropped), vec![]),
         ("desynced", facts(Status::Desynced), vec![]),
         (
             "playing-2",
