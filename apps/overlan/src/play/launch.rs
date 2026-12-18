@@ -157,7 +157,12 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     if sav.is_file() {
         args.extend(["--save".into(), sav.into()]);
     }
-    if let (Console::Psp, Some(address)) = (game.console, player.address) {
+    // A PSP game's ad hoc server listens at this address, and a host's helpers
+    // (friends who play by watching its screen) join through it: the host tells
+    // every guest where each player is as it sees them.
+    if let Some(address) = player.address
+        && (game.console == Console::Psp || way == Way::Host)
+    {
         args.extend(["--address".into(), address.to_string().into()]);
     }
     match way {
@@ -463,6 +468,23 @@ mod tests {
         );
         let alone = text(&arguments(data, &psp, Way::Alone, me));
         assert!(!alone.iter().any(|a| a == "--host"));
+    }
+
+    #[test]
+    fn a_rollback_host_says_its_address_so_its_helpers_join_through_it() {
+        let me = Player {
+            address: Some([10, 88, 0, 5].into()),
+            ..ME
+        };
+        let host = text(&arguments(Path::new("data"), &game(), Way::Host, me));
+        assert!(host.windows(2).any(|w| w == ["--address", "10.88.0.5"]));
+        let guest = text(&arguments(
+            Path::new("data"),
+            &game(),
+            Way::Join([10, 88, 0, 2].into()),
+            me,
+        ));
+        assert!(!guest.iter().any(|a| a == "--address"));
     }
 
     #[test]
