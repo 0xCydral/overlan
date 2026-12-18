@@ -1297,6 +1297,28 @@ mod tests {
     }
 
     #[test]
+    fn the_notices_of_an_agreed_drop_round_trip_and_older_players_cannot_read_them() {
+        for notice in [
+            Notice::Dropping { player: 3 },
+            Notice::Frozen {
+                player: 3,
+                next: 6629,
+                pads: "000000010000".into(),
+            },
+            Notice::DropAt {
+                player: 3,
+                until: 6629,
+                first: 6628,
+                pads: "000000010000".into(),
+            },
+        ] {
+            let line = serde_json::to_string(&notice).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(serde_json::from_str::<Notice>(&line).ok(), Some(notice));
+            assert!(serde_json::from_str::<v0_14_0::Notice>(&line).is_err());
+        }
+    }
+
+    #[test]
     fn a_resume_is_a_notice_that_older_players_cannot_read() {
         let resume = Notice::Resume(Box::new(Resume {
             epoch: 3,
