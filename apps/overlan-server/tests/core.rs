@@ -610,3 +610,174 @@ fn members_see_the_app_version_each_other_runs() {
     assert!(has(&inbox, luis.node()));
     assert!(has(&owner.inbox(&h, &out), luis.node()));
 }
+
+// ------------------------------------------------------------------ reports
+
+mod reports {
+    use super::*;
+    use overlan_proto::report::{
+        MAX_DUMP_LEN, ReportHeader, ReportKind, ReportReject, ReportReply, ReportRequest,
+    };
+    use overlan_server::reports::ReportConfig;
+
+    fn temp() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "overlan-core-reports-{}-{}",
+            std::process::id(),
+            random_index().get()
+        ))
+    }
+
+    fn send(h: &mut Harness, who: &Client, request: ReportRequest) -> Vec<ReportReply> {
+        let out = who.send(h, &ClientMessage::Report(request));
+        replies(h, who, &out)
+    }
+
+    fn replies(h: &Harness, who: &Client, out: &[Outgoing]) -> Vec<ReportReply> {
+        who.inbox(h, out)
+            .into_iter()
+            .filter_map(|m| match m {
+                ServerMessage::Report(reply) => Some(reply),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Runs the disk work the way the network layer does, and returns what
+    /// the member is told.
+    fn run_jobs(h: &mut Harness, who: &Client) -> Vec<ReportReply> {
+        let store = h.core.report_store().unwrap_or_else(|| panic!("reports are on"));
+        let mut told = Vec::new();
+        for job in h.core.take_report_jobs() {
+            let outcome = job.run(&store);
+            let mut out = Vec::new();
+            h.core.report_finished(outcome, h.now, &mut out);
+            told.extend(replies(h, who, &out));
+        }
+        told
+    }
+
+    fn header(id: u64, summary: u32, dump: u32) -> ReportHeader {
+        ReportHeader {
+            id,
+            kind: ReportKind::Crash,
+            game: "Zelda".into(),
+            summary_len: summary,
+            dump_len: dump,
+        }
+    }
+
+    /// An owner and a member `Ana`, on a server that takes reports.
+    fn setup() -> (Harness, Client, Client, std::path::PathBuf) {
+        let (mut h, owner, _) = setup_owner();
+        let dir = temp();
+        h.core.enable_reports(ReportConfig::new(&dir));
+        let token = invite(&mut h, &owner, "ana");
+        let mut ana = Client::new(1010);
+        assert!(ana.connect(&mut h, "Ana", Some(&token), None));
+        (h, owner, ana, dir)
+    }
+
+    #[test]
+    fn a_server_that_takes_reports_says_so_and_stores_a_members_upload() {
+        let (mut h, owner, ana, dir) = setup();
+        let out = ana.keepalive(&mut h);
+        assert!(
+            replies(&h, &ana, &out)
+                .iter()
+                .any(|r| matches!(r, ReportReply::Enabled { .. }))
+        );
+
+        assert_eq!(
+            send(&mut h, &ana, ReportRequest::Begin(header(5, 10, 2490))),
+            [ReportReply::Ack { id: 5, next: 0 }]
+        );
+        let mut offset = 0u32;
+        while offset < 2500 {
+            let len = (2500 - offset).min(1000) as usize;
+            let told = send(
+                &mut h,
+                &ana,
+                ReportRequest::Chunk {
+                    id: 5,
+                    offset,
+                    data: vec![3; len],
+                },
+            );
+            offset += len as u32;
+            if offset < 2500 {
+                assert_eq!(told, [ReportReply::Ack { id: 5, next: offset }]);
+            } else {
+                assert!(told.is_empty(), "the member is told when the disk has it");
+            }
+        }
+        assert_eq!(run_jobs(&mut h, &ana), [ReportReply::Stored { id: 5 }]);
+        let folder = dir.join(format!("{}-Ana", ana.node().0));
+        let dump = std::fs::read_dir(&folder)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().ends_with(".dmp"))
+            .unwrap_or_else(|| panic!("no dump"));
+        assert_eq!(std::fs::metadata(dump.path()).map(|m| m.len()).ok(), Some(2490));
+
+        // Only the owner lists; a member is told so.
+        assert_eq!(
+            send(&mut h, &ana, ReportRequest::List { skip: 0 }),
+            [ReportReply::Denied]
+        );
+        assert!(send(&mut h, &owner, ReportRequest::List { skip: 0 }).is_empty());
+        let listing = run_jobs(&mut h, &owner);
+        assert!(matches!(
+            listing.as_slice(),
+            [ReportReply::Listing { total: 1, entries, .. }] if entries[0].member == "Ana" && entries[0].game == "Zelda"
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_and_inconsistent_reports_are_refused() {
+        let (mut h, _owner, ana, dir) = setup();
+        ana.keepalive(&mut h);
+        let too_big = header(1, 100, u32::try_from(MAX_DUMP_LEN).unwrap_or(0) + 1);
+        // The size limits are checked when the message is decoded: the
+        // server never sees it.
+        assert!(send(&mut h, &ana, ReportRequest::Begin(too_big)).is_empty());
+        // Bytes beyond the announced size are refused.
+        send(&mut h, &ana, ReportRequest::Begin(header(2, 10, 0)));
+        assert_eq!(
+            send(
+                &mut h,
+                &ana,
+                ReportRequest::Chunk {
+                    id: 2,
+                    offset: 0,
+                    data: vec![0; 11]
+                }
+            ),
+            [ReportReply::Rejected {
+                id: 2,
+                reason: ReportReject::Invalid
+            }]
+        );
+        assert!(h.core.take_report_jobs().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_server_without_reports_ignores_them_and_stays_quiet() {
+        let (mut h, owner, _) = setup_owner();
+        let token = invite(&mut h, &owner, "ana");
+        let mut ana = Client::new(1010);
+        assert!(ana.connect(&mut h, "Ana", Some(&token), None));
+        let out = ana.keepalive(&mut h);
+        assert!(
+            replies(&h, &ana, &out).is_empty(),
+            "an old server never announces reports"
+        );
+        assert!(send(&mut h, &ana, ReportRequest::Begin(header(5, 10, 0))).is_empty());
+        assert!(h.core.take_report_jobs().is_empty());
+        // The rest of the protocol is unaffected.
+        let out = ana.send(&mut h, &ClientMessage::Ping(3));
+        assert!(ana.inbox(&h, &out).contains(&ServerMessage::Pong(3)));
+    }
+}
