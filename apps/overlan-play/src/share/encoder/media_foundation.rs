@@ -721,7 +721,7 @@ fn friendly_name(activate: &IMFActivate) -> String {
 
 /// COM on this thread (any apartment will do: Media Foundation objects
 /// are free-threaded).
-fn start_com() {
+pub(super) fn start_com() {
     thread_local! {
         static STARTED: Cell<bool> = const { Cell::new(false) };
     }

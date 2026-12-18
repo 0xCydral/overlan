@@ -136,6 +136,12 @@ pub(crate) struct VideoEncoder {
     slots: slots::Slots,
     /// How often a refused bitrate may rebuild the encoder.
     rebuilds: policy::Rebuilds,
+    /// A hardware encoder being set up on a worker thread (see
+    /// [`hardware::build_later`]): the game's thread never waits for one, the
+    /// encoder in use goes on until the new one is ready and takes over at
+    /// a key picture.
+    #[cfg(windows)]
+    pending: Option<hardware::Pending>,
 }
 
 /// Where the encoders' crash notes are kept: under the folder the player's
@@ -168,33 +174,30 @@ impl VideoEncoder {
         // The lighter stream is always on the CPU: the hardware encoder is
         // the main stream's, and this one costs little at a low bit rate.
         let choice = if low { Choice::Cpu } else { Choice::get() };
-        let backend = match choice {
-            Choice::Cpu => {
-                tracing::info!(
-                    width = size.0,
-                    height = size.1,
-                    "video encoder: OpenH264 on the CPU (as asked)"
-                );
-                None
-            }
+        #[cfg(windows)]
+        let mut pending = None;
+        match choice {
+            Choice::Cpu => tracing::info!(
+                width = size.0,
+                height = size.1,
+                "video encoder: OpenH264 on the CPU (as asked)"
+            ),
+            // A hardware encoder takes a few hundred milliseconds to set up
+            // (test pictures and all): it is built on a worker thread while
+            // OpenH264, which starts at once, sends the first pictures.
             #[cfg(windows)]
-            Choice::Auto | Choice::Hardware | Choice::Only(_) => hardware::start(size, bps, choice),
-            #[cfg(not(windows))]
             Choice::Auto | Choice::Hardware | Choice::Only(_) => {
-                tracing::info!(
-                    width = size.0,
-                    height = size.1,
-                    "video encoder: OpenH264 on the CPU"
-                );
-                None
+                pending = hardware::build_later(size, scale, choice, None);
             }
-        };
-        let backend = match backend {
-            Some(backend) => backend,
-            None => Backend::Cpu(Box::new(Cpu::at(size, bps, 60.0)?)),
-        };
+            #[cfg(not(windows))]
+            Choice::Auto | Choice::Hardware | Choice::Only(_) => tracing::info!(
+                width = size.0,
+                height = size.1,
+                "video encoder: OpenH264 on the CPU"
+            ),
+        }
         Ok(Self {
-            backend,
+            backend: Backend::Cpu(Box::new(Cpu::at(size, bps, 60.0)?)),
             size,
             scale,
             cropped: Vec::new(),
@@ -203,6 +206,8 @@ impl VideoEncoder {
             confirm_pending: None,
             slots: slots::Slots::default(),
             rebuilds: policy::Rebuilds::default(),
+            #[cfg(windows)]
+            pending,
         })
     }
 
@@ -248,6 +253,16 @@ impl VideoEncoder {
                             scale,
                             "video encoder: the bitrate was refused, a new encoder takes over"
                         );
+                        #[cfg(windows)]
+                        if !low && matches!(encoder.backend, Backend::Hardware(_)) {
+                            // The new one is built on a worker thread; this
+                            // one goes on until it is ready.
+                            encoder.rebuilds = policy::Rebuilds::after_rebuild(now);
+                            if encoder.pending.is_none() {
+                                encoder.pending = hardware::build_later(size, scale, Choice::get(), None);
+                            }
+                            return Ok(Some(encoder));
+                        }
                         let mut fresh = Self::new(size, scale, low)?;
                         fresh.rebuilds = policy::Rebuilds::after_rebuild(now);
                         Ok(Some(fresh))
@@ -299,6 +314,8 @@ impl VideoEncoder {
 
     /// Encodes `frame` (picture `number` on the wire) as asked.
     pub(crate) fn encode_with(&mut self, frame: &Frame, request: Request, number: u32) -> Result<Encoded> {
+        #[cfg(windows)]
+        self.adopt_hardware();
         let mut cropped = std::mem::take(&mut self.cropped);
         let result = even_pixels(frame, self.size, &mut cropped).and_then(|pixels| {
             let key = request == Request::Key || std::mem::take(&mut self.key_next);
@@ -325,6 +342,29 @@ impl VideoEncoder {
         });
         self.cropped = cropped;
         result
+    }
+
+    /// Takes the hardware encoder over once its worker has it ready: from a
+    /// key picture, as after any change of encoder.
+    #[cfg(windows)]
+    fn adopt_hardware(&mut self) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        match pending.poll() {
+            hardware::Poll::Waiting => {}
+            hardware::Poll::Nothing => self.pending = None,
+            hardware::Poll::Ready(run, scale) => {
+                self.pending = None;
+                hardware::start_com();
+                tracing::info!(encoder = run.name(), "video encoder: the hardware encoder takes over");
+                self.backend = Backend::Hardware(run);
+                self.scale = scale;
+                self.key_next = true;
+                self.confirmed = None;
+                self.confirm_pending = None;
+            }
+        }
     }
 
     /// What the picture does with the hardware encoder's references.
@@ -403,9 +443,15 @@ impl VideoEncoder {
                     self.confirm_pending = None;
                     Ok(encoded)
                 }
-                hardware::Outcome::Failed(next) => {
+                hardware::Outcome::Failed(next, retry) => {
                     // The next encoder starts with this picture, as a key picture.
                     self.backend = next;
+                    if let Some(retry) = retry {
+                        // The next hardware encoder of the plan is set up on
+                        // a worker thread; the CPU one takes the pictures
+                        // meanwhile.
+                        self.pending = hardware::build_later(self.size, self.scale, retry.choice, Some(retry.after));
+                    }
                     self.confirmed = None;
                     self.confirm_pending = None;
                     self.slots.plan(true, false, 0);
@@ -438,7 +484,9 @@ fn even_pixels<'a>(frame: &'a Frame, size: (u32, u32), cropped: &'a mut Vec<u32>
 /// The hardware encoder at work, and what replaces it when it does not do.
 #[cfg(windows)]
 mod hardware {
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::Instant;
 
     use anyhow::{Result, anyhow, bail};
@@ -556,18 +604,23 @@ mod hardware {
 
     /// The first hardware encoder of `choice`'s plan for `size` pictures at
     /// `bps` that opens (those after `after` only, when an encoder just
-    /// failed).
-    pub(super) fn start(size: (u32, u32), bps: u32, choice: Choice) -> Option<Backend> {
-        start_after(size, bps, choice, None).map(|run| Backend::Hardware(Box::new(run)))
-    }
-
-    fn start_after(size: (u32, u32), bps: u32, choice: Choice, after: Option<Kind>) -> Option<Run> {
+    /// failed); none when `cancelled` is set meanwhile.
+    fn start_after(
+        size: (u32, u32),
+        bps: u32,
+        choice: Choice,
+        after: Option<Kind>,
+        cancelled: &AtomicBool,
+    ) -> Option<Run> {
         let (width, height) = size;
         let plan = plan(choice);
         let skip = after
             .and_then(|kind| plan.iter().position(|k| *k == kind))
             .map_or(0, |at| at + 1);
         for kind in plan.into_iter().skip(skip) {
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
             if let Some(reason) = ruled_out(kind, size) {
                 tracing::info!(width, height, encoder = %kind, %reason, "video encoder: skipped");
                 continue;
@@ -599,6 +652,100 @@ mod hardware {
             "video encoder: OpenH264 on the CPU (no suitable hardware encoder)"
         );
         None
+    }
+
+    /// One hardware encoder is set up at a time (they would fight over the
+    /// driver, and over the crash notes).
+    static BUILDING: Mutex<()> = Mutex::new(());
+
+    /// A [`Run`] on its way from the worker that built it.
+    struct Handoff(Option<Run>);
+
+    // SAFETY: the encoder was built and tested by one thread, which hands
+    // it over whole through a channel (a happens-before edge) and never
+    // touches it again; from then on only the game's thread does, one thread
+    // at a time. Its Direct3D 11 device is multithread-protected, NVENC,
+    // AMF and oneVPL sessions and Media Foundation transforms are not tied to
+    // the thread that made them (COM is started on the adopting thread, see
+    // [`start_com`]).
+    #[allow(unsafe_code)]
+    unsafe impl Send for Handoff {}
+
+    /// A hardware encoder being set up on a worker thread.
+    pub(super) struct Pending {
+        receiver: Receiver<Handoff>,
+        cancelled: Arc<AtomicBool>,
+        /// The bitrate scale it is built for.
+        scale: f64,
+    }
+
+    /// What a [`Pending`] has.
+    pub(super) enum Poll {
+        Waiting,
+        /// The worker found no encoder (or was told to stop).
+        Nothing,
+        Ready(Box<Run>, f64),
+    }
+
+    impl Pending {
+        /// Whether the worker is done; cheap enough to ask on every picture.
+        pub(super) fn poll(&self) -> Poll {
+            match self.receiver.try_recv() {
+                Ok(Handoff(Some(run))) => Poll::Ready(Box::new(run), self.scale),
+                Ok(Handoff(None)) | Err(TryRecvError::Disconnected) => Poll::Nothing,
+                Err(TryRecvError::Empty) => Poll::Waiting,
+            }
+        }
+    }
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            // Nobody waits for it any more: it stops before its next try.
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Starts setting up the first hardware encoder of `choice`'s plan (after
+    /// `after`) for `size` pictures at `scale` times the usual bitrate on a
+    /// thread of its own, so that the game's thread never waits for the driver.
+    pub(super) fn build_later(size: (u32, u32), scale: f64, choice: Choice, after: Option<Kind>) -> Option<Pending> {
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let spawned = std::thread::Builder::new()
+            .name("encoder setup".to_owned())
+            .spawn(move || {
+                let _one_at_a_time = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+                let run = if stop.load(Ordering::Relaxed) {
+                    None
+                } else {
+                    start_after(size, bits_per_second(size, scale), choice, after, &stop)
+                };
+                // (Nobody listening: the encoder is dropped here.)
+                let _ = sender.send(Handoff(run));
+            });
+        match spawned {
+            Ok(_) => Some(Pending {
+                receiver,
+                cancelled,
+                scale,
+            }),
+            Err(error) => {
+                tracing::warn!(%error, "cannot start the encoder setup thread: OpenH264 on the CPU");
+                None
+            }
+        }
+    }
+
+    /// COM on the calling thread, for Media Foundation's encoder.
+    pub(super) fn start_com() {
+        super::media_foundation::start_com();
+    }
+
+    /// What takes the next hardware encoder's place when this one fails.
+    pub(super) struct Retry {
+        pub(super) choice: Choice,
+        pub(super) after: Kind,
     }
 
     /// A hardware encoder at work.
@@ -637,7 +784,7 @@ mod hardware {
         /// Encoded, but another encoder takes over from the next picture.
         SwitchAfter((Vec<u8>, bool), Backend),
         /// Not encoded: another encoder takes over with this picture.
-        Failed(Backend),
+        Failed(Backend, Option<Retry>),
     }
 
     impl Run {
@@ -716,13 +863,21 @@ mod hardware {
                     rule_out(self.encoder.kind(), &reason);
                     let size = self.encoder.size();
                     let bps = bits_per_second(size, scale);
-                    // The next encoder of the plan, or the CPU.
-                    if let Some(run) = start_after(size, bps, self.choice, Some(self.encoder.kind())) {
-                        return Outcome::Failed(Backend::Hardware(Box::new(run)));
-                    }
+                    // The CPU takes the pictures at once; the next encoder of
+                    // the plan is set up meanwhile on a worker thread.
+                    let retry = Retry {
+                        choice: self.choice,
+                        after: self.encoder.kind(),
+                    };
                     match self.cpu(scale) {
-                        Ok(cpu) => Outcome::Failed(Backend::Cpu(Box::new(cpu))),
+                        Ok(cpu) => Outcome::Failed(Backend::Cpu(Box::new(cpu)), Some(retry)),
                         Err(error) => {
+                            // Not even the CPU starts: the next hardware
+                            // encoder, awaited (nothing else to encode with).
+                            let never = AtomicBool::new(false);
+                            if let Some(run) = start_after(size, bps, self.choice, Some(retry.after), &never) {
+                                return Outcome::Failed(Backend::Hardware(Box::new(run)), None);
+                            }
                             // Nothing else to do: no picture until the next
                             // try, which is not before a pause (longer after
                             // each failure), and the failure is told once.
@@ -865,6 +1020,8 @@ mod tests {
             confirm_pending: None,
             slots: slots::Slots::default(),
             rebuilds: policy::Rebuilds::default(),
+            #[cfg(windows)]
+            pending: None,
         })
     }
 
@@ -903,6 +1060,8 @@ mod tests {
             confirm_pending: None,
             slots: slots::Slots::default(),
             rebuilds: policy::Rebuilds::default(),
+            #[cfg(windows)]
+            pending: None,
         })
     }
 
