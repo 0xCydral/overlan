@@ -336,10 +336,16 @@ pub(crate) fn hosting_players<'a>(
         .iter()
         .map(|member| {
             let name = member.name.trim();
-            if name.is_empty() {
+            let name = if name.is_empty() {
                 lang.tf(Key::PlayerNumber, &[("n", &member.player.to_string())])
             } else {
                 name.to_owned()
+            };
+            // A friend watching the host's screen: a helper on this PC plays.
+            if member.screen {
+                lang.tf(Key::PlayerOnScreen, &[("name", &name)])
+            } else {
+                name
             }
         })
         .collect();

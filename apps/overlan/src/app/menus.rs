@@ -106,10 +106,12 @@ impl App {
                 lang.t(Key::WaySoloButton),
                 start(Way::Host),
             ));
+            // One room for both: friends with the game join it with their
+            // own Ryubing, the others watch the screen.
             if console.can_share() {
                 entries.push(Entry::item(
-                    Icon::Monitor,
-                    lang.t(Key::PlayChoiceShare),
+                    Icon::Users,
+                    lang.t(Key::PlayCreate),
                     start(Way::Share),
                 ));
             }

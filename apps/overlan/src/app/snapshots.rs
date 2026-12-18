@@ -29,6 +29,7 @@ use overlan_ipc::{
     PathInfo, PathKind, PathNote, PathRole, Quality, Role, RouteInfo, RouteReason, SelfInfo, ServerStats,
     Snapshot, Status, Transport, TransportChoice, UpdateInfo,
 };
+use overlan_lobby::{Mode, Offer};
 use overlan_ui::theme;
 use overlan_ui::widget::toast;
 
@@ -38,6 +39,7 @@ use crate::i18n::Lang;
 use crate::ipc::LinkIssue;
 use crate::play::catalog::Console;
 use crate::play::import::{Progress, Reason, Report};
+use crate::play::join::Choice;
 use crate::play::library::Game;
 use crate::play::settings::PlaySettings;
 use crate::play::switch;
@@ -280,6 +282,38 @@ fn hosting_game(app: &mut App, names: &[&str]) {
     app.running = Some(running);
 }
 
+/// The box that asks how to join a friend's game, for a room of `mode`
+/// with the game of `console` (with `copy` of it in the library).
+fn joining(lang: Lang, console: &str, mode: Mode, screens: bool, copy: bool) -> App {
+    let mut app = main_app(lang, 7);
+    with_library(&mut app);
+    let offer = Offer {
+        title: "Super Mario Kart".into(),
+        console: Some(console.into()),
+        game: "print".into(),
+        size: 4,
+        core: "core".into(),
+        mode,
+        open: true,
+        version: overlan_lobby::VERSION,
+        players: 1,
+        max_players: 4,
+        started: false,
+        members: Vec::new(),
+        rejoin: false,
+        screens,
+    };
+    let found = Console::from_id(console)
+        .filter(|_| copy)
+        .map(|console| game("Super Mario Kart", console));
+    app.choosing = Some(Choice::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 88, 0, 2)),
+        &offer,
+        found,
+    ));
+    app
+}
+
 fn chat(n: usize) -> Vec<ChatMessage> {
     let lines = [
         "¿Quién se conecta hoy a las nueve?",
@@ -390,6 +424,11 @@ fn scenes() -> Vec<Scene> {
         scene("hosting-players-en", || {
             let mut app = main_app(Lang::En, 3);
             hosting_game(&mut app, &["Jean", "Dani", ""]);
+            if let Some(running) = &mut app.running
+                && let Some(last) = running.players.last_mut()
+            {
+                last.screen = true;
+            }
             app
         }),
         scene("members-detail", || {
@@ -713,6 +752,27 @@ fn scenes() -> Vec<Scene> {
             };
             let _ = app.import_update(ImportUpdate::Done(Box::new(report)));
             app
+        }),
+        scene("join-choice-screen", || {
+            joining(Lang::Es, "snes", Mode::Rollback, true, false)
+        }),
+        scene("join-choice-copy", || {
+            joining(Lang::En, "snes", Mode::Rollback, true, true)
+        }),
+        scene("join-choice-old-host", || {
+            joining(Lang::En, "gba", Mode::Link, false, false)
+        }),
+        scene("join-choice-psp", || {
+            joining(Lang::Es, "psp", Mode::Lan, false, true)
+        }),
+        scene("join-choice-share", || {
+            joining(Lang::En, "n64", Mode::Share, false, false)
+        }),
+        scene("join-choice-switch", || {
+            joining(Lang::Es, "switch", Mode::Share, false, false)
+        }),
+        scene("join-choice-switch-copy", || {
+            joining(Lang::En, "switch", Mode::Share, false, true)
         }),
         scene("problem-bios", || {
             let mut app = main_app(Lang::Es, 7);
@@ -1066,4 +1126,19 @@ fn enter_confirms_the_dialog_and_escape_closes_what_is_on_top() {
     assert!(app.dialog.is_some());
     press(&mut app, Named::Escape);
     assert_eq!(app.dialog, None);
+}
+
+#[test]
+fn escape_closes_the_box_that_asks_how_to_join() {
+    use iced::keyboard::key::Named;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    let _guard = runtime.enter();
+
+    let mut app = joining(Lang::En, "snes", Mode::Rollback, true, false);
+    assert!(app.choosing.is_some());
+    press(&mut app, Named::Escape);
+    assert!(app.choosing.is_none());
 }

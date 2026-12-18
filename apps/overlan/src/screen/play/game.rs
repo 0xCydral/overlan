@@ -101,25 +101,32 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
         }),
         // The game itself finds the others: starting is the same as alone.
         Together::Lan => {
-            list.push(Option_ {
-                icon: Icon::Network,
-                title: Key::WayLocalWireless,
-                body: lang.tf(Key::PlayTogetherLan, &[("n", &players)]),
-                way: Way::Host,
-                button: Key::WaySoloButton,
-                recommended: true,
-                flow: Flow::EachOwn,
-            });
-            // For friends whose PC cannot run the game: they play on this one.
+            // Where the window can be shared, one room does both: friends
+            // with the game join its local wireless play with their own
+            // Ryubing (the shared one is set up for it too), and the others
+            // play on its screen.
             if console.can_share() {
                 list.push(Option_ {
-                    icon: Icon::Monitor,
-                    title: Key::PlayChoiceShare,
-                    body: lang.tf(Key::PlayChoiceShareLan, &[("n", &friends)]),
+                    icon: Icon::Network,
+                    title: Key::PlayCreate,
+                    body: lang.tf(
+                        Key::PlayTogetherSwitch,
+                        &[("n", &game.share_players().to_string())],
+                    ),
                     way: Way::Share,
-                    button: Key::WayShareButton,
-                    recommended: false,
-                    flow: Flow::Shared,
+                    button: Key::PlayCreate,
+                    recommended: true,
+                    flow: Flow::EachOwn,
+                });
+            } else {
+                list.push(Option_ {
+                    icon: Icon::Network,
+                    title: Key::WayLocalWireless,
+                    body: lang.tf(Key::PlayTogetherLan, &[("n", &players)]),
+                    way: Way::Host,
+                    button: Key::WaySoloButton,
+                    recommended: true,
+                    flow: Flow::EachOwn,
                 });
             }
         }
@@ -161,6 +168,7 @@ const fn together_way(console: Console) -> Option<Way> {
     match console.together() {
         Together::Rollback | Together::Adhoc => Some(Way::Host),
         Together::Share => Some(Way::Share),
+        Together::Lan if console.can_share() => Some(Way::Share),
         Together::Lan | Together::Alone => None,
     }
 }
@@ -339,7 +347,13 @@ pub(super) fn view<'a>(
     let all = options(lang, game);
     let count = all.len();
     for (position, option) in all.into_iter().enumerate() {
-        let needs_network = option.way != Way::Alone && console.together() != Together::Lan;
+        // The Switch's local wireless play without a room needs no network
+        // of Overlan's to start.
+        let needs_network = match option.way {
+            Way::Alone => false,
+            Way::Host => console.together() != Together::Lan,
+            Way::Share | Way::Join(_) => true,
+        };
         let enabled = if needs_network { together_free } else { free };
         ways = ways.push(way_row(lang, &option, index, enabled));
         if position + 1 < count {
@@ -578,4 +592,60 @@ fn file_card<'a>(lang: Lang, index: usize, game: &'a Game, data: Option<&Path>) 
         .padding([10.0, 18.0]),
     )
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::play::players::Players;
+
+    fn game(console: Console) -> Game {
+        Game {
+            path: "game".into(),
+            title: "Game".into(),
+            console,
+            size: 1,
+            together: console.together(),
+            archive: None,
+            players: Players::default(),
+        }
+    }
+
+    fn ways(console: Console) -> Vec<(Way, Key)> {
+        options(Lang::En, &game(console))
+            .into_iter()
+            .map(|o| (o.way, o.title))
+            .collect()
+    }
+
+    #[test]
+    fn the_switch_opens_one_room_for_friends_with_and_without_the_game() {
+        if cfg!(windows) {
+            assert_eq!(
+                ways(Console::Switch),
+                [(Way::Share, Key::PlayCreate), (Way::Alone, Key::PlaySolo)]
+            );
+            assert_eq!(together_way(Console::Switch), Some(Way::Share));
+        } else {
+            assert_eq!(
+                ways(Console::Switch),
+                [(Way::Host, Key::WayLocalWireless), (Way::Alone, Key::PlaySolo)]
+            );
+            assert_eq!(together_way(Console::Switch), None);
+        }
+        // "Play" still starts Ryubing on its own, whose local wireless play
+        // finds friends without a room.
+        assert_eq!(play_way(Console::Switch), Way::Host);
+    }
+
+    #[test]
+    fn rollback_consoles_say_that_friends_without_the_game_can_watch() {
+        for console in [Console::Snes, Console::Gba, Console::Ds] {
+            let first = options(Lang::En, &game(console)).remove(0);
+            assert_eq!(first.way, Way::Host);
+            assert!(first.body.contains("watching your screen"), "{console:?}");
+            let es = options(Lang::Es, &game(console)).remove(0);
+            assert!(es.body.contains("viendo tu pantalla"), "{console:?}");
+        }
+    }
 }
