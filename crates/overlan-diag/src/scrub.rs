@@ -23,7 +23,8 @@ const USER: &str = "<user>";
 const GAME_EXTENSIONS: &[&str] = &[
     "nes", "fds", "sfc", "smc", "gb", "gbc", "gba", "nds", "dsi", "3ds", "cia", "cci", "cxi", "n64", "z64",
     "v64", "gcm", "iso", "rvz", "wbfs", "ciso", "gcz", "wad", "dol", "xci", "nsp", "nca", "nro", "cue",
-    "bin", "chd", "img", "sav", "srm", "state", "dsv", "sta", "zip", "7z", "rar",
+    "bin", "chd", "img", "sav", "srm", "state", "dsv", "sta", "zip", "7z", "rar", "pbp", "cso", "zso", "md",
+    "gen", "smd",
 ];
 
 /// Removes personal data from `text` (see the module's documentation).
@@ -31,17 +32,34 @@ pub fn text(text: &str) -> String {
     scrub_with(text, login_names())
 }
 
-/// The login and computer names of this machine.
+/// The login and computer names of this machine, and the name of the home
+/// folder (which is not always the login: `C:\Users\Jean` for the login
+/// `jchistopher`, or a profile that was renamed later).
 fn login_names() -> &'static [String] {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     NAMES.get_or_init(|| {
-        ["USERNAME", "USER", "COMPUTERNAME", "HOSTNAME"]
+        let plain = ["USERNAME", "USER", "LOGNAME", "COMPUTERNAME", "HOSTNAME"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok());
+        let homes = ["USERPROFILE", "HOME"]
             .iter()
             .filter_map(|name| std::env::var(name).ok())
+            .filter_map(|home| {
+                home.trim_end_matches(['\\', '/'])
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .map(str::to_owned)
+            });
+        let mut names: Vec<String> = plain
+            .chain(homes)
             .map(|name| name.trim().to_owned())
             // A short name would match inside ordinary words.
             .filter(|name| name.chars().count() >= 3)
-            .collect()
+            .collect();
+        // The longest first, so a name that contains another goes whole.
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        names.dedup();
+        names
     })
 }
 
@@ -306,5 +324,37 @@ mod tests {
         ] {
             let _ = scrub(text);
         }
+    }
+
+    #[test]
+    fn linux_homes_panic_messages_and_odd_roots_lose_the_name() {
+        assert_eq!(
+            scrub("panicked at /home/jean.c/dev/overlan/src/main.rs:12:5:\ncalled `unwrap()`"),
+            "panicked at ~/dev/overlan/src/main.rs:12:5:\ncalled `unwrap()`"
+        );
+        assert_eq!(
+            scrub(r#"Err(Os { path: "/home/ana/.local/share/overlan/play.json" })"#),
+            r#"Err(Os { path: "~/.local/share/overlan/play.json" })"#
+        );
+        assert_eq!(
+            scrub(r"  at C:\Users\Jean Chistopher\.cargo\registry\src\x\lib.rs:3"),
+            r"  at ~\.cargo\registry\src\x\lib.rs:3"
+        );
+        // Game files of consoles that came later.
+        assert_eq!(
+            scrub("rom /games/Sonic.md, disc /psp/GTA.CSO, eboot /psp/EBOOT.PBP"),
+            "rom <game file>, disc <game file>, eboot <game file>"
+        );
+    }
+
+    #[test]
+    fn a_home_folder_that_is_not_the_login_is_removed_too() {
+        // `USERPROFILE=C:\Users\Jean Chistopher` with the login `jchis`: the
+        // name of the folder is in the list the program builds.
+        let names = ["Jean Chistopher".to_owned(), "jchis".to_owned()];
+        assert_eq!(
+            scrub_with("owner jchis in Jean Chistopher's folder", &names),
+            "owner <user> in <user>'s folder"
+        );
     }
 }

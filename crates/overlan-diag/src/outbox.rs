@@ -150,8 +150,12 @@ impl Outbox {
     ///
     /// # Errors
     ///
-    /// The document cannot be read.
+    /// The document cannot be read, or is far larger than any this program
+    /// writes (something else put it there).
     pub fn load(&self, entry: &Entry) -> io::Result<Loaded> {
+        if fs::metadata(&entry.json)?.len() > MAX_JSON as u64 * 2 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a report"));
+        }
         let json = fs::read(&entry.json)?;
         Ok(Loaded {
             report: serde_json::from_slice(&json).ok(),
@@ -164,6 +168,19 @@ impl Outbox {
     pub fn remove(&self, entry: &Entry) {
         let _ = fs::remove_file(&entry.json);
         let _ = fs::remove_file(&entry.dump);
+    }
+
+    /// Drops the reports the player and the app wrote by themselves (game
+    /// summaries and crashes) and the copy kept for a later problem report:
+    /// what is left when the member turns diagnostics off. A problem the
+    /// member described is theirs to send and stays.
+    pub fn discard_automatic(&self) {
+        for entry in self.entries().iter().filter(|e| e.kind != ReportKind::Problem) {
+            self.remove(entry);
+        }
+        if let Some(path) = self.last_session_path() {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// Drops what is too old, too many or too big (the oldest first, other
@@ -245,6 +262,20 @@ fn fit(report: &mut Report) -> Vec<u8> {
         };
         let service = report.service.as_mut().map(|s| &mut s.log_tail);
         if !(cut(&mut report.log_tail) || service.is_some_and(cut)) {
+            // A backtrace is read from its top: its far end goes first.
+            if let Some(crash) = report.crash.as_mut()
+                && let Some(trace) = crash.backtrace.as_mut()
+            {
+                let mut keep = trace.len().saturating_sub(excess + 1024);
+                while !trace.is_char_boundary(keep) {
+                    keep -= 1;
+                }
+                trace.truncate(keep);
+                if keep == 0 {
+                    crash.backtrace = None;
+                }
+                continue;
+            }
             // Nothing else to drop: the numbers are all that is left.
             report.desyncs.truncate(8);
             report.machine.failed_encoders.truncate(8);
@@ -416,6 +447,57 @@ mod tests {
             fs::write(outbox.dir().join(name), b"{}").unwrap_or_else(|e| panic!("{e}"));
         }
         assert_eq!(outbox.entries(), Vec::new());
+        let _ = fs::remove_dir_all(outbox.dir());
+    }
+
+    #[test]
+    fn turning_diagnostics_off_keeps_only_what_the_member_wrote() {
+        let outbox = temp("off");
+        let now = now_unix();
+        for kind in [ReportKind::Session, ReportKind::Crash, ReportKind::Problem] {
+            outbox
+                .push(
+                    &report(kind, now),
+                    (kind == ReportKind::Crash).then_some(&b"dump"[..]),
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        outbox.discard_automatic();
+        let left = outbox.entries();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].kind, ReportKind::Problem);
+        assert_eq!(outbox.last_session(), None);
+        // Nor does a crash dump stay behind.
+        let dumps = fs::read_dir(outbox.dir()).map_or(0, |files| {
+            files
+                .filter_map(Result::ok)
+                .filter(|f| f.path().extension().is_some_and(|e| e == "dmp"))
+                .count()
+        });
+        assert_eq!(dumps, 0);
+        let _ = fs::remove_dir_all(outbox.dir());
+    }
+
+    #[test]
+    fn a_huge_backtrace_is_cut_from_its_far_end_and_a_stray_giant_is_not_read() {
+        let outbox = temp("giant");
+        let mut crash = report(ReportKind::Crash, now_unix());
+        crash.crash = Some(crate::Crash {
+            cause: "panic".into(),
+            message: Some("boom".into()),
+            backtrace: Some(format!("top\n{}", "frame\n".repeat(60_000))),
+            ..crate::Crash::default()
+        });
+        outbox.push(&crash, None).unwrap_or_else(|e| panic!("{e}"));
+        let entry = outbox.entries().remove(0);
+        let loaded = outbox.load(&entry).unwrap_or_else(|e| panic!("{e}"));
+        assert!(loaded.json.len() <= MAX_JSON);
+        let kept = loaded.report.and_then(|r| r.crash).unwrap_or_default();
+        assert!(kept.backtrace.is_some_and(|t| t.starts_with("top\n")));
+        assert_eq!(kept.message.as_deref(), Some("boom"));
+        // Something else dropped a big file under a report's name.
+        fs::write(&entry.json, vec![b' '; MAX_JSON * 3]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(outbox.load(&entry).is_err());
         let _ = fs::remove_dir_all(outbox.dir());
     }
 }

@@ -227,8 +227,6 @@ pub struct Desync {
     pub frame: i32,
     /// What each player's copy had there (a fingerprint per player).
     pub checksums: Vec<String>,
-    /// The parts of the console's memory that differed, when known.
-    pub regions: Vec<String>,
 }
 
 /// What the service knows and adds on the way out.
