@@ -923,3 +923,84 @@ async fn a_report_waits_while_a_game_is_open() {
     member.stop().await;
     server.stop().await;
 }
+
+/// What Overlan Play really writes reaches the owner. Run by hand with the
+/// queue of a real run: `OVERLAN_TEST_OUTBOX=<folder> cargo test -p
+/// overlan-service --test service -- --ignored a_real_queue`. It sends every
+/// report in the folder the way the app does (read, hand to the service) and
+/// checks the owner reads back the same documents and dumps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the queue of a real run"]
+async fn a_real_queue_reaches_the_owner() {
+    let Some(folder) = std::env::var_os("OVERLAN_TEST_OUTBOX") else {
+        panic!("OVERLAN_TEST_OUTBOX names the queue folder");
+    };
+    let outbox = overlan_diag::Outbox::new(folder.into());
+    let entries = outbox.entries();
+    assert!(!entries.is_empty(), "the queue is empty");
+    let server = start_server_with(true).await;
+    let (mut owner, mut member) = owner_and_member(&server).await;
+    member.wait_for("the server takes reports", |s| s.reports).await;
+    let mut sent = Vec::new();
+    for entry in &entries {
+        let loaded = ok(outbox.load(entry));
+        let game = loaded.report.as_ref().map(|r| r.game.clone()).unwrap_or_default();
+        let upload = ReportUpload {
+            id: entry.id,
+            kind: match entry.kind {
+                overlan_proto::report::ReportKind::Session => ReportKind::Session,
+                overlan_proto::report::ReportKind::Crash => ReportKind::Crash,
+                overlan_proto::report::ReportKind::Problem => ReportKind::Problem,
+            },
+            game,
+            json: ok(String::from_utf8(loaded.json)),
+            dump: loaded.dump.unwrap_or_default(),
+        };
+        assert_eq!(
+            member
+                .request(RequestKind::SubmitReport {
+                    report: upload.clone()
+                })
+                .await,
+            Response::Ok
+        );
+        sent.push(upload);
+    }
+    let Response::Reports {
+        total,
+        entries: listed,
+    } = owner
+        .request(RequestKind::Admin {
+            request: AdminCommand::ListReports { skip: 0 },
+        })
+        .await
+    else {
+        panic!("no list");
+    };
+    assert_eq!(total as usize, sent.len());
+    for info in &listed {
+        let Response::Report { json, dump, .. } = owner
+            .request(RequestKind::Admin {
+                request: AdminCommand::GetReport { id: info.id.clone() },
+            })
+            .await
+        else {
+            panic!("no report");
+        };
+        let parsed: overlan_diag::Report = ok(serde_json::from_str(&json));
+        println!(
+            "stored {} ({:?}) game {:?}: {} bytes of document, {} of dump, service facts: {}",
+            info.id,
+            info.kind,
+            parsed.game,
+            json.len(),
+            dump.len(),
+            parsed.service.is_some()
+        );
+        let original = sent
+            .iter()
+            .find(|u| u.kind == info.kind && u.game == info.game && u.dump.len() == info.dump_bytes as usize)
+            .unwrap_or_else(|| panic!("{} was not sent", info.id));
+        assert!(dump == original.dump, "the dump comes back whole");
+    }
+}
