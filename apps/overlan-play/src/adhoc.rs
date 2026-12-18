@@ -6,13 +6,14 @@
 //! stays on the virtual network and no public server is ever contacted.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 /// What every ad hoc player's core is set to, plus what tells this player's
 /// console apart: `server` is the host's address, `player` this player's
 /// 1-based number and `host` whether this PC runs the ad hoc server.
 ///
-/// UPnP is always off: the core would ask the router to open ports.
+/// `UPnP` is always off: the core would ask the router to open ports.
 pub(crate) fn options(server: Ipv4Addr, player: u8, host: bool) -> BTreeMap<String, String> {
     let mut options = BTreeMap::new();
     let mut set = |key: String, value: String| {
@@ -29,11 +30,10 @@ pub(crate) fn options(server: Ipv4Addr, player: u8, host: bool) -> BTreeMap<Stri
         "IP address".into(),
     );
     // The address is spelled in twelve one-digit options: four groups of three.
-    let digits: String = server
-        .octets()
-        .iter()
-        .map(|octet| format!("{octet:03}"))
-        .collect();
+    let digits = server.octets().iter().fold(String::new(), |mut digits, octet| {
+        let _ = write!(digits, "{octet:03}");
+        digits
+    });
     for (index, digit) in digits.chars().enumerate() {
         set(
             format!("ppsspp_pro_ad_hoc_server_address{:02}", index + 1),

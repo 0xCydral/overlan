@@ -212,19 +212,7 @@ fn run(args: &Args) -> Result<()> {
     };
     let joined = match joined {
         Some((room, (seat, stream))) if seat.mode == Mode::Share => {
-            let host = SocketAddr::new(room.ip(), seat.udp_port);
-            let viewer = ShareViewer::start(host, args.udp_port, stream)?.with_players(
-                &seat.host_name,
-                &player_name(args),
-                seat.player,
-            );
-            return play(
-                Session::View(Box::new(viewer)),
-                None,
-                ShareViewer::initial_av(),
-                window,
-                None,
-            );
+            return watch_shared(args, room, &seat, stream, window);
         }
         other => other,
     };
@@ -245,12 +233,7 @@ fn run(args: &Args) -> Result<()> {
             options.extend(seat.options.clone());
         }
     }
-    // An ad hoc game finds the others through the host.
-    let network = ad_hoc_address(args, joined.as_ref());
-    if let Some(server) = network {
-        let player = joined.as_ref().map_or(1, |(_, (seat, _))| seat.player);
-        options.extend(adhoc::options(server, player, joined.is_none()));
-    }
+    let network = ad_hoc_network(args, joined.as_ref(), &mut options);
     if let Some(script) = &args.pair_test {
         return pairtest::run(core_path, game, &system_dir, &save_dir, options, script);
     }
@@ -293,6 +276,29 @@ fn run(args: &Args) -> Result<()> {
     let save = (session.keeps_saves() || core.links_consoles()).then_some(save_path);
     let av = core.av;
     play(session, Some(core), av, window, save)
+}
+
+/// Watches (and plays in) the friend's shared screen: no core runs here.
+fn watch_shared(
+    args: &Args,
+    room: SocketAddr,
+    seat: &Seat,
+    stream: TcpStream,
+    window: app::Window,
+) -> Result<()> {
+    let host = SocketAddr::new(room.ip(), seat.udp_port);
+    let viewer = ShareViewer::start(host, args.udp_port, stream)?.with_players(
+        &seat.host_name,
+        &player_name(args),
+        seat.player,
+    );
+    play(
+        Session::View(Box::new(viewer)),
+        None,
+        ShareViewer::initial_av(),
+        window,
+        None,
+    )
 }
 
 /// Opens the window and runs until it closes.
@@ -460,12 +466,25 @@ fn host_session(
 fn ad_hoc_address(args: &Args, joined: Option<&(SocketAddr, (Seat, TcpStream))>) -> Option<Ipv4Addr> {
     match joined {
         Some((room, (seat, _))) if seat.mode == Mode::Lan => v4(room.ip()),
-        Some(_) => None,
         None if args.host && args.mode.map(Mode::from) == Some(Mode::Lan) => {
             Some(args.address.and_then(v4).unwrap_or(Ipv4Addr::LOCALHOST))
         }
-        None => None,
+        _ => None,
     }
+}
+
+/// Sets the core up to play ad hoc through the host's server when this game
+/// does: the options every player's core gets, and the address its sockets
+/// are kept to (see [`ad_hoc_address`]).
+fn ad_hoc_network(
+    args: &Args,
+    joined: Option<&(SocketAddr, (Seat, TcpStream))>,
+    options: &mut std::collections::BTreeMap<String, String>,
+) -> Option<Ipv4Addr> {
+    let server = ad_hoc_address(args, joined)?;
+    let player = joined.map_or(1, |(_, (seat, _))| seat.player);
+    options.extend(adhoc::options(server, player, joined.is_none()));
+    Some(server)
 }
 
 /// `ip` as an IPv4 address (the ad hoc network has no IPv6).

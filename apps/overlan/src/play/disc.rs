@@ -291,15 +291,15 @@ impl Cso {
             let next = u32::from_le_bytes([entries[4], entries[5], entries[6], entries[7]]);
             let start = u64::from(first & !STORED) << self.shift;
             let end = u64::from(next & !STORED) << self.shift;
-            let size = usize::try_from(end.saturating_sub(start))
-                .ok()
-                .filter(|size| *size <= 2 * self.block_size as usize)
+            let size = Some(end.saturating_sub(start))
+                .filter(|size| *size <= 2 * self.block_size)
+                .and_then(|size| usize::try_from(size).ok())
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
             let mut packed = vec![0u8; size];
             self.file.seek(SeekFrom::Start(start))?;
             self.file.read_exact(&mut packed)?;
             let data = if first & STORED == 0 {
-                let mut data = Vec::with_capacity(self.block_size as usize);
+                let mut data = Vec::with_capacity(usize::try_from(self.block_size).unwrap_or_default());
                 DeflateDecoder::new(packed.as_slice()).read_to_end(&mut data)?;
                 data
             } else {
