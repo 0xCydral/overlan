@@ -26,6 +26,7 @@ use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
 use crate::nerd::{Hosting, Insight, Kind, Peer};
 use crate::pad::Pad;
+use crate::session::netsim::Udp;
 use crate::session::speed::{self, Rates, SpeedView};
 use crate::session::{News, PlayerView, SeatRow, Signal, Status};
 
@@ -126,7 +127,7 @@ pub(crate) struct ViewerQuality {
 #[derive(Debug)]
 pub(crate) struct ShareHost {
     room: Room,
-    socket: UdpSocket,
+    socket: Udp,
     viewers: Vec<Viewer>,
     /// The main stream and the lighter one (see [`Which`]).
     streams: [Stream; 2],
@@ -277,6 +278,7 @@ impl ShareHost {
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
         super::roomy(&socket);
         socket.set_nonblocking(true)?;
+        let socket = Udp::new(socket);
         tracing::info!(port, ?quality, "sharing the screen");
         Ok(Self {
             room,
@@ -440,6 +442,7 @@ impl ShareHost {
     /// Every viewer's controls by player number, about to be played.
     pub(crate) fn pads(&mut self) -> Vec<(u8, Pad)> {
         let played = wire::wall_ms();
+        let now = Instant::now();
         for viewer in &mut self.viewers {
             if let Some(stamp) = viewer.pad_stamp.take() {
                 self.figures.input.add(f64::from(played.wrapping_sub(stamp)));
@@ -447,7 +450,12 @@ impl ShareHost {
         }
         self.viewers
             .iter()
-            .filter_map(|v| v.port.map(|port| (port + 1, v.pad)))
+            .filter_map(|v| {
+                // A viewer out of reach is not holding its last buttons down.
+                let silent = now.duration_since(v.seen) >= VIEWER_UNSTABLE;
+                v.port
+                    .map(|port| (port + 1, if silent { Pad::default() } else { v.pad }))
+            })
             .collect()
     }
 
@@ -462,11 +470,18 @@ impl ShareHost {
             let seat = Listener::new(guest.stream)
                 .map_err(|error| tracing::warn!(%error, "cannot keep the viewer's seat"))
                 .ok();
+            // A viewer whose connection dropped and came back before the host
+            // noticed (the room hands it its own seat again) keeps its controller.
+            let carried = self
+                .viewers
+                .iter()
+                .find(|v| v.player == guest.player)
+                .map(|v| v.port);
             self.viewers.retain(|v| v.player != guest.player);
             self.news.push(News::Joined(name.clone()));
             let port = match self.kept.iter().position(|(player, _)| *player == guest.player) {
                 Some(at) => self.kept.swap_remove(at).1,
-                None => Some(guest.player - 1),
+                None => carried.unwrap_or(Some(guest.player - 1)),
             };
             let rejoin = guest.caps & CAP_REJOIN != 0;
             self.viewers.push(Viewer {
@@ -527,13 +542,13 @@ impl ShareHost {
             let silent = now.duration_since(v.seen) >= VIEWER_TIMEOUT;
             if quit || silent {
                 tracing::info!(viewer = %v.addr, quit, "a viewer left");
-                left.push((v.player, v.addr.ip(), v.port, v.name.clone()));
+                left.push((v.player, v.port, v.name.clone()));
                 return false;
             }
             true
         });
-        for (player, ip, port, name) in left {
-            self.room.release_held(player, ip);
+        for (player, port, name) in left {
+            self.room.release_held(player);
             self.kept.retain(|(seat, _)| *seat != player);
             self.kept.push((player, port));
             self.rates.forget(player);
@@ -1413,6 +1428,18 @@ impl ShareHost {
                 .collect(),
             hosting: Some(hosting),
             ..Insight::default()
+        }
+    }
+}
+
+/// Ending the game tells the viewers it is over, so they do not wait for it
+/// to come back the way they would after a dropped connection.
+impl Drop for ShareHost {
+    fn drop(&mut self) {
+        for viewer in &mut self.viewers {
+            if let Some(seat) = &mut viewer.seat {
+                let _ = seat.send(&Notice::End);
+            }
         }
     }
 }

@@ -4,7 +4,7 @@
 mod lan;
 mod link;
 mod lobby;
-mod netsim;
+pub(crate) mod netsim;
 mod rejoin;
 mod rollback;
 pub(crate) mod speed;
@@ -20,7 +20,7 @@ use crate::share::{ShareHost, ShareViewer};
 pub(crate) use self::lan::Lan;
 pub(crate) use self::link::Link;
 pub(crate) use self::lobby::Lobby;
-pub(crate) use self::rejoin::Rejoiner;
+pub(crate) use self::rejoin::{RECONNECT_FOR, Reconnect, Rejoiner};
 pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest, checksum};
 
 /// How the session is going, in a word.

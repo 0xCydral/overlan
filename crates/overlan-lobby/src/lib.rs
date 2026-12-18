@@ -59,7 +59,7 @@ pub const VERSION: u32 = 3;
 pub const CAP_REJOIN: u32 = 1;
 
 /// How long a seat whose player dropped is kept for them: they get it back
-/// when they return from the same address.
+/// when they return (see [`Who`]).
 const HOLD_SEAT: Duration = Duration::from_secs(300);
 
 /// Longest request or answer line.
@@ -210,6 +210,10 @@ enum Request {
         /// nothing.
         #[serde(default)]
         caps: u32,
+        /// Tells this player apart from friends who join from the same
+        /// address (see [`Who`]); an older one says nothing.
+        #[serde(default)]
+        token: u64,
     },
 }
 
@@ -285,6 +289,10 @@ pub struct Joiner<'a> {
     pub name: &'a str,
     /// What their Overlan Play can do ([`CAP_REJOIN`]...).
     pub caps: u32,
+    /// Tells them apart from friends who join from the same address, and
+    /// stays the same for as long as their Overlan Play runs (see
+    /// [`new_token`]); 0: no token.
+    pub token: u64,
 }
 
 /// Takes a seat in the room at `room`, retrying until `patience` runs out
@@ -309,6 +317,7 @@ pub fn join(room: SocketAddr, joiner: Joiner<'_>, patience: Duration) -> Result<
             udp_port: joiner.udp_port,
             name: joiner.name.to_owned(),
             caps: joiner.caps,
+            token: joiner.token,
         },
     )?;
     // Read the answer without a buffer: the host may send more right after
@@ -337,6 +346,8 @@ pub struct Guest {
     pub name: String,
     /// What they can do ([`CAP_REJOIN`]...).
     pub caps: u32,
+    /// Their [`Joiner::token`].
+    pub token: u64,
     /// They took the seat after the game started.
     pub late: bool,
 }
@@ -364,21 +375,36 @@ struct Shared {
     limit: AtomicUsize,
 }
 
+/// Who a player is, for the seat kept for them: their address and name, and
+/// the token their Overlan Play made up when it started. Several friends can
+/// reach the host from one address (a shared connection, two copies on one
+/// PC), so the address alone cannot tell them apart: the token does, and
+/// the name when a player's Overlan Play starts over (a crash, the app
+/// joining again) and has a new token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Who {
+    ip: IpAddr,
+    name: String,
+    token: u64,
+}
+
 /// One seat of the room.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct SeatState {
     taken: bool,
-    /// The address whose player dropped from the seat, and when: it is kept
-    /// for them for [`HOLD_SEAT`].
-    held: Option<(IpAddr, Instant)>,
+    /// The player who has the seat, or had it last.
+    who: Option<Who>,
+    /// When that player dropped from it: it is kept for them for
+    /// [`HOLD_SEAT`].
+    dropped: Option<Instant>,
 }
 
 impl SeatState {
     /// Who the seat is kept for right now.
-    fn held_for(&self) -> Option<IpAddr> {
-        self.held
-            .filter(|(_, since)| since.elapsed() < HOLD_SEAT)
-            .map(|(ip, _)| ip)
+    fn held_for(&self) -> Option<&Who> {
+        self.who
+            .as_ref()
+            .filter(|_| !self.taken && self.dropped.is_some_and(|since| since.elapsed() < HOLD_SEAT))
     }
 }
 
@@ -388,27 +414,51 @@ impl Shared {
     }
 
     /// The seats the game has controllers for.
-    fn usable(&self) -> usize {
-        self.limit.load(Ordering::Relaxed)
+    fn usable<'a>(&self, seats: &'a [SeatState]) -> &'a [SeatState] {
+        &seats[..self.limit.load(Ordering::Relaxed).min(seats.len())]
     }
 
-    /// The seat `from` may take: the one kept for them, else the first free
-    /// one that is not kept for somebody else.
-    fn free_seat(&self, seats: &[SeatState], from: IpAddr) -> Option<usize> {
-        let usable = &seats[..self.usable().min(seats.len())];
-        usable
-            .iter()
-            .position(|s| !s.taken && s.held_for() == Some(from))
+    /// The seat `who` may take: the one kept for them (by their token, else
+    /// by their address and name), else the first free one that is not kept
+    /// for somebody else.
+    fn free_seat(&self, seats: &[SeatState], who: &Who) -> Option<usize> {
+        let usable = self.usable(seats);
+        let kept = |keep: &dyn Fn(&Who) -> bool| usable.iter().position(|s| s.held_for().is_some_and(keep));
+        kept(&|held| who.token != 0 && held.token == who.token)
+            .or_else(|| kept(&|held| held.ip == who.ip && held.name == who.name))
             .or_else(|| usable.iter().position(|s| !s.taken && s.held_for().is_none()))
     }
 
-    /// Claims a seat for `from`: its player number, or `None` when full.
-    fn take_seat(&self, from: IpAddr) -> Option<u8> {
+    /// Whether a player coming from `ip` finds a seat to take (one kept for
+    /// somebody else does not count).
+    fn open_for(&self, seats: &[SeatState], ip: IpAddr) -> bool {
+        self.usable(seats)
+            .iter()
+            .any(|s| !s.taken && s.held_for().is_none_or(|held| held.ip == ip))
+    }
+
+    /// The seat whose player is `who` (by token) and still holds it: their
+    /// Overlan Play lost the connection and came back before the host
+    /// noticed.
+    fn own_seat(&self, seats: &[SeatState], who: &Who) -> Option<usize> {
+        self.usable(seats)
+            .iter()
+            .position(|s| s.taken && who.token != 0 && s.who.as_ref().is_some_and(|w| w.token == who.token))
+    }
+
+    /// Claims a seat for `who`: its player number, or `None` when full. A
+    /// room that `reclaims` hands a player their own seat again even when the
+    /// host still thinks them there.
+    fn take_seat(&self, who: Who, reclaims: bool) -> Option<u8> {
         let mut seats = self.seats();
-        let index = self.free_seat(&seats, from)?;
+        let index = reclaims
+            .then(|| self.own_seat(&seats, &who))
+            .flatten()
+            .or_else(|| self.free_seat(&seats, &who))?;
         seats[index] = SeatState {
             taken: true,
-            held: None,
+            who: Some(who),
+            dropped: None,
         };
         u8::try_from(index + 2).ok()
     }
@@ -485,26 +535,23 @@ impl Room {
 
     /// Player `player` left: their seat is free again.
     pub fn release(&self, player: u8) {
-        self.set_seat(player, SeatState::default());
+        self.update_seat(player, |seat| *seat = SeatState::default());
     }
 
     /// Player `player` dropped: their seat is free again, but kept for
-    /// whoever comes from `from` (them, back) for a few minutes.
-    pub fn release_held(&self, player: u8, from: IpAddr) {
-        self.set_seat(
-            player,
-            SeatState {
-                taken: false,
-                held: Some((from, Instant::now())),
-            },
-        );
+    /// them (see [`Who`]) for a few minutes.
+    pub fn release_held(&self, player: u8) {
+        self.update_seat(player, |seat| {
+            seat.taken = false;
+            seat.dropped = seat.who.is_some().then(Instant::now);
+        });
     }
 
-    fn set_seat(&self, player: u8, state: SeatState) {
+    fn update_seat(&self, player: u8, update: impl FnOnce(&mut SeatState)) {
         if let Some(seat) = usize::from(player).checked_sub(2)
             && let Some(slot) = self.shared.seats().get_mut(seat)
         {
-            *slot = state;
+            update(slot);
         }
     }
 
@@ -577,7 +624,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
             size: table.size,
             core: table.core.clone(),
             mode: table.mode,
-            open: (!started || rejoin) && shared.free_seat(&shared.seats(), from.ip()).is_some(),
+            open: (!started || rejoin) && shared.open_for(&shared.seats(), from.ip()),
             version: VERSION,
             players: players(shared),
             max_players: table.max_players(),
@@ -602,9 +649,21 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
             reason: Refusal::Started,
         },
         Request::Join {
-            udp_port, name, caps, ..
+            udp_port,
+            name,
+            caps,
+            token,
+            ..
         } => {
-            if let Some(player) = shared.take_seat(from.ip()) {
+            let name = clean_name(&name);
+            let who = Who {
+                ip: from.ip(),
+                name: name.clone(),
+                token,
+            };
+            // A shared screen's viewer that lost its connection and comes back
+            // before the host noticed gets its seat again, not another one.
+            if let Some(player) = shared.take_seat(who, table.mode == Mode::Share) {
                 send(
                     &mut stream,
                     &Answer::Seat(Seat {
@@ -625,8 +684,9 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
                     stream,
                     udp,
                     player,
-                    name: clean_name(&name),
+                    name,
                     caps,
+                    token,
                     late: started,
                 });
                 return Ok(());
@@ -771,6 +831,11 @@ pub enum Notice {
     /// game's order, their port, or [`NO_PORT`] when they only watch. A
     /// shared screen applies it at once (`frame` 0).
     Seats { frame: i32, ports: Vec<u8> },
+    /// The host ends a shared game for good (host to viewers): the seat
+    /// closing after this is not a dropped connection to come back from.
+    /// A viewer that does not know it reads it as the connection closing,
+    /// which is what it means to that viewer anyway.
+    End,
 }
 
 /// The port of a player who only watches (see [`Notice::Seats`]).
@@ -948,6 +1013,14 @@ impl Drop for Listener {
     }
 }
 
+/// A token for one run of Overlan Play (see [`Joiner::token`]): random, never 0.
+pub fn new_token() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new()
+        .hash_one(Instant::now())
+        .max(1)
+}
+
 /// Bytes as lowercase hex.
 pub fn to_hex(bytes: &[u8]) -> String {
     bytes
@@ -1054,6 +1127,7 @@ mod tests {
             udp_port,
             name: "Akira\u{7}Rub ",
             caps: 0,
+            token: 0,
         }
     }
 
@@ -1232,7 +1306,7 @@ mod tests {
         let (_, _b) = join(local(&room), who("aa", "cc", 2), Duration::ZERO)?;
         let _ = (next_guest(&room), next_guest(&room));
         room.start();
-        room.release_held(2, IpAddr::from([127, 0, 0, 1]));
+        room.release_held(2);
         // Until the game says it can go on from a state, the started room is shut.
         assert!(matches!(
             join(local(&room), who_back(3), Duration::ZERO),
@@ -1254,6 +1328,80 @@ mod tests {
         assert_eq!(guest.caps, CAP_REJOIN);
         assert!(matches!(
             join(local(&room), who_back(4), Duration::ZERO),
+            Err(Error::Refused(Refusal::Full))
+        ));
+        Ok(())
+    }
+
+    fn friend(name: &'static str, token: u64, udp_port: u16) -> Joiner<'static> {
+        Joiner {
+            name,
+            token,
+            caps: CAP_REJOIN,
+            ..who("aa", "cc", udp_port)
+        }
+    }
+
+    /// A shared screen with `seats` viewers, and its first guests in.
+    fn shared_room(seats: u8) -> Result<Room, Error> {
+        let mut table = table(Mode::Share);
+        table.seats = seats;
+        Ok(Room::open(0, table)?)
+    }
+
+    #[test]
+    fn friends_on_one_address_get_their_own_seats_back() -> Result<(), Error> {
+        let room = shared_room(3)?;
+        // Everyone reaches the room from 127.0.0.1, with the same name.
+        let (a, _a) = join(local(&room), friend("Ana", 11, 1), Duration::ZERO)?;
+        let (b, _b) = join(local(&room), friend("Ana", 22, 2), Duration::ZERO)?;
+        let _ = (next_guest(&room), next_guest(&room));
+        assert_eq!((a.player, b.player), (2, 3));
+        room.release_held(2);
+        room.release_held(3);
+        // The second one comes back first: not into the first one's seat.
+        let (back_b, _b) = join(local(&room), friend("Ana", 22, 2), Duration::ZERO)?;
+        assert_eq!(back_b.player, 3);
+        let (back_a, _a) = join(local(&room), friend("Ana", 11, 1), Duration::ZERO)?;
+        assert_eq!(back_a.player, 2);
+        // The seat the third friend finds free was never anybody's.
+        let (c, _c) = join(local(&room), friend("Zed", 33, 3), Duration::ZERO)?;
+        assert_eq!(c.player, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_seat_kept_for_somebody_is_not_given_to_another() -> Result<(), Error> {
+        let room = shared_room(2)?;
+        let (_, _a) = join(local(&room), friend("Ana", 11, 1), Duration::ZERO)?;
+        let (_, _b) = join(local(&room), friend("Bo", 22, 2), Duration::ZERO)?;
+        let _ = (next_guest(&room), next_guest(&room));
+        room.release_held(2);
+        room.release_held(3);
+        // Same address, but neither their token nor their name.
+        assert!(matches!(
+            join(local(&room), friend("Cy", 33, 3), Duration::ZERO),
+            Err(Error::Refused(Refusal::Full))
+        ));
+        // A player whose Overlan Play started over (new token, same name)
+        // is still the one the seat is kept for.
+        let (back, _) = join(local(&room), friend("Bo", 99, 4), Duration::ZERO)?;
+        assert_eq!(back.player, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_viewer_that_comes_back_before_the_host_noticed_keeps_its_seat() -> Result<(), Error> {
+        let room = shared_room(2)?;
+        let (_, _a) = join(local(&room), friend("Ana", 11, 1), Duration::ZERO)?;
+        let (_, _b) = join(local(&room), friend("Bo", 22, 2), Duration::ZERO)?;
+        let _ = (next_guest(&room), next_guest(&room));
+        let (again, _) = join(local(&room), friend("Ana", 11, 1), Duration::ZERO)?;
+        assert_eq!(again.player, 2, "the seat the old connection still holds");
+        assert_eq!(next_guest(&room).player, 2);
+        // A friend without that token does not get to take it over.
+        assert!(matches!(
+            join(local(&room), friend("Ana", 12, 1), Duration::ZERO),
             Err(Error::Refused(Refusal::Full))
         ));
         Ok(())
@@ -1303,6 +1451,11 @@ mod tests {
         let line = serde_json::to_string(&seats).unwrap_or_else(|e| panic!("{e}"));
         assert!(serde_json::from_str::<v0_14_0::Notice>(&line).is_err());
         assert_eq!(serde_json::from_str::<Notice>(&line).ok(), Some(seats));
+        // A viewer that does not know the end of the game takes it for the
+        // connection closing, as it always did.
+        let end = serde_json::to_string(&Notice::End).unwrap_or_else(|e| panic!("{e}"));
+        assert!(serde_json::from_str::<v0_14_0::Notice>(&end).is_err());
+        assert_eq!(serde_json::from_str::<Notice>(&end).ok(), Some(Notice::End));
     }
 
     #[test]

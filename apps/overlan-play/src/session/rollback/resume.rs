@@ -20,7 +20,7 @@ use super::{Player, Ports, Reach, Rollback, WAIT_LIMIT};
 use crate::i18n::{Key, tn};
 use crate::libretro::{Core, button};
 use crate::pad::Pad;
-use crate::session::rejoin::{Incoming, Reconnect, Rejoiner, send_state};
+use crate::session::rejoin::{Incoming, RECONNECT_EVERY, Reconnect, Rejoiner, send_state};
 use crate::session::{News, SeatRow, Status};
 
 /// A returning PC that has its seat again waits this long for the state
@@ -230,8 +230,8 @@ impl Rollback {
         let player = &self.players[handle];
         let port = self.ports.latest().get(handle).copied().flatten();
         let seat = player.seat;
-        if let (Some(room), Some(address)) = (&self.room, player.address) {
-            room.release_held(seat, address.ip());
+        if let Some(room) = &self.room {
+            room.release_held(seat);
         }
         if let Some(rejoin) = &mut self.rejoin {
             rejoin.memory.retain(|(s, _)| *s != seat);
@@ -268,7 +268,7 @@ impl Rollback {
             return;
         };
         tracing::warn!("the game is lost: trying to come back");
-        rejoin.again = Some(Reconnect::start(who));
+        rejoin.again = Some(Reconnect::start(who, RECONNECT_EVERY));
         rejoin.reconnected = None;
         rejoin.incoming = None;
         self.seats.clear();
