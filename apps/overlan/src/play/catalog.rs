@@ -281,9 +281,16 @@ impl Console {
             // Eight consoles in one local wireless game.
             Self::Switch => 8,
             Self::Snes => 5,
-            // One link connection: the host and one friend.
-            Self::Ds => 2,
-            Self::Nes | Self::Genesis | Self::Ps1 | Self::N64 | Self::GameCube | Self::Ps2 | Self::Gba => 4,
+            // The DS plays four consoles in one local wireless game, each
+            // running on every PC (the DS link of `overlan-play`).
+            Self::Nes
+            | Self::Genesis
+            | Self::Ps1
+            | Self::N64
+            | Self::GameCube
+            | Self::Ps2
+            | Self::Gba
+            | Self::Ds => 4,
             Self::GameBoy => 1,
         }
     }
@@ -568,7 +575,7 @@ mod tests {
         assert_eq!(Console::Snes.share_players(), 5);
         assert_eq!(Console::Switch.together(), Together::Lan);
         assert!(!Console::Ds.can_share());
-        assert_eq!(Console::Ds.max_players(), 2);
+        assert_eq!(Console::Ds.max_players(), 4);
         assert_eq!(Console::for_extension("NDS"), Some(Console::Ds));
         for console in Console::ALL {
             let together = console.together() != Together::Alone;

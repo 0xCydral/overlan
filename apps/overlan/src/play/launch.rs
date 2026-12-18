@@ -397,7 +397,7 @@ mod tests {
             .iter()
             .position(|a| a == "--players")
             .map(|i| host[i + 1].clone());
-        assert_eq!(players.as_deref(), Some("2"));
+        assert_eq!(players.as_deref(), Some("4"));
     }
 
     #[test]
