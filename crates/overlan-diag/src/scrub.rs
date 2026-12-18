@@ -1,0 +1,310 @@
+//! Privacy: what must not leave the machine inside a text.
+//!
+//! - The user's profile folder (`C:\Users\Ana\...`, `/home/ana/...`) becomes
+//!   `~`, so the user's name is not in any path.
+//! - A game's file (a ROM, a disc image, a save) becomes `<game file>`, with
+//!   its folders: only the game's title is sent, never where it is kept or
+//!   what the file is called.
+//! - The user's login and the computer's name are removed wherever they
+//!   appear.
+//!
+//! The functions work on one line at a time and never fail: a text that
+//! looks like nothing in particular is returned as it came.
+
+use std::sync::OnceLock;
+
+/// What replaces a game file.
+const GAME_FILE: &str = "<game file>";
+/// What replaces the user's login and the computer's name.
+const USER: &str = "<user>";
+
+/// Games, discs, saves and archives of them. A file with one of these
+/// extensions is a game file.
+const GAME_EXTENSIONS: &[&str] = &[
+    "nes", "fds", "sfc", "smc", "gb", "gbc", "gba", "nds", "dsi", "3ds", "cia", "cci", "cxi", "n64", "z64",
+    "v64", "gcm", "iso", "rvz", "wbfs", "ciso", "gcz", "wad", "dol", "xci", "nsp", "nca", "nro", "cue",
+    "bin", "chd", "img", "sav", "srm", "state", "dsv", "sta", "zip", "7z", "rar",
+];
+
+/// Removes personal data from `text` (see the module's documentation).
+pub fn text(text: &str) -> String {
+    scrub_with(text, &login_names())
+}
+
+/// The login and computer names of this machine.
+fn login_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        ["USERNAME", "USER", "COMPUTERNAME", "HOSTNAME"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .map(|name| name.trim().to_owned())
+            // A short name would match inside ordinary words.
+            .filter(|name| name.chars().count() >= 3)
+            .collect()
+    })
+}
+
+/// [`text`] with the names to remove given.
+pub(crate) fn scrub_with(text: &str, names: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let line = profiles(&game_files(line));
+        out.push_str(&names.iter().fold(line, |line, name| without_name(&line, name)));
+    }
+    out
+}
+
+fn is_separator(byte: u8) -> bool {
+    byte == b'\\' || byte == b'/'
+}
+
+/// The length of a game extension at the start of `rest` that ends there
+/// (not followed by a letter or digit).
+fn game_extension(rest: &[u8]) -> Option<usize> {
+    GAME_EXTENSIONS.iter().find_map(|ext| {
+        let word = rest.get(..ext.len())?;
+        let ends = rest.get(ext.len()).is_none_or(|b| !b.is_ascii_alphanumeric());
+        (word.eq_ignore_ascii_case(ext.as_bytes()) && ends).then_some(ext.len())
+    })
+}
+
+/// Where the path whose extension starts at `dot` begins: its root (a drive,
+/// a network share or a `/` that starts a word) when it has one, else the last
+/// word, so a sentence around a bare file name is not swallowed.
+fn path_start(bytes: &[u8], dot: usize) -> usize {
+    let mut start = dot;
+    while start > 0 {
+        match bytes[start - 1] {
+            b'"' | b'\'' | b'`' | b'<' | b'>' | b'|' | b'=' | b';' | b'\t' => break,
+            // A colon belongs to a drive (`C:\`) or ends the span.
+            b':' if !is_drive(bytes, start - 2) => break,
+            _ => start -= 1,
+        }
+    }
+    (start..dot)
+        .rev()
+        .find(|&at| is_drive(bytes, at) || is_share(bytes, at) || is_unix_root(bytes, at))
+        .or_else(|| {
+            bytes[start..dot]
+                .iter()
+                .rposition(|b| *b == b' ')
+                .map(|space| start + space + 1)
+        })
+        .unwrap_or(start)
+}
+
+fn is_drive(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at).is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(at + 1) == Some(&b':')
+        && bytes.get(at + 2).is_some_and(|b| is_separator(*b))
+        && (at == 0 || !bytes[at - 1].is_ascii_alphanumeric())
+}
+
+fn is_share(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at..at + 2) == Some(b"\\\\")
+        && (at == 0
+            || !(bytes[at - 1] == b':'
+                || bytes[at - 1].is_ascii_alphanumeric()
+                || is_separator(bytes[at - 1])))
+}
+
+fn is_unix_root(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at) == Some(&b'/') && (at == 0 || matches!(bytes[at - 1], b' ' | b'(' | b'['))
+}
+
+/// Replaces game files (with their folders) by [`GAME_FILE`].
+fn game_files(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let (mut copied, mut at) = (0, 0);
+    while at < bytes.len() {
+        if bytes[at] == b'.'
+            && let Some(len) = game_extension(&bytes[at + 1..])
+        {
+            let start = path_start(bytes, at).max(copied);
+            out.push_str(&line[copied..start]);
+            out.push_str(GAME_FILE);
+            copied = at + 1 + len;
+            at = copied;
+        } else {
+            at += 1;
+        }
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+/// Replaces user profile folders (`C:\Users\Ana`, `/home/ana`) by `~`.
+fn profiles(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let (mut copied, mut at) = (0, 0);
+    while at < bytes.len() {
+        let Some((start, name_start)) = profile_root(bytes, at) else {
+            at += 1;
+            continue;
+        };
+        let start = start.max(copied);
+        let name_end = bytes[name_start..]
+            .iter()
+            .position(|b| is_separator(*b) || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'|'))
+            .map_or(bytes.len(), |n| name_start + n);
+        out.push_str(&line[copied..start]);
+        out.push('~');
+        copied = name_end;
+        at = name_end.max(at + 1);
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+/// A profile folder's root at `at`: where the whole path starts and where
+/// the user's name does.
+fn profile_root(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    let rest = &bytes[at..];
+    let word = |name: &str| {
+        rest.get(..name.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+    };
+    let (len, windows) = if word("users") {
+        (5, true)
+    } else if word("home") {
+        (4, false)
+    } else {
+        return None;
+    };
+    // The word is a whole folder name: after a separator, before one.
+    let before = at.checked_sub(1).filter(|i| is_separator(bytes[*i]))?;
+    rest.get(len).filter(|b| is_separator(**b))?;
+    // `home` is a Unix folder: a Windows folder of that name is not a profile.
+    if !windows && bytes[before] != b'/' {
+        return None;
+    }
+    let mut name_start = at + len;
+    while bytes.get(name_start).is_some_and(|b| is_separator(*b)) {
+        name_start += 1;
+    }
+    // Where the path starts: its drive, if it has one.
+    let mut start = before;
+    while start > 0 && is_separator(bytes[start - 1]) {
+        start -= 1;
+    }
+    if windows && start >= 2 && bytes[start - 1] == b':' && bytes[start - 2].is_ascii_alphabetic() {
+        start -= 2;
+    }
+    (name_start < bytes.len()).then_some((start, name_start))
+}
+
+/// Removes every occurrence of `name` (any case).
+fn without_name(line: &str, name: &str) -> String {
+    let (bytes, word) = (line.as_bytes(), name.as_bytes());
+    let mut out = String::with_capacity(line.len());
+    let (mut copied, mut at) = (0, 0);
+    while at + word.len() <= bytes.len() {
+        if bytes[at..at + word.len()].eq_ignore_ascii_case(word) && line.is_char_boundary(at + word.len()) {
+            out.push_str(&line[copied..at]);
+            out.push_str(USER);
+            at += word.len();
+            copied = at;
+        } else {
+            at += 1;
+        }
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scrub(text: &str) -> String {
+        scrub_with(text, &["jean chistopher".to_owned(), "DESKTOP-4F2".to_owned()])
+    }
+
+    #[test]
+    fn profile_folders_become_a_tilde() {
+        assert_eq!(
+            scrub(r"opened C:\Users\Ana\AppData\Local\Overlan\play-settings.json"),
+            r"opened ~\AppData\Local\Overlan\play-settings.json"
+        );
+        assert_eq!(
+            scrub("in /home/ana/.config/x and /Users/ana/Library"),
+            "in ~/.config/x and ~/Library"
+        );
+        // Debug-formatted paths double the backslashes, names can have spaces.
+        assert_eq!(
+            scrub(r#"path: "C:\\Users\\Ana María\\AppData\\x""#),
+            r#"path: "~\\AppData\\x""#
+        );
+        assert_eq!(scrub(r"d:/users/BOB"), "~");
+        // A folder that only looks alike stays.
+        assert_eq!(
+            scrub(r"C:\Program Files\Overlan\home\x"),
+            r"C:\Program Files\Overlan\home\x"
+        );
+        assert_eq!(scrub("users and homes"), "users and homes");
+    }
+
+    #[test]
+    fn game_files_lose_their_folders_and_names() {
+        assert_eq!(
+            scrub(r"loading C:\Users\Jean Chistopher\Documents\Juegos\Mario Kart DS (Europe).nds ok"),
+            "loading <game file> ok"
+        );
+        assert_eq!(
+            scrub(r#"game="D:\Roms\GBA\Pokemon Ruby.GBA", core=mgba"#),
+            r#"game="<game file>", core=mgba"#
+        );
+        assert_eq!(
+            scrub("save /home/ana/saves/zelda.srm and /x/y.state"),
+            "save <game file> and <game file>"
+        );
+        assert_eq!(
+            scrub("playing Super Mario.sfc now"),
+            "playing Super <game file> now"
+        );
+        // Names that merely contain an extension are not game files.
+        assert_eq!(
+            scrub("see overlan.binary and a.nesting"),
+            "see overlan.binary and a.nesting"
+        );
+        assert_eq!(scrub("two a.nes and b.gba"), "two <game file> and <game file>");
+    }
+
+    #[test]
+    fn the_login_and_the_computer_go_everywhere() {
+        assert_eq!(
+            scrub("host desktop-4f2 user Jean Chistopher said hi"),
+            "host <user> user <user> said hi"
+        );
+        assert_eq!(
+            scrub("nothing personal here\nsecond line"),
+            "nothing personal here\nsecond line"
+        );
+        assert_eq!(scrub("é ñ 日本語.nds"), "é ñ <game file>");
+    }
+
+    #[test]
+    fn it_never_panics_on_odd_text() {
+        for text in [
+            "",
+            ".",
+            ".nds",
+            ":\\",
+            "C:",
+            "C:\\",
+            "\\Users\\",
+            "/home/",
+            "Users/ ",
+            "\u{1F600}.gba",
+            "a:b.nes",
+        ] {
+            let _ = scrub(text);
+        }
+    }
+}

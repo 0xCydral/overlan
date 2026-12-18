@@ -16,6 +16,7 @@ pub mod invite;
 pub mod ipv4;
 pub mod limits;
 pub mod payload;
+pub mod report;
 pub mod tcp;
 pub mod types;
 

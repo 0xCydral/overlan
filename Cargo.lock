@@ -3771,6 +3771,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "overlan-diag"
+version = "0.16.0"
+dependencies = [
+ "flate2",
+ "overlan-proto",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "overlan-icon"
 version = "0.16.0"
 dependencies = [
