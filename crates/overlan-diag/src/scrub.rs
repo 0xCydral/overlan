@@ -28,7 +28,7 @@ const GAME_EXTENSIONS: &[&str] = &[
 
 /// Removes personal data from `text` (see the module's documentation).
 pub fn text(text: &str) -> String {
-    scrub_with(text, &login_names())
+    scrub_with(text, login_names())
 }
 
 /// The login and computer names of this machine.

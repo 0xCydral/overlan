@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(loaded.report, Some(crash));
         assert_eq!(loaded.dump.as_deref(), Some(&b"MDMP dump"[..]));
         outbox.remove(&entries[0]);
-        assert!(outbox.entries().is_empty());
+        assert_eq!(outbox.entries(), Vec::new());
         assert_eq!(fs::read_dir(outbox.dir()).map_or(0, Iterator::count), 0);
         let _ = fs::remove_dir_all(outbox.dir());
     }
@@ -348,7 +348,7 @@ mod tests {
         outbox
             .push(&report(ReportKind::Problem, now - MAX_AGE_SECS - 10), None)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(outbox.entries().is_empty());
+        assert_eq!(outbox.entries(), Vec::new());
         let dump = vec![1u8; MAX_DUMP_LEN];
         for n in 0..30u64 {
             outbox
@@ -415,7 +415,7 @@ mod tests {
         ] {
             fs::write(outbox.dir().join(name), b"{}").unwrap_or_else(|e| panic!("{e}"));
         }
-        assert!(outbox.entries().is_empty());
+        assert_eq!(outbox.entries(), Vec::new());
         let _ = fs::remove_dir_all(outbox.dir());
     }
 }

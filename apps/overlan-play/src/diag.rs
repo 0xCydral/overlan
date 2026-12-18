@@ -15,6 +15,10 @@
 //! The only per-frame work is [`Recorder::frame`]: one counter in a fixed
 //! table. Everything else runs every few seconds or at the end.
 
+// Figures are told, not computed with: a frame rate or a count to a float
+// loses nothing a report needs.
+#![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -123,7 +127,7 @@ pub(crate) fn init() {
 /// A report with what is known about the program and the computer.
 fn base(kind: Kind) -> Report {
     let mut report = Report::new(kind);
-    report.versions.play = env!("CARGO_PKG_VERSION").to_owned();
+    env!("CARGO_PKG_VERSION").clone_into(&mut report.versions.play);
     report.machine = MACHINE.get().cloned().unwrap_or_else(|| Machine {
         os: std::env::consts::OS.to_owned(),
         ..Machine::default()
@@ -232,9 +236,7 @@ impl TestCrash {
 
     #[allow(unsafe_code)]
     fn fire(self) {
-        if self.panic {
-            panic!("OVERLAN_PLAY_TEST_CRASH: a panic on purpose");
-        }
+        assert!(!self.panic, "OVERLAN_PLAY_TEST_CRASH: a panic on purpose");
         // SAFETY: not valid at all: a write through a null pointer is the
         // crash this hook exists to cause.
         unsafe { std::ptr::null_mut::<u8>().write_volatile(1) };
@@ -323,8 +325,8 @@ impl Recorder {
         self.next_look = now + EVERY;
         if let Ok(mut live) = LIVE.lock() {
             live.game.clone_from(&state.game);
-            live.console = state.console.clone();
-            live.core = state.core.clone();
+            live.console.clone_from(&state.console);
+            live.core.clone_from(&state.core);
             live.fps = self.fps;
         }
         if let Ok(mut pads) = PADS.lock() {
@@ -366,15 +368,15 @@ impl Recorder {
     }
 
     /// Writes the summary of the session into the queue.
-    pub(crate) fn finish(mut self, state: &Look, insight: Insight, audio: (u64, u64)) {
+    pub(crate) fn finish(mut self, state: &Look, insight: &Insight, audio: (u64, u64)) {
         let length = self.started.elapsed();
         if length < SHORTEST || self.frames == 0 {
             return;
         }
-        self.add(&insight, None);
+        self.add(insight, None);
         let mut report = base(Kind::Session);
         report.game.clone_from(&state.game);
-        report.console = state.console.clone();
+        report.console.clone_from(&state.console);
         report.versions.core.clone_from(&state.core);
         report.machine.pads.clone_from(&state.pads);
         if let Ok(notes) = NOTES.lock() {
@@ -544,10 +546,12 @@ mod tests {
 
     #[test]
     fn the_test_crash_hook_reads_seconds_and_how() {
-        let hook = TestCrash::parse("7:panic").unwrap();
-        assert_eq!(hook.at, Duration::from_secs(7));
-        assert!(hook.panic);
-        assert!(!TestCrash::parse("3:access").unwrap().panic);
+        let hook = TestCrash::parse("7:panic");
+        assert_eq!(
+            hook.map(|h| (h.at, h.panic)),
+            Some((Duration::from_secs(7), true))
+        );
+        assert_eq!(TestCrash::parse("3:access").map(|h| h.panic), Some(false));
         assert!(TestCrash::parse("soon").is_none());
     }
 }

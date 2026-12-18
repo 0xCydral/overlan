@@ -14,6 +14,8 @@ use crate::i18n::Lang;
 const FILE_NAME: &str = "ui.json";
 
 /// Preferences of the interface.
+// Independent switches, each saved on its own.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Prefs {

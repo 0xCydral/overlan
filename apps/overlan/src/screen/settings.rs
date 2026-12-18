@@ -30,6 +30,7 @@ use crate::app::MAX_PROBLEM_CHARS;
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::settings::{PlaySettings, Quality};
+use crate::prefs::Prefs;
 use crate::screen::play::Request;
 use crate::validate;
 
@@ -292,19 +293,17 @@ pub(crate) fn view<'a>(
     snapshot: &'a Snapshot,
     play: &'a play::State,
     game: &'a PlaySettings,
-    folder: Option<&'a Path>,
-    covers: bool,
-    diagnostics: bool,
+    prefs: &'a Prefs,
 ) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let content = match state.page {
         Page::Profile => profile_page(state, ctx, snapshot),
         Page::Network => network_page(state, ctx, snapshot),
         Page::General => general_page(ctx),
-        Page::Games => games_page(lang, game, folder, covers),
+        Page::Games => games_page(lang, game, prefs.games_dir.as_deref(), prefs.covers),
         Page::Consoles => consoles_page(ctx, play),
         Page::Updates => updates_page(ctx, snapshot.update.as_ref()),
-        Page::Diagnostics => diagnostics_page(state, ctx, diagnostics),
+        Page::Diagnostics => diagnostics_page(state, ctx, prefs.diagnostics),
         Page::About => about_page(lang, snapshot),
     };
     let nav = nav(state.page, lang);

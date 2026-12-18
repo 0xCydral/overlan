@@ -211,7 +211,7 @@ impl App {
     }
 
     /// The owner asked to keep a report: a folder is asked for.
-    pub(super) fn save_report(&mut self, id: String, json: String, dump: Vec<u8>) -> Task<Message> {
+    pub(super) fn save_report(id: String, json: String, dump: Vec<u8>) -> Task<Message> {
         Task::perform(
             async {
                 rfd::AsyncFileDialog::new()
@@ -299,7 +299,9 @@ mod tests {
         assert!(queue.take(now).is_none(), "nothing waits");
         queue.push(&session("A")).unwrap_or_else(|e| panic!("{e}"));
         queue.next = now;
-        let (outbox, first) = queue.take(now).expect("a report waits");
+        let Some((outbox, first)) = queue.take(now) else {
+            panic!("a report waits");
+        };
         assert!(queue.take(now).is_none(), "one at a time");
         let sent = upload(&outbox, &first).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((sent.id, sent.game.as_str()), (first.id, "A"));
@@ -310,7 +312,7 @@ mod tests {
         assert_eq!(outbox.entries().len(), 1, "kept");
 
         queue.next = now;
-        queue.take(now).expect("again");
+        assert!(queue.take(now).is_some(), "again");
         queue.finished(Outcome::Sent, now);
         assert!(outbox.entries().is_empty(), "removed once sent");
         let _ = std::fs::remove_dir_all(&dir);

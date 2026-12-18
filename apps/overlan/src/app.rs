@@ -784,7 +784,7 @@ impl App {
                 self.perform_all(actions)
             }
             Action::ReportProblem(description) => self.report_problem(&description),
-            Action::SaveReport { id, json, dump } => self.save_report(id, json, dump),
+            Action::SaveReport { id, json, dump } => Self::save_report(id, json, dump),
             Action::SetDiagnostics(on) => {
                 self.prefs.diagnostics = on;
                 self.prefs.diagnostics_noticed = true;
@@ -1196,9 +1196,7 @@ impl App {
                 snapshot,
                 &self.play,
                 &self.play_settings,
-                self.prefs.games_dir.as_deref(),
-                self.prefs.covers,
-                self.prefs.diagnostics,
+                &self.prefs,
             )
             .map(Message::Settings),
         };

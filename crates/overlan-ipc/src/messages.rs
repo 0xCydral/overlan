@@ -812,6 +812,7 @@ mod tests {
     fn every_response_variant_serializes() {
         let snapshot = Snapshot {
             service_version: "0.1.0".into(),
+            reports: false,
             status: Status::Connected,
             network_name: Some("Friday".into()),
             me: None,

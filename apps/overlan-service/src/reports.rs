@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn the_log_tail_is_the_end_of_the_file_from_a_whole_line() {
         let path = std::env::temp_dir().join(format!("overlan-logtail-{}.log", std::process::id()));
-        let lines: String = (0..2000).map(|n| format!("line {n:04}\n")).collect();
+        let lines = (0..2000).fold(String::new(), |text, n| text + &format!("line {n:04}\n"));
         std::fs::write(&path, &lines).unwrap_or_else(|e| panic!("{e}"));
         let tail = log_tail(&path).unwrap_or_default();
         assert!(tail.len() as u64 <= LOG_TAIL);
@@ -559,11 +559,8 @@ mod tests {
         let now = Instant::now();
         let mut reports = Reports::new(now);
         reports.submit(1, 10, (9, ReportKind::Session, String::new()), (b"abc", &[]), now);
-        assert!(
-            reports
-                .tick(now + Duration::from_secs(5), false, || false)
-                .is_empty()
-        );
+        let out = reports.tick(now + Duration::from_secs(5), false, || false);
+        assert_eq!(out.len(), 0);
         assert!(reports.sending());
     }
 

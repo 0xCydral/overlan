@@ -202,7 +202,7 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
     .into()
 }
 
-fn entry_row<'a>(entry: &'a ReportInfo, lang: Lang, now: u64) -> Element<'a, Msg> {
+fn entry_row(entry: &ReportInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
     let what = if entry.game.is_empty() {
         entry.member.clone()
     } else {
@@ -296,116 +296,136 @@ fn log_block(lang: Lang, log: &str) -> Element<'_, Msg> {
     .spacing(SPACE_SM)
     .into()
 }
+/// The lines being gathered for a report's page: empty ones are left out.
+struct Gather {
+    lang: Lang,
+    lines: Lines,
+}
+
+impl Gather {
+    fn add(&mut self, key: Key, text: String) {
+        if !text.is_empty() {
+            self.lines.push((self.lang.t(key).to_owned(), text));
+        }
+    }
+}
 
 /// What a report says, in words.
 fn sections(lang: Lang, open: &Open, report: &Report) -> Lines {
-    let mut out: Lines = Vec::new();
-    let mut add = |key: Key, text: String| {
-        if !text.is_empty() {
-            out.push((lang.t(key).to_owned(), text));
-        }
+    let mut out = Gather {
+        lang,
+        lines: Vec::new(),
     };
-    add(Key::RdMember, open.member.clone());
+    out.add(Key::RdMember, open.member.clone());
     if open.at > 0 {
-        add(Key::RdWhen, format::ago(lang, format::unix_now(), open.at));
+        out.add(Key::RdWhen, format::ago(lang, format::unix_now(), open.at));
     }
-    add(
-        Key::RdKind,
-        kind_name(
-            lang,
-            match report.kind {
-                Kind::Session => ReportKind::Session,
-                Kind::Crash => ReportKind::Crash,
-                Kind::Problem => ReportKind::Problem,
-            },
-        )
-        .to_owned(),
-    );
-    add(Key::RdGame, report.game.clone());
-    add(Key::RdConsole, report.console.clone().unwrap_or_default());
+    let kind = match report.kind {
+        Kind::Session => ReportKind::Session,
+        Kind::Crash => ReportKind::Crash,
+        Kind::Problem => ReportKind::Problem,
+    };
+    out.add(Key::RdKind, kind_name(lang, kind).to_owned());
+    out.add(Key::RdGame, report.game.clone());
+    out.add(Key::RdConsole, report.console.clone().unwrap_or_default());
     if let Some(problem) = &report.problem {
-        add(Key::RdProblem, problem.clone());
+        out.add(Key::RdProblem, problem.clone());
     }
     if let Some(crash) = &report.crash {
-        let mut what = crash.cause.clone();
-        if let Some(code) = &crash.code {
-            what = format!("{what} ({code})");
-        }
-        if let Some(at) = &crash.at {
-            what = lang.tf(Key::RdCrashAt, &[("what", &what), ("at", at)]);
-        }
-        add(Key::RdCrash, what);
-        add(Key::RdMessage, crash.message.clone().unwrap_or_default());
-        add(Key::RdRan, format::span(crash.uptime_secs));
-        add(Key::RdInDriver, crash.in_driver.clone().unwrap_or_default());
-        if let Some(fps) = crash.last_fps {
-            add(Key::RdLastFps, format!("{fps:.0}"));
-        }
-        if let Some(backtrace) = &crash.backtrace {
-            add(
-                Key::RdBacktrace,
-                backtrace.lines().take(12).collect::<Vec<_>>().join("\n"),
-            );
-        }
+        crash_lines(&mut out, crash);
     }
     if let Some(session) = &report.session {
-        add(Key::RdMode, session.mode.clone());
-        add(Key::RdLength, format::span(u64::from(session.secs)));
-        add(
-            Key::RdFps,
-            lang.tf(
-                Key::RdFpsValue,
-                &[
-                    ("median", &format!("{:.1}", session.fps_median)),
-                    ("low", &format!("{:.1}", session.fps_low1)),
-                    ("target", &format!("{:.1}", session.target_fps)),
-                ],
-            ),
-        );
-        for peer in &session.peers {
-            add(Key::RdPlayer, format!("{}: {}", peer.name, peer_line(lang, peer)));
-        }
-        if let Some(rollback) = &session.rollback {
-            add(
-                Key::RdRollback,
-                lang.tf(
-                    Key::RdRollbackValue,
-                    &[
-                        ("rewinds", &rollback.rewinds.to_string()),
-                        ("deepest", &rollback.deepest.to_string()),
-                        ("stalled", &rollback.stalled.to_string()),
-                        ("delay", &rollback.delay.to_string()),
-                    ],
-                ),
-            );
-        }
-        add(
-            Key::RdAudio,
-            lang.tf(
-                Key::RdAudioValue,
-                &[
-                    ("underruns", &session.audio.underruns.to_string()),
-                    ("breaks", &session.audio.breaks.to_string()),
-                ],
-            ),
-        );
-        add(Key::RdEncoder, session.encoder.clone().unwrap_or_default());
-        add(Key::RdDecoder, session.decoder.clone().unwrap_or_default());
-        add(Key::RdFallbacks, session.fallbacks.join("; "));
+        session_lines(&mut out, session);
     }
     for desync in &report.desyncs {
-        add(
+        let (frame, sums) = (desync.frame.to_string(), desync.checksums.join(", "));
+        out.add(
             Key::RdDesync,
+            lang.tf(Key::RdDesyncValue, &[("frame", &frame), ("sums", &sums)]),
+        );
+    }
+    machine_lines(&mut out, report);
+    out.lines
+}
+
+fn crash_lines(out: &mut Gather, crash: &overlan_diag::Crash) {
+    let lang = out.lang;
+    let mut what = crash.cause.clone();
+    if let Some(code) = &crash.code {
+        what = format!("{what} ({code})");
+    }
+    if let Some(at) = &crash.at {
+        what = lang.tf(Key::RdCrashAt, &[("what", &what), ("at", at)]);
+    }
+    out.add(Key::RdCrash, what);
+    out.add(Key::RdMessage, crash.message.clone().unwrap_or_default());
+    out.add(Key::RdRan, format::span(crash.uptime_secs));
+    out.add(Key::RdInDriver, crash.in_driver.clone().unwrap_or_default());
+    if let Some(fps) = crash.last_fps {
+        out.add(Key::RdLastFps, format!("{fps:.0}"));
+    }
+    if let Some(backtrace) = &crash.backtrace {
+        out.add(
+            Key::RdBacktrace,
+            backtrace.lines().take(12).collect::<Vec<_>>().join("\n"),
+        );
+    }
+}
+
+fn session_lines(out: &mut Gather, session: &overlan_diag::Session) {
+    let lang = out.lang;
+    out.add(Key::RdMode, session.mode.clone());
+    out.add(Key::RdLength, format::span(u64::from(session.secs)));
+    let (median, low, target) = (
+        format!("{:.1}", session.fps_median),
+        format!("{:.1}", session.fps_low1),
+        format!("{:.1}", session.target_fps),
+    );
+    out.add(
+        Key::RdFps,
+        lang.tf(
+            Key::RdFpsValue,
+            &[("median", &median), ("low", &low), ("target", &target)],
+        ),
+    );
+    for peer in &session.peers {
+        out.add(Key::RdPlayer, format!("{}: {}", peer.name, peer_line(lang, peer)));
+    }
+    if let Some(rollback) = &session.rollback {
+        let (rewinds, deepest) = (rollback.rewinds.to_string(), rollback.deepest.to_string());
+        let (stalled, delay) = (rollback.stalled.to_string(), rollback.delay.to_string());
+        out.add(
+            Key::RdRollback,
             lang.tf(
-                Key::RdDesyncValue,
+                Key::RdRollbackValue,
                 &[
-                    ("frame", &desync.frame.to_string()),
-                    ("sums", &desync.checksums.join(", ")),
+                    ("rewinds", &rewinds),
+                    ("deepest", &deepest),
+                    ("stalled", &stalled),
+                    ("delay", &delay),
                 ],
             ),
         );
     }
-    add(Key::RdOs, report.machine.os.clone());
+    let (underruns, breaks) = (
+        session.audio.underruns.to_string(),
+        session.audio.breaks.to_string(),
+    );
+    out.add(
+        Key::RdAudio,
+        lang.tf(
+            Key::RdAudioValue,
+            &[("underruns", &underruns), ("breaks", &breaks)],
+        ),
+    );
+    out.add(Key::RdEncoder, session.encoder.clone().unwrap_or_default());
+    out.add(Key::RdDecoder, session.decoder.clone().unwrap_or_default());
+    out.add(Key::RdFallbacks, session.fallbacks.join("; "));
+}
+
+fn machine_lines(out: &mut Gather, report: &Report) {
+    let lang = out.lang;
+    out.add(Key::RdOs, report.machine.os.clone());
     let gpus: Vec<String> = report
         .machine
         .gpus
@@ -415,11 +435,11 @@ fn sections(lang: Lang, open: &Open, report: &Report) -> Lines {
             None => g.name.clone(),
         })
         .collect();
-    add(Key::RdGpu, gpus.join("; "));
-    add(Key::RdPads, report.machine.pads.join("; "));
-    add(Key::RdFailedEncoders, report.machine.failed_encoders.join("; "));
+    out.add(Key::RdGpu, gpus.join("; "));
+    out.add(Key::RdPads, report.machine.pads.join("; "));
+    out.add(Key::RdFailedEncoders, report.machine.failed_encoders.join("; "));
     let versions = &report.versions;
-    add(
+    out.add(
         Key::RdVersions,
         lang.tf(
             Key::RdVersionsValue,
@@ -441,9 +461,8 @@ fn sections(lang: Lang, open: &Open, report: &Report) -> Lines {
                 lang.t(if strict { Key::RdNatStrict } else { Key::RdNatOpen })
             );
         }
-        add(Key::RdService, what);
+        out.add(Key::RdService, what);
     }
-    out
 }
 
 fn peer_line(lang: Lang, peer: &overlan_diag::PeerStats) -> String {
@@ -527,9 +546,16 @@ mod tests {
             panic!("expected a save");
         };
         assert_eq!((id.as_str(), saved, dump), ("3-ana/x_crash", json, vec![1, 2, 3]));
-        let open = state.open.as_ref().expect("open");
-        let lines = sections(Lang::En, open, open.report.as_ref().expect("readable"));
-        let text: String = lines.iter().map(|(a, b)| format!("{a}: {b}\n")).collect();
+        let Some(open) = state.open.as_ref() else {
+            panic!("open");
+        };
+        let Some(report) = open.report.as_ref() else {
+            panic!("readable");
+        };
+        let lines = sections(Lang::En, open, report);
+        let text = lines
+            .iter()
+            .fold(String::new(), |all, (a, b)| all + &format!("{a}: {b}\n"));
         assert!(text.contains("Ana"), "{text}");
         assert!(
             text.contains("access violation (0xc0000005) at core.dll+0x10"),

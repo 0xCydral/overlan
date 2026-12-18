@@ -704,7 +704,7 @@ mod reports {
                     data: vec![3; len],
                 },
             );
-            offset += len as u32;
+            offset += u32::try_from(len).unwrap_or(u32::MAX);
             if offset < 2500 {
                 assert_eq!(told, [ReportReply::Ack { id: 5, next: offset }]);
             } else {
@@ -725,7 +725,7 @@ mod reports {
             send(&mut h, &ana, ReportRequest::List { skip: 0 }),
             [ReportReply::Denied]
         );
-        assert!(send(&mut h, &owner, ReportRequest::List { skip: 0 }).is_empty());
+        assert_eq!(send(&mut h, &owner, ReportRequest::List { skip: 0 }).len(), 0);
         let listing = run_jobs(&mut h, &owner);
         assert!(matches!(
             listing.as_slice(),
@@ -741,7 +741,7 @@ mod reports {
         let too_big = header(1, 100, u32::try_from(MAX_DUMP_LEN).unwrap_or(0) + 1);
         // The size limits are checked when the message is decoded: the
         // server never sees it.
-        assert!(send(&mut h, &ana, ReportRequest::Begin(too_big)).is_empty());
+        assert_eq!(send(&mut h, &ana, ReportRequest::Begin(too_big)).len(), 0);
         // Bytes beyond the announced size are refused.
         send(&mut h, &ana, ReportRequest::Begin(header(2, 10, 0)));
         assert_eq!(
@@ -774,7 +774,10 @@ mod reports {
             replies(&h, &ana, &out).is_empty(),
             "an old server never announces reports"
         );
-        assert!(send(&mut h, &ana, ReportRequest::Begin(header(5, 10, 0))).is_empty());
+        assert_eq!(
+            send(&mut h, &ana, ReportRequest::Begin(header(5, 10, 0))).len(),
+            0
+        );
         assert!(h.core.take_report_jobs().is_empty());
         // The rest of the protocol is unaffected.
         let out = ana.send(&mut h, &ClientMessage::Ping(3));

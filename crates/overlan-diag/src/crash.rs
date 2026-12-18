@@ -194,8 +194,8 @@ fn describe(exception: *mut EXCEPTION_POINTERS, crash: &mut Crash) {
     }
     // SAFETY: Windows gave the pointers to the filter, which is still waiting.
     let record = unsafe { &*(*exception).ExceptionRecord };
-    let code = record.ExceptionCode as u32;
-    crash.cause = match code {
+    let code = record.ExceptionCode.cast_unsigned();
+    let cause = match code {
         0xC000_0005 => "access violation",
         0xC000_00FD => "stack overflow",
         0xC000_0094 => "integer division by zero",
@@ -204,8 +204,8 @@ fn describe(exception: *mut EXCEPTION_POINTERS, crash: &mut Crash) {
         0xC000_0409 => "fast fail (stack buffer overrun)",
         0xC000_0602 | 0xC000_0603 => "native exception",
         _ => "exception",
-    }
-    .to_owned();
+    };
+    cause.clone_into(&mut crash.cause);
     crash.code = Some(format!("{code:#010x}"));
     crash.at = Some(module_offset(record.ExceptionAddress as usize));
 }

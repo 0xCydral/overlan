@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn a_packed_driver_version_reads_the_way_drivers_show_it() {
-        let packed = (31u64 << 48) | (101 << 16) | 4502;
+        let packed = (31u64 << 48) | (0x65 << 16) | 0x1196;
         assert_eq!(super::dotted(&format!("{packed:016x}")), "31.0.101.4502");
         assert_eq!(super::dotted("unknown"), "unknown");
     }

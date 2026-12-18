@@ -395,7 +395,7 @@ impl App {
         };
         let stats = self.audio.stats();
         let look = self.report_look();
-        diag.finish(&look, self.session.insight(), (stats.underruns, stats.breaks));
+        diag.finish(&look, &self.session.insight(), (stats.underruns, stats.breaks));
     }
 
     /// The size of the OpenGL framebuffer when this viewer is to be drawn

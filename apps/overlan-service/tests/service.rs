@@ -722,10 +722,11 @@ fn report(kind: ReportKind, text: &str, dump: usize) -> ReportUpload {
         kind,
         game: report.game.clone(),
         json: ok(serde_json::to_string(&report)),
-        dump: (0..dump).map(|n| (n % 251) as u8).collect(),
+        dump: (0..dump).map(|n| u8::try_from(n % 251).unwrap_or(0)).collect(),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_reports_land_on_the_server_and_only_the_owner_reads_them() {
     let server = start_server_with(true).await;

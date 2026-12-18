@@ -545,13 +545,12 @@ impl ReportStore {
         if blob.len() != header.total() as usize {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "size mismatch"));
         }
-        let folder = match self.folder_of(node) {
-            Some(folder) => folder,
-            None => {
-                let folder = self.config.dir.join(format!("{}-{}", node.0, slug(member)));
-                fs::create_dir_all(&folder)?;
-                folder
-            }
+        let folder = if let Some(folder) = self.folder_of(node) {
+            folder
+        } else {
+            let folder = self.config.dir.join(format!("{}-{}", node.0, slug(member)));
+            fs::create_dir_all(&folder)?;
+            folder
         };
         let stamp = Utc::from_unix(at).stamp();
         let kind = header.kind.slug();
@@ -1107,7 +1106,7 @@ mod tests {
             offset: 2000,
             data: vec![1; 500],
         };
-        assert!(hub.handle(member(2), last, now, 5).is_empty());
+        assert_eq!(hub.handle(member(2), last, now, 5).len(), 0);
         let mut jobs = hub.take_jobs();
         assert_eq!(jobs.len(), 1);
         let outcome = jobs.remove(0).run(&hub.store());
@@ -1241,7 +1240,7 @@ mod tests {
                 hub.handle(member(2), request.clone(), now, 5),
                 [ReportReply::Denied]
             );
-            assert!(hub.handle(owner(), request, now, 5).is_empty());
+            assert_eq!(hub.handle(owner(), request, now, 5).len(), 0);
         }
         assert_eq!(hub.take_jobs().len(), 2, "only the owner's requests become jobs");
         let _ = fs::remove_dir_all(&hub.store.config.dir);
