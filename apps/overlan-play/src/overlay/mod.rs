@@ -237,7 +237,7 @@ impl Overlay {
         let facts = &scene.facts;
         let lobby = matches!(facts.status, Status::Lobby { .. });
         if let Some(menu) = facts.menu {
-            painter.menu(facts, menu);
+            painter.menu(facts, menu, scene.toasts.last().map(String::as_str));
         } else if lobby {
             painter.lobby(facts);
         } else if let Some((title, message, tone)) = banner(&facts.status)
@@ -257,7 +257,11 @@ impl Overlay {
         {
             painter.nerd(view);
         }
-        painter.toasts(&scene.toasts);
+        // With the menu open the newest notice takes the menu's hint line
+        // instead of covering its last rows.
+        if facts.menu.is_none() {
+            painter.toasts(&scene.toasts);
+        }
     }
 }
 
@@ -780,7 +784,7 @@ impl Painter<'_> {
 
     /// The menu (or its controls page).
     #[allow(clippy::too_many_lines)] // one panel, drawn top to bottom
-    fn menu(&mut self, facts: &Facts, menu: Menu) {
+    fn menu(&mut self, facts: &Facts, menu: Menu, notice: Option<&str>) {
         let (w, h) = self.window();
         match menu.page {
             Page::Pads => return self.pads_page(facts, menu),
@@ -959,13 +963,14 @@ impl Painter<'_> {
                 baseline += self.px(18.0);
             }
         }
+        let (footer, tone) = notice.map_or((t(Key::MenuHint), color::MUTED), |n| (n, color::TEXT));
         self.text(
             left,
             rect.y + rect.h - self.px(16.0),
-            t(Key::MenuHint),
+            footer,
             12.0,
             Weight::Regular,
-            color::MUTED,
+            tone,
         );
     }
 }
