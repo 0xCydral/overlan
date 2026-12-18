@@ -9,8 +9,9 @@
 //! (seconds count from the first time the hook is used; the seats' TCP
 //! connections are not touched).
 //!
-//! It covers the rollback game's socket ([`Socket`]) and the shared
-//! screen's ([`Udp`]).
+//! It covers the rollback game's socket ([`Socket`]), the shared
+//! screen's ([`Udp`]) and what the PSP core sends on its own (see
+//! `libretro::sockets`).
 //!
 //! Held packets leave from a thread of their own at the time they are
 //! due, like a real link would deliver them, not at the game's next poll.
@@ -29,14 +30,17 @@ use ggrs::{Message, NonBlockingSocket, UdpNonBlockingSocket};
 pub(crate) struct Socket {
     inner: Arc<Mutex<UdpNonBlockingSocket>>,
     /// The test conditions, when on.
-    test: Option<Impairment<Message>>,
+    test: Option<Impairment<(Message, SocketAddr)>>,
 }
 
-/// A packet held back: when it leaves, what, where to.
-type Held<P> = (Instant, P, SocketAddr);
+/// A packet held back: when it leaves, and what (with where to).
+type Held<P> = (Instant, P);
+
+/// A shared-screen packet and where it goes.
+type Datagram = (Vec<u8>, SocketAddr);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Conditions {
+pub(crate) struct Conditions {
     delay: Duration,
     jitter: Duration,
     loss: f64,
@@ -64,7 +68,7 @@ fn origin() -> Instant {
 }
 
 /// The conditions `OVERLAN_PLAY_TEST_NET` asks for, if it is set.
-fn from_env() -> Option<Conditions> {
+pub(crate) fn from_env() -> Option<Conditions> {
     static CONDITIONS: OnceLock<Option<Conditions>> = OnceLock::new();
     *CONDITIONS.get_or_init(|| {
         let conditions = std::env::var("OVERLAN_PLAY_TEST_NET")
@@ -85,9 +89,10 @@ pub(crate) fn outage() -> bool {
 }
 
 /// What the test conditions do to one socket's packets: drop them, hold
-/// them back, or cut the link altogether. `P` is what the socket sends.
+/// them back, or cut the link altogether. `P` is what the socket sends,
+/// with where to.
 #[derive(Debug)]
-struct Impairment<P> {
+pub(crate) struct Impairment<P> {
     conditions: Conditions,
     /// The way to the sending thread.
     held: Sender<Held<P>>,
@@ -97,7 +102,7 @@ struct Impairment<P> {
 impl<P: Send + 'static> Impairment<P> {
     /// Starts the sending thread, which calls `send` for each packet when
     /// it is due.
-    fn start(conditions: Conditions, mut send: impl FnMut(&P, &SocketAddr) + Send + 'static) -> Option<Self> {
+    pub(crate) fn start(conditions: Conditions, mut send: impl FnMut(P) + Send + 'static) -> Option<Self> {
         tracing::warn!(?conditions, "test network conditions on");
         let (held, due) = mpsc::channel();
         std::thread::Builder::new()
@@ -128,15 +133,14 @@ impl<P: Send + 'static> Impairment<P> {
         self.conditions.outage.is_some_and(Outage::on)
     }
 
-    /// Sends `packet` to `to` the way the conditions say: not at all, or
-    /// later.
-    fn send(&self, packet: P, to: SocketAddr) {
+    /// Sends `packet` the way the conditions say: not at all, or later.
+    pub(crate) fn send(&self, packet: P) {
         if self.cut() || self.random() < self.conditions.loss {
             return;
         }
         let due = Instant::now() + self.conditions.delay + self.conditions.jitter.mul_f64(self.random());
         // The thread only stops when this is dropped.
-        let _ = self.held.send((due, packet, to));
+        let _ = self.held.send((due, packet));
     }
 }
 
@@ -150,11 +154,11 @@ impl Socket {
         let inner = Arc::new(Mutex::new(inner));
         let socket = Arc::clone(&inner);
         let test = conditions.and_then(|conditions| {
-            Impairment::start(conditions, move |message: &Message, address| {
+            Impairment::start(conditions, move |(message, address): (Message, SocketAddr)| {
                 socket
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .send_to(message, address);
+                    .send_to(&message, &address);
             })
         });
         Self { inner, test }
@@ -167,7 +171,7 @@ impl Socket {
 #[derive(Debug)]
 pub(crate) struct Udp {
     socket: UdpSocket,
-    test: Option<Arc<Impairment<Vec<u8>>>>,
+    test: Option<Arc<Impairment<Datagram>>>,
 }
 
 impl Udp {
@@ -179,8 +183,8 @@ impl Udp {
     fn with(socket: UdpSocket, conditions: Option<Conditions>) -> Self {
         let test = conditions.and_then(|conditions| {
             let sending = socket.try_clone().ok()?;
-            Impairment::start(conditions, move |packet: &Vec<u8>, to| {
-                let _ = sending.send_to(packet, to);
+            Impairment::start(conditions, move |(packet, to): Datagram| {
+                let _ = sending.send_to(&packet, to);
             })
         });
         Self {
@@ -201,7 +205,7 @@ impl Udp {
         match &self.test {
             None => self.socket.send_to(packet, to),
             Some(test) => {
-                test.send(packet.to_vec(), to);
+                test.send((packet.to_vec(), to));
                 Ok(packet.len())
             }
         }
@@ -228,7 +232,7 @@ impl Deref for Udp {
 
 /// The sending thread: sends each held packet when it is due, until the
 /// sender is gone.
-fn deliver<P>(held: &mpsc::Receiver<Held<P>>, send: &mut impl FnMut(&P, &SocketAddr)) {
+fn deliver<P>(held: &mpsc::Receiver<Held<P>>, send: &mut impl FnMut(P)) {
     let mut waiting: Vec<Held<P>> = Vec::new();
     loop {
         let now = Instant::now();
@@ -236,13 +240,13 @@ fn deliver<P>(held: &mpsc::Receiver<Held<P>>, send: &mut impl FnMut(&P, &SocketA
         let mut index = 0;
         while index < waiting.len() {
             if waiting[index].0 <= now {
-                let (_, packet, address) = waiting.swap_remove(index);
-                send(&packet, &address);
+                let (_, packet) = waiting.swap_remove(index);
+                send(packet);
             } else {
                 index += 1;
             }
         }
-        let next = waiting.iter().map(|(due, _, _)| *due).min();
+        let next = waiting.iter().map(|(due, _)| *due).min();
         let packet = match next {
             Some(due) => held.recv_timeout(due.saturating_duration_since(now)),
             None => held.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -285,7 +289,7 @@ impl NonBlockingSocket<SocketAddr> for Socket {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .send_to(msg, addr),
-            Some(test) => test.send(msg.clone(), *addr),
+            Some(test) => test.send((msg.clone(), *addr)),
         }
     }
 

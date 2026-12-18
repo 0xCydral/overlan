@@ -151,6 +151,14 @@ Old versions would read a notice they do not know as a broken connection, so
 `CAP_REJOIN` (bit 1 of `Join.caps`), and a game only goes on this way when
 every guest announced it (`StartData.rejoin`).
 
+A PSP room (`Mode::Lan`) is unknown to v0.16.0 and older, which could not read
+its answers and would leave a guest with a seat it cannot use. Every query and
+join therefore announces `CAP_LAN` (bit 2; `Query` has a `caps` field since
+then), and a room of that mode refuses whoever does not as a different
+version: an older Overlan says so and offers to update (the player exits with
+code 13, the app's "check for updates" message), and the host keeps no seat for
+them.
+
 #### Who plays where
 
 The host's menu has a page that moves each player to another controller or
@@ -285,7 +293,7 @@ index, count, parity group, flags: key, resent, recovery and lower stream, width
 x1000, send stamp, frame size, data; indexes past `count` are parity),
 audio (seq, sample rate, ADPCM block), Opus audio (seq, send stamp, the newest
 Opus frame and the one before it), input (seq, buttons, send stamp),
-key request, recover (the newest frame seen), long-term reference mark (frame, key period, frame_num), hello (every second; capabilities, one byte: Opus 1, recover 2, lower stream 4), bye, ping and pong (a stamp echoed back:
+key request, recover (the newest frame seen), long-term reference mark (frame, key period, frame_num), hello (every second; capabilities, one byte: Opus 1, recover 2, lower stream 4, quality 16, Wii remote 32), the viewer's choice of how its Wii remote is held and the host's answer (style byte, number), bye, ping and pong (a stamp echoed back:
 both sides show their ping), NACK (frame, missing indexes) and report
 (loss per mille, queueing in ms). The
 host only listens to the addresses that took a seat in its room.
@@ -418,8 +426,16 @@ menu has one "Wii remote" row per player to hold it another way: pointer
 (left stick walks) or as a Classic Controller. The choice is applied with
 `retro_set_controller_port_device`, and the local player's is remembered
 (`wiimote_style` in the settings file). The core's own default mapping does
-the rest: the right stick aims, R2 shakes, L3 toggles sideways. Aiming with
-the mouse is not wired (the player does not hand mouse input to cores). Dolphin
+the rest: the right stick aims, R2 shakes, L3 toggles sideways. On the host's PC the
+mouse aims too: the cursor's place over the picture is read in place of the
+right stick (whichever moved last aims), left, right and middle buttons are
+the core's own default mouse bindings (A, B, shake), and the cursor is hidden
+over the game while the mouse aims. Viewers aim with their right stick: the
+mouse is never sent. A viewer chooses how its own remote is held from its menu
+(a "Wii remote" row, when the host announces `CAP_REMOTE`): it asks the host
+until it answers, the host plugs that device on the viewer's port (also after
+a seat swap) and the host's own menu shows it; the host can change a viewer's
+remote too, and the viewer's menu follows. Dolphin
 reports 119.88 fps and mixes sound for half of it; the pacing watch that
 already follows the sound for GameCube applies unchanged.
 
@@ -445,7 +461,13 @@ Overlan keeps that on the Overlan network only:
   "Low-Latency CPU Timing" on.
 
 Two PSP players on one PC (tests) need two loopback addresses: the host runs
-with `--address 127.0.0.1` and the guest with `--address 127.0.0.2`.
+with `--address 127.0.0.1` and the guest with `--address 127.0.0.2`. PPSSPP
+numbers the copies that run on one PC and gives the second a MAC address of
+its own making (`00:02:02:02:02:02`) and silences its sound; on two PCs every
+copy is the first and takes the MAC address and nickname Overlan sets.
+`OVERLAN_PLAY_TEST_NET` (`delay_ms[,jitter_ms[,loss_percent]]`) also holds back, delays and drops the
+UDP datagrams of the core's own sockets (its `sendto` import is redirected, like
+`bind`), which is how ad hoc play was tried over a slow link.
 
 ### BIOS files
 
@@ -678,7 +700,7 @@ a virtual controller of that kind (SDL virtual joystick; `none` attaches
 nothing), `OVERLAN_PLAY_FAKE_PAD_SCRIPT` makes it press by itself
 (`start_ms:b3|h0.1|a2=-30000:hold_ms;…`, `OVERLAN_PLAY_FAKE_PAD_LOOP` repeats it),
 and with either set every change of the local buttons and of what the core is
-handed, per player, is logged (`local pad changed`, `game input changed`). F11 toggles full screen; Esc (or
+handed, per player, is logged (`local pad changed`, `game input changed`). `OVERLAN_PLAY_TEST_NO_GL=1` acts as if no OpenGL window could be made, to run the software presenter (no filters). F11 toggles full screen; Esc (or
 a gamepad's Guide button, or Select and Start together) opens the menu.
 
 ### Picture filters

@@ -185,6 +185,28 @@ mod tests {
     }
 
     #[test]
+    fn wii_and_psp_games_have_their_own_numbers() {
+        assert_eq!(max(Console::Wii, "Mario Kart Wii (USA)"), 4);
+        assert_eq!(max(Console::Wii, "Super Smash Bros. Brawl (USA)"), 4);
+        assert_eq!(
+            max(
+                Console::Wii,
+                "Mario & Sonic at the London 2012 Olympic Games (Europe)"
+            ),
+            4
+        );
+        assert_eq!(max(Console::Wii, "Super Mario Galaxy 2 (USA)"), 2);
+        assert_eq!(max(Console::Wii, "Legend of Zelda, The - Skyward Sword (USA)"), 1);
+        assert_eq!(max(Console::Psp, "Monster Hunter Freedom Unite (USA)"), 4);
+        assert_eq!(max(Console::Psp, "God of War - Chains of Olympus (USA)"), 1);
+        // The shared Wii screen holds all of them; a single player game shows one.
+        let sports = Players::of(Console::Wii, "Wii Sports (USA)", None);
+        assert_eq!(sports.screen(Console::Wii), 4);
+        // A PSP game outside the list still gets the ad hoc room's eight.
+        assert_eq!(max(Console::Psp, "Some Other Game (USA)"), 8);
+    }
+
+    #[test]
     fn regions_revisions_and_plain_file_names_match() {
         for stem in [
             "Contra (Japan) (Rev 1)",

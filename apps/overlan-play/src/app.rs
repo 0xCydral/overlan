@@ -31,7 +31,7 @@ use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::nerd::{self, Nerd};
 use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page, QualityNote};
 use crate::pad::Pad;
-use crate::pointer::{Mouse, Touch};
+use crate::pointer::{Aim, Buttons, Mouse, Touch};
 use crate::route::Watcher;
 use crate::runahead::{Ran, RunAhead};
 use crate::save;
@@ -102,8 +102,12 @@ pub(crate) struct App {
     /// Timing and picture shape: the core's, or the shared screen's.
     av: SystemAvInfo,
     input: Input,
-    /// The mouse, a touch screen for the DS.
+    /// The mouse: the DS touch screen, and the Wii remote's pointer.
     mouse: Mouse,
+    /// Whether the mouse or the right stick aims the Wii remote.
+    aim: Aim,
+    /// The cursor is hidden over the picture (the game draws its own).
+    cursor_hidden: bool,
     audio: Audio,
     game: String,
     save: Option<PathBuf>,
@@ -284,6 +288,15 @@ impl App {
         }
         if let Some(viewer) = session.share_viewer() {
             viewer.set_preference(window.settings.watch_quality);
+            // Asked of the host once it says it plays Wii remotes.
+            if window.settings.wiimote_style != Style::default() {
+                viewer.set_remote(window.settings.wiimote_style.byte());
+            }
+        }
+        if window.console.as_deref() == Some("wii")
+            && let Some(share) = session.share_host()
+        {
+            share.offer_remotes();
         }
         let mut wiimotes = [Style::default(); 4];
         wiimotes[0] = window.settings.wiimote_style;
@@ -300,6 +313,8 @@ impl App {
             av,
             input: Input::new(&window.settings.pad_mappings),
             mouse: Mouse::default(),
+            aim: Aim::default(),
+            cursor_hidden: false,
             audio,
             game: window.title,
             save,
@@ -457,7 +472,12 @@ impl App {
                 geometry.max_width.max(geometry.base_width),
                 geometry.max_height.max(geometry.base_height),
             );
-            match GlPresenter::open_plain(event_loop, attributes.clone(), max) {
+            let plain = if no_gl() {
+                Err(anyhow::anyhow!("OVERLAN_PLAY_TEST_NO_GL is set"))
+            } else {
+                GlPresenter::open_plain(event_loop, attributes.clone(), max)
+            };
+            match plain {
                 Ok((window, presenter)) => {
                     self.screen = Some(Screen::Gl(Box::new(presenter)));
                     self.window = Some(window);
@@ -502,11 +522,13 @@ impl App {
             for nav in self.pad_navigation(pad) {
                 self.navigate(nav, event_loop);
             }
+            self.sync_cursor();
+            self.follow_viewers();
             // The menu takes the controls; alone, it also pauses the game.
             let paused = self.menu.is_some() && self.session.can_pause();
             let mut counted = None;
             if !paused {
-                self.update_touch();
+                self.update_pointing(pad);
                 // The buttons are read as late as possible: right before
                 // the frame, not at the start of the tick.
                 let pad = if precise {
@@ -789,7 +811,14 @@ impl App {
                 QualityNote::default()
             },
             report: self.report_text.clone(),
-            styles: self.wiimotes[..wiimote_count].to_vec(),
+            styles: self.viewer_remote().map_or_else(
+                || self.wiimotes[..wiimote_count].to_vec(),
+                |(port, style)| {
+                    let mut styles = vec![Style::default(); usize::from(port)];
+                    styles.push(style);
+                    styles
+                },
+            ),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -866,6 +895,7 @@ impl App {
             filters: self.filters_available(),
             reporting: self.diag.is_some(),
             wiimotes: self.wiimote_count(),
+            my_remote: self.viewer_remote().map(|(port, _)| port),
         })
     }
 
@@ -1162,17 +1192,62 @@ impl App {
         last.clamp(1, self.wiimotes.len())
     }
 
-    /// Holds the Wii remote of `port` another way.
+    /// The controller port and the Wii remote style of this PC's player when
+    /// it watches a Wii game on the host's screen and the host lets it choose.
+    fn viewer_remote(&self) -> Option<(u8, Style)> {
+        let viewer = self.session.share_viewer()?;
+        let port = viewer.port()?;
+        Some((port, Style::from_byte(viewer.remote()?)))
+    }
+
+    /// Holds the Wii remote of `port` another way: the host's own, a
+    /// viewer's (the host plugs it) or, for a viewer, this PC's.
     fn change_wiimote(&mut self, port: usize, forward: bool) {
+        if self.core.is_none() {
+            if let Some((_, style)) = self.viewer_remote()
+                && let Some(viewer) = self.session.share_viewer()
+            {
+                let style = style.step(forward);
+                viewer.set_remote(style.byte());
+                self.settings.wiimote_style = style;
+                self.settings_changed();
+            }
+            return;
+        }
         let Some(style) = self.wiimotes.get(port).map(|s| s.step(forward)) else {
             return;
         };
-        let Some(core) = &mut self.core else { return };
-        core.plug_wiimote(port, style);
-        self.wiimotes[port] = style;
+        self.hold_wiimote(port, style);
+        if let (Some(share), Ok(port)) = (self.session.share_host(), u8::try_from(port)) {
+            share.set_viewer_remote(port, style.byte());
+        }
         if port == 0 {
             self.settings.wiimote_style = style;
             self.settings_changed();
+        }
+    }
+
+    /// Plugs the Wii remote of `port` as `style` says.
+    fn hold_wiimote(&mut self, port: usize, style: Style) {
+        if let Some(core) = &mut self.core {
+            core.plug_wiimote(port, style);
+            self.wiimotes[port] = style;
+        }
+    }
+
+    /// Holds each viewer's remote the way the viewer chose.
+    fn follow_viewers(&mut self) {
+        if self.wiimote_count() == 0 {
+            return;
+        }
+        let Some(share) = self.session.share_host() else {
+            return;
+        };
+        for (port, byte) in share.viewer_remotes() {
+            let (port, style) = (usize::from(port), Style::from_byte(byte));
+            if port > 0 && self.wiimotes.get(port).is_some_and(|held| *held != style) {
+                self.hold_wiimote(port, style);
+            }
         }
     }
 
@@ -1279,21 +1354,50 @@ impl App {
         }
     }
 
-    /// Hands the core this PC's touch for the coming frame (nothing while
-    /// the menu is open).
-    fn update_touch(&self) {
+    /// Hands the core this PC's mouse for the coming frame (nothing while
+    /// the menu is open): the touch on a DS, where the pointer aims and
+    /// which buttons are held on a Wii.
+    fn update_pointing(&mut self, pad: Pad) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
         let geometry = self.av.geometry;
         let open = self.menu.is_some();
+        let motion = self.mouse.take_motion();
+        let wii = self.wii_pointer();
+        let mouse = &self.mouse;
+        let aim = &mut self.aim;
         host::with(|h| {
-            h.touch = if open {
+            let aspect = shown_aspect(geometry, &h.frame);
+            h.touch = if open || wii {
                 Touch::default()
             } else {
-                self.mouse
-                    .touch(size.width, size.height, shown_aspect(geometry, &h.frame))
+                mouse.touch(size.width, size.height, aspect)
+            };
+            (h.aim, h.mouse) = if wii && !open {
+                let cursor = mouse.position(size.width, size.height, aspect);
+                let stick = (pad.sticks[2], pad.sticks[3]);
+                (aim.follow(motion, cursor, stick), mouse.buttons())
+            } else {
+                (None, Buttons::default())
             };
         });
+    }
+
+    /// The mouse points the Wii remote of this PC's player.
+    fn wii_pointer(&self) -> bool {
+        self.console.as_deref() == Some("wii") && self.core.is_some()
+    }
+
+    /// Hides the cursor while the mouse aims in the game (which draws its
+    /// own pointer); shows it again for the menu and when the stick aims.
+    fn sync_cursor(&mut self) {
+        let hide = self.wii_pointer() && self.menu.is_none() && self.aim.mouse_aims();
+        if hide != self.cursor_hidden
+            && let Some(window) = &self.window
+        {
+            window.set_cursor_visible(!hide);
+            self.cursor_hidden = hide;
+        }
     }
 
     /// Picks up what the core produced during a frame and plays its sound;
@@ -1489,7 +1593,7 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(modifiers) => self.ctrl = modifiers.state().control_key(),
             WindowEvent::Focused(false) => {
                 self.input.release_keys();
-                self.mouse.button(false);
+                self.mouse.release();
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse.moved(position.x, position.y),
             WindowEvent::CursorLeft { .. } => self.mouse.left(),
@@ -1498,6 +1602,16 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => self.mouse.button(state == ElementState::Pressed),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => self.mouse.right_button(state == ElementState::Pressed),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Middle,
+                ..
+            } => self.mouse.middle_button(state == ElementState::Pressed),
             WindowEvent::KeyboardInput { event, .. } => self.key(&event, event_loop),
             _ => {}
         }
@@ -1535,6 +1649,12 @@ fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
         let ratio = frame.width as f32 / frame.height.max(1) as f32;
         ratio
     }
+}
+
+/// Test knob `OVERLAN_PLAY_TEST_NO_GL=1`: act as if no OpenGL window could be made, to
+/// run the software presenter.
+fn no_gl() -> bool {
+    std::env::var_os("OVERLAN_PLAY_TEST_NO_GL").is_some_and(|v| v == "1")
 }
 
 /// Test knob `OVERLAN_PLAY_RATE_WATCH=off`: pace by what the core reports.
