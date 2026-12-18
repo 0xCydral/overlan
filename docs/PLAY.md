@@ -567,9 +567,38 @@ lockstep. Two to four players; each PC shows its own console.
   the turn per frame, and microseconds per handover. It turns yellow when
   the sum no longer fits the frame.
 
-Every console costs about 2 to 3 ms a frame in Skyjo's wireless lobby, and
-the consoles run one after the other, so four DSs need roughly four times
-what two do. A fast 6 to 8 core PC holds 60 fps; slower ones may not.
+Every console costs about 2 to 3 ms a frame in Skyjo's wireless lobby (a 3D
+homebrew, Bunnygarden, 1.2 to 1.5 ms), and the consoles run one after the
+other, so four DSs need roughly four times what two do. A fast 6 to 8 core PC
+holds 60 fps; slower ones may not.
+
+What was tried to make room, and what came of it:
+
+- **Skipping the drawing of consoles nobody watches: not possible.** The DS
+  core (melonDS DS 1.4.0) does not implement `GET_AUDIO_VIDEO_ENABLE`, and
+  could not skip safely if it did: display capture writes what the engine
+  drew back into VRAM, so drawing can shape the console's state. What is
+  skipped is only the frontend's copy of the picture and the sound of the
+  consoles this PC does not show (`av_enable` in `libretro/host.rs`); the
+  memory fingerprints agree between PCs that watch different consoles. The
+  gain is small (2 to 5% of CPU).
+- **Core settings.** JIT, fast memory and the block size are already at their
+  best; turning the JIT off makes a console about three times slower.
+- **The core's drawing thread.** It costs about 20% more CPU in total with four
+  consoles, helps only with many cores and is slower on two logical CPUs. It
+  does not change what a console computes, so a PC with fewer than six logical
+  CPUs turns it off (unless the game's options say otherwise).
+- **Running consoles at the same time: not done.** The wireless packets a
+  console sees depend on which console ran before it. Overlapping them would
+  change that order, so it would break two-player rooms with older builds and,
+  unless made exact, the agreement between PCs. Overlapping the frontend with
+  the consoles would add a frame of input delay.
+- **A slow PC** slows the whole game down evenly: nobody advances without
+  everyone's buttons, so the others wait for it (the lockstep stalls and the
+  Consoles row in the stats show who).
+
+Test builds can write the memory fingerprint of every Nth frame
+(`OVERLAN_PLAY_TEST_DS_HASH=N`, debug level) to compare PCs.
 
 ## Graphics and controls
 
