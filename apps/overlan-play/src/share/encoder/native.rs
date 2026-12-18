@@ -43,21 +43,31 @@ pub(super) trait HardwareEncoder {
 /// picture after it, so it is small.
 pub(super) const VBV_FRAMES: f64 = 1.5;
 
-/// `OVERLAN_PLAY_VBV_FRAMES`, for experiments.
-fn vbv_frames() -> f64 {
-    static FRAMES: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *FRAMES.get_or_init(|| {
-        std::env::var("OVERLAN_PLAY_VBV_FRAMES")
+/// The lowest quantizer (H.264 QP, 0 to 51: lower is finer) the hardware
+/// encoders may use. Under a constant bit rate they spend the whole budget on
+/// easy pictures too, at a finer quality than a screen needs, and the
+/// bigger pictures arrive and decode later (measured: 5 Mbit/s against
+/// 1.1 Mbit/s for the same still scene, and 6 ms more latency at 720p). The
+/// floor stops that and costs nothing where the budget is the limit.
+/// `OVERLAN_PLAY_MIN_QP=0` removes it.
+pub(super) const MIN_QP: u32 = 20;
+
+/// The floor in use, if any.
+pub(super) fn min_qp() -> Option<u32> {
+    static QP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *QP.get_or_init(|| {
+        let qp = std::env::var("OVERLAN_PLAY_MIN_QP")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(VBV_FRAMES)
+            .unwrap_or(MIN_QP);
+        (1..=51).contains(&qp).then_some(qp)
     })
 }
 
 /// The video buffer size (in bits) for `bps` bits per second.
 pub(super) fn vbv_bits(bps: u32) -> u32 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a few kilobits
-    let bits = (f64::from(bps) / f64::from(RATE) * vbv_frames()) as u32;
+    let bits = (f64::from(bps) / f64::from(RATE) * VBV_FRAMES) as u32;
     bits.max(8_000)
 }
 

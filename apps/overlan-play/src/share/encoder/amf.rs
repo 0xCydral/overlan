@@ -25,7 +25,7 @@ use windows::core::Interface;
 use super::backend::Kind;
 use super::gpu::{self, Converter, Device};
 use super::native::{
-    FIRST_PICTURES, FIRST_WAIT, HardwareEncoder, RATE, WAIT, deferred, picture_time, vbv_bits,
+    FIRST_PICTURES, FIRST_WAIT, HardwareEncoder, RATE, WAIT, deferred, min_qp, picture_time, vbv_bits,
 };
 use super::slots::Step;
 use super::{KEY_EVERY_FRAMES, h264};
@@ -403,15 +403,7 @@ fn settings(bps: u32) -> Vec<(&'static str, Variant)> {
     vec![
         // Usage resets the rest, so it goes first.
         ("Usage", Variant::int(1)), // ultra low latency
-        (
-            "QualityPreset",
-            Variant::int(
-                std::env::var("OVERLAN_PLAY_AMF_PRESET")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0),
-            ),
-        ),
+        ("QualityPreset", Variant::int(0)),
         ("RateControlMethod", Variant::int(1)), // constant bit rate
         ("TargetBitrate", Variant::int(rate)),
         ("PeakBitrate", Variant::int(rate)),
@@ -498,6 +490,11 @@ impl Amf {
             && component.set("LTRMode", Variant::int(1)).is_ok();
         // Full range off: limited, like the CPU conversion.
         let _ = component.set("FullRangeColor", Variant::boolean(false));
+        // A floor for the quantizer: easy pictures are not sent at a finer
+        // quality than the eye can tell, which would only make them bigger.
+        if let Some(qp) = min_qp() {
+            let _ = component.set("MinQP", Variant::int(i64::from(qp)));
+        }
         let waits = component.has("QueryTimeout") && component.set("QueryTimeout", Variant::int(20)).is_ok();
 
         // SAFETY: a live encoder.

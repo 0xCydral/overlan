@@ -24,7 +24,7 @@
 use std::ffi::c_void;
 
 use super::KEY_EVERY_FRAMES;
-use super::native::{RATE, vbv_bits};
+use super::native::{RATE, min_qp, vbv_bits};
 use super::nvenc_sys as sys;
 use super::slots::Step;
 
@@ -109,6 +109,15 @@ fn configure(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool) {
     rc.lookaheadDepth = 0;
     set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_enableLookahead, 0);
     set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_zeroReorderDelay, 1);
+    // A floor for the quantizer (see `native::MIN_QP`).
+    if let Some(qp) = min_qp() {
+        set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_enableMinQP, 1);
+        rc.minQP = sys::NV_ENC_QP {
+            qpInterP: qp,
+            qpInterB: qp,
+            qpIntra: qp,
+        };
+    }
     // SAFETY: the codec configuration is a union; this one is H.264's.
     let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
     h264.level = sys::NV_ENC_LEVEL_AUTOSELECT;
@@ -791,6 +800,12 @@ mod tests {
             1
         );
         assert_eq!(config.rcParams.multiPass, sys::NV_ENC_MULTI_PASS_DISABLED);
+        // A floor for the quantizer, so easy pictures are not sent fatter than needed.
+        assert_eq!(
+            get_bits(config.rcParams.bits1, sys::NV_ENC_RC_PARAMS_enableMinQP),
+            1
+        );
+        assert_eq!(config.rcParams.minQP.qpIntra, 20);
         assert_eq!(config.profileGUID, sys::NV_ENC_H264_PROFILE_BASELINE_GUID);
         assert_eq!(config.gopLength, KEY_EVERY_FRAMES);
     }
