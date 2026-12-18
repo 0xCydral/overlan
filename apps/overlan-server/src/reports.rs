@@ -35,6 +35,9 @@ use crate::limiter::TokenBucket;
 
 /// What each member may keep on disk.
 pub const DEFAULT_MEMBER_QUOTA: u64 = 20 * 1024 * 1024;
+/// What all members together may keep: the disk of a small VPS is shared
+/// with everything else, and a network may have 250 members.
+pub const DEFAULT_TOTAL_QUOTA: u64 = 1024 * 1024 * 1024;
 /// How long a report is kept.
 pub const DEFAULT_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Uploads being assembled at once, across all members.
@@ -56,6 +59,8 @@ const READ_BURST: f64 = 40.0;
 /// A listing message stays under this many encoded bytes (the limit of a
 /// control message is 1200).
 const LISTING_BUDGET: usize = 1100;
+/// What every gzip stream starts with.
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 /// Where reports go and how long they stay.
 #[derive(Debug, Clone)]
@@ -64,6 +69,8 @@ pub struct ReportConfig {
     pub dir: PathBuf,
     /// Bytes one member may keep.
     pub member_quota: u64,
+    /// Bytes all members together may keep.
+    pub total_quota: u64,
     /// How long a report is kept.
     pub retention: Duration,
 }
@@ -74,6 +81,7 @@ impl ReportConfig {
         Self {
             dir: dir.into(),
             member_quota: DEFAULT_MEMBER_QUOTA,
+            total_quota: DEFAULT_TOTAL_QUOTA,
             retention: DEFAULT_RETENTION,
         }
     }
@@ -406,6 +414,13 @@ impl ReportHub {
         let Some(upload) = self.uploads.remove(&sender.node) else {
             return Vec::new();
         };
+        // The summary is gzip, always: what is not is no report of ours.
+        if !upload.data.starts_with(&GZIP_MAGIC) {
+            return vec![ReportReply::Rejected {
+                id,
+                reason: ReportReject::Invalid,
+            }];
+        }
         self.jobs.push(ReportJob::Store {
             node: sender.node,
             member: sender.name.to_owned(),
@@ -433,6 +448,9 @@ pub struct ReportStore {
 /// What is kept next to a report's summary for the list.
 #[derive(Debug, Serialize, Deserialize)]
 struct Meta {
+    /// The sender's id of the report, to recognise a repeated upload.
+    #[serde(default)]
+    id: u64,
     member: String,
     game: String,
 }
@@ -463,9 +481,15 @@ impl Found {
     }
 
     fn remove(&self) {
-        for extension in ["json.gz", "dmp", "meta"] {
+        // The temporary names of `write_file` too: a full disk leaves them.
+        for extension in ["json.gz", "dmp", "meta", "tmp", "json.tmp"] {
             let _ = fs::remove_file(self.file(extension));
         }
+    }
+
+    /// What was kept beside the summary.
+    fn meta(&self) -> Option<Meta> {
+        serde_json::from_slice(&fs::read(self.file("meta")).ok()?).ok()
     }
 }
 
@@ -542,16 +566,22 @@ impl ReportStore {
         blob: &[u8],
     ) -> io::Result<()> {
         let split = header.summary_len as usize;
-        if blob.len() != header.total() as usize {
+        if blob.len() != header.total() as usize || split > blob.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "size mismatch"));
         }
-        let folder = if let Some(folder) = self.folder_of(node) {
-            folder
-        } else {
-            let folder = self.config.dir.join(format!("{}-{}", node.0, slug(member)));
-            fs::create_dir_all(&folder)?;
-            folder
-        };
+        let folder = self
+            .folder_of(node)
+            .unwrap_or_else(|| self.config.dir.join(format!("{}-{}", node.0, slug(member))));
+        // Also when the folder was just emptied away by the retention sweep.
+        fs::create_dir_all(&folder)?;
+        // The same report again (the sender did not hear the answer, or the
+        // server restarted since): it is on disk already.
+        if Self::reports_in(node, &folder)
+            .iter()
+            .any(|found| found.meta().is_some_and(|meta| meta.id == header.id))
+        {
+            return Ok(());
+        }
         let stamp = Utc::from_unix(at).stamp();
         let kind = header.kind.slug();
         let mut stem = format!("{stamp}_{kind}");
@@ -562,22 +592,27 @@ impl ReportStore {
         }
         let found = Found { folder, node, stem };
         let (summary, dump) = blob.split_at(split);
-        if !dump.is_empty() {
-            write_file(&found.file("dmp"), dump)?;
-        }
         let meta = serde_json::to_vec(&Meta {
+            id: header.id,
             member: member.to_owned(),
             game: header.game.clone(),
         })?;
-        write_file(&found.file("meta"), &meta)?;
-        // The summary last: its presence is what makes a report complete.
-        let written = write_file(&found.file("json.gz"), summary);
-        if written.is_err() {
+        let written = (|| {
+            if !dump.is_empty() {
+                write_file(&found.file("dmp"), dump)?;
+            }
+            write_file(&found.file("meta"), &meta)?;
+            // The summary last: its presence is what makes a report complete.
+            write_file(&found.file("json.gz"), summary)
+        })();
+        if let Err(err) = written {
+            // A full disk leaves nothing half-written behind.
             found.remove();
+            return Err(err);
         }
-        written?;
         info!(%node, id = %found.id(), bytes = blob.len(), "report stored");
         self.enforce_quota(node, &found.folder);
+        self.enforce_total();
         Ok(())
     }
 
@@ -589,6 +624,27 @@ impl ReportStore {
             let oldest = reports.remove(0);
             used = used.saturating_sub(oldest.size());
             debug!(%node, id = %oldest.id(), "report dropped for the quota");
+            oldest.remove();
+        }
+    }
+
+    /// Keeps what all the members hold together within the server's share
+    /// of the disk, dropping the oldest reports first.
+    fn enforce_total(&self) {
+        let mut reports = self.all();
+        let mut used: u64 = reports.iter().map(Found::size).sum();
+        if used <= self.config.total_quota {
+            return;
+        }
+        reports.sort_by(|a, b| a.stem.cmp(&b.stem).then(a.node.cmp(&b.node)));
+        // The newest report always stays.
+        let droppable = reports.len().saturating_sub(1);
+        for oldest in reports.into_iter().take(droppable) {
+            if used <= self.config.total_quota {
+                break;
+            }
+            used = used.saturating_sub(oldest.size());
+            debug!(id = %oldest.id(), "report dropped for the server's quota");
             oldest.remove();
         }
     }
@@ -698,13 +754,11 @@ impl ReportStore {
 fn entry_of(found: &Found) -> Option<ReportEntry> {
     let (stamp, rest) = found.stem.split_once('_')?;
     let kind = ReportKind::from_slug(rest.split('_').next()?)?;
-    let meta: Meta = fs::read(found.file("meta"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(Meta {
-            member: String::new(),
-            game: String::new(),
-        });
+    let meta = found.meta().unwrap_or(Meta {
+        id: 0,
+        member: String::new(),
+        game: String::new(),
+    });
     Some(ReportEntry {
         id: found.id(),
         node: found.node,
@@ -728,10 +782,13 @@ fn remove_strays(folder: &Path, reports: &[Found]) {
     };
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let complete = reports.iter().any(|r| {
-            name.strip_prefix(&r.stem)
-                .is_some_and(|rest| rest.starts_with('.'))
-        });
+        let complete = !Path::new(&name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
+            && reports.iter().any(|r| {
+                name.strip_prefix(&r.stem)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            });
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -745,10 +802,18 @@ fn remove_strays(folder: &Path, reports: &[Found]) {
 /// Writes through a temporary name, so a reader never sees half a file.
 fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let staging = path.with_extension("tmp");
-    let mut file = File::create(&staging)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(staging, path)
+    let written = File::create(&staging).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    match written.and_then(|()| fs::rename(&staging, path)) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // A full disk must not keep a half-written file.
+            let _ = fs::remove_file(&staging);
+            Err(err)
+        }
+    }
 }
 
 /// A name that is safe in a folder name: letters, digits, `-` and `_`.
@@ -1070,7 +1135,12 @@ mod tests {
         let chunk = |offset: u32| ReportRequest::Chunk {
             id: 5,
             offset,
-            data: vec![1; 1000],
+            // The summary starts like gzip does.
+            data: if offset == 0 {
+                [GZIP_MAGIC.as_slice(), &[1; 998]].concat()
+            } else {
+                vec![1; 1000]
+            },
         };
         // A chunk from the future is not taken: the answer says where we are.
         assert_eq!(
@@ -1262,5 +1332,154 @@ mod tests {
         hub.tick(now + UPLOAD_IDLE + Duration::from_secs(1));
         assert!(hub.uploads.is_empty());
         let _ = fs::remove_dir_all(&hub.store.config.dir);
+    }
+
+    #[test]
+    fn the_same_report_stored_twice_is_one_report_even_after_a_restart() {
+        let dir = temp("idempotent");
+        let blob = [GZIP_MAGIC.as_slice(), b"summary"].concat();
+        let head = header(77, ReportKind::Crash, blob.len(), 0);
+        for _ in 0..3 {
+            // A new store each time: nothing is remembered in memory.
+            ReportStore::new(ReportConfig::new(&dir))
+                .store(NodeId(3), "Ana", 1_766_052_900, &head, &blob)
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        let count = ReportStore::reports_in(NodeId(3), &dir.join("3-Ana")).len();
+        assert_eq!(count, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn names_chosen_by_members_never_leave_the_report_folder() {
+        let dir = temp("names");
+        let store = ReportStore::new(ReportConfig::new(&dir));
+        let hostile = [
+            "..",
+            ".",
+            "../../etc/passwd",
+            r"..\..\Windows",
+            "CON",
+            "nul",
+            "a\0b",
+            "C:",
+            "x/y\\z",
+            "\u{202e}gnp.exe",
+            "  ",
+            "Jos\u{e9} \u{1f600}",
+        ];
+        for (n, name) in (1u32..).zip(hostile) {
+            store
+                .store(
+                    NodeId(n),
+                    name,
+                    1_766_052_900,
+                    &header(u64::from(n), ReportKind::Session, 3, 0),
+                    &[0x1f, 0x8b, 1],
+                )
+                .unwrap_or_else(|e| panic!("{name:?}: {e}"));
+        }
+        let inside = |path: &Path| {
+            path.canonicalize()
+                .is_ok_and(|p| p.starts_with(dir.canonicalize().unwrap_or_default()))
+        };
+        let folders: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        // One folder per member, directly in the reports folder, whatever the name.
+        assert_eq!(folders.len(), hostile.len());
+        assert!(folders.iter().all(|f| inside(f) && f.is_dir()));
+        let listed = store.list(0).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(listed, ReportReply::Listing { total, .. } if total as usize == hostile.len()));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn all_the_members_together_stay_within_the_servers_share() {
+        let dir = temp("total");
+        let config = ReportConfig {
+            total_quota: 5_000,
+            ..ReportConfig::new(&dir)
+        };
+        let store = ReportStore::new(config);
+        let blob = [GZIP_MAGIC.as_slice(), &[0; 1998]].concat();
+        for node in 1..=4u32 {
+            store
+                .store(
+                    NodeId(node),
+                    "Member",
+                    1_000 + u64::from(node),
+                    &header(u64::from(node), ReportKind::Session, blob.len(), 0),
+                    &blob,
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        let left: Vec<_> = store.all().into_iter().map(|f| f.node.0).collect();
+        // The two oldest went (each report is a bit over 2 000 bytes with its list entry).
+        assert_eq!(left.iter().copied().max(), Some(4), "{left:?}");
+        assert!(left.len() < 4 && !left.is_empty(), "{left:?}");
+        let used: u64 = store.all().iter().map(Found::size).sum();
+        assert!(used <= 5_000, "{used}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_summary_that_is_not_gzip_is_refused_and_nothing_is_kept() {
+        let mut hub = ReportHub::new(ReportConfig::new(temp("hub-junk")));
+        let now = Instant::now();
+        hub.handle(
+            member(2),
+            ReportRequest::Begin(header(9, ReportKind::Crash, 10, 0)),
+            now,
+            5,
+        );
+        let junk = ReportRequest::Chunk {
+            id: 9,
+            offset: 0,
+            data: vec![b'x'; 10],
+        };
+        assert_eq!(
+            hub.handle(member(2), junk, now, 5),
+            [ReportReply::Rejected {
+                id: 9,
+                reason: ReportReject::Invalid
+            }]
+        );
+        assert!(hub.take_jobs().is_empty());
+        let _ = fs::remove_dir_all(&hub.store.config.dir);
+    }
+
+    #[test]
+    fn a_disk_that_refuses_leaves_no_half_written_report() {
+        let dir = temp("full");
+        let store = ReportStore::new(ReportConfig::new(&dir));
+        let blob = [GZIP_MAGIC.as_slice(), b"summary", b"dump"].concat();
+        let head = header(5, ReportKind::Crash, 9, 4);
+        store
+            .store(NodeId(3), "Ana", 1_766_052_900, &head, &blob)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // The summary cannot be written: a directory sits where its staging file goes.
+        let folder = dir.join("3-Ana");
+        let stem = "20251218T101600Z_crash";
+        fs::create_dir_all(folder.join(format!("{stem}.json.tmp"))).unwrap_or_else(|e| panic!("{e}"));
+        let failed = store.store(
+            NodeId(3),
+            "Ana",
+            1_766_052_960,
+            &header(6, ReportKind::Crash, 9, 4),
+            &blob,
+        );
+        assert!(failed.is_err());
+        let files: Vec<String> = fs::read_dir(&folder)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(stem))
+            .collect();
+        // Only the obstacle: neither the dump nor the facts of the failed report stay.
+        assert_eq!(files, [format!("{stem}.json.tmp")]);
+        let _ = fs::remove_dir_all(dir);
     }
 }

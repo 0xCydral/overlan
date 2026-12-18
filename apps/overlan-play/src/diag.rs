@@ -1,4 +1,4 @@
-//! What this program tells the owner olive.fps = self.fps; the network when something goes
+//! What this program tells the owner of the network when something goes
 //! wrong (see `docs/ARCHITECTURE.md`, "Diagnostic reports").
 //!
 //! Overlan starts Overlan Play with `OVERLAN_DIAG_DIR` set when the member
@@ -66,6 +66,8 @@ static LIVE: Mutex<Live> = Mutex::new(Live {
 /// The computer's facts, found on a thread at the start.
 static MACHINE: OnceLock<Machine> = OnceLock::new();
 static PADS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The OpenGL renderer and vendor, noted once when the window opens.
+static RENDERER: OnceLock<String> = OnceLock::new();
 /// Things that happened that the session summary should tell.
 static NOTES: Mutex<Notes> = Mutex::new(Notes {
     fallbacks: Vec::new(),
@@ -103,8 +105,16 @@ pub(crate) fn note_desync(frame: i32, local: Option<u128>, remote: Option<u128>)
                 format!("local {}", show(local)),
                 format!("remote {}", show(remote)),
             ],
-            regions: Vec::new(),
         });
+    }
+}
+
+/// The graphics driver's own name for itself (`GL_RENDERER`, `GL_VENDOR`),
+/// asked once when the first window opens (never per frame). Without
+/// diagnostics nothing is kept.
+pub(crate) fn note_renderer(renderer: &str, vendor: &str) {
+    if overlan_diag::outbox_from_env().is_some() {
+        let _ = RENDERER.set(scrub::text(&format!("{renderer} ({vendor})")));
     }
 }
 
@@ -140,9 +150,11 @@ fn base(kind: Kind) -> Report {
     });
     let (dead, _) = crate::share::encoder::encoder_notes();
     report.machine.failed_encoders.extend(dead);
-    if let Ok(pads) = PADS.lock() {
+    // `try_lock`: a crash report must not wait for a thread that died holding it.
+    if let Ok(pads) = PADS.try_lock() {
         report.machine.pads.clone_from(&pads);
     }
+    report.machine.renderer = RENDERER.get().cloned();
     report
 }
 

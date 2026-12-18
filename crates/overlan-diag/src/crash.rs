@@ -72,6 +72,8 @@ static TAKEN: AtomicBool = AtomicBool::new(false);
 /// The exception being reported (null for a panic) and the thread it hit.
 static EXCEPTION: AtomicPtr<EXCEPTION_POINTERS> = AtomicPtr::new(std::ptr::null_mut());
 static THREAD: AtomicU32 = AtomicU32::new(0);
+/// The helper's own thread.
+static HELPER: AtomicU32 = AtomicU32::new(0);
 /// A panic's text and backtrace.
 static PANIC: Mutex<Option<(String, String)>> = Mutex::new(None);
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -86,7 +88,8 @@ pub fn install(setup: Setup) {
     let (request, done) = unsafe {
         (
             CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
-            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+            // Manual reset: every thread waiting for the report is let go.
+            CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
         )
     };
     if request.is_null() || done.is_null() {
@@ -118,19 +121,26 @@ pub fn install(setup: Setup) {
 /// Asks the helper to report (`exception` is null for a panic) and waits
 /// until it has.
 fn hand_over(exception: *mut EXCEPTION_POINTERS) {
-    if TAKEN.swap(true, Ordering::AcqRel) {
-        return;
-    }
     let (request, done) = (
         REQUEST.load(Ordering::Acquire) as HANDLE,
         DONE.load(Ordering::Acquire) as HANDLE,
     );
-    EXCEPTION.store(exception, Ordering::Release);
+    let wait = u32::try_from(PATIENCE.as_millis()).unwrap_or(u32::MAX);
     // SAFETY: plain calls on the handles made by `install`.
     unsafe {
-        THREAD.store(GetCurrentThreadId(), Ordering::Release);
+        let me = GetCurrentThreadId();
+        if TAKEN.swap(true, Ordering::AcqRel) {
+            // Another thread died first (or the helper itself failed, which
+            // must not wait for itself): the process is not let go while the
+            // report is being written.
+            if HELPER.load(Ordering::Acquire) != me {
+                WaitForSingleObject(done, wait);
+            }
+            return;
+        }
+        EXCEPTION.store(exception, Ordering::Release);
+        THREAD.store(me, Ordering::Release);
         SetEvent(request);
-        let wait = u32::try_from(PATIENCE.as_millis()).unwrap_or(u32::MAX);
         WaitForSingleObject(done, wait);
     }
 }
@@ -147,8 +157,12 @@ fn helper() {
         REQUEST.load(Ordering::Acquire) as HANDLE,
         DONE.load(Ordering::Acquire) as HANDLE,
     );
-    // SAFETY: waits on a handle that is never closed.
-    if unsafe { WaitForSingleObject(request, u32::MAX) } != WAIT_OBJECT_0 {
+    // SAFETY: plain call, and a wait on a handle that is never closed.
+    let woken = unsafe {
+        HELPER.store(GetCurrentThreadId(), Ordering::Release);
+        WaitForSingleObject(request, u32::MAX)
+    };
+    if woken != WAIT_OBJECT_0 {
         return;
     }
     if let Some(setup) = SETUP.get() {

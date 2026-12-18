@@ -137,6 +137,15 @@ impl SimEngine for AnyEngine {
     }
 }
 
+/// The current server as it runs now: taking diagnostic reports, so it
+/// announces them to every member of every version (an older one must ignore
+/// the announcement and go on).
+fn with_reports(mut core: overlan_server::ServerCore) -> Box<overlan_server::ServerCore> {
+    let dir = std::env::temp_dir().join(format!("overlan-compat-reports-{}", std::process::id()));
+    core.enable_reports(overlan_server::reports::ReportConfig::new(dir));
+    Box::new(core)
+}
+
 enum AnyServer {
     V013(Box<overlan_server_v013::ServerCore>),
     Current(Box<overlan_server::ServerCore>),
@@ -159,7 +168,7 @@ impl AnyServer {
                 let state = serde_json::from_str(&saved).unwrap_or_else(|e| panic!("{e}"));
                 let mut core = overlan_server::ServerCore::new(state, now);
                 core.set_probe_port(PROBE_PORT);
-                Self::Current(Box::new(core))
+                Self::Current(with_reports(core))
             }
         }
     }
@@ -181,7 +190,7 @@ impl SimServer for AnyServer {
             }
             Version::Current => {
                 let (core, network) = SimServer::create((), endpoint, probe_port, now);
-                (Self::Current(Box::new(core)), network)
+                (Self::Current(with_reports(core)), network)
             }
         }
     }
@@ -189,7 +198,7 @@ impl SimServer for AnyServer {
     fn restarted(&self, now: Instant) -> Self {
         match self {
             Self::V013(s) => Self::V013(Box::new(s.restarted(now))),
-            Self::Current(s) => Self::Current(Box::new(s.restarted(now))),
+            Self::Current(s) => Self::Current(with_reports(s.restarted(now))),
         }
     }
 

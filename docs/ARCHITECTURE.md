@@ -307,7 +307,8 @@ sends diagnostics to the network's own server (never to a third party):
 - **Game summary**, written by Overlan Play once, when a game ends: title,
   console, how it was played, length, frame rate (median and the slowest 1%),
   ping, jitter, loss and route per player, rollback depth, sound underruns,
-  the encoder or decoder used and the ones that failed, desyncs. Playing adds
+  the encoder or decoder used and the ones that failed, rollback desyncs (the
+  frame and both fingerprints; nothing smaller is known). Playing adds
   one counter in a fixed table per frame and a look at the session's own
   numbers every 5 seconds; nothing is measured twice, nothing touches the disk
   or the network while the game runs.
@@ -322,12 +323,14 @@ sends diagnostics to the network's own server (never to a third party):
   summary and the end of the player's log, from the app (Settings, Help and
   diagnostics) so the owner can ask a friend to send it.
 - **Facts about the computer**: Overlan versions, Windows build, graphics cards
-  and drivers, controller names, encoders that crashed before, NAT type.
+  and drivers, the OpenGL renderer (asked once when the window opens, never
+  per frame), controller names, encoders that crashed before, NAT type.
 
 Personal data is scrubbed before anything is written: profile folders become
 `~`, game files never leave (only the title), the login and computer names
 become `<user>`. A one-time notice after the update tells the member, and a
-switch in the settings (on by default) turns it all off; a report of a
+switch in the settings (on by default) turns it all off, and what was waiting
+for the server is thrown away; a report of a
 problem the member sends by hand always goes.
 
 **Where reports wait.** Overlan Play and the app write them into a queue
@@ -335,16 +338,21 @@ folder of the user's (`<data>/reports/outbox`, at most 24 reports, 12 MiB,
 30 days; crashes are the last to go). The app hands them one at a time to the
 service over IPC, only when the server announced that it takes reports and no
 game is running, and the service sends them in small chunks over the
-authenticated session, resuming where it stopped; reports are idempotent by
+authenticated session, resuming where it stopped; a report leaves the queue only
+when the server has stored it, and reports are idempotent by
 id. The service never reads the user's folder itself (it runs as the system),
 and adds only what it knows (its version, the NAT type, the end of its own log
 for crashes and problems). An older server never announces reports, so the
 queue just waits; an older client never sends any.
 
 **On the server** (`overlan-server run --reports-dir`, default
-`<data-dir>/reports`; `--no-reports`, `--report-quota-mib`,
+`<data-dir>/reports`; `--no-reports`, `--report-quota-mib`, `--report-total-mib`,
 `--report-retention-days`): one folder per member, files named by UTC time and
-kind, 20 MiB per member, 30 days, pruned hourly. The disk work runs on the
+kind, 20 MiB per member and 1 GiB in all (the oldest go first), 30 days, pruned
+hourly. A repeated upload of the same report (its id is kept beside the file)
+stores nothing new, a summary that is not gzip is refused, and a full disk
+leaves nothing half-written (the member's report simply stays queued). The
+server announces reports only when its folder can be written. The disk work runs on the
 blocking pool, never on the relay path. Only the owner can list and read:
 `overlan-service ctl reports [list|get <id> [--out DIR]]`, and the
 *Reports* view of *Manage* in the app (by member and date, a readable page

@@ -9,7 +9,7 @@ Type=simple
 User=overlan-server
 Group=overlan-server
 EnvironmentFile=/etc/default/overlan-server
-ExecStart=/usr/local/bin/overlan-server run --data-dir /var/lib/overlan-server --listen ${OVERLAN_LISTEN}
+ExecStart=/usr/local/bin/overlan-server run --data-dir /var/lib/overlan-server --listen ${OVERLAN_LISTEN} $OVERLAN_ARGS
 Restart=on-failure
 RestartSec=3
 

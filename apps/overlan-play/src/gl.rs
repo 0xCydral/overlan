@@ -150,6 +150,13 @@ impl GlPresenter {
         // SAFETY: the context is current on this thread.
         let gl =
             unsafe { glow::Context::from_loader_function_cstr(|name| loader.get_proc_address(name).cast()) };
+        // SAFETY: the context is current on this thread; two string queries.
+        unsafe {
+            crate::diag::note_renderer(
+                &gl.get_parameter_string(glow::RENDERER),
+                &gl.get_parameter_string(glow::VENDOR),
+            );
+        }
         let lookup = display.clone();
         host::set_gl_loader(Box::new(move |name: &CStr| lookup.get_proc_address(name).cast()));
 

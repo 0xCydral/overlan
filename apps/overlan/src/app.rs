@@ -133,6 +133,8 @@ pub(crate) enum Message {
     Problem(play::problem::Msg),
     /// Checks whether the running game has closed.
     PlayTick,
+    /// Time to look for a diagnostic report to hand to the service.
+    ReportTick,
     Navigate(Tab),
     /// Open a member's details in Members.
     ShowMember(u32),
@@ -353,6 +355,9 @@ impl App {
         if self.animating() {
             subscriptions.push(anim::frames().map(Message::Frame));
         }
+        // Reports wait for the end of a game, so their clock runs when none
+        // does as well: a slow one, which costs nothing.
+        subscriptions.push(iced::time::every(reporting::LOOK_EVERY).map(|_| Message::ReportTick));
         if self.running.is_some() {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PlayTick));
         }
@@ -428,6 +433,7 @@ impl App {
             Message::Frame(_)
                 | Message::Ipc(_)
                 | Message::PlayTick
+                | Message::ReportTick
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
@@ -493,13 +499,15 @@ impl App {
                     .update(play::Msg::Event(play::Event::Cover(path, cover)));
                 Task::none()
             }
-            Message::PlayTick => Task::batch([self.play_tick(), self.report_tick()]),
+            Message::PlayTick => self.play_tick(),
+            Message::ReportTick => self.report_tick(),
             Message::ReportRead(entry, read) => self.report_read(&entry, read),
             Message::ReportFolder(folder, id, json, dump) => self.write_report(folder, &id, &json, &dump),
             Message::DiagnosticsNotice(off) => {
                 self.prefs.diagnostics_noticed = true;
                 if off {
                     self.prefs.diagnostics = false;
+                    self.diagnostics_off();
                 }
                 self.save_prefs();
                 Task::none()
@@ -788,6 +796,9 @@ impl App {
             Action::SetDiagnostics(on) => {
                 self.prefs.diagnostics = on;
                 self.prefs.diagnostics_noticed = true;
+                if !on {
+                    self.diagnostics_off();
+                }
                 self.save_prefs();
                 Task::none()
             }
@@ -1003,11 +1014,10 @@ impl App {
         tracing::warn!(code = ?failure.code, detail = %failure.detail, ?purpose, "request failed");
         if purpose == Some(&Purpose::SubmitReport) {
             // Nothing for the user to do: it is sent again later (or never, if refused).
-            let refused = failure.code == FailureCode::InvalidInput;
-            self.report_answered(if refused {
-                reporting::Outcome::Refused
-            } else {
-                reporting::Outcome::Later
+            self.report_answered(match failure.code {
+                FailureCode::InvalidInput => reporting::Outcome::Refused,
+                FailureCode::Busy => reporting::Outcome::Soon,
+                _ => reporting::Outcome::Later,
             });
             return Task::none();
         }
