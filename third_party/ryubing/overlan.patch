@@ -288,10 +288,10 @@ index 0000000..1424c0e
 +}
 diff --git a/src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs b/src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs
 new file mode 100644
-index 0000000..1c4a7f7
+index 0000000..0e82441
 --- /dev/null
 +++ b/src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs
-@@ -0,0 +1,790 @@
+@@ -0,0 +1,829 @@
 +using Ryujinx.Common.Logging;
 +using Ryujinx.Common.Overlan;
 +using Ryujinx.Graphics.GAL;
@@ -333,6 +333,8 @@ index 0000000..1c4a7f7
 +        {
 +            public Image Image;
 +            public DeviceMemory Memory;
++            public Image SrgbImage;
++            public DeviceMemory SrgbMemory;
 +            public CommandBuffer Commands;
 +            public Fence Fence;
 +            public Buffer Buffer;
@@ -533,7 +535,7 @@ index 0000000..1c4a7f7
 +            for (int i = 0; i < _slots.Length; i++)
 +            {
 +                _slots[i] = CreateSlot(withBuffer: true);
-+                CreateImage(_slots[i], 0);
++                CreateImage(ExportFormat, 0, out _slots[i].Image, out _slots[i].Memory);
 +            }
 +
 +            _block = new OverlanFrameBlock(++_generation, _mode, _slots.Length, (long)OverlanFrames.MaxWidth * OverlanFrames.MaxHeight * 4, Stopwatch.Frequency);
@@ -618,8 +620,8 @@ index 0000000..1c4a7f7
 +            return slot;
 +        }
 +
-+        /// <summary>The slot's image: plain, or the Direct3D 11 texture behind <paramref name="importHandle"/>.</summary>
-+        private void CreateImage(Slot slot, long importHandle)
++        /// <summary>An image of a slot: plain, or the Direct3D 11 texture behind <paramref name="importHandle"/>.</summary>
++        private void CreateImage(Format format, long importHandle, out Image image, out DeviceMemory memory)
 +        {
 +            Vk api = _gd.Api;
 +            bool imported = importHandle != 0;
@@ -635,7 +637,7 @@ index 0000000..1c4a7f7
 +                SType = StructureType.ImageCreateInfo,
 +                PNext = imported ? &externalImage : null,
 +                ImageType = ImageType.Type2D,
-+                Format = ExportFormat,
++                Format = format,
 +                Extent = new Extent3D(OverlanFrames.MaxWidth, OverlanFrames.MaxHeight, 1),
 +                MipLevels = 1,
 +                ArrayLayers = 1,
@@ -646,13 +648,13 @@ index 0000000..1c4a7f7
 +                InitialLayout = ImageLayout.Undefined,
 +            };
 +
-+            api.CreateImage(_device, in imageInfo, null, out slot.Image).ThrowOnError();
-+            api.GetImageMemoryRequirements(_device, slot.Image, out MemoryRequirements requirements);
++            api.CreateImage(_device, in imageInfo, null, out image).ThrowOnError();
++            api.GetImageMemoryRequirements(_device, image, out MemoryRequirements requirements);
 +
 +            MemoryDedicatedAllocateInfo dedicated = new()
 +            {
 +                SType = StructureType.MemoryDedicatedAllocateInfo,
-+                Image = slot.Image,
++                Image = image,
 +            };
 +
 +            ImportMemoryWin32HandleInfoKHR import = new()
@@ -671,8 +673,8 @@ index 0000000..1c4a7f7
 +                MemoryTypeIndex = FindMemoryType(requirements.MemoryTypeBits, MemoryPropertyFlags.DeviceLocalBit),
 +            };
 +
-+            api.AllocateMemory(_device, in allocate, null, out slot.Memory).ThrowOnError();
-+            api.BindImageMemory(_device, slot.Image, slot.Memory, 0).ThrowOnError();
++            api.AllocateMemory(_device, in allocate, null, out memory).ThrowOnError();
++            api.BindImageMemory(_device, image, memory, 0).ThrowOnError();
 +        }
 +
 +        private uint FindMemoryType(uint typeBits, MemoryPropertyFlags wanted, MemoryPropertyFlags fallback = 0)
@@ -744,7 +746,7 @@ index 0000000..1c4a7f7
 +            {
 +                for (int i = 0; i < _slots.Length; i++)
 +                {
-+                    CreateImage(_slots[i], _handles[i]);
++                    CreateImage(ExportFormat, _handles[i], out _slots[i].Image, out _slots[i].Memory);
 +                    CloseHandle((nint)_handles[i]);
 +                }
 +
@@ -807,6 +809,17 @@ index 0000000..1c4a7f7
 +            (int width, int height) = StreamSize(crop, windowWidth, windowHeight, srcX1 - srcX0, srcY1 - srcY0);
 +
 +            Image source = texture.GetImage().Get(cbs).Value;
++
++            // Games draw into sRGB images that are shown through a plain view. A blit goes by the image's own format:
++            // into a plain image it would leave the picture linear (dark). Blit into an sRGB image then, and copy the bytes.
++            bool srgb = texture.Storage.VkFormat is Format.R8G8B8A8Srgb or Format.B8G8R8A8Srgb;
++
++            if (srgb && slot.SrgbImage.Handle == 0)
++            {
++                CreateImage(Format.B8G8R8A8Srgb, 0, out slot.SrgbImage, out slot.SrgbMemory);
++            }
++
++            Image target = srgb ? slot.SrgbImage : slot.Image;
 +            CommandBuffer commands = slot.Commands;
 +
 +            api.ResetCommandBuffer(commands, 0).ThrowOnError();
@@ -827,7 +840,7 @@ index 0000000..1c4a7f7
 +                DstAccessMask = AccessFlags.TransferReadBit,
 +            };
 +
-+            ImageMemoryBarrier toTarget = ImageBarrier(slot.Image, 0, AccessFlags.TransferWriteBit, ImageLayout.Undefined, ImageLayout.TransferDstOptimal);
++            ImageMemoryBarrier toTarget = ImageBarrier(target, 0, AccessFlags.TransferWriteBit, ImageLayout.Undefined, ImageLayout.TransferDstOptimal);
 +
 +            api.CmdPipelineBarrier(commands, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, 0, 1, &memoryBarrier, 0, null, 1, &toTarget);
 +
@@ -842,7 +855,27 @@ index 0000000..1c4a7f7
 +            blit.DstOffsets.Element0 = new Offset3D(0, 0, 0);
 +            blit.DstOffsets.Element1 = new Offset3D(width, height, 1);
 +
-+            api.CmdBlitImage(commands, source, ImageLayout.General, slot.Image, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);
++            api.CmdBlitImage(commands, source, ImageLayout.General, target, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);
++
++            if (srgb)
++            {
++                ImageMemoryBarrier* toCopy = stackalloc ImageMemoryBarrier[]
++                {
++                    ImageBarrier(target, AccessFlags.TransferWriteBit, AccessFlags.TransferReadBit, ImageLayout.TransferDstOptimal, ImageLayout.TransferSrcOptimal),
++                    ImageBarrier(slot.Image, 0, AccessFlags.TransferWriteBit, ImageLayout.Undefined, ImageLayout.TransferDstOptimal),
++                };
++
++                api.CmdPipelineBarrier(commands, PipelineStageFlags.TransferBit, PipelineStageFlags.TransferBit, 0, 0, null, 0, null, 2, toCopy);
++
++                ImageCopy region = new()
++                {
++                    SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
++                    DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
++                    Extent = new Extent3D((uint)width, (uint)height, 1),
++                };
++
++                api.CmdCopyImage(commands, target, ImageLayout.TransferSrcOptimal, slot.Image, ImageLayout.TransferDstOptimal, 1, &region);
++            }
 +
 +            if (_mode == OverlanFrames.ModePixels)
 +            {
@@ -1055,6 +1088,12 @@ index 0000000..1c4a7f7
 +                {
 +                    api.DestroyImage(_device, slot.Image, null);
 +                    api.FreeMemory(_device, slot.Memory, null);
++                }
++
++                if (slot.SrgbImage.Handle != 0)
++                {
++                    api.DestroyImage(_device, slot.SrgbImage, null);
++                    api.FreeMemory(_device, slot.SrgbMemory, null);
 +                }
 +
 +                _slots[i] = null;
