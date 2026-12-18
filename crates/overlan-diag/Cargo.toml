@@ -18,3 +18,16 @@ serde.workspace = true
 serde_json.workspace = true
 rand.workspace = true
 flate2 = "1"
+
+# The crash handler (a minidump of the program when it dies).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

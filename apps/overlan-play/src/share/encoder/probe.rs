@@ -76,6 +76,25 @@ fn parse(text: &str) -> (Option<u32>, Option<u64>) {
     )
 }
 
+/// The notes in `dir`: the file name (without `.trying`) of each and the
+/// program that left it. For a diagnostic report: a note of another
+/// program means an encoder that took it down, and a note of this one is
+/// the encoder being opened right now.
+pub(super) fn notes(dir: &Path) -> Vec<(String, Option<u32>)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = name.strip_suffix(".trying")?.to_owned();
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            Some((name, parse(&text).0))
+        })
+        .collect()
+}
+
 /// Why `kind` with `driver` is not to be tried, if an earlier run died
 /// while opening it. `alive` tells whether a program is still running.
 pub(super) fn crashed_in(

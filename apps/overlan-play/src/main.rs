@@ -21,6 +21,7 @@ mod audio;
 mod bot;
 mod cli;
 mod clock;
+mod diag;
 mod gamepad;
 mod gba;
 mod gl;
@@ -100,6 +101,7 @@ impl Stop {
 fn main() -> ExitCode {
     let dropped = guide::dropped_game();
     logging(dropped.is_some());
+    diag::init();
     if let Some(game) = dropped {
         let result = guide::ask(&game).and_then(|args| run(&args));
         if let Err(error) = &result {

@@ -612,8 +612,14 @@ impl Rollback {
                     self.debt.owe(skip_frames);
                     self.stats.waited += skip_frames;
                 }
-                GgrsEvent::DesyncDetected { frame, addr, .. } => {
+                GgrsEvent::DesyncDetected {
+                    frame,
+                    addr,
+                    local_checksum,
+                    remote_checksum,
+                } => {
                     tracing::error!(frame, %addr, "the games no longer match");
+                    crate::diag::note_desync(frame, Some(local_checksum), Some(remote_checksum));
                     self.desynced = true;
                 }
             }

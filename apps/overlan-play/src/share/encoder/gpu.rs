@@ -156,6 +156,23 @@ fn driver_version(adapter: &IDXGIAdapter1) -> String {
         .map_or_else(|_| "unknown".to_owned(), |version| format!("{version:016x}"))
 }
 
+/// A driver version as DXGI reports it (16 hex digits: four 16-bit parts)
+/// written the usual way, `31.0.101.4502`.
+pub(super) fn dotted(driver: &str) -> String {
+    u64::from_str_radix(driver, 16).map_or_else(
+        |_| driver.to_owned(),
+        |v| {
+            format!(
+                "{}.{}.{}.{}",
+                v >> 48,
+                (v >> 32) & 0xFFFF,
+                (v >> 16) & 0xFFFF,
+                v & 0xFFFF
+            )
+        },
+    )
+}
+
 /// What names the graphics drivers of every card (for the crash note of an
 /// encoder that is not one maker's, such as Media Foundation's).
 pub(super) fn all_drivers() -> String {
@@ -555,6 +572,13 @@ impl Converter {
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+
+    #[test]
+    fn a_packed_driver_version_reads_the_way_drivers_show_it() {
+        let packed = (31u64 << 48) | (101 << 16) | 4502;
+        assert_eq!(super::dotted(&format!("{packed:016x}")), "31.0.101.4502");
+        assert_eq!(super::dotted("unknown"), "unknown");
+    }
 
     /// The driver's folder, where the system gives one, is in the driver store.
     #[test]

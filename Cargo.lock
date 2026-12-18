@@ -3779,6 +3779,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3841,6 +3842,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "opus",
+ "overlan-diag",
  "overlan-ipc",
  "overlan-lobby",
  "png 0.18.1",

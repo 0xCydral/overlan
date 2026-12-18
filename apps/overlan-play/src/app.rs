@@ -20,6 +20,7 @@ use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 use crate::audio::Audio;
 use crate::bot::Bot;
 use crate::clock::{self, Percentiles, Spread, Waiter};
+use crate::diag;
 use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
 use crate::i18n::{Key, t, tf};
@@ -147,6 +148,9 @@ pub(crate) struct App {
     /// (`OVERLAN_PLAY_TEST_QUALITY=8:max,16:saver,24:auto`), the time since
     /// the window opened, and how many were made.
     quality_script: (Vec<(Duration, Step)>, Instant, usize),
+    /// Measures the session for its diagnostic report; none unless the
+    /// member allows diagnostics (see `diag.rs`).
+    diag: Option<diag::Recorder>,
 }
 
 /// Frames run and the time they took, logged every few seconds; and this
@@ -309,6 +313,7 @@ impl App {
             ctrl: false,
             error: None,
             quality_script: (quality_script(), Instant::now(), 0),
+            diag: diag::Recorder::from_env(),
         }
     }
 
@@ -318,7 +323,42 @@ impl App {
         self.error.take()
     }
 
+    /// Looks at the slow numbers for the diagnostic report, now and then.
+    fn look_for_report(&mut self, now: Instant) {
+        if !self.diag.as_ref().is_some_and(|diag| diag.due(now)) {
+            return;
+        }
+        let insight = self.session.insight();
+        if insight.peers.iter().any(|p| p.addr.is_some()) {
+            self.routes.want();
+        }
+        let routes = self.routes.current();
+        let look = self.report_look();
+        if let Some(diag) = &mut self.diag {
+            diag.look(now, &look, insight, routes.as_deref());
+        }
+    }
+
+    /// What the diagnostic report needs from the player.
+    fn report_look(&self) -> diag::Look {
+        diag::Look {
+            game: self.game.clone(),
+            console: self.console.clone(),
+            core: self
+                .core
+                .as_ref()
+                .map(|c| format!("{} {}", c.info.name, c.info.version)),
+            pads: self
+                .input
+                .controllers()
+                .map(|pads| pads.iter().map(|p| p.name.clone()).collect())
+                .unwrap_or_default(),
+            target_fps: 1.0 / self.frame_time.as_secs_f64(),
+        }
+    }
+
     fn finish(&mut self) {
+        self.write_report();
         if matches!(self.screen, Some(Screen::Gl(_))) {
             hw::context_destroy();
         }
@@ -346,6 +386,16 @@ impl App {
         if let Err(error) = written {
             tracing::error!(%error, "the save could not be written");
         }
+    }
+
+    /// Queues the session's summary for the network's owner.
+    fn write_report(&mut self) {
+        let Some(diag) = self.diag.take() else {
+            return;
+        };
+        let stats = self.audio.stats();
+        let look = self.report_look();
+        diag.finish(&look, self.session.insight(), (stats.underruns, stats.breaks));
     }
 
     /// The size of the OpenGL framebuffer when this viewer is to be drawn
@@ -475,6 +525,9 @@ impl App {
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
                 let started = Instant::now();
                 self.speed.age.add(started - polled);
+                if let Some(diag) = &mut self.diag {
+                    diag.frame(started);
+                }
                 let frames_run = match self.session.step(self.core.as_mut(), local) {
                     Ok(count) => count,
                     Err(error) => {
@@ -487,6 +540,9 @@ impl App {
                 let real = started.elapsed();
                 let ahead = frames_run > 0 && self.run_ahead(real, frames_run);
                 if let Some(fps) = self.speed.frame(started.elapsed(), &self.audio, ahead) {
+                    if let Some(diag) = &mut self.diag {
+                        diag.speed(fps);
+                    }
                     self.warn_if_slow(fps, now);
                 }
                 let sound = self.after_frame();
@@ -514,6 +570,9 @@ impl App {
             if paused {
                 // A pause is not slowness.
                 self.speed = Speed::new();
+                if let Some(diag) = &mut self.diag {
+                    diag.pause();
+                }
             }
             let pace = self.session.pace();
             self.audio.set_pace(pace);
@@ -525,6 +584,7 @@ impl App {
             self.next_frame += slot;
             frames += 1;
         }
+        self.look_for_report(now);
         if let Some(fps) = self.speed.meter.sample(now) {
             let nominal = 1.0 / self.frame_time.as_secs_f64();
             tracing::debug!(fps = ?fps.map(|f| format!("{f:.1}")), "own speed");

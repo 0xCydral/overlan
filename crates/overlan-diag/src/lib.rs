@@ -12,6 +12,8 @@
 //!   disk.
 //! - [`Outbox`]: the capped queue on disk.
 
+#[cfg(windows)]
+pub mod crash;
 mod outbox;
 pub mod pack;
 mod report;
