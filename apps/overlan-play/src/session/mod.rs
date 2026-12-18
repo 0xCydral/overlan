@@ -58,6 +58,8 @@ pub(crate) enum News {
     Joined(String),
     Left(String),
     HostClosed,
+    /// A notice about the picture quality, already worded.
+    Quality(String),
 }
 
 /// One player, as the overlay shows them.
@@ -232,7 +234,8 @@ impl Session {
             Self::Lobby(lobby) => lobby.take_news(),
             Self::Rollback(rollback) => rollback.take_news(),
             Self::Share(share) => share.take_news(),
-            Self::Solo | Self::Link(_) | Self::SyncTest(_) | Self::View(_) => Vec::new(),
+            Self::View(viewer) => viewer.take_news(),
+            Self::Solo | Self::Link(_) | Self::SyncTest(_) => Vec::new(),
         }
     }
 
@@ -269,6 +272,19 @@ impl Session {
         match self {
             Self::View(viewer) => viewer.collect(),
             _ => false,
+        }
+    }
+
+    /// Whether this session watches a shared screen.
+    pub(crate) fn watches(&self) -> bool {
+        matches!(self, Self::View(_))
+    }
+
+    /// The shared screen being watched.
+    pub(crate) fn share_viewer(&self) -> Option<&ShareViewer> {
+        match self {
+            Self::View(viewer) => Some(viewer),
+            _ => None,
         }
     }
 

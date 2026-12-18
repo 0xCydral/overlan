@@ -26,7 +26,7 @@ use crate::input::Input;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::nerd::{self, Nerd};
-use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page};
+use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page, QualityNote};
 use crate::pad::Pad;
 use crate::pointer::{Mouse, Touch};
 use crate::route::Watcher;
@@ -35,6 +35,8 @@ use crate::save;
 use crate::session::speed::Meter;
 use crate::session::{News, Session, Status};
 use crate::settings::Settings;
+use crate::share::preference::Preference;
+use crate::share::quality::Quality;
 use crate::video::Presenter;
 
 /// How the picture reaches the window.
@@ -138,6 +140,10 @@ pub(crate) struct App {
     /// Control is held (Ctrl+F3 is the advanced panel, F3 alone the speeds).
     ctrl: bool,
     error: Option<anyhow::Error>,
+    /// For tests: changes of the viewer's picture quality at given seconds
+    /// (`OVERLAN_PLAY_TEST_QUALITY=8:max,16:saver,24:auto`), the time since
+    /// the window opened, and how many were made.
+    quality_script: (Vec<(Duration, Step)>, Instant, usize),
 }
 
 /// Frames run and the time they took, logged every few seconds; and this
@@ -261,6 +267,9 @@ impl App {
         if let Some(share) = session.share_host() {
             share.set_quality(window.settings.quality);
         }
+        if let Some(viewer) = session.share_viewer() {
+            viewer.set_preference(window.settings.watch_quality);
+        }
         tracing::debug!(console = ?window.console, "window ready");
         Self {
             session,
@@ -295,6 +304,7 @@ impl App {
             console: window.console,
             ctrl: false,
             error: None,
+            quality_script: (quality_script(), Instant::now(), 0),
         }
     }
 
@@ -524,6 +534,8 @@ impl App {
         }
         self.follow_session();
         self.follow_pads();
+        self.run_quality_script(now);
+        self.follow_session();
         if let Some(window) = self.window.clone() {
             let overlay_changed = self.update_overlay(&window, now);
             if (ran && host::with(|h| h.frame_ready)) || overlay_changed {
@@ -604,6 +616,7 @@ impl App {
                 News::Joined(name) => format!("{name} entró"),
                 News::Left(name) => format!("{name} salió de la partida"),
                 News::HostClosed => "El anfitrión cerró la sala".to_owned(),
+                News::Quality(text) => text,
             };
             self.overlay.toast(text);
         }
@@ -622,6 +635,7 @@ impl App {
     fn update_overlay(&mut self, window: &OsWindow, now: Instant) -> bool {
         let size = window.inner_size();
         let sharing = self.session.shares();
+        let watching = self.session.watches();
         let nerd = if self.settings.nerd {
             if self.nerd.due(now) {
                 let (width, height) = host::with(|h| (h.frame.width, h.frame.height));
@@ -662,7 +676,7 @@ impl App {
             players: self.session.players(),
             speeds: self.session.speeds(),
             settings: self.settings.clone(),
-            items: overlay::items(sharing),
+            items: overlay::items(sharing, watching),
             menu: self.menu,
             fullscreen: window.fullscreen().is_some(),
             paused: self.menu.is_some() && self.session.can_pause(),
@@ -683,6 +697,11 @@ impl App {
                 .collect(),
             wizard: self.input.wizard_view(),
             nerd,
+            quality: if self.menu.is_some() {
+                self.quality_note()
+            } else {
+                QualityNote::default()
+            },
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -725,7 +744,7 @@ impl App {
 
     /// Carries out a menu command.
     fn navigate(&mut self, nav: Nav, event_loop: &ActiveEventLoop) {
-        let items = overlay::items(self.session.shares());
+        let items = overlay::items(self.session.shares(), self.session.watches());
         let Some(menu) = &mut self.menu else {
             if nav == Nav::Toggle {
                 self.input.release_keys();
@@ -863,7 +882,21 @@ impl App {
             }
             Item::Quality => {
                 self.settings.quality = overlay::next_quality(self.settings.quality, forward);
+                self.overlay
+                    .toast(format!("Calidad: {}", self.settings.quality.label()));
                 self.settings_changed();
+            }
+            Item::WatchQuality => {
+                let unavailable = self
+                    .session
+                    .share_viewer()
+                    .is_some_and(|v| v.quality().supported == Some(false));
+                if unavailable {
+                    self.overlay
+                        .toast("El anfitri\u{f3}n usa una versi\u{f3}n anterior".to_owned());
+                } else {
+                    self.choose_preference(self.settings.watch_quality.step(forward));
+                }
             }
             Item::ShowPlayers => {
                 self.settings.show_players = !self.settings.show_players;
@@ -919,6 +952,61 @@ impl App {
         self.settings.nerd_compact = compact;
     }
 
+    /// The viewer picks a quality: kept, sent to the host and told to the player.
+    fn choose_preference(&mut self, pref: Preference) {
+        if pref == self.settings.watch_quality {
+            return;
+        }
+        tracing::info!(?pref, "picture quality chosen");
+        self.settings.watch_quality = pref;
+        self.overlay.toast(format!("Calidad: {}", pref.label()));
+        self.settings_changed();
+    }
+
+    /// Test knob: makes the scripted changes of quality that are due.
+    fn run_quality_script(&mut self, now: Instant) {
+        let (script, born, done) = &self.quality_script;
+        let Some(&(at, step)) = script.get(*done) else {
+            return;
+        };
+        if now.duration_since(*born) < at {
+            return;
+        }
+        self.quality_script.2 += 1;
+        match step {
+            Step::Watch(pref) if self.session.watches() => self.choose_preference(pref),
+            Step::Host(quality) if self.session.shares() => {
+                self.settings.quality = quality;
+                self.overlay.toast(format!("Calidad: {}", quality.label()));
+                self.settings_changed();
+            }
+            Step::Menu => {
+                let items = overlay::items(self.session.shares(), self.session.watches());
+                let selected = items
+                    .iter()
+                    .position(|i| matches!(i, Item::Quality | Item::WatchQuality))
+                    .unwrap_or(0);
+                self.menu = Some(Menu {
+                    selected,
+                    page: Page::Entries,
+                    action: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// What the menu says about the picture quality.
+    fn quality_note(&mut self) -> QualityNote {
+        if let Some(viewer) = self.session.share_viewer() {
+            return overlay::viewer_note(&viewer.quality());
+        }
+        if let Some(share) = self.session.share_host() {
+            return overlay::host_note(&share.viewer_qualities());
+        }
+        QualityNote::default()
+    }
+
     /// Applies and keeps the settings.
     fn settings_changed(&mut self) {
         self.ahead.set_enabled(self.settings.run_ahead);
@@ -926,6 +1014,9 @@ impl App {
         let quality = self.settings.quality;
         if let Some(share) = self.session.share_host() {
             share.set_quality(quality);
+        }
+        if let Some(viewer) = self.session.share_viewer() {
+            viewer.set_preference(self.settings.watch_quality);
         }
         if let Some(path) = &self.settings_path {
             self.settings.store(path);
@@ -1218,4 +1309,42 @@ mod tests {
         assert_eq!(frame_time(0.0), Duration::from_secs_f64(1.0 / 60.0));
         assert_eq!(frame_time(f64::NAN), Duration::from_secs_f64(1.0 / 60.0));
     }
+}
+
+/// A scripted change of quality (see [`quality_script`]).
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Watch(Preference),
+    Host(Quality),
+    /// Opens the menu on the quality entry (for screenshots).
+    Menu,
+}
+
+/// Test knob `OVERLAN_PLAY_TEST_QUALITY=<seconds>:<auto|max|saver|host-auto|host-high|host-medium|host-low>,…`:
+/// the viewer's (or the host's) quality changes as if chosen from the menu at
+/// those seconds.
+fn quality_script() -> Vec<(Duration, Step)> {
+    let Ok(text) = std::env::var("OVERLAN_PLAY_TEST_QUALITY") else {
+        return Vec::new();
+    };
+    let mut script: Vec<(Duration, Step)> = text
+        .split(',')
+        .filter_map(|step| {
+            let (seconds, name) = step.split_once(':')?;
+            let step = match name.trim() {
+                "auto" => Step::Watch(Preference::Auto),
+                "max" => Step::Watch(Preference::Max),
+                "saver" => Step::Watch(Preference::Saver),
+                "host-auto" => Step::Host(Quality::Auto),
+                "host-high" => Step::Host(Quality::High),
+                "host-medium" => Step::Host(Quality::Medium),
+                "host-low" => Step::Host(Quality::Low),
+                "menu" => Step::Menu,
+                _ => return None,
+            };
+            Some((Duration::from_secs_f64(seconds.trim().parse().ok()?), step))
+        })
+        .collect();
+    script.sort_by_key(|(at, _)| *at);
+    script
 }

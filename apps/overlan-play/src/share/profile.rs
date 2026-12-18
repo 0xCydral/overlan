@@ -141,6 +141,9 @@ pub(crate) struct Candidate {
     pub(crate) stream: Which,
     /// The viewer can follow the lighter stream.
     pub(crate) can_split: bool,
+    /// The viewer chose its stream itself (see `super::preference`): the host
+    /// neither moves it down nor brings it back by itself.
+    pub(crate) pinned: bool,
     pub(crate) struggling: bool,
     pub(crate) calm_for: Duration,
     /// How long it has been on its stream, and how long it must stay on the
@@ -160,10 +163,9 @@ pub(crate) enum Move {
 /// whether a second encoder is permitted at all.
 pub(crate) fn decide(viewers: &[Candidate], allowed: bool) -> Option<Move> {
     // Back first: a viewer that has been calm for long enough.
-    if let Some(back) = viewers
-        .iter()
-        .find(|v| v.stream == Which::Low && v.on_stream_for >= v.hold && v.calm_for >= CALM_BEFORE_RETURN)
-    {
+    if let Some(back) = viewers.iter().find(|v| {
+        v.stream == Which::Low && !v.pinned && v.on_stream_for >= v.hold && v.calm_for >= CALM_BEFORE_RETURN
+    }) {
         // Not while it would put a struggling viewer back with healthy ones
         // only to move again: it is calm, so go.
         return Some(Move::ToMain(back.player));
@@ -183,7 +185,7 @@ pub(crate) fn decide(viewers: &[Candidate], allowed: bool) -> Option<Move> {
     }
     viewers
         .iter()
-        .find(|v| v.stream == Which::Main && v.struggling && v.can_split)
+        .find(|v| v.stream == Which::Main && v.struggling && v.can_split && !v.pinned)
         .map(|v| Move::ToLow(v.player))
 }
 
@@ -218,6 +220,7 @@ mod tests {
             player,
             stream,
             can_split: true,
+            pinned: false,
             struggling,
             calm_for: Duration::ZERO,
             on_stream_for: Duration::from_secs(5),
@@ -299,6 +302,23 @@ mod tests {
         assert_eq!(decide(&[low, other], true), Some(Move::ToMain(2)));
         // Even without room for a second encoder: back is always allowed.
         assert_eq!(decide(&[low, other], false), Some(Move::ToMain(2)));
+    }
+
+    #[test]
+    fn a_viewer_that_chose_its_stream_is_never_moved_by_the_balance() {
+        let mut chosen = [viewer(2, Which::Main, true), viewer(3, Which::Main, false)];
+        chosen[0].pinned = true;
+        assert_eq!(decide(&chosen, true), None, "a chosen main stream stays");
+        let mut saver = viewer(2, Which::Low, false);
+        saver.pinned = true;
+        saver.on_stream_for = MIN_HOLD;
+        saver.calm_for = CALM_BEFORE_RETURN;
+        let other = viewer(3, Which::Main, false);
+        assert_eq!(
+            decide(&[saver, other], true),
+            None,
+            "a chosen lighter stream stays"
+        );
     }
 
     #[test]

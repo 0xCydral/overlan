@@ -53,6 +53,10 @@ pub(super) struct Stream {
     /// The number of the last picture that went on from a long-term reference.
     pub(super) last_recovery: Option<u32>,
     pub(super) last_key: Option<Instant>,
+    /// The next key picture is one a viewer waits to start on (it just moved
+    /// here): sent with more parity, so a lost fragment does not cost a round
+    /// trip.
+    pub(super) sure_key: bool,
     /// The datagrams of the last frames sent, to send again on request.
     pub(super) sent: VecDeque<(u32, Vec<Vec<u8>>)>,
     /// Time spent encoding, over the figures' window.
@@ -71,6 +75,7 @@ impl Stream {
             gate: Gate::default(),
             last_recovery: None,
             last_key: None,
+            sure_key: false,
             sent: VecDeque::new(),
             encode: Timing::default(),
             average_ms: 0.0,

@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Facts, Item, Layer, Menu, Overlay, PadRow, Page, items};
+use super::{Facts, Item, Layer, Menu, Overlay, PadRow, Page, QualityNote, host_note, items, viewer_note};
 use crate::gamepad::mapping::Role;
 use crate::gamepad::wizard::{Action, STEPS, View};
 use crate::nerd::{AudioStats, Cable, Hosting, Insight, Kind, Nerd, Peer, Rewinds, Sources, Watching};
@@ -23,6 +23,10 @@ use crate::route::{Route, Routes, Way};
 use crate::session::speed::SpeedView;
 use crate::session::{PlayerView, Signal, Status};
 use crate::settings::Settings;
+use crate::share::preference::{Preference, State};
+use crate::share::quality::Quality;
+use crate::share::stream::Which;
+use crate::share::{QualityView, ViewerQuality};
 
 /// Window sizes (and scale factors): a small window, the default ones and
 /// full HD at 150 %.
@@ -56,7 +60,7 @@ fn facts(status: Status) -> Facts {
         ],
         speeds: vec![speed(1, "Jean", Some(60.0)), speed(2, "Ana", Some(59.7))],
         settings: Settings::default(),
-        items: items(false),
+        items: items(false, false),
         menu: None,
         fullscreen: false,
         paused: false,
@@ -68,6 +72,26 @@ fn facts(status: Status) -> Facts {
         }],
         wizard: None,
         nerd: None,
+        quality: QualityNote::default(),
+    }
+}
+
+/// What a viewer that chose `pref` and follows `stream` sees about it.
+fn view(pref: Preference, stream: Which, limited: bool) -> QualityView {
+    QualityView {
+        pref,
+        supported: Some(true),
+        state: Some(State {
+            pref,
+            seq: 1,
+            stream,
+            quality: Quality::Auto,
+            limited,
+        }),
+        acked: true,
+        size: Some((1280, 720)),
+        fps: 59.8,
+        mbps: 4.1,
     }
 }
 
@@ -88,7 +112,45 @@ fn scenes() -> Vec<Scene> {
     solo_menu.paused = true;
     solo_menu.players.truncate(1);
     let mut share_menu = menu(facts(Status::Sharing { viewers: 2 }), 3);
-    share_menu.items = items(true);
+    share_menu.items = items(true, false);
+    share_menu.quality = host_note(&[
+        ViewerQuality {
+            player: 2,
+            name: "Ana".into(),
+            pref: Preference::Auto,
+            stream: Which::Main,
+            supported: true,
+        },
+        ViewerQuality {
+            player: 3,
+            name: "Bruno".into(),
+            pref: Preference::Saver,
+            stream: Which::Low,
+            supported: true,
+        },
+        ViewerQuality {
+            player: 4,
+            name: "Carla".into(),
+            pref: Preference::Auto,
+            stream: Which::Main,
+            supported: false,
+        },
+    ]);
+    let mut watch_menu = menu(facts(Status::Watching { ping_ms: Some(60) }), 3);
+    watch_menu.items = items(false, true);
+    watch_menu.settings.watch_quality = Preference::Max;
+    watch_menu.quality = viewer_note(&view(Preference::Max, Which::Main, false));
+    let mut watch_saver = watch_menu.clone();
+    watch_saver.settings.watch_quality = Preference::Saver;
+    watch_saver.quality = viewer_note(&view(Preference::Saver, Which::Low, false));
+    let mut watch_old = watch_menu.clone();
+    watch_old.quality = viewer_note(&QualityView {
+        supported: Some(false),
+        size: Some((640, 480)),
+        fps: 60.0,
+        mbps: 3.2,
+        ..QualityView::default()
+    });
     let mut controls = menu(facts(Status::Solo), 0);
     controls.menu = Some(Menu {
         selected: 0,
@@ -206,6 +268,14 @@ fn scenes() -> Vec<Scene> {
         ("solo", facts(Status::Solo), vec![]),
         ("menu-solo", solo_menu, vec![]),
         ("menu-sharing", share_menu, vec![]),
+        ("menu-watching", watch_menu, vec![]),
+        ("menu-watching-saver", watch_saver, vec![]),
+        ("menu-watching-old-host", watch_old, vec![]),
+        (
+            "toast-quality",
+            facts(Status::Watching { ping_ms: Some(60) }),
+            vec!["Calidad: Máxima"],
+        ),
         ("menu-controls", controls, vec![]),
         ("menu-controls-pads", many_pads, vec![]),
         ("menu-pads", pads_list, vec![]),
@@ -370,6 +440,7 @@ fn every_menu_item_has_a_label() {
         Item::Volume,
         Item::Mute,
         Item::Quality,
+        Item::WatchQuality,
         Item::ShowPlayers,
         Item::ShowFps,
         Item::Nerd,
@@ -612,6 +683,7 @@ fn nerd_scenes() -> Vec<Scene> {
             decodes: 3_900,
             decoder: Some("GPU (D3D11VA)".to_owned()),
             latency_ms: Some((38.0, 61.0)),
+            quality: Some("Automática · flujo principal".to_owned()),
         }),
         ..Insight::default()
     };
