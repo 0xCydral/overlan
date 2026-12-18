@@ -1112,6 +1112,12 @@ impl Receiver {
                         stamp: frame.stamp,
                     });
                 }
+                // A decoder may hold its first picture back. It has the key
+                // all the same, so the pictures after it are good.
+                Ok(false) if frame.key || frame.recovery => {
+                    self.broken = false;
+                    self.need_h264_key = false;
+                }
                 Ok(false) => {}
                 Err(error) => {
                     tracing::debug!(%error, frame = frame.frame, "picture lost");

@@ -617,6 +617,7 @@ impl ShareHost {
         players.extend(members);
         let notice = Notice::Roster {
             players,
+            // Viewers only read the names; the room's size is not told here.
             max_players: 0,
         };
         for viewer in &mut self.viewers {

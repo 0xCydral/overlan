@@ -78,10 +78,16 @@ impl SeatInput {
             }
         }
         let cleared = self.published_buttons & !pad.buttons;
-        let mut release_stamp = None;
+        let mut release_stamp: Option<u32> = None;
         for (bit, slot) in self.release_stamps.iter_mut().enumerate() {
-            if cleared & (1 << bit) != 0 {
-                release_stamp = release_stamp.or(slot.take());
+            if cleared & (1 << bit) != 0
+                && let Some(stamp) = slot.take()
+            {
+                // The earliest one; stamps wrap around.
+                let earliest = release_stamp.get_or_insert(stamp);
+                if earliest.wrapping_sub(stamp) < 1 << 31 {
+                    *earliest = stamp;
+                }
             }
         }
         let stamp = if first_press.is_some() {

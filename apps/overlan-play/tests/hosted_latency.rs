@@ -399,6 +399,21 @@ fn stale_bound_gets_current_challenge_and_confirmation() -> Result<()> {
 }
 
 #[test]
+fn releases_seen_together_report_the_earliest() {
+    let now = Instant::now();
+    let mut seat = input::SeatInput::default();
+    seat.receive(0, pad(3, 0), 8);
+    assert_eq!(seat.external(now), (pad(3, 0), Some(8)));
+    // The second button is let go first, both between two samples.
+    seat.receive(1, pad(1, 0), 20);
+    seat.receive(2, pad(0, 0), 30);
+    assert_eq!(
+        seat.external(now + Duration::from_millis(18)),
+        (pad(0, 0), Some(20))
+    );
+}
+
+#[test]
 fn first_unplayed_press_and_release_keep_their_stamps() {
     let mut seat = input::SeatInput::default();
     seat.receive(0, pad(1, 0), 8);

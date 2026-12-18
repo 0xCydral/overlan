@@ -263,7 +263,7 @@ impl PadBridge {
             let active = pad != Pad::default();
             if self.active[usize::from(player)] != active {
                 self.active[usize::from(player)] = active;
-                tracing::info!(player, active, buttons = pad.buttons, sticks = ?pad.sticks, "a friend's controls");
+                tracing::debug!(player, active, buttons = pad.buttons, sticks = ?pad.sticks, "a friend's controls were touched or let go");
             }
             let record = record(player, Some(pad));
             let told = &mut self.told[usize::from(player)];
