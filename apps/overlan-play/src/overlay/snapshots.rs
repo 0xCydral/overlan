@@ -15,7 +15,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Facts, Item, Layer, Menu, Overlay, items};
+use super::{Facts, Item, Layer, Menu, Overlay, PadRow, Page, items};
+use crate::gamepad::mapping::Role;
+use crate::gamepad::wizard::{Action, STEPS, View};
 use crate::nerd::{AudioStats, Cable, Hosting, Insight, Kind, Nerd, Peer, Rewinds, Sources, Watching};
 use crate::route::{Route, Routes, Way};
 use crate::session::speed::SpeedView;
@@ -60,6 +62,11 @@ fn facts(status: Status) -> Facts {
         paused: false,
         fresh: true,
         controllers: Some(vec!["Xbox Wireless Controller".into()]),
+        pads: vec![PadRow {
+            label: "Xbox Wireless Controller".into(),
+            custom: false,
+        }],
+        wizard: None,
         nerd: None,
     }
 }
@@ -67,7 +74,8 @@ fn facts(status: Status) -> Facts {
 fn menu(mut facts: Facts, selected: usize) -> Facts {
     facts.menu = Some(Menu {
         selected,
-        controls: false,
+        page: Page::Entries,
+        action: 0,
     });
     facts
 }
@@ -84,13 +92,67 @@ fn scenes() -> Vec<Scene> {
     let mut controls = menu(facts(Status::Solo), 0);
     controls.menu = Some(Menu {
         selected: 0,
-        controls: true,
+        page: Page::Controls,
+        action: 0,
     });
     let mut many_pads = controls.clone();
     many_pads.controllers = Some(
         (1..=6)
             .map(|n| format!("Mando de juego genérico número {n}"))
             .collect(),
+    );
+    let page = |page, selected, action| Menu {
+        selected,
+        page,
+        action,
+    };
+    let pad = |label: &str, custom| PadRow {
+        label: label.into(),
+        custom,
+    };
+    let mut pads_list = facts(Status::Solo);
+    pads_list.paused = true;
+    pads_list.menu = Some(page(Page::Pads, 1, 1));
+    pads_list.pads = vec![
+        pad("DualSense", false),
+        pad("Mando genérico", true),
+        pad("8BitDo SN30 Pro", false),
+    ];
+    let mut pads_none = pads_list.clone();
+    pads_none.pads.clear();
+    pads_none.menu = Some(page(Page::Pads, 0, 0));
+    let wizard = |role, learned: &[Role], step| {
+        let mut scene = facts(Status::Solo);
+        scene.paused = true;
+        scene.menu = Some(page(Page::Learn, 0, 0));
+        scene.wizard = Some(View {
+            pad: "Mando genérico".into(),
+            step,
+            total: STEPS.len(),
+            role,
+            learned: learned.to_vec(),
+            seconds_left: 6,
+            selected: Action::Skip,
+        });
+        scene
+    };
+    let wizard_face = wizard(Role::South, &[Role::East], 1);
+    let wizard_stick = wizard(
+        Role::LeftY,
+        &[
+            Role::East,
+            Role::South,
+            Role::North,
+            Role::West,
+            Role::LeftShoulder,
+            Role::LeftX,
+        ],
+        15,
+    );
+    let wizard_dpad = wizard(
+        Role::DpadLeft,
+        &[Role::East, Role::DpadUp, Role::DpadRight, Role::DpadDown],
+        13,
     );
     let mut four = facts(Status::Playing { ping_ms: Some(140) });
     four.players = vec![
@@ -146,6 +208,15 @@ fn scenes() -> Vec<Scene> {
         ("menu-sharing", share_menu, vec![]),
         ("menu-controls", controls, vec![]),
         ("menu-controls-pads", many_pads, vec![]),
+        ("menu-pads", pads_list, vec![]),
+        ("menu-pads-none", pads_none, vec![]),
+        ("pad-wizard-face", wizard_face, vec![]),
+        ("pad-wizard-stick", wizard_stick, vec![]),
+        (
+            "pad-wizard-dpad",
+            wizard_dpad,
+            vec!["Mando conectado: Mando genérico"],
+        ),
         (
             "lobby-host",
             facts(Status::Lobby {

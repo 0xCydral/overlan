@@ -442,9 +442,29 @@ picks a save file, `--system-dir` the BIOS folder, `--settings` the file
 for the player's own settings. Keys: arrows, Z/X/A/S, Q/W, Enter (Start),
 Backspace (Select); any gamepad works too (read through SDL3: Xbox,
 PlayStation, Switch Pro and Joy-Cons, the Steam Controller and the pads in
-SDL's controller database; with Steam running, Steam may keep the Steam
-Controller to itself). The menu's controls page names the connected
-controllers. F11 toggles full screen; Esc (or
+SDL's controller database and in the community one built into the program,
+`third_party/sdl_gamecontrollerdb`; with Steam running, Steam may keep the
+Steam Controller to itself). The menu's controls page names the connected
+controllers (and a toast says when one is plugged or unplugged).
+
+A controller nobody has mapped (cheap USB pads, odd adapters) is given a
+guessed layout when it appears (face buttons first, then the shoulders, Select
+and Start, the first hat as the d-pad, the first axes as the sticks) and
+plays like any other. "Configurar mando" in the menu (also while watching a
+shared screen) asks for one control after another, with a drawing of the pad,
+Omitir, Terminar y guardar and Cancelar, and also works for known pads (to
+swap A and B, say); the result is kept per controller model in the player's
+settings (`pad_mappings`, SDL mapping strings) and applied at every start, and
+"Restablecer" goes back to the default. Only buttons travel, so nothing of
+this touches the wire format. The pad being set up is ignored by the menu and
+the game meanwhile; the keyboard or another pad drives the screen.
+
+Test knobs: `OVERLAN_PLAY_FAKE_PAD=generic|generic12|nohat|blank|xbox` attaches
+a virtual controller of that kind (SDL virtual joystick; `none` attaches
+nothing), `OVERLAN_PLAY_FAKE_PAD_SCRIPT` makes it press by itself
+(`start_ms:b3|h0.1|a2=-30000:hold_ms;…`, `OVERLAN_PLAY_FAKE_PAD_LOOP` repeats it),
+and with either set every change of the local buttons and of what the core is
+handed, per player, is logged (`local pad changed`, `game input changed`). F11 toggles full screen; Esc (or
 a gamepad's Guide button, or Select and Start together) opens the menu.
 
 ## In the game
@@ -572,7 +592,7 @@ Overlan itself will start the player with full arguments.
 | `video` | Software scaling into the window (softbuffer), aspect-correct, sharp pixels |
 | `audio` | Sound output: lock-free queue, cubic resampling with dynamic rate control, a queue length that adapts to glitches, WASAPI `IAudioClient3` on Windows (cpal elsewhere) |
 | `input` | Keyboard and gamepads as a libretro joypad mask |
-| `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings |
+| `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings, guessed mappings for unknown pads (`mapping`), the compiled-in controller database (`database`), "Configurar mando" (`wizard`) |
 | `save` | Cartridge saves with a one-time backup |
 | `guide` | The guided console start for testers |
 
