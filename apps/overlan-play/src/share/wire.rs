@@ -1,7 +1,7 @@
 //! Screen-share packets on UDP.
 //!
 //! Every packet starts with `b"OS"`, a version byte and a kind byte. Video
-//! frames (H.264 bitstreams) are cut into fragments that fit one datagram,
+//! frames (H.264 or negotiated RGB) are cut into fragments that fit one datagram,
 //! followed by a few parity fragments: parity fragment `g` is the XOR of the
 //! data fragments `i` with `i % parity == g`, so any one loss in each group
 //! (and a burst of up to `parity` losses in a row) is repaired on arrival.
@@ -47,6 +47,30 @@ const KIND_STREAM_STATE: u8 = 15;
 /// answer. Unknown to older versions, which ignore it (and are never sent
 /// it: see [`CAP_REMOTE`]).
 const KIND_REMOTE: u8 = 16;
+
+// Nightly-only kinds live from 0x80 up, so the kinds upstream adds in order
+// (16, 17...) never collide with them. Every released version ignores them.
+const KIND_CHALLENGE: u8 = 0x80;
+const KIND_BOUND: u8 = 0x81;
+const KIND_LEAVE: u8 = 0x82;
+// Old readers ignore unknown kinds instead of feeding RGB data to H.264.
+const KIND_EXACT: u8 = 0x83;
+// Old readers ignore unknown kinds too: the host only confirms a seat the
+// viewer already echoes.
+const KIND_CONFIRMED: u8 = 0x84;
+
+/// Offers append a nonce to the v3 input old hosts already understand.
+/// Only echoing a fresh host challenge confirms both the seat and RGB support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Binding {
+    Legacy,
+    Offer(u64),
+    /// The client nonce and the seat challenge it was offered.
+    Bound {
+        client: u64,
+        seat: u64,
+    },
+}
 
 /// What a viewer can do beyond what v0.14.x could, announced in the byte after
 /// [`Packet::Hello`]'s kind (v0.14.x ignores bytes after a `Hello`, and sends
@@ -101,6 +125,7 @@ pub(crate) struct Picture {
 
 /// What kind of picture a frame carries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the flags of the header
 pub(crate) struct Kind {
     /// A key picture: nothing before it is needed.
     pub(crate) key: bool,
@@ -108,6 +133,8 @@ pub(crate) struct Kind {
     pub(crate) recovery: bool,
     /// In a lower-rate stream, where picture numbers step by two.
     pub(crate) half: bool,
+    /// Raw RGB, not H.264 (see [`KIND_EXACT`]); always a key picture.
+    pub(crate) exact: bool,
 }
 
 impl Kind {
@@ -118,8 +145,17 @@ impl Kind {
             key,
             recovery: false,
             half: false,
+            exact: false,
         }
     }
+
+    /// A negotiated exact RGB picture.
+    pub(crate) const EXACT: Self = Self {
+        key: true,
+        recovery: false,
+        half: false,
+        exact: true,
+    };
 }
 
 /// One video fragment's header.
@@ -138,6 +174,8 @@ pub(crate) struct Fragment {
     pub(crate) recovery: bool,
     /// Belongs to a lower-rate stream, where picture numbers step by two.
     pub(crate) half: bool,
+    /// Raw RGB of a negotiated exact picture, not H.264 (see [`KIND_EXACT`]).
+    pub(crate) exact: bool,
     /// A copy sent again on request.
     pub(crate) resent: bool,
     pub(crate) picture: Picture,
@@ -170,10 +208,23 @@ pub(crate) enum Packet<'a> {
     },
     /// The viewer's controls (sent every frame; the newest `seq` wins).
     Input {
+        binding: Binding,
         seq: u32,
         pad: Pad,
         /// When the viewer read them ([`wall_ms`]).
         stamp: u32,
+    },
+    Challenge {
+        client: u64,
+        seat: u64,
+    },
+    /// The host accepted this client's bound controls for this seat.
+    Confirmed {
+        client: u64,
+        seat: u64,
+    },
+    Leave {
+        seat: u64,
     },
     /// The viewer lost a frame for good and needs a fresh key frame.
     KeyRequest,
@@ -254,7 +305,7 @@ impl Packet<'_> {
         match self {
             Self::Video { fragment, data } => {
                 let f = fragment;
-                out.push(KIND_VIDEO);
+                out.push(if f.exact { KIND_EXACT } else { KIND_VIDEO });
                 out.extend_from_slice(&f.frame.to_le_bytes());
                 out.extend_from_slice(&f.index.to_le_bytes());
                 out.extend_from_slice(&f.count.to_le_bytes());
@@ -278,12 +329,43 @@ impl Packet<'_> {
                 out.extend_from_slice(&rate.to_le_bytes());
                 out.extend_from_slice(data);
             }
-            Self::Input { seq, pad, stamp } => {
-                out.push(KIND_INPUT);
+            Self::Input {
+                binding,
+                seq,
+                pad,
+                stamp,
+            } => {
+                out.push(if matches!(binding, Binding::Bound { .. }) {
+                    KIND_BOUND
+                } else {
+                    KIND_INPUT
+                });
                 out.extend_from_slice(&seq.to_le_bytes());
                 out.extend_from_slice(&pad.buttons.to_le_bytes());
                 out.extend(pad.sticks.map(|v| v.to_le_bytes()[0]));
                 out.extend_from_slice(&stamp.to_le_bytes());
+                match binding {
+                    Binding::Offer(id) => out.extend_from_slice(&id.to_le_bytes()),
+                    Binding::Bound { client, seat } => {
+                        out.extend_from_slice(&client.to_le_bytes());
+                        out.extend_from_slice(&seat.to_le_bytes());
+                    }
+                    Binding::Legacy => {}
+                }
+            }
+            Self::Challenge { client, seat } => {
+                out.push(KIND_CHALLENGE);
+                out.extend_from_slice(&client.to_le_bytes());
+                out.extend_from_slice(&seat.to_le_bytes());
+            }
+            Self::Confirmed { client, seat } => {
+                out.push(KIND_CONFIRMED);
+                out.extend_from_slice(&client.to_le_bytes());
+                out.extend_from_slice(&seat.to_le_bytes());
+            }
+            Self::Leave { seat } => {
+                out.push(KIND_LEAVE);
+                out.extend_from_slice(&seat.to_le_bytes());
             }
             Self::KeyRequest => out.push(KIND_KEY_REQUEST),
             Self::LtrMark { frame, idr, num } => {
@@ -371,42 +453,33 @@ impl Packet<'_> {
         }
         let u16_at = |at: usize| Some(u16::from_le_bytes(body.get(at..at + 2)?.try_into().ok()?));
         let u32_at = |at: usize| Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?));
+        let u64_at = |at: usize| Some(u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?));
         Some(match header[3] {
-            KIND_VIDEO => {
-                let index = u16_at(4)?;
-                let count = u16_at(6)?;
-                let parity = *body.get(8)?;
-                if count == 0 || usize::from(index) >= usize::from(count) + usize::from(parity) {
-                    return None;
-                }
-                let flags = *body.get(9)?;
-                Packet::Video {
-                    fragment: Fragment {
-                        frame: u32_at(0)?,
-                        index,
-                        count,
-                        parity,
-                        key: flags & FLAG_KEY != 0,
-                        resent: flags & FLAG_RESENT != 0,
-                        recovery: flags & FLAG_RECOVERY != 0,
-                        half: flags & FLAG_HALF != 0,
-                        picture: Picture {
-                            width: u16_at(10)?,
-                            height: u16_at(12)?,
-                            aspect_milli: u16_at(14)?,
-                        },
-                        stamp: u32_at(16)?,
-                        size: u32_at(20)?,
-                    },
-                    data: body.get(VIDEO_HEADER..)?,
-                }
-            }
+            KIND_VIDEO | KIND_EXACT => decode_video(body, header[3] == KIND_EXACT)?,
             KIND_AUDIO => Packet::Audio {
                 seq: u32_at(0)?,
                 rate: u32_at(4)?,
                 data: body.get(8..)?,
             },
-            KIND_INPUT => Packet::Input {
+            KIND_CHALLENGE if body.len() == 16 => Packet::Challenge {
+                client: u64_at(0)?,
+                seat: u64_at(8)?,
+            },
+            KIND_CONFIRMED if body.len() == 16 => Packet::Confirmed {
+                client: u64_at(0)?,
+                seat: u64_at(8)?,
+            },
+            KIND_LEAVE if body.len() == 8 => Packet::Leave { seat: u64_at(0)? },
+            KIND_INPUT | KIND_BOUND => Packet::Input {
+                binding: match (header[3], body.len()) {
+                    (KIND_INPUT, 14) => Binding::Legacy,
+                    (KIND_INPUT, 22) => Binding::Offer(u64_at(14)?),
+                    (KIND_BOUND, 30) => Binding::Bound {
+                        client: u64_at(14)?,
+                        seat: u64_at(22)?,
+                    },
+                    _ => return None,
+                },
                 seq: u32_at(0)?,
                 pad: Pad {
                     buttons: u16_at(4)?,
@@ -487,6 +560,58 @@ impl Packet<'_> {
     }
 }
 
+fn decode_video(body: &[u8], exact: bool) -> Option<Packet<'_>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(body.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?));
+    let index = u16_at(4)?;
+    let count = u16_at(6)?;
+    let parity = *body.get(8)?;
+    if count == 0 || usize::from(index) >= usize::from(count) + usize::from(parity) {
+        return None;
+    }
+    let flags = *body.get(9)?;
+    let size = u32_at(20)?;
+    let data = body.get(VIDEO_HEADER..)?;
+    if exact {
+        let count = usize::from(count);
+        let size = size as usize;
+        let index = usize::from(index);
+        if flags & !FLAG_RESENT != FLAG_KEY
+            || size > super::exact::MAX_BYTES
+            || size.div_ceil(CHUNK) != count
+            || usize::from(parity) > count
+        {
+            return None;
+        }
+        // Each XOR group is as long as its first member.
+        let first = if index < count { index } else { index - count };
+        if data.len() != data_len(first, count, size) {
+            return None;
+        }
+    }
+    Some(Packet::Video {
+        fragment: Fragment {
+            exact,
+            frame: u32_at(0)?,
+            index,
+            count,
+            parity,
+            key: flags & FLAG_KEY != 0,
+            resent: flags & FLAG_RESENT != 0,
+            recovery: flags & FLAG_RECOVERY != 0,
+            half: flags & FLAG_HALF != 0,
+            picture: Picture {
+                width: u16_at(10)?,
+                height: u16_at(12)?,
+                aspect_milli: u16_at(14)?,
+            },
+            stamp: u32_at(16)?,
+            size,
+        },
+        data,
+    })
+}
+
 /// Milliseconds of the wall clock (wrapping): stamps that both ends can
 /// compare. Between two PCs the clocks differ by a constant, so only changes
 /// in the difference mean something; on one PC (tests) it is the delay.
@@ -545,6 +670,7 @@ pub(crate) fn fragments(
         key: kind.key,
         recovery: kind.recovery,
         half: kind.half,
+        exact: kind.exact,
         resent: false,
         picture,
         stamp,
@@ -579,7 +705,7 @@ pub(crate) fn fragments(
 
 /// Marks an encoded video datagram as sent again.
 pub(crate) fn mark_resent(datagram: &mut [u8]) {
-    if datagram.len() > 4 + 9 && datagram[3] == KIND_VIDEO {
+    if datagram.len() > 4 + 9 && matches!(datagram[3], KIND_VIDEO | KIND_EXACT) {
         datagram[4 + 9] |= FLAG_RESENT;
     }
 }
@@ -648,6 +774,7 @@ mod tests {
     fn packets_round_trip() {
         let packets = [
             Packet::Input {
+                binding: Binding::Legacy,
                 seq: 7,
                 pad: Pad {
                     buttons: 0x0102,
@@ -701,6 +828,7 @@ mod tests {
                     key: true,
                     recovery: false,
                     half: false,
+                    exact: false,
                     resent: true,
                     picture: PICTURE,
                     stamp: 1234,
@@ -720,10 +848,104 @@ mod tests {
                 loss_permille: 30,
                 queued_ms: 12,
             },
+            Packet::Challenge { client: 11, seat: 22 },
+            Packet::Confirmed { client: 33, seat: 44 },
+            Packet::Leave { seat: 55 },
         ];
         for packet in packets {
             assert_eq!(Packet::decode(&packet.encode()), Some(packet.clone()));
         }
+    }
+
+    #[test]
+    fn offers_preserve_the_v3_input_prefix_and_bound_inputs_cannot_downgrade() {
+        let packet = |binding| Packet::Input {
+            binding,
+            seq: 7,
+            pad: Pad::default(),
+            stamp: 9,
+        };
+        let old = packet(Binding::Legacy).encode();
+        let offer = packet(Binding::Offer(1)).encode();
+        assert_eq!(old.len(), 18);
+        assert_eq!(&offer[..18], &old);
+        assert_eq!(&old[..4], b"OS\x03\x03");
+        let bound = packet(Binding::Bound { client: 1, seat: 2 }).encode();
+        assert_eq!(Packet::decode(&bound[..18]), None);
+        assert_eq!(
+            Packet::decode(&bound),
+            Some(packet(Binding::Bound { client: 1, seat: 2 }))
+        );
+        assert_eq!(Packet::decode(&offer), Some(packet(Binding::Offer(1))));
+        let confirmed = Packet::Confirmed { client: 1, seat: 2 };
+        assert_eq!(Packet::decode(&confirmed.encode()), Some(confirmed));
+    }
+
+    #[test]
+    fn exact_fragments_require_consistent_sizes_and_key_flags() {
+        let mut chunk = fragments(9, Kind::EXACT, PICTURE, 1, &[1, 2, 3], 1).remove(0);
+        mark_resent(&mut chunk);
+        assert!(
+            matches!(Packet::decode(&chunk), Some(Packet::Video { fragment, .. }) if fragment.exact && fragment.key && fragment.resent)
+        );
+        assert_eq!(Packet::decode(&chunk[..chunk.len() - 1]), None);
+        for (index, byte) in [(10, 2), (12, 2), (13, 0), (27, 255)] {
+            let mut bad = chunk.clone();
+            bad[index] = byte;
+            assert_eq!(Packet::decode(&bad), None);
+        }
+    }
+
+    #[test]
+    fn nightly_kinds_never_collide_and_are_invisible_to_v0_14_x() {
+        use super::super::wire_v0_14_1 as old;
+        let kinds = [
+            KIND_VIDEO,
+            KIND_AUDIO,
+            KIND_INPUT,
+            KIND_KEY_REQUEST,
+            KIND_HELLO,
+            KIND_BYE,
+            KIND_PING,
+            KIND_PONG,
+            KIND_NACK,
+            KIND_REPORT,
+            KIND_AUDIO_OPUS,
+            KIND_LTR_MARK,
+            KIND_RECOVER,
+            KIND_PREFER,
+            KIND_STREAM_STATE,
+            KIND_CHALLENGE,
+            KIND_BOUND,
+            KIND_LEAVE,
+            KIND_EXACT,
+            KIND_CONFIRMED,
+        ];
+        let mut distinct = kinds.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), kinds.len());
+        let input = |binding| Packet::Input {
+            binding,
+            seq: 7,
+            pad: Pad::default(),
+            stamp: 9,
+        };
+        for packet in [
+            Packet::Challenge { client: 1, seat: 2 },
+            Packet::Confirmed { client: 1, seat: 2 },
+            Packet::Leave { seat: 2 },
+            input(Binding::Bound { client: 1, seat: 2 }),
+        ] {
+            assert!(old::Packet::decode(&packet.encode()).is_none());
+        }
+        let exact = fragments(9, Kind::EXACT, PICTURE, 1, &[1, 2, 3], 1);
+        assert!(old::Packet::decode(&exact[0]).is_none());
+        // An offer is plain input to an older host.
+        assert!(matches!(
+            old::Packet::decode(&input(Binding::Offer(1)).encode()),
+            Some(old::Packet::Input { seq: 7, .. })
+        ));
     }
 
     #[test]
@@ -837,6 +1059,7 @@ mod tests {
             key: false,
             recovery: true,
             half: true,
+            exact: false,
         };
         let datagrams = fragments(11, kind, PICTURE, 5, &[1, 2, 3, 4], 1);
         for datagram in &datagrams {

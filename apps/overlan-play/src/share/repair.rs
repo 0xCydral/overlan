@@ -1,8 +1,7 @@
 //! The viewer's side of the picture stream: puts frames back together,
 //! repairs lost fragments from parity, asks the host again for what parity
-//! cannot repair, and hands frames to the decoder strictly in order (each
-//! picture builds on the one before). Only a frame that stays missing past
-//! a deadline costs a key frame.
+//! cannot repair, and keeps deltas in order. Independent frames can
+//! immediately replace a missing reference.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -27,18 +26,21 @@ pub(crate) struct Assembled {
     pub(crate) frame: u32,
     pub(crate) key: bool,
     pub(crate) recovery: bool,
+    pub(crate) exact: bool,
     pub(crate) picture: Picture,
     pub(crate) stamp: u32,
     pub(crate) bitstream: Vec<u8>,
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // the flags of the frame
 struct Partial {
     count: usize,
     parity: usize,
     key: bool,
     recovery: bool,
     half: bool,
+    exact: bool,
     picture: Picture,
     stamp: u32,
     size: usize,
@@ -61,6 +63,7 @@ impl Partial {
             key: fragment.key,
             recovery: fragment.recovery,
             half: fragment.half,
+            exact: fragment.exact,
             picture: fragment.picture,
             stamp: fragment.stamp,
             size: fragment.size as usize,
@@ -175,7 +178,14 @@ impl Repair {
             partial.nacked = nacked;
             partial.nacks = nacks;
         }
-        if partial.count != usize::from(fragment.count) || partial.parity != usize::from(fragment.parity) {
+        if partial.count != usize::from(fragment.count)
+            || partial.parity != usize::from(fragment.parity)
+            || partial.key != fragment.key
+            || partial.exact != fragment.exact
+            || partial.picture != fragment.picture
+            || partial.stamp != fragment.stamp
+            || partial.size != fragment.size as usize
+        {
             return; // inconsistent: ignore
         }
         let index = usize::from(fragment.index);
@@ -308,6 +318,7 @@ impl Repair {
             frame: next,
             key: partial.key,
             recovery: partial.recovery,
+            exact: partial.exact,
             picture: partial.picture,
             stamp: partial.stamp,
             bitstream,
@@ -377,6 +388,7 @@ impl Repair {
                             key: false,
                             recovery: false,
                             half: false,
+                            exact: false,
                             picture: Picture {
                                 width: 0,
                                 height: 0,
@@ -476,6 +488,26 @@ mod tests {
         let bitstream: Vec<u8> = (0..size).map(|i| (i * 31 + number as usize) as u8).collect();
         let datagrams = fragments(number, Kind::key(key), PICTURE, number * 16, &bitstream, parity);
         (bitstream, split(&datagrams))
+    }
+
+    #[test]
+    fn an_independent_picture_bypasses_a_hole_in_either_direction() {
+        let now = Instant::now();
+        let mut repair = Repair::default();
+        let mut deliver = |frame, coding| {
+            let packets = fragments(frame, coding, PICTURE, 1, &vec![1; 1200], 1);
+            // Parity alone with the second piece can recover the first.
+            for (f, d) in split(&packets).iter().skip(1) {
+                repair.push(f, d, now);
+            }
+            repair.pop(now).map(|a| a.frame)
+        };
+        let key = Kind::key(true);
+        assert_eq!(deliver(1, key), Some(1));
+        assert_eq!(deliver(3, Kind::EXACT), Some(3));
+        assert_eq!(deliver(5, Kind::EXACT), Some(5));
+        assert_eq!(deliver(7, key), Some(7));
+        assert_eq!(deliver(8, Kind::key(false)), Some(8));
     }
 
     #[test]

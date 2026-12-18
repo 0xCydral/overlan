@@ -133,6 +133,9 @@ pub(crate) enum Message {
     Problem(play::problem::Msg),
     /// Checks whether the running game has closed.
     PlayTick,
+    /// The room of the game with this process id answered who is in it (or
+    /// could not be reached).
+    RoomMembers(u32, Option<Vec<overlan_lobby::Member>>),
     /// Time to look for a diagnostic report to hand to the service.
     ReportTick,
     Navigate(Tab),
@@ -433,6 +436,7 @@ impl App {
             Message::Frame(_)
                 | Message::Ipc(_)
                 | Message::PlayTick
+                | Message::RoomMembers(..)
                 | Message::ReportTick
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
@@ -500,6 +504,7 @@ impl App {
                 Task::none()
             }
             Message::PlayTick => self.play_tick(),
+            Message::RoomMembers(game, members) => self.room_members(game, members),
             Message::ReportTick => self.report_tick(),
             Message::ReportRead(entry, read) => self.report_read(&entry, read),
             Message::ReportFolder(folder, id, json, dump) => self.write_report(folder, &id, &json, &dump),
@@ -536,7 +541,9 @@ impl App {
                 self.menu = Some(OpenMenu { at, target });
                 Task::none()
             }
-            Message::CloseMenu => Task::none(),
+            // The banner binds InstallUpdate to the rendered offer before
+            // dispatch. An unbound event must never authorize a new offer.
+            Message::CloseMenu | Message::InstallUpdate => Task::none(),
             Message::OpenPalette => self.open_palette(),
             Message::TogglePower => match self.status() {
                 Some(Status::Connected | Status::Connecting) => {
@@ -568,7 +575,6 @@ impl App {
                 self.dismissed_problem = self.snapshot.as_ref().and_then(|snapshot| snapshot.problem);
                 Task::none()
             }
-            Message::InstallUpdate => self.send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate),
             Message::DismissUpdate => {
                 self.dismissed_update = self
                     .snapshot
@@ -866,6 +872,9 @@ impl App {
     // ----- requests and responses --------------------------------------
 
     fn send(&mut self, command: RequestKind, purpose: Purpose) -> Task<Message> {
+        if purpose.is_update() && self.pending.any(Purpose::is_update) {
+            return Task::none();
+        }
         let Some(handle) = &self.handle else {
             return self.show_toast(toast::Kind::Err, Key::ServiceLost);
         };
@@ -1012,6 +1021,9 @@ impl App {
 
     fn on_failure(&mut self, purpose: Option<&Purpose>, failure: &Failure) -> Task<Message> {
         tracing::warn!(code = ?failure.code, detail = %failure.detail, ?purpose, "request failed");
+        if purpose == Some(&Purpose::SetUpdateChannel) {
+            return self.show_toast(toast::Kind::Err, Key::ChannelFailed);
+        }
         if purpose == Some(&Purpose::SubmitReport) {
             // Nothing for the user to do: it is sent again later (or never, if refused).
             self.report_answered(match failure.code {
@@ -1034,6 +1046,12 @@ impl App {
     fn apply_snapshot(&mut self, snapshot: Snapshot) -> Task<Message> {
         let previous = self.snapshot.take();
         let first = previous.is_none();
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.update_channel != snapshot.update_channel)
+        {
+            self.dismissed_update = None;
+        }
         if previous.as_ref().map(|old| old.problem) != Some(snapshot.problem) {
             self.dismissed_problem = None;
         }
@@ -1211,6 +1229,12 @@ impl App {
             .map(Message::Settings),
         };
         let mut banners = Vec::new();
+        if let Some(running) = &self.running
+            && running.hosting
+            && !running.players.is_empty()
+        {
+            banners.push(crate::screen::shell::hosting_players(ctx, &running.players));
+        }
         if let Some(code) = snapshot
             .problem
             .filter(|code| self.dismissed_problem != Some(*code))
@@ -1221,9 +1245,23 @@ impl App {
             .update
             .as_ref()
             .filter(|update| update.ready && self.dismissed_update.as_ref() != Some(&update.version))
+            .filter(|_| {
+                !self
+                    .pending
+                    .any(|p| matches!(p, Purpose::SetUpdateChannel | Purpose::CheckUpdate))
+            })
         {
             let installing = self.pending.any(|p| *p == Purpose::ApplyUpdate);
-            banners.push(screen::shell::update_ready(ctx, update, installing));
+            if let Some(request) = snapshot.install_request() {
+                banners.push(
+                    screen::shell::update_ready(ctx, update, installing).map(move |message| match message {
+                        Message::InstallUpdate => {
+                            Message::Settings(settings::Msg::InstallUpdate(request.clone()))
+                        }
+                        other => other,
+                    }),
+                );
+            }
         }
         if !self.prefs.diagnostics_noticed {
             banners.push(screen::shell::diagnostics_notice(ctx));

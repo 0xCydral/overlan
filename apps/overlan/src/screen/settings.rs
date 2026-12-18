@@ -9,7 +9,7 @@ use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Element, Length};
 use overlan_ipc::{
     AdminCommand, ConnectionPrefs, PathChoice, RequestKind, Role, Snapshot, Status, Transport,
-    TransportChoice, UpdateInfo,
+    TransportChoice, UpdateChannel,
 };
 use overlan_ui::icon::Icon;
 use overlan_ui::style::button as button_style;
@@ -143,7 +143,8 @@ pub(crate) enum Msg {
     Repair,
     Leave,
     CheckUpdates,
-    InstallUpdate,
+    Channel(UpdateChannel),
+    InstallUpdate(RequestKind),
     Advanced(bool),
     CopyReport,
     ChooseFolder,
@@ -229,7 +230,19 @@ impl State {
             Msg::Repair => Some(Action::Send(RequestKind::RepairNetwork, Purpose::Repair)),
             Msg::Leave => Some(Action::Ask(Dialog::LeaveNetwork)),
             Msg::CheckUpdates => Some(Action::Send(RequestKind::CheckForUpdates, Purpose::CheckUpdate)),
-            Msg::InstallUpdate => Some(Action::Send(RequestKind::ApplyUpdate, Purpose::ApplyUpdate)),
+            Msg::Channel(channel) => snapshot
+                .and_then(|s| s.update_channel)
+                .filter(|current| *current != channel)
+                .map(|_| {
+                    Action::Send(
+                        RequestKind::SetUpdateChannel { channel },
+                        Purpose::SetUpdateChannel,
+                    )
+                }),
+            Msg::InstallUpdate(request) => snapshot
+                .and_then(Snapshot::install_request)
+                .filter(|current| *current == request)
+                .map(|current| Action::Send(current, Purpose::ApplyUpdate)),
             Msg::Advanced(on) => Some(Action::SetAdvanced(on)),
             Msg::CopyReport => snapshot.map(|s| Action::Copy(crate::report::build(s, APP_VERSION))),
             Msg::ChooseFolder => Some(Action::Play(vec![Request::PickFolder])),
@@ -321,7 +334,7 @@ pub(crate) fn view<'a>(
         Page::General => general_page(ctx),
         Page::Games => games_page(lang, game, prefs.games_dir.as_deref(), prefs.covers),
         Page::Consoles => consoles_page(ctx, play),
-        Page::Updates => updates_page(ctx, snapshot.update.as_ref()),
+        Page::Updates => updates_page(ctx, snapshot),
         Page::Diagnostics => diagnostics_page(state, ctx, prefs.diagnostics),
         Page::About => about_page(lang, snapshot),
     };
@@ -909,7 +922,8 @@ fn consoles_page<'a>(ctx: &Ctx<'_>, play: &play::State) -> Element<'a, Msg> {
     ])
 }
 
-fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, Msg> {
+fn updates_page<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Msg> {
+    let update = snapshot.update.as_ref();
     let lang = ctx.lang;
     let mut rows = vec![setting(
         lang.t(Key::UpdatesVersion),
@@ -920,9 +934,37 @@ fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, M
             .color(color::TEXT_2),
     )];
     // Only the Windows service updates itself (see `overlan-service`).
-    if cfg!(windows) {
+    if cfg!(windows) || (cfg!(test) && snapshot.update_channel.is_some()) {
         let checking = ctx.loading(|p| *p == Purpose::CheckUpdate);
         let installing = ctx.loading(|p| *p == Purpose::ApplyUpdate);
+        let switching = ctx.loading(|p| *p == Purpose::SetUpdateChannel);
+        let busy = checking.is_some() || installing.is_some() || switching.is_some();
+        if let Some(channel) = snapshot.update_channel {
+            let control = if switching.is_some() {
+                text(lang.t(Key::ChannelPending)).size(TEXT_BASE).into()
+            } else if busy {
+                text(match channel {
+                    UpdateChannel::Stable => lang.t(Key::ChannelStable),
+                    UpdateChannel::Nightly => "Nightly",
+                })
+                .size(TEXT_BASE)
+                .into()
+            } else {
+                segmented(
+                    [
+                        (lang.t(Key::ChannelStable), UpdateChannel::Stable),
+                        ("Nightly", UpdateChannel::Nightly),
+                    ],
+                    &channel,
+                    Msg::Channel,
+                )
+            };
+            rows.push(setting(
+                lang.t(Key::UpdatesChannel),
+                lang.t(Key::ChannelHelp),
+                control,
+            ));
+        }
         let state: String = match update {
             Some(update) if update.ready => lang.tf(Key::UpdatesReady, &[("version", &update.version)]),
             Some(update) => lang.tf(Key::UpdatesDownloading, &[("version", &update.version)]),
@@ -935,17 +977,15 @@ fn updates_page<'a>(ctx: &Ctx<'_>, update: Option<&UpdateInfo>) -> Element<'a, M
                 ui_button(lang.t(Key::UpdatesCheck))
                     .icon(Icon::Refresh)
                     .loading_maybe(checking)
-                    .on_press_maybe(
-                        (checking.is_none() && installing.is_none()).then_some(Msg::CheckUpdates),
-                    ),
+                    .on_press_maybe((!busy).then_some(Msg::CheckUpdates)),
             );
         }
-        if update.is_some_and(|update| update.ready) {
+        if let Some(request) = snapshot.install_request() {
             buttons = buttons.push(
                 ui_button(lang.t(Key::UpdateNow))
                     .variant(Variant::Primary)
                     .loading_maybe(installing)
-                    .on_press_maybe(installing.is_none().then_some(Msg::InstallUpdate)),
+                    .on_press_maybe((!busy).then_some(Msg::InstallUpdate(request))),
             );
         }
         rows.push(setting(lang.t(Key::UpdatesStatus), state, buttons));
@@ -1118,9 +1158,64 @@ mod tests {
             chat: Vec::new(),
             problem: None,
             update: None,
+            update_channel: None,
             connection: Some(overlan_ipc::ConnectionPrefs::default()),
             udp_retry_in_secs: None,
         }
+    }
+
+    #[test]
+    fn channel_selection_requires_support_and_installs_name_the_offer() {
+        let mut current = snapshot("Ana", "Friday", Role::Member);
+        let mut state = State::default();
+        let mut game = PlaySettings::default();
+        let channel = UpdateChannel::Nightly;
+        let select = Msg::Channel(channel);
+        assert_eq!(state.update(select.clone(), Some(&current), &mut game), None);
+        current.update_channel = Some(UpdateChannel::Stable);
+        assert_eq!(
+            state.update(select.clone(), Some(&current), &mut game),
+            Some(Action::Send(
+                RequestKind::SetUpdateChannel { channel },
+                Purpose::SetUpdateChannel
+            ))
+        );
+        current.update_channel = Some(channel);
+        assert_eq!(state.update(select, Some(&current), &mut game), None);
+        assert_eq!(current.install_request(), None);
+        current.update = Some(overlan_ipc::UpdateInfo {
+            ready: true,
+            version: "1.2.3".into(),
+            notes: String::new(),
+        });
+        assert_eq!(
+            current.install_request(),
+            Some(RequestKind::ApplyRelease {
+                channel,
+                version: "1.2.3".into()
+            })
+        );
+        current.update_channel = Some(UpdateChannel::Stable);
+        assert_eq!(
+            current.install_request(),
+            Some(RequestKind::ApplyRelease {
+                channel: UpdateChannel::Stable,
+                version: "1.2.3".into()
+            })
+        );
+        current.update_channel = None;
+        assert_eq!(current.install_request(), Some(RequestKind::ApplyUpdate));
+        assert_eq!(
+            state.update(
+                Msg::InstallUpdate(RequestKind::ApplyRelease {
+                    channel,
+                    version: "1.2.3".into()
+                }),
+                Some(&current),
+                &mut game
+            ),
+            None
+        );
     }
 
     #[test]

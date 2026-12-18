@@ -10,7 +10,7 @@
 //! | bytes | meaning                                          |
 //! |-------|--------------------------------------------------|
 //! | 0     | player number (2 and up)                         |
-//! | 1     | flags: bit 0 = a friend holds this controller    |
+//! | 1     | flags: bit 0 = the remote controller is connected |
 //! | 2..6  | buttons, `u32` LE (Switch layout, see [`switch_buttons`]) |
 //! | 6..14 | left X, left Y, right X, right Y: `i16` LE, up positive |
 //! | 14..16| reserved                                         |
@@ -94,7 +94,7 @@ pub(crate) fn switch_buttons(pad: Pad) -> u32 {
         .fold(0, |held, (_, switch)| held | switch)
 }
 
-/// One player's record; `pad` is `None` while nobody holds the controller.
+/// One player's record; `pad` is `None` for a disconnected controller.
 fn record(player: u8, pad: Option<Pad>) -> [u8; RECORD] {
     let mut record = [0u8; RECORD];
     record[0] = player;
@@ -152,6 +152,8 @@ pub(crate) struct PadBridge {
     heard: mpsc::Sender<Heard>,
     /// What the program was last told, per player number.
     told: [Option<[u8; RECORD]>; LAST_PLAYER as usize + 1],
+    /// Whether each player's controls were active at the last update.
+    active: [bool; LAST_PLAYER as usize + 1],
 }
 
 impl PadBridge {
@@ -175,6 +177,7 @@ impl PadBridge {
             inbox,
             heard,
             told: [None; LAST_PLAYER as usize + 1],
+            active: [false; LAST_PLAYER as usize + 1],
         })
     }
 
@@ -243,6 +246,9 @@ impl PadBridge {
 
     /// Tells the program about players 2 to `last` (`held`: the player
     /// numbers held by friends and their controls), sending only changes.
+    /// Remote controllers stay connected as neutral controls while no
+    /// friend holds them, so the game has them from startup and only their
+    /// state has to change when a friend joins.
     pub(crate) fn update(&mut self, last: u8, held: &[(u8, Pad)]) {
         self.accept();
         let Some(program) = &mut self.program else {
@@ -250,8 +256,16 @@ impl PadBridge {
         };
         let mut out = Vec::new();
         for player in 2..=last.min(LAST_PLAYER) {
-            let pad = held.iter().find(|(p, _)| *p == player).map(|(_, pad)| *pad);
-            let record = record(player, pad);
+            let pad = held
+                .iter()
+                .find(|(p, _)| *p == player)
+                .map_or_else(Pad::default, |(_, pad)| *pad);
+            let active = pad != Pad::default();
+            if self.active[usize::from(player)] != active {
+                self.active[usize::from(player)] = active;
+                tracing::debug!(player, active, buttons = pad.buttons, sticks = ?pad.sticks, "a friend's controls were touched or let go");
+            }
+            let record = record(player, Some(pad));
             let told = &mut self.told[usize::from(player)];
             if *told != Some(record) {
                 *told = Some(record);
@@ -510,7 +524,7 @@ mod tests {
         let mut first = [0u8; RECORD * 3];
         program.read_exact(&mut first)?;
         assert_eq!([first[0], first[16], first[32]], [2, 3, 4]);
-        assert!(first.chunks(RECORD).all(|r| r[1] == 0));
+        assert!(first.chunks(RECORD).all(|r| r[1] == 1));
         let pad = Pad {
             buttons: 1 << button::A,
             sticks: [0; 4],

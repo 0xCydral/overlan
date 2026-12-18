@@ -14,16 +14,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{FrameRate, Heard, Listener, NO_PORT, Notice};
+use overlan_lobby::{FrameRate, Heard, Listener, Member, NO_PORT, Notice};
 
 use super::adpcm;
 use super::decoder::{Surface, ViewerDecoder};
+use super::exact;
 use super::opus;
 use super::preference::{Preference, State};
 use super::repair::{Counts, Repair};
 use super::stats::{self, Spread, Timing};
 use super::stream::Which;
-use super::wire::{self, Packet};
+use super::wire::{self, Binding, Packet};
 use crate::i18n::{Key, t, tf, tn};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
@@ -39,6 +40,8 @@ const TRY_AGAIN_EVERY: Duration = Duration::from_millis(500);
 const HELLO_EVERY: Duration = Duration::from_secs(1);
 /// Ask for a key frame at most this often.
 const KEY_REQUEST_EVERY: Duration = Duration::from_millis(300);
+/// Repeat an offer this often while the host has not confirmed the seat.
+const OFFER_RETRY: Duration = Duration::from_millis(100);
 /// No picture for this long: the connection is shaky.
 const QUIET_UNSTABLE: Duration = Duration::from_secs(2);
 /// No packet at all for this long: the host is gone.
@@ -85,6 +88,10 @@ struct Picture {
 /// What the receiving thread hands to the frame loop.
 #[derive(Default)]
 struct Inbox {
+    client: u64,
+    challenge: Option<u64>,
+    /// The host accepted this seat and its bound controls.
+    confirmed: bool,
     picture: Option<Picture>,
     /// A picture's pixels given back, to decode the next one into.
     spare: Vec<u32>,
@@ -179,7 +186,9 @@ pub(crate) struct ShareViewer {
     worker: Option<JoinHandle<()>>,
     started: Instant,
     last_hello: Option<Instant>,
+    last_offer_retry: Option<Instant>,
     seq: u32,
+    joining_buttons: u16,
     /// What this viewer announces it can do (see [`wire::CAP_OPUS`]).
     caps: u8,
     rate: u32,
@@ -198,8 +207,12 @@ pub(crate) struct ShareViewer {
     back: Instant,
     /// The host's name, this player's and their number.
     names: (String, String, u8),
+    /// Everyone in the room, as the host tells upgraded viewers.
+    roster: Vec<Member>,
     /// The controller port this viewer plays on (`None`: only watching).
     port: Option<u8>,
+    /// Every seat's controller port, as the host last told them.
+    ports: Vec<u8>,
     /// Changes of controller since the window last asked.
     changes: Vec<News>,
     /// From the host making a picture to it being handed to the window
@@ -260,7 +273,10 @@ impl ShareViewer {
         let receiving = socket.try_clone()?;
         receiving.set_read_timeout(Some(RECEIVE_WAIT))?;
         tracing::info!(%host, port, "watching a shared game");
-        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let inbox = Arc::new(Mutex::new(Inbox {
+            client: rand::random(),
+            ..Inbox::default()
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let opus = new_opus();
         let caps = wire::CAP_QUALITY
@@ -286,7 +302,9 @@ impl ShareViewer {
             worker: Some(worker),
             started: Instant::now(),
             last_hello: None,
+            last_offer_retry: None,
             seq: 0,
+            joining_buttons: 0,
             caps,
             rate: 0,
             status: Status::Connecting,
@@ -299,7 +317,9 @@ impl ShareViewer {
             host_gone: false,
             back: Instant::now(),
             names: (String::new(), String::new(), 2),
+            roster: Vec::new(),
             port: Some(1),
+            ports: Vec::new(),
             changes: Vec::new(),
             latency: Spread::default(),
             latency_since: Instant::now(),
@@ -388,23 +408,72 @@ impl ShareViewer {
         lock(&self.inbox).waker = Some(waker);
     }
 
-    /// The host and this player.
+    /// The player number shown for the seat `player`: the controller it plays
+    /// on (0: only watching).
+    fn number_of(&self, player: u8) -> usize {
+        let port = if player == self.names.2 {
+            self.port
+        } else {
+            match self.ports.get(usize::from(player).saturating_sub(1)) {
+                Some(&port) => (port != NO_PORT).then_some(port),
+                None => Some(player.saturating_sub(1)),
+            }
+        };
+        port.map_or(0, |port| usize::from(port) + 1)
+    }
+
+    /// The roster by seat: each member, the name to show and whether it is
+    /// this player.
+    fn everyone(&self) -> impl Iterator<Item = (&Member, &str, bool)> {
+        let (host, me, number) = &self.names;
+        self.roster.iter().map(move |member| {
+            let mine = member.player == *number;
+            let name = if member.player == 1 {
+                host
+            } else if mine {
+                me
+            } else {
+                &member.name
+            };
+            (member, name.as_str(), mine)
+        })
+    }
+
+    /// Everyone in the room: the host, this player and every other friend.
     pub(crate) fn players(&self) -> Vec<PlayerView> {
         let (host, me, _) = &self.names;
         let ping_ms = lock(&self.inbox).ping_ms;
         let number = self.port.map_or(0, |port| usize::from(port) + 1);
+        let host_signal = if self.host_gone {
+            Signal::Left
+        } else if self.status == Status::Unstable || self.again.is_some() {
+            Signal::Unstable
+        } else {
+            Signal::Good { ping_ms }
+        };
+        if !self.roster.is_empty() {
+            return self
+                .everyone()
+                .map(|(member, name, mine)| PlayerView {
+                    number: self.number_of(member.player),
+                    name: name.to_owned(),
+                    me: mine,
+                    signal: if mine {
+                        Signal::Me
+                    } else if member.player == 1 {
+                        host_signal
+                    } else {
+                        Signal::Good { ping_ms: None }
+                    },
+                })
+                .collect();
+        }
         vec![
             PlayerView {
                 number: 1,
                 name: host.clone(),
                 me: false,
-                signal: if self.host_gone {
-                    Signal::Left
-                } else if self.status == Status::Unstable || self.again.is_some() {
-                    Signal::Unstable
-                } else {
-                    Signal::Good { ping_ms }
-                },
+                signal: host_signal,
             },
             PlayerView {
                 number,
@@ -422,8 +491,8 @@ impl ShareViewer {
             geometry: GameGeometry {
                 base_width: 256,
                 base_height: 224,
-                max_width: 1280,
-                max_height: 720,
+                max_width: 1920,
+                max_height: 1080,
                 aspect_ratio: 4.0 / 3.0,
             },
             timing: SystemTiming {
@@ -434,14 +503,56 @@ impl ShareViewer {
     }
 
     /// Sends this player's buttons and picks up what arrived.
-    pub(crate) fn step(&mut self, local: Pad) {
+    pub(crate) fn step(&mut self, mut local: Pad) {
         let now = Instant::now();
         self.seq = self.seq.wrapping_add(1);
+        let (client, binding, unconfirmed) = {
+            let inbox = lock(&self.inbox);
+            let binding = inbox
+                .challenge
+                .map_or(Binding::Offer(inbox.client), |seat| Binding::Bound {
+                    client: inbox.client,
+                    seat,
+                });
+            (
+                inbox.client,
+                binding,
+                inbox.challenge.is_some() && !inbox.confirmed,
+            )
+        };
+        // An upgraded host ignores offers until the seat is verified.
+        // Carry a tap across the initial round trip without replaying old
+        // input after a long outage or stretching input to legacy hosts.
+        if now.duration_since(self.started) < HELLO_EVERY {
+            if matches!(binding, Binding::Offer(_)) {
+                self.joining_buttons |= local.buttons;
+            } else {
+                local.buttons |= std::mem::take(&mut self.joining_buttons);
+            }
+        }
         self.send(&Packet::Input {
+            binding,
             seq: self.seq,
             pad: local,
             stamp: wire::wall_ms(),
         });
+        // A lost confirmation or a reordered challenge recovers within a
+        // bounded retry interval; bound controls stay usable meanwhile.
+        if unconfirmed
+            && self
+                .last_offer_retry
+                .is_none_or(|t| now.duration_since(t) >= OFFER_RETRY)
+        {
+            self.last_offer_retry = Some(now);
+            self.send(&Packet::Input {
+                binding: Binding::Offer(client),
+                seq: self.seq,
+                pad: local,
+                stamp: wire::wall_ms(),
+            });
+        } else if !unconfirmed {
+            self.last_offer_retry = None;
+        }
         if self
             .last_hello
             .is_none_or(|t| now.duration_since(t) >= HELLO_EVERY)
@@ -555,6 +666,10 @@ impl ShareViewer {
                     }
                     self.rates.hear(&rates, me, now);
                 }
+                Heard::Notice(Notice::Roster { mut players, .. }) => {
+                    players.sort_by_key(|member| member.player);
+                    self.roster = players;
+                }
                 Heard::Notice(Notice::Seats { ports, .. }) => moved = Some(ports),
                 Heard::Notice(_) => {}
             }
@@ -592,6 +707,9 @@ impl ShareViewer {
         if seat.player != self.names.2 {
             self.names.2 = seat.player;
             self.port = Some(seat.player.saturating_sub(1));
+            // Both name the old seat; the host tells them again.
+            self.roster.clear();
+            self.ports.clear();
         }
         self.seat = Some(listener);
         self.seat_lost = false;
@@ -605,6 +723,7 @@ impl ShareViewer {
 
     /// The host moved controllers: where this viewer plays now.
     fn hear_ports(&mut self, ports: &[u8]) {
+        self.ports = ports.to_vec();
         let at = usize::from(self.names.2).saturating_sub(1);
         let port = ports.get(at).copied().map(|p| (p != NO_PORT).then_some(p));
         if let Some(port) = port
@@ -627,11 +746,30 @@ impl ShareViewer {
         }
     }
 
-    /// The host's speed and this viewer's: the pictures a second it shows
-    /// next to what the stream sends.
+    /// Everyone's speed: the host's, other viewers' and this viewer's
+    /// pictures a second next to what the stream sends.
     pub(crate) fn speeds(&self) -> Vec<SpeedView> {
         let (host, me, _) = &self.names;
-        let host_rate = self.rates.get(1, Instant::now());
+        let now = Instant::now();
+        if !self.roster.is_empty() {
+            return self
+                .everyone()
+                .map(|(member, name, mine)| {
+                    let number = self.number_of(member.player);
+                    if mine {
+                        return SpeedView::new(
+                            number,
+                            name,
+                            true,
+                            self.own_rate.map(|r| r.fps()),
+                            self.stream.and_then(|r| r.nominal()),
+                        );
+                    }
+                    SpeedView::heard(number, name, self.rates.get(member.player, now), None)
+                })
+                .collect();
+        }
+        let host_rate = self.rates.get(1, now);
         vec![
             SpeedView::heard(1, host, host_rate, None),
             SpeedView::new(
@@ -683,7 +821,10 @@ impl Drop for ShareViewer {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        self.send(&Packet::Bye);
+        match lock(&self.inbox).challenge {
+            Some(seat) => self.send(&Packet::Leave { seat }),
+            None => self.send(&Packet::Bye),
+        }
     }
 }
 
@@ -700,6 +841,8 @@ struct Receiver {
     last_key_request: Option<Instant>,
     /// The decoder failed: a key frame is needed.
     broken: bool,
+    /// Exact pictures are independent, never references for an H.264 delta.
+    need_h264_key: bool,
     /// What the host said it can do ([`wire::CAP_RECOVER`]...).
     host_caps: u8,
     /// What this viewer announces it can do.
@@ -933,6 +1076,7 @@ impl Receiver {
             last_ping: None,
             last_key_request: None,
             broken: false,
+            need_h264_key: true,
             host_caps: 0,
             caps,
             recovering: None,
@@ -990,7 +1134,23 @@ impl Receiver {
             self.start_over(quiet, now);
         }
         match Packet::decode(datagram) {
+            Some(Packet::Challenge { client, seat }) => {
+                let mut inbox = lock(&self.inbox);
+                if client == inbox.client && inbox.challenge != Some(seat) {
+                    inbox.challenge = Some(seat);
+                    inbox.confirmed = false;
+                }
+            }
+            Some(Packet::Confirmed { client, seat }) => {
+                let mut inbox = lock(&self.inbox);
+                if client == inbox.client && inbox.challenge == Some(seat) {
+                    inbox.confirmed = true;
+                }
+            }
             Some(Packet::Video { fragment, data }) => {
+                if fragment.exact && lock(&self.inbox).challenge.is_none() {
+                    return;
+                }
                 self.live.video_bytes += datagram.len() as u64;
                 if fragment.index == 0 && !fragment.resent {
                     // A frame's first piece: how long the way takes now.
@@ -1071,6 +1231,8 @@ impl Receiver {
         self.repair = Repair::default();
         self.repair.set_recoverable(self.recovers());
         self.broken = false;
+        // Deltas refer to pictures that never arrived: wait for the new key.
+        self.need_h264_key = true;
         self.recovering = None;
         self.mark = None;
         self.last_key_request = None;
@@ -1108,19 +1270,37 @@ impl Receiver {
     fn decode_ready(&mut self, now: Instant) {
         let mut shown = None;
         while let Some(frame) = self.repair.pop(now) {
+            // A delta needs the H.264 pictures before it; a recovery
+            // picture goes on from a long-term reference the decoder holds.
+            if !frame.key && !frame.recovery && (self.need_h264_key || self.broken) {
+                self.request_key(now);
+                continue;
+            }
             let mut target = Frame {
                 pixels: std::mem::take(&mut lock(&self.inbox).spare),
                 ..Frame::default()
             };
             let mut surface = None;
             let begun = Instant::now();
-            let decoded = self.decoder.decode(&frame.bitstream, &mut target, &mut surface);
+            let decoded = if frame.exact {
+                self.need_h264_key = true;
+                let picture = frame.picture;
+                if !exact::decode(&frame.bitstream, picture.width, picture.height, &mut target) {
+                    self.broken = true;
+                    self.request_key(now);
+                    continue;
+                }
+                Ok(true)
+            } else {
+                self.decoder.decode(&frame.bitstream, &mut target, &mut surface)
+            };
             self.figures.decode.add(begun.elapsed());
             self.totals.decode_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(0);
             self.totals.decodes += 1;
             match decoded {
                 Ok(true) => {
                     self.broken = false;
+                    self.need_h264_key = frame.exact;
                     if frame.key || frame.recovery {
                         // Back on track: nothing more to ask for.
                         self.recovering = None;
@@ -1128,7 +1308,10 @@ impl Receiver {
                             self.figures.recovered += 1;
                         }
                     }
-                    self.note_marking(frame.frame, now);
+                    // An exact RGB picture never went through the decoder.
+                    if !frame.exact {
+                        self.note_marking(frame.frame, now);
+                    }
                     self.live.size = Some((frame.picture.width, frame.picture.height));
                     self.live.shown += 1;
                     self.note_picture(now, frame.key);
@@ -1139,6 +1322,14 @@ impl Receiver {
                         stamp: frame.stamp,
                     });
                 }
+                // A decoder may hold its first picture back. It has the key
+                // all the same, so the pictures after it are good.
+                Ok(false) if frame.key => {
+                    self.broken = false;
+                    self.need_h264_key = false;
+                }
+                // A recovery picture only helps a decoder that had a key.
+                Ok(false) if frame.recovery && !self.need_h264_key => self.broken = false,
                 Ok(false) => {}
                 Err(error) => {
                     tracing::debug!(%error, frame = frame.frame, "picture lost");
@@ -1598,6 +1789,153 @@ mod tests {
     }
 
     use super::*;
+
+    /// A viewer named "Me" in seat 3, and the host's end of its seat.
+    fn third_seat() -> Result<(std::net::TcpStream, ShareViewer)> {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let seat = TcpStream::connect(listener.local_addr()?)?;
+        let (host_seat, _) = listener.accept()?;
+        let host = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let who = Rejoiner {
+            room: host,
+            game: String::new(),
+            core: String::new(),
+            name: "Me".to_owned(),
+            udp_port: 0,
+            token: 0,
+        };
+        let guest = ShareViewer::start(host, 0, seat, who)?.with_players("Host", "Me", 3);
+        Ok((host_seat, guest))
+    }
+
+    #[test]
+    fn the_numbers_follow_the_controllers_the_host_hands_out() -> Result<()> {
+        let (mut host_seat, mut guest) = third_seat()?;
+        let member = |player, name: &str| Member {
+            player,
+            name: name.to_owned(),
+        };
+        let roster = Notice::Roster {
+            players: vec![member(1, "Host"), member(2, "Ana"), member(3, "Me")],
+            max_players: 4,
+        };
+        // This viewer gets the second controller, the other friend watches.
+        let seats = Notice::Seats {
+            frame: 0,
+            ports: vec![0, NO_PORT, 1],
+        };
+        overlan_lobby::send_notice(&mut host_seat, &roster)?;
+        overlan_lobby::send_notice(&mut host_seat, &seats)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while guest.port() != Some(1) {
+            guest.step(Pad::default());
+            assert!(
+                Instant::now() < deadline,
+                "the controllers never reached the viewer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let numbers: Vec<_> = guest.players().iter().map(|p| p.number).collect();
+        assert_eq!(numbers, [1, 0, 2]);
+        let numbers: Vec<_> = guest.speeds().iter().map(|s| s.number).collect();
+        assert_eq!(numbers, [1, 0, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_roster_from_the_host_lists_every_player_in_the_room() -> Result<()> {
+        use std::io;
+
+        let (mut host_seat, mut guest) = third_seat()?;
+
+        // Until the host sends a roster, only the host and this viewer are known.
+        let fallback: Vec<_> = guest
+            .players()
+            .into_iter()
+            .map(|p| (p.number, p.name, p.me))
+            .collect();
+        assert_eq!(
+            fallback,
+            [(1, "Host".to_owned(), false), (3, "Me".to_owned(), true)]
+        );
+
+        let host_member = Member {
+            player: 1,
+            name: "Host".to_owned(),
+        };
+        let ana = Member {
+            player: 2,
+            name: "Ana".to_owned(),
+        };
+        let me = Member {
+            player: 3,
+            name: "Me".to_owned(),
+        };
+        let roster = Notice::Roster {
+            players: vec![host_member.clone(), ana, me.clone()],
+            max_players: 4,
+        };
+        overlan_lobby::send_notice(&mut host_seat, &roster).map_err(io::Error::other)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            guest.step(Pad::default());
+            if guest.players().len() == 3 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the roster never reached the viewer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let players = guest.players();
+        let listed: Vec<_> = players
+            .iter()
+            .map(|p| (p.number, p.name.as_str(), p.me))
+            .collect();
+        assert_eq!(listed, [(1, "Host", false), (2, "Ana", false), (3, "Me", true)]);
+        assert!(matches!(players[0].signal, Signal::Good { .. }));
+        assert!(matches!(players[1].signal, Signal::Good { ping_ms: None }));
+        assert!(matches!(players[2].signal, Signal::Me));
+        let speeds: Vec<_> = guest
+            .speeds()
+            .into_iter()
+            .map(|s| (s.number, s.name, s.me))
+            .collect();
+        assert_eq!(
+            speeds,
+            [
+                (1, "Host".to_owned(), false),
+                (2, "Ana".to_owned(), false),
+                (3, "Me".to_owned(), true),
+            ]
+        );
+
+        // Someone leaving updates the viewer's list too.
+        let after_leave = Notice::Roster {
+            players: vec![host_member, me],
+            max_players: 4,
+        };
+        overlan_lobby::send_notice(&mut host_seat, &after_leave).map_err(io::Error::other)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            guest.step(Pad::default());
+            if guest.players().len() == 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the updated roster never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listed: Vec<_> = guest
+            .players()
+            .into_iter()
+            .map(|p| (p.number, p.name, p.me))
+            .collect();
+        assert_eq!(
+            listed,
+            [(1, "Host".to_owned(), false), (3, "Me".to_owned(), true)]
+        );
+        Ok(())
+    }
 
     #[test]
     fn lost_sound_is_made_up_for_and_late_sound_dropped() {

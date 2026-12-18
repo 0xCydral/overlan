@@ -5,7 +5,7 @@
 //! the UI thread and comes back as a [`Message`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
@@ -40,7 +40,16 @@ pub(crate) struct Running {
     previous: Option<Hosting>,
     /// The user closed it from the app.
     stopped: bool,
+    /// Who is in the room, the host included (from the local room query).
+    pub(crate) players: Vec<overlan_lobby::Member>,
+    /// A room query is in flight.
+    querying: bool,
+    /// Room queries in a row without an answer.
+    misses: u8,
 }
+
+/// Unanswered room queries after which the list of players is dropped.
+const ROOM_MISSES: u8 = 3;
 
 impl Running {
     /// A game played without a room of Overlan's.
@@ -51,6 +60,28 @@ impl Running {
             hosting: false,
             previous: None,
             stopped: false,
+            players: Vec::new(),
+            querying: false,
+            misses: 0,
+        }
+    }
+
+    /// The room of `game` (a process id) answered who is in it, or could not
+    /// be reached. A late answer for an earlier game says nothing of this one.
+    fn heard(&mut self, game: u32, members: Option<Vec<overlan_lobby::Member>>) {
+        if self.child.id() != game {
+            return;
+        }
+        self.querying = false;
+        if let Some(members) = members {
+            self.players = members;
+            self.misses = 0;
+            return;
+        }
+        self.misses = self.misses.saturating_add(1);
+        if self.misses == ROOM_MISSES {
+            tracing::debug!("the game's room stopped answering");
+            self.players.clear();
         }
     }
 }
@@ -541,11 +572,9 @@ impl App {
             .and_then(|s| s.hosting.clone())
             .filter(|h| h.port != Some(overlan_lobby::ROOM_PORT));
         self.running = Some(Running {
-            child,
-            title: title.to_owned(),
             hosting: true,
             previous,
-            stopped: false,
+            ..Running::new(child, title.to_owned())
         });
         let room = Hosting {
             game: title.chars().take(MAX_GAME_CHARS).collect(),
@@ -604,7 +633,21 @@ impl App {
             return Task::none();
         };
         let stopped = match running.child.try_wait() {
-            Ok(None) => return Task::none(),
+            Ok(None) => {
+                // While a room is open, ask it who has taken a seat.
+                if running.hosting && !running.querying {
+                    running.querying = true;
+                    let game = running.child.id();
+                    return Task::perform(
+                        blocking(|| {
+                            let room = overlan_lobby::room_address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                            overlan_lobby::query(room).ok().map(|offer| offer.members)
+                        }),
+                        move |members| Message::RoomMembers(game, members.flatten()),
+                    );
+                }
+                return Task::none();
+            }
             Ok(Some(_)) if running.stopped => Stopped::Done,
             Ok(Some(status)) => Stopped::from_code(status.code()),
             Err(_) => Stopped::Done,
@@ -630,6 +673,18 @@ impl App {
             Told::Problem(problem) => tasks.push(self.show_problem(*problem)),
         }
         Task::batch(tasks)
+    }
+
+    /// The local room answered who is in it (or could not be reached).
+    pub(super) fn room_members(
+        &mut self,
+        game: u32,
+        members: Option<Vec<overlan_lobby::Member>>,
+    ) -> Task<Message> {
+        if let Some(running) = &mut self.running {
+            running.heard(game, members);
+        }
+        Task::none()
     }
 
     /// A room announced by an earlier run of the app whose game is gone.
@@ -916,6 +971,37 @@ mod tests {
     use overlan_lobby::{Mode, Room, Table};
 
     use super::*;
+
+    #[test]
+    fn the_player_list_follows_this_game_and_goes_when_its_room_is_silent() {
+        let child = std::env::current_exe()
+            .and_then(|exe| {
+                std::process::Command::new(exe)
+                    .arg("--list")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+            })
+            .unwrap_or_else(|error| panic!("a child process: {error}"));
+        let game = child.id();
+        let mut running = Running::new(child, "Game".into());
+        let member = |name: &str| overlan_lobby::Member {
+            player: 2,
+            name: name.into(),
+        };
+        running.querying = true;
+        running.heard(game.wrapping_add(1), Some(vec![member("Old")]));
+        assert!(running.players.is_empty(), "another game's answer");
+        assert!(running.querying, "this game's query is still out");
+        running.heard(game, Some(vec![member("Lena")]));
+        assert!(!running.querying);
+        for _ in 1..ROOM_MISSES {
+            running.heard(game, None);
+        }
+        assert_eq!(running.players, [member("Lena")], "a short silence keeps it");
+        running.heard(game, None);
+        assert!(running.players.is_empty(), "a silent room has no players");
+        let _ = running.child.wait();
+    }
 
     #[test]
     fn a_version_mismatch_says_whose_overlan_is_behind() {

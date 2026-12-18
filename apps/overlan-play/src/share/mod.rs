@@ -4,10 +4,17 @@
 //! driver.
 
 pub(crate) mod adpcm;
+// The host always encodes with OpenH264 here; Windows may select hardware.
+#[cfg(all(test, not(windows)))]
+mod codec_tests;
 pub(crate) mod decoder;
 pub(crate) mod encoder;
+mod exact;
 pub(crate) mod external;
 mod host;
+#[cfg(test)]
+mod hosted_tests;
+mod input;
 mod ltr;
 pub(crate) mod opus;
 pub(crate) mod preference;

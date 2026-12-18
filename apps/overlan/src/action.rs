@@ -23,6 +23,7 @@ pub(crate) enum Purpose {
     Chat,
     Repair,
     CheckUpdate,
+    SetUpdateChannel,
     ApplyUpdate,
     CreateInvite(String),
     ListInvites,
@@ -39,12 +40,21 @@ pub(crate) enum Purpose {
 }
 
 impl Purpose {
+    pub(crate) fn is_update(&self) -> bool {
+        matches!(
+            self,
+            Self::SetUpdateChannel | Self::ApplyUpdate | Self::CheckUpdate
+        )
+    }
+
     /// How long the service may take to answer before the request counts as
     /// lost, so no button keeps spinning forever. Joining and the slow
     /// maintenance tasks get longer.
     pub(crate) const fn timeout(&self) -> std::time::Duration {
         let seconds = match self {
             Self::Join => 120,
+            // A switch can wait for an in-flight 15-minute download.
+            Self::SetUpdateChannel => 17 * 60,
             Self::Repair | Self::CheckUpdate | Self::ApplyUpdate | Self::PublishMove => 90,
             // A report may be sent over a slow link in chunks.
             Self::SubmitReport => 180,

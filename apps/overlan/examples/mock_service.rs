@@ -213,7 +213,13 @@ impl Mock {
                 Response::Ok
             }
             RequestKind::Leave => {
-                self.mutate(|model| model.snapshot = empty_snapshot());
+                self.mutate(|model| {
+                    model.snapshot = Snapshot {
+                        update_channel: model.snapshot.update_channel,
+                        update: model.snapshot.update.take(),
+                        ..empty_snapshot()
+                    };
+                });
                 Response::Ok
             }
             RequestKind::SetName { name } => self.set_name(name),
@@ -234,8 +240,27 @@ impl Mock {
                 self.mutate(|model| apply_connection(&mut model.snapshot, connection));
                 Response::Ok
             }
+            RequestKind::SetUpdateChannel { channel } => {
+                self.mutate(|model| {
+                    model.snapshot.update_channel = Some(channel);
+                    model.snapshot.update = None;
+                });
+                Response::State(Box::new(self.snapshot()))
+            }
+            RequestKind::ApplyRelease { channel, version } => {
+                let s = self.snapshot();
+                if s.update_channel == Some(channel)
+                    && s.update.is_some_and(|u| u.ready && u.version == version)
+                {
+                    Response::Ok
+                } else {
+                    failure(FailureCode::NoUpdate, "the offer changed")
+                }
+            }
             RequestKind::ApplyUpdate => {
-                if self.snapshot().update.is_some_and(|update| update.ready) {
+                if self.snapshot().update_channel == Some(overlan_ipc::UpdateChannel::Stable)
+                    && self.snapshot().update.is_some_and(|update| update.ready)
+                {
                     Response::Ok
                 } else {
                     failure(FailureCode::NoUpdate, "nothing to install")
@@ -429,6 +454,7 @@ fn empty_snapshot() -> Snapshot {
         chat: Vec::new(),
         problem: None,
         update: None,
+        update_channel: Some(overlan_ipc::UpdateChannel::Stable),
         connection: Some(overlan_ipc::ConnectionPrefs::default()),
         udp_retry_in_secs: None,
     }
@@ -869,5 +895,21 @@ fn sample_report(id: &str) -> Response {
         id: id.to_owned(),
         json: json.to_owned(),
         dump: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn leaving_a_network_preserves_the_machine_update_channel() {
+        let service = Mock::new(Scenario::Member);
+        let channel = overlan_ipc::UpdateChannel::Nightly;
+        service.handle(RequestKind::SetUpdateChannel { channel }).await;
+        assert_eq!(service.handle(RequestKind::Leave).await, Response::Ok);
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.status, Status::NotJoined);
+        assert_eq!(snapshot.update_channel, Some(channel));
     }
 }

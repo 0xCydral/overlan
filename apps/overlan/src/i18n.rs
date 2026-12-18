@@ -565,6 +565,14 @@ catalog! {
     ),
     LeaveConfirm => ("Leave", "Salir"),
     UpdatesSection => ("Updates", "Actualizaciones"),
+    UpdatesChannel => ("Update channel", "Canal de actualizaciones"),
+    ChannelStable => ("Stable", "Estable"),
+    ChannelHelp => (
+        "Nightly installs experimental builds automatically. Switching back requires a newer Stable release.",
+        "Nightly instala versiones experimentales automáticamente. Para volver se necesita una versión estable más reciente."
+    ),
+    ChannelPending => ("Changing channel…", "Cambiando de canal…"),
+    ChannelFailed => ("Could not change the update channel.", "No se pudo cambiar el canal de actualizaciones."),
     UpdatesVersion => ("Installed version", "Versi\u{f3}n instalada"),
     UpdatesAutomatic => (
         "Overlan looks for updates by itself and installs them when nobody is playing.",
@@ -819,6 +827,8 @@ catalog! {
     SidebarNetworkTitle => ("Your network", "Tu red"),
     SearchTip => ("Find games, members, settings and actions (Ctrl K)", "Busca juegos, miembros, ajustes y acciones (Ctrl K)"),
     PlayingNow => ("Playing {game}", "Jugando {game}"),
+    HostingPlayers => ("In this game: {players}", "En esta partida: {players}"),
+    PlayerNumber => ("Player {n}", "Jugador {n}"),
     LibrarySummary => ("{n} games, {ready} ready to play", "{n} juegos, {ready} listos para jugar"),
     ViewRows => ("Compact rows", "Filas compactas"),
     ViewList => ("List with details", "Lista con detalles"),

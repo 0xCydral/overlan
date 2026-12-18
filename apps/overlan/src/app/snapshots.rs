@@ -84,6 +84,7 @@ pub(super) fn snapshot(status: Status) -> Snapshot {
         chat: Vec::new(),
         problem: None,
         update: None,
+        update_channel: Some(overlan_ipc::UpdateChannel::Stable),
         connection: Some(ConnectionPrefs::default()),
         udp_retry_in_secs: None,
     }
@@ -257,6 +258,27 @@ fn toast_on(app: &mut App, kind: toast::Kind, text: &str) {
     });
 }
 
+/// A shared game running from the app, with `names` seated in its room.
+fn hosting_game(app: &mut App, names: &[&str]) {
+    // Any program that ends at once, on every system: this one, listing its tests.
+    let child = std::process::Command::new(std::env::current_exe().expect("this program"))
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("a child process");
+    let mut running = super::playing::Running::new(child, "Mario Party Superstars".into());
+    running.hosting = true;
+    running.players = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| overlan_lobby::Member {
+            player: u8::try_from(i + 1).unwrap_or(1),
+            name: (*name).into(),
+        })
+        .collect();
+    app.running = Some(running);
+}
+
 fn chat(n: usize) -> Vec<ChatMessage> {
     let lines = [
         "¿Quién se conecta hoy a las nueve?",
@@ -357,6 +379,16 @@ fn scenes() -> Vec<Scene> {
                     port: None,
                 });
             }
+            app
+        }),
+        scene("hosting-players", || {
+            let mut app = main_app(Lang::Es, 3);
+            hosting_game(&mut app, &["Jean", "Dani"]);
+            app
+        }),
+        scene("hosting-players-en", || {
+            let mut app = main_app(Lang::En, 3);
+            hosting_game(&mut app, &["Jean", "Dani", ""]);
             app
         }),
         scene("members-detail", || {
@@ -812,6 +844,27 @@ fn scenes() -> Vec<Scene> {
                     ready: false,
                 });
             }
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Updates);
+            app
+        }),
+        scene("settings-updates-nightly", || {
+            let mut app = main_app(Lang::En, 7);
+            if let Some(s) = &mut app.snapshot {
+                s.update_channel = Some(overlan_ipc::UpdateChannel::Nightly);
+            }
+            app.tab = Tab::Settings;
+            app.settings.open(settings::Page::Updates);
+            app
+        }),
+        scene("settings-updates-switching", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.pending.issue(
+                overlan_ipc::RequestKind::SetUpdateChannel {
+                    channel: overlan_ipc::UpdateChannel::Nightly,
+                },
+                Purpose::SetUpdateChannel,
+            );
             app.tab = Tab::Settings;
             app.settings.open(settings::Page::Updates);
             app

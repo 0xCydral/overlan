@@ -212,6 +212,15 @@ struct PendingAdmin {
     deadline: Instant,
 }
 
+/// Checks may finish while a change is queued. Starting an installer and
+/// selecting a feed are mutually exclusive until the updater replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateActivity {
+    Idle,
+    Selecting,
+    Applying,
+}
+
 /// Service state.
 pub(crate) struct Service<P: Platform> {
     platform: Arc<P>,
@@ -237,7 +246,10 @@ pub(crate) struct Service<P: Platform> {
     updater: Option<updater::Handle>,
     update: Option<ipc::UpdateInfo>,
     update_status: Option<updater::Status>,
-    applying: bool,
+    update_activity: UpdateActivity,
+    // Legacy clients consent without naming an offer. Only honor that on
+    // uninterrupted Stable sessions.
+    channel_changed: bool,
     meter: ActivityMeter,
     sleep: SleepDetector,
     /// Diagnostic reports to and from the server.
@@ -326,7 +338,8 @@ impl<P: Platform> Service<P> {
             updater,
             update: None,
             update_status: None,
-            applying: false,
+            update_activity: UpdateActivity::Idle,
+            channel_changed: false,
             meter: ActivityMeter::new(Instant::now()),
             sleep: SleepDetector::new(Instant::now(), SystemTime::now()),
             reports: Reports::new(Instant::now()),
@@ -850,7 +863,11 @@ impl<P: Platform> Service<P> {
             RequestKind::RepairNetwork => Some(self.repair()),
             RequestKind::Admin { request } => self.admin(client, id, request, now),
             RequestKind::CheckForUpdates => self.check_for_updates(client, id),
-            RequestKind::ApplyUpdate => self.apply_update(client, id),
+            RequestKind::SetUpdateChannel { channel } => self.select_channel(client, id, channel),
+            RequestKind::ApplyUpdate => self.apply_update(client, id, None),
+            RequestKind::ApplyRelease { channel, version } => {
+                self.apply_update(client, id, Some((channel, version)))
+            }
             RequestKind::SetConnection { connection } => Some(self.set_connection(connection, now)),
             RequestKind::SubmitReport { report } => self.submit_report(client, id, &report, now),
         }
@@ -1267,7 +1284,33 @@ impl<P: Platform> Service<P> {
 
     // ------------------------------------------------------------------ updates
 
+    fn select_channel(&mut self, client: ClientId, id: u64, channel: ipc::UpdateChannel) -> Option<Response> {
+        if self.update_activity != UpdateActivity::Idle {
+            return Some(failure(FailureCode::Busy, "the updater is busy"));
+        }
+        let Some(updater) = &self.updater else {
+            return Some(failure(
+                FailureCode::UpdateFailed,
+                "automatic updates are unavailable",
+            ));
+        };
+        if updater.channel == channel {
+            return Some(Response::State(Box::new(self.snapshot())));
+        }
+        if !updater.select(channel, (client, id)) {
+            return Some(failure(FailureCode::Busy, "cannot queue the change"));
+        }
+        // Block both manual and automatic starts before yielding: status
+        // events from the previous download can still be in flight.
+        self.update_activity = UpdateActivity::Selecting;
+        self.dirty = true;
+        None
+    }
+
     fn check_for_updates(&mut self, client: ClientId, id: u64) -> Option<Response> {
+        if self.update_activity != UpdateActivity::Idle {
+            return Some(failure(FailureCode::Busy, "the updater is busy"));
+        }
         let Some(updater) = &self.updater else {
             return Some(failure(
                 FailureCode::UpdateCheckFailed,
@@ -1281,26 +1324,62 @@ impl<P: Platform> Service<P> {
         }
     }
 
-    fn apply_update(&mut self, client: ClientId, id: u64) -> Option<Response> {
-        if self.join.is_some() || self.applying {
+    fn apply_update(
+        &mut self,
+        client: ClientId,
+        id: u64,
+        expected: Option<(ipc::UpdateChannel, String)>,
+    ) -> Option<Response> {
+        if self.join.is_some() || self.update_activity != UpdateActivity::Idle {
             return Some(failure(FailureCode::Busy, "the service is busy"));
         }
-        let ready = self.update.as_ref().is_some_and(|update| update.ready);
-        let updater = self.updater.as_ref().filter(|_| ready);
-        let Some(updater) = updater else {
+        let Some((updater, offer)) = self
+            .updater
+            .as_ref()
+            .zip(self.update.as_ref().filter(|u| u.ready))
+        else {
             return Some(failure(FailureCode::NoUpdate, "no update is ready to install"));
         };
-        self.applying = true;
-        if updater.apply(Some((client, id)), !self.clients.is_empty()) {
+        let matches = match expected {
+            Some((channel, version)) => channel == updater.channel && version == offer.version,
+            None => updater.channel == ipc::UpdateChannel::Stable && !self.channel_changed,
+        };
+        if !matches {
+            return Some(failure(
+                FailureCode::NoUpdate,
+                "the update changed; refresh before installing",
+            ));
+        }
+        if updater.apply(Some((client, id)), !self.clients.is_empty(), &offer.version) {
+            self.update_activity = UpdateActivity::Applying;
             None
         } else {
-            self.applying = false;
             Some(failure(FailureCode::Internal, "the updater is not running"))
         }
     }
 
     fn on_update(&mut self, event: updater::Event) {
         match event {
+            updater::Event::Selected {
+                reply_to: (client, id),
+                result,
+            } => {
+                self.update_activity = UpdateActivity::Idle;
+                self.dirty = true;
+                let response = match result {
+                    Ok(channel) => {
+                        if let Some(updater) = &mut self.updater {
+                            updater.channel = channel;
+                        }
+                        self.channel_changed = true;
+                        self.update = None;
+                        self.update_status = None;
+                        Response::State(Box::new(self.snapshot()))
+                    }
+                    Err(detail) => failure(FailureCode::UpdateFailed, detail),
+                };
+                self.respond(client, id, response);
+            }
             updater::Event::Status(status) => {
                 self.update.clone_from(&status.update);
                 self.update_status = Some(status);
@@ -1311,6 +1390,9 @@ impl<P: Platform> Service<P> {
                 result,
             } => {
                 let response = match result {
+                    Ok(_) if self.update_activity == UpdateActivity::Selecting => {
+                        failure(FailureCode::Busy, "changing channel")
+                    }
                     Ok(update) => Response::Update { update },
                     Err(detail) => failure(FailureCode::UpdateCheckFailed, detail),
                 };
@@ -1325,7 +1407,7 @@ impl<P: Platform> Service<P> {
                         Response::Ok
                     }
                     Err(e) => {
-                        self.applying = false;
+                        self.update_activity = UpdateActivity::Idle;
                         warn!("the update was not started: {e:?}");
                         match e {
                             updater::ApplyFailure::NothingReady => {
@@ -1347,7 +1429,7 @@ impl<P: Platform> Service<P> {
     /// Starts a downloaded update by itself when it is safe to
     /// ([`overlan_update::policy`]).
     fn apply_update_when_idle(&mut self, now: Instant) {
-        if self.applying {
+        if self.update_activity != UpdateActivity::Idle {
             return;
         }
         let (Some(updater), Some(status)) = (&self.updater, &self.update_status) else {
@@ -1371,7 +1453,11 @@ impl<P: Platform> Service<P> {
                 idle_secs = context.idle_for.as_secs(),
                 "installing the downloaded update"
             );
-            self.applying = updater.apply(None, !self.clients.is_empty());
+            if let Some(offer) = &status.update
+                && updater.apply(None, !self.clients.is_empty(), &offer.version)
+            {
+                self.update_activity = UpdateActivity::Applying;
+            }
         }
     }
 
@@ -1483,7 +1569,12 @@ impl<P: Platform> Service<P> {
                 })
                 .collect(),
             problem: self.problem,
-            update: self.update.clone(),
+            update: if self.update_activity == UpdateActivity::Selecting {
+                None
+            } else {
+                self.update.clone()
+            },
+            update_channel: self.updater.as_ref().map(|updater| updater.channel),
             connection: profile.map(|p| p.connection),
             udp_retry_in_secs: server
                 .as_ref()

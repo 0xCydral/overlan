@@ -324,6 +324,34 @@ fn banner(
     .into()
 }
 
+/// The banner under the header while hosting: who has taken a seat in the
+/// room. The host uses the desktop app, so this is where they see their
+/// guests (Overlan Play's own player list is not on screen).
+pub(crate) fn hosting_players<'a>(
+    ctx: &Ctx<'_>,
+    players: &'a [overlan_lobby::Member],
+) -> Element<'a, Message> {
+    let lang = ctx.lang;
+    let names: Vec<String> = players
+        .iter()
+        .map(|member| {
+            let name = member.name.trim();
+            if name.is_empty() {
+                lang.tf(Key::PlayerNumber, &[("n", &member.player.to_string())])
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect();
+    let list = names.join(", ");
+    banner(
+        color::SUCCESS,
+        Icon::Users,
+        lang.tf(Key::HostingPlayers, &[("players", &list)]),
+        Vec::new(),
+    )
+}
+
 /// The banner for the last problem the service reported.
 pub(crate) fn problem<'a>(ctx: &Ctx<'_>, code: FailureCode) -> Element<'a, Message> {
     let lang = ctx.lang;

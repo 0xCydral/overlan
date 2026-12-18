@@ -39,6 +39,18 @@ impl Which {
     pub(super) const BOTH: [Self; 2] = [Self::Main, Self::Low];
 }
 
+/// A picture's datagrams, kept to send again on request.
+#[derive(Debug)]
+pub(super) struct Kept {
+    pub(super) frame: u32,
+    /// Raw RGB: only for viewers that confirmed their seat.
+    pub(super) exact: bool,
+    /// The seat generations (challenges) the picture went out to: a viewer
+    /// sitting down later at the same address never gets it.
+    pub(super) seats: Vec<u64>,
+    pub(super) datagrams: Vec<Vec<u8>>,
+}
+
 /// One stream's encoder, rate and repair state.
 #[derive(Debug)]
 pub(super) struct Stream {
@@ -57,8 +69,8 @@ pub(super) struct Stream {
     /// here): sent with more parity, so a lost fragment does not cost a round
     /// trip.
     pub(super) sure_key: bool,
-    /// The datagrams of the last frames sent, to send again on request.
-    pub(super) sent: VecDeque<(u32, Vec<Vec<u8>>)>,
+    /// The last frames sent, to send again on request.
+    pub(super) sent: VecDeque<Kept>,
     /// Time spent encoding, over the figures' window.
     pub(super) encode: Timing,
     /// A running average of the time a picture takes to encode (ms).
@@ -97,9 +109,9 @@ impl Stream {
         self.average_ms
     }
 
-    /// Remembers the datagrams of picture `frame`.
-    pub(super) fn keep(&mut self, frame: u32, datagrams: Vec<Vec<u8>>) {
-        self.sent.push_back((frame, datagrams));
+    /// Remembers the datagrams of a picture.
+    pub(super) fn keep(&mut self, kept: Kept) {
+        self.sent.push_back(kept);
         while self.sent.len() > KEEP_FRAMES {
             self.sent.pop_front();
         }

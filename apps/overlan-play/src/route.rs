@@ -477,6 +477,7 @@ mod tests {
             chat: Vec::new(),
             problem: None,
             update: None,
+            update_channel: None,
             connection: None,
             udp_retry_in_secs: None,
         }

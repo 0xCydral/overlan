@@ -112,7 +112,13 @@ pub(crate) fn run(endpoint: &Endpoint, action: Action) -> Result<()> {
             },
             Action::Reports { .. } => unreachable!("handled above"),
             Action::CheckUpdate => RequestKind::CheckForUpdates,
-            Action::Update => RequestKind::ApplyUpdate,
+            Action::Update => match request(endpoint, RequestKind::GetState).await? {
+                Response::State(snapshot) => snapshot
+                    .install_request()
+                    .context("no update is ready to install")?,
+                Response::Error(failure) => bail!("{:?}: {}", failure.code, failure.detail),
+                _ => bail!("expected the service state before installing an update"),
+            },
         };
         let response = request(endpoint, command).await?;
         print(response)

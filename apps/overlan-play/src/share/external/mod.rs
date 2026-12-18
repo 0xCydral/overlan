@@ -176,7 +176,7 @@ mod host {
             };
 
             share.poll();
-            pads.update(players, &share.pads());
+            pads.update(players, &share.sample_pads(Some(Instant::now())));
 
             // A new picture goes out; so does the last one again when a
             // viewer waits for a key frame and the screen stands still.

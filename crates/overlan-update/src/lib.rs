@@ -45,6 +45,31 @@ pub const MANIFEST_URL: &str =
 /// The file name of the installer in a release.
 pub const INSTALLER_NAME: &str = "Overlan-Setup.exe";
 
+/// A release track. The track is an input to verification, never trusted
+/// from the downloaded JSON.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// The original release feed.
+    #[default]
+    Stable,
+    /// Opt-in prereleases, independent of GitHub's Latest pointer.
+    Nightly,
+}
+
+impl UpdateChannel {
+    /// Fixed manifest location. Clients cannot supply a URL.
+    #[must_use]
+    pub const fn manifest_url(self) -> &'static str {
+        match self {
+            Self::Stable => MANIFEST_URL,
+            Self::Nightly => {
+                "https://github.com/Jchnc/overlan-releases/releases/download/nightly/latest.json"
+            }
+        }
+    }
+}
+
 /// Encodes bytes as lowercase hexadecimal.
 #[must_use]
 pub fn encode_hex(bytes: &[u8]) -> String {

@@ -135,6 +135,9 @@ pub struct Offer {
     /// The game has started: nobody else can join (unless it is `rejoin`).
     #[serde(default)]
     pub started: bool,
+    /// Who is in the room, the host included (empty from older hosts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Member>,
     /// The game has started but takes players back, and new ones in a free
     /// seat: those that announce [`CAP_REJOIN`] may join.
     #[serde(default)]
@@ -608,6 +611,22 @@ fn players(shared: &Shared) -> u8 {
     u8::try_from(taken + 1).unwrap_or(u8::MAX)
 }
 
+/// Everyone in the room, the host included, by player number.
+fn members(shared: &Shared) -> Vec<Member> {
+    let mut members = vec![Member {
+        player: 1,
+        name: shared.table.host_name.clone(),
+    }];
+    members.extend(shared.seats().iter().enumerate().filter_map(|(index, seat)| {
+        let who = seat.who.as_ref().filter(|_| seat.taken)?;
+        Some(Member {
+            player: u8::try_from(index + 2).ok()?,
+            name: who.name.clone(),
+        })
+    }));
+    members
+}
+
 impl Drop for Room {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::Relaxed);
@@ -656,6 +675,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
             players: players(shared),
             max_players: table.max_players(),
             started,
+            members: members(shared),
             rejoin,
         }),
         Request::Join { version, .. } if version != VERSION => Answer::Refused {
@@ -1564,6 +1584,38 @@ mod tests {
             r#"{"title":"t","console":null,"game":"g","size":1,"core":"c","mode":"rollback","open":true}"#;
         let offer: Offer = serde_json::from_str(old).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((offer.version, offer.players, offer.started), (1, 0, false));
+        assert_eq!(offer.members, [] as [Member; 0]);
+    }
+
+    #[test]
+    fn a_query_names_everyone_in_the_room() -> Result<(), Error> {
+        let mut table = table(Mode::Rollback);
+        table.seats = 3;
+        let room = Room::open(0, table)?;
+        assert_eq!(
+            query(local(&room))?.members,
+            [Member {
+                player: 1,
+                name: "Jean".into()
+            }]
+        );
+        let _ = join(local(&room), who("aa", "cc", 1), Duration::ZERO)?;
+        let _ = join(local(&room), who("aa", "cc", 2), Duration::ZERO)?;
+        let named = |player, name: &str| Member {
+            player,
+            name: name.into(),
+        };
+        assert_eq!(
+            query(local(&room))?.members,
+            [named(1, "Jean"), named(2, "AkiraRub"), named(3, "AkiraRub")]
+        );
+        // A free seat leaves the list; the other player keeps their number.
+        room.release(2);
+        assert_eq!(
+            query(local(&room))?.members,
+            [named(1, "Jean"), named(3, "AkiraRub")]
+        );
+        Ok(())
     }
 
     #[test]
