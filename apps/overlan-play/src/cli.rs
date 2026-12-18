@@ -45,7 +45,7 @@ pub(crate) struct Args {
     pub(crate) options: Vec<(String, String)>,
 
     /// The game's name shown to people (default: the file name).
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) title: Option<String>,
 
     /// The console's short id (such as `snes`), announced in the game room.
@@ -91,7 +91,7 @@ pub(crate) struct Args {
     pub(crate) address: Option<IpAddr>,
 
     /// This player's name, shown to the others.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     pub(crate) name: String,
 
     /// Where the player's settings (volume, shared picture quality) are
@@ -270,6 +270,15 @@ mod tests {
         // Only a host shares, and never a core and a program at once.
         assert!(Args::try_parse_from(["overlan-play", "--game", "g", "--external", "p"]).is_err());
         assert!(parse(&["--host", "--external", "p"]).is_err());
+    }
+
+    #[test]
+    fn a_title_or_a_name_may_start_with_a_dash() {
+        let args = parse(&["--title", "- - Mario Kart 8 Deluxe", "--name", "-Ana-", "--host"]);
+        let args = args.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(args.title.as_deref(), Some("- - Mario Kart 8 Deluxe"));
+        assert_eq!(args.name, "-Ana-");
+        assert!(args.host);
     }
 
     #[test]

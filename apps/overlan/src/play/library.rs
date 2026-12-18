@@ -158,7 +158,8 @@ fn is_game_id(stem: &str) -> bool {
     stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-/// A game's name from its file name: no bracketed tags, no underscores.
+/// A game's name from its file name: no bracketed tags, no underscores, no
+/// dashes left at its ends by a dropped tag.
 pub(crate) fn clean_title(stem: &str) -> String {
     let mut title = String::with_capacity(stem.len());
     let mut depth = 0usize;
@@ -171,7 +172,15 @@ pub(crate) fn clean_title(stem: &str) -> String {
             _ => {}
         }
     }
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut words: Vec<_> = title.split_whitespace().collect();
+    while words.last() == Some(&"-") {
+        words.pop();
+    }
+    let title = words
+        .into_iter()
+        .skip_while(|w| *w == "-")
+        .collect::<Vec<_>>()
+        .join(" ");
     if title.is_empty() { stem.to_owned() } else { title }
 }
 
@@ -209,6 +218,16 @@ mod tests {
             "Pokemon - Emerald Version"
         );
         assert_eq!(clean_title("(Unl)"), "(Unl)");
+        // The dashes that stood between dropped tags go too, not the title's own.
+        assert_eq!(
+            clean_title("[0100152000022000] - (v3) - Mario Kart 8 Deluxe - [US]"),
+            "Mario Kart 8 Deluxe"
+        );
+        assert_eq!(
+            clean_title("Spider-Man - Web of Fire"),
+            "Spider-Man - Web of Fire"
+        );
+        assert_eq!(clean_title("[a] - [b]"), "[a] - [b]");
     }
 
     #[test]
