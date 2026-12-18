@@ -218,6 +218,14 @@ impl GlPresenter {
         if software {
             self.upload(frame);
         }
+        let size = window.inner_size();
+        let (out_w, out_h) = (
+            i32::try_from(size.width).unwrap_or(0),
+            i32::try_from(size.height).unwrap_or(0),
+        );
+        if out_w == 0 || out_h == 0 {
+            return Ok(());
+        }
         // A picture in the card's memory is locked for OpenGL; one that
         // cannot be shown is skipped (the decoder then reads pictures back).
         #[cfg(windows)]
@@ -233,14 +241,6 @@ impl GlPresenter {
             let _ = surface;
             None::<(glow::Framebuffer, (i32, i32))>
         };
-        let size = window.inner_size();
-        let (out_w, out_h) = (
-            i32::try_from(size.width).unwrap_or(0),
-            i32::try_from(size.height).unwrap_or(0),
-        );
-        if out_w == 0 || out_h == 0 {
-            return Ok(());
-        }
         let (src_w, src_h) = card.map_or_else(|| self.picture_size(frame), |(_, size)| size);
         let read_from = card.map_or(self.framebuffer, |(framebuffer, _)| framebuffer);
         let gl = &self.gl;

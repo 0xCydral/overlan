@@ -85,6 +85,8 @@ pub(super) struct Hardware {
     /// Pictures put in and taken out.
     pub(super) inputs: u64,
     pub(super) outputs: u64,
+    /// Pictures in a row that gave no picture out.
+    pub(super) dry: u32,
     time: i64,
 }
 
@@ -167,6 +169,7 @@ impl Hardware {
             query: None,
             inputs: 0,
             outputs: 0,
+            dry: 0,
             time: 0,
         };
         hardware.configure()?;
@@ -263,6 +266,7 @@ impl Hardware {
                 Err(error) => return Err(error).context("the decoder failed"),
             }
         }
+        self.dry = if newest.is_some() { 0 } else { self.dry + 1 };
         let Some(output) = newest else {
             return Ok(None);
         };

@@ -54,9 +54,10 @@ const TRIAL_PICTURES: u32 = 36;
 /// colour channel, of 255): the card scales the colour planes its own way.
 #[cfg(windows)]
 const MOST_DIFFERENCE: f64 = 6.0;
-/// A decoder holding back more pictures than this is not low-latency.
+/// A decoder that gives no picture for more pictures in a row than this is
+/// holding them back (or stuck).
 #[cfg(windows)]
-const MOST_LAG: u64 = 1;
+const MOST_DRY: u32 = 4;
 
 /// Which decoder the user asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,9 +271,8 @@ impl ViewerDecoder {
             return self.cpu.decode(bitstream, frame);
         };
         let outcome = hardware.decode(bitstream).and_then(|picture| {
-            let lag = hardware.inputs.saturating_sub(hardware.outputs);
-            if lag > MOST_LAG + 2 {
-                anyhow::bail!("the decoder holds back {lag} pictures");
+            if hardware.dry > MOST_DRY {
+                anyhow::bail!("the decoder gave no picture for {} in a row", hardware.dry);
             }
             match picture {
                 None => Ok(false),
@@ -318,10 +318,8 @@ impl ViewerDecoder {
         let begun = Instant::now();
         let picture = hardware.decode(bitstream).inspect(|_| hardware.wait());
         let hardware_took = begun.elapsed();
-        let lag = hardware.inputs.saturating_sub(hardware.outputs);
         let verdict = match (&shown, picture) {
             (_, Err(error)) => Err(format!("{error:#}")),
-            (_, Ok(_)) if lag > MOST_LAG => Err(format!("it holds back {lag} pictures")),
             (Ok(true), Ok(None)) => Err("it made no picture where the CPU did".to_owned()),
             (Ok(true), Ok(Some(picture))) => {
                 let Stage::Trial(trial) = &mut self.stage else {
