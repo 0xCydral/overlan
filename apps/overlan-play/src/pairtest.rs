@@ -18,7 +18,10 @@
 //! Options: `OVERLAN_PAIR_HASH_EVERY` (frames between fingerprints, 0 =
 //! only when the script asks), `OVERLAN_PAIR_OUT` (where pictures go),
 //! `OVERLAN_PAIR_CONSOLES` (how many consoles, 2 to 4; default 2),
-//! `OVERLAN_PAIR_VIEW` (the console this PC watches, 1-based; default 1).
+//! `OVERLAN_PAIR_VIEW` (the console this PC watches, 1-based; default 1),
+//! `OVERLAN_PAIR_WATCH_ALL` (set: every console keeps its picture, which
+//! the fingerprints of the pictures need; by default only the watched
+//! one's is kept, as in the game).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -46,6 +49,7 @@ enum Step {
     End,
 }
 
+#[allow(clippy::too_many_lines)] // a linear test runner
 pub(crate) fn run(
     core: &Path,
     game: &Path,
@@ -86,6 +90,9 @@ pub(crate) fn run(
         clock_ms: 1_797_519_845_000,
     })?;
     ds.set_view(view.saturating_sub(1));
+    if std::env::var_os("OVERLAN_PAIR_WATCH_ALL").is_some() {
+        ds.watch_all();
+    }
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "started in {} ms", started.elapsed().as_millis())?;
     let mut pads = vec![Pad::default(); consoles];

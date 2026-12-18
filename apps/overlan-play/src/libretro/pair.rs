@@ -203,6 +203,9 @@ struct Sched {
     /// Sound of the console this PC hears, not yet played.
     audio: Vec<i16>,
     view: usize,
+    /// Every console draws and sounds (tests that read every picture),
+    /// not only the one this PC watches.
+    watch_all: bool,
     geometry: Option<GameGeometry>,
     av_info: Option<SystemAvInfo>,
     /// Memories the frontend reads between frames: each console's save
@@ -473,6 +476,7 @@ impl DsPair {
                 fresh: vec![false; consoles],
                 audio: Vec::new(),
                 view: 0,
+                watch_all: false,
                 geometry: None,
                 av_info: None,
                 memories: vec![Memories::default(); consoles],
@@ -541,6 +545,11 @@ impl DsPair {
         let mut sched = self.shared.lock();
         sched.view = index.min(self.consoles - 1);
         sched.fresh.fill(true);
+    }
+
+    /// Keeps every console's picture and sound instead of only the watched one's (tests).
+    pub(crate) fn watch_all(&mut self) {
+        self.shared.lock().watch_all = true;
     }
 
     /// Runs one frame of every console with the pads on the frontend's
@@ -693,7 +702,7 @@ impl Console {
         };
         let me = Turn::Console(self.index);
         loop {
-            let pad = {
+            let (pad, seen) = {
                 let mut sched = self.shared.wait_turn(self.shared.lock(), me);
                 if sched.quit {
                     break;
@@ -704,7 +713,7 @@ impl Console {
                     .and_then(|pads| pads.get(self.index).copied())
                     .unwrap_or_default();
                 sched.phase[self.index] = Phase::Running;
-                pad
+                (pad, sched.watch_all || sched.view == self.index)
             };
             tracing::trace!(console = self.index, "frame");
             let (buttons, touch) = unpack_touch(pad);
@@ -712,6 +721,11 @@ impl Console {
                 h.inputs = [Pad::default(); host::MAX_PORTS];
                 h.inputs[0] = buttons;
                 h.touch = touch;
+                // The core ignores this flag and draws and mixes anyway (what
+                // it draws can shape its state: display capture writes it back
+                // into VRAM), so only the host's side of the callbacks skips
+                // the picture and sound of a console nobody watches.
+                h.av_enable = if seen { 3 } else { 0 };
             });
             core.run();
             let (mut picture, fresh, audio, geometry, av_info) = host::with(|h| {
@@ -834,7 +848,26 @@ fn pair_options(game: &BTreeMap<String, String>, clock_ms: i64) -> BTreeMap<Stri
     ] {
         options.insert(key.to_owned(), value);
     }
+    // The core draws on a second thread per console. With four consoles that
+    // is four more busy threads, which costs CPU a small PC does not have
+    // (measured: 20% more CPU in total, slower on two logical CPUs, equal on
+    // many). It does not change what a console computes (the memory
+    // fingerprints match with and without it), so each PC picks for itself,
+    // unless the game's own options say.
+    if logical_cpus() < THREADED_RENDERER_CPUS {
+        options
+            .entry("melonds_threaded_renderer".to_owned())
+            .or_insert_with(|| "disabled".to_owned());
+    }
     options
+}
+
+/// Logical CPUs from which the core's drawing thread per console pays off.
+const THREADED_RENDERER_CPUS: usize = 6;
+
+/// The CPUs this process may run on (it follows the affinity mask on Windows).
+fn logical_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 /// The date and time of a Unix time in milliseconds (UTC), clamped to the
@@ -1062,6 +1095,7 @@ mod tests {
             fresh: vec![false; consoles],
             audio: Vec::new(),
             view: 0,
+            watch_all: false,
             geometry: None,
             av_info: None,
             memories: vec![Memories::default(); consoles],
