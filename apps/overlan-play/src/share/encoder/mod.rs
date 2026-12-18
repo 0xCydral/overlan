@@ -34,14 +34,16 @@ mod h264;
 mod media_foundation;
 #[cfg(any(windows, test))]
 mod native;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod nvenc;
 #[cfg(any(windows, test))]
 mod nvenc_sys;
+#[cfg(windows)]
+mod selftest;
 mod slots;
 #[cfg(any(windows, test))]
 mod trial;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod vpl;
 mod yuv;
 

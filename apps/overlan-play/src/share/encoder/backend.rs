@@ -2,6 +2,8 @@
 //! `OVERLAN_PLAY_ENCODER` can ask for. No Windows calls here, so the choices
 //! are tested everywhere.
 
+#![cfg_attr(not(windows), allow(dead_code))] // only the tests use it off Windows
+
 use std::fmt;
 
 /// One way of encoding on the GPU.
@@ -152,7 +154,7 @@ mod tests {
         assert_eq!(Choice::Auto.plan(&[]), vec![Kind::MediaFoundation]);
         // Forcing one asks for that one alone; the CPU for none.
         assert_eq!(Choice::Only(Kind::Vpl).plan(&both), vec![Kind::Vpl]);
-        assert!(Choice::Cpu.plan(&both).is_empty());
+        assert_eq!(Choice::Cpu.plan(&both), Vec::<Kind>::new());
     }
 
     #[test]

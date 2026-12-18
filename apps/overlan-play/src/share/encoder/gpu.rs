@@ -90,6 +90,7 @@ pub(super) fn card_of(vendor: Vendor) -> Option<Card> {
 
 /// A Direct3D 11 device on one card. The encoders use it from their own
 /// threads too, so it is multithread protected.
+#[allow(clippy::struct_field_names)] // `device` is the Direct3D device
 pub(super) struct Device {
     pub(super) device: ID3D11Device,
     pub(super) context: ID3D11DeviceContext,
@@ -389,10 +390,11 @@ impl Converter {
                 .context
                 .UpdateSubresource(&self.source, 0, None, pixels.as_ptr().cast(), width * 4, 0);
         }
-        self.draw()
+        Ok(self.draw())
     }
 
-    fn draw(&mut self) -> Result<(&ID3D11Texture2D, usize)> {
+    #[allow(clippy::cast_precision_loss)] // picture sizes are far below 2^24
+    fn draw(&mut self) -> (&ID3D11Texture2D, usize) {
         let turn = self.next;
         self.next = (self.next + 1) % self.targets.len();
         let target = &self.targets[turn];
@@ -425,7 +427,7 @@ impl Converter {
             context.PSSetShaderResources(0, Some(&[None]));
             context.Flush();
         }
-        Ok((&self.targets[turn].texture, turn))
+        (&self.targets[turn].texture, turn)
     }
 }
 
@@ -508,11 +510,11 @@ mod tests {
         let (texture, _) = converter.convert(&pixels)?;
         let texture = texture.clone();
         let from_gpu = read_nv12(&converter, &texture)?;
-        let mut from_cpu = vec![0; (width * height * 3 / 2) as usize];
-        yuv::nv12(&pixels, width as usize, height as usize, &mut from_cpu);
+        let mut reference = vec![0; (width * height * 3 / 2) as usize];
+        yuv::nv12(&pixels, width as usize, height as usize, &mut reference);
         let worst = from_gpu
             .iter()
-            .zip(&from_cpu)
+            .zip(&reference)
             .map(|(a, b)| a.abs_diff(*b))
             .max()
             .unwrap_or(0);

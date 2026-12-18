@@ -107,6 +107,7 @@ impl Variant {
         (self.kind == VARIANT_INT64).then_some(self.value[0] as i64)
     }
 
+    #[allow(clippy::cast_possible_truncation)] // a pointer fits the word it came from
     fn as_interface(&self) -> Option<*mut c_void> {
         (self.kind == VARIANT_INTERFACE && self.value[0] != 0)
             .then_some(self.value[0] as usize as *mut c_void)
@@ -145,7 +146,7 @@ struct ContextTable {
     get_dx11_device: usize,
     lock_dx11: Call0,
     unlock_dx11: Call0,
-    /// OpenCL, OpenGL, XV and Gralloc: `InitOpenCL` to `UnlockGralloc`.
+    /// `OpenCL`, OpenGL, XV and Gralloc: `InitOpenCL` to `UnlockGralloc`.
     others: [usize; 21],
     alloc_buffer: usize,
     alloc_surface: usize,
@@ -401,8 +402,16 @@ fn settings(bps: u32) -> Vec<(&'static str, Variant)> {
     let rate = i64::from(bps);
     vec![
         // Usage resets the rest, so it goes first.
-        ("Usage", Variant::int(1)),             // ultra low latency
-        ("QualityPreset", Variant::int(std::env::var("OVERLAN_PLAY_AMF_PRESET").ok().and_then(|v| v.parse().ok()).unwrap_or(0))),
+        ("Usage", Variant::int(1)), // ultra low latency
+        (
+            "QualityPreset",
+            Variant::int(
+                std::env::var("OVERLAN_PLAY_AMF_PRESET")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            ),
+        ),
         ("RateControlMethod", Variant::int(1)), // constant bit rate
         ("TargetBitrate", Variant::int(rate)),
         ("PeakBitrate", Variant::int(rate)),
@@ -426,12 +435,15 @@ impl Amf {
     /// first Radeon, if it passes the test pictures.
     pub(super) fn new(size: (u32, u32), bps: u32) -> Result<Self> {
         let card = gpu::card_of(super::backend::Vendor::Amd).context("no Radeon graphics card")?;
-        let mut encoder = Self::open(card, size, bps)?.tested()?;
+        let mut encoder = Self::open(card.clone(), size, bps, true)?.tested()?;
+        if encoder.ltr && !super::selftest::repairs_or_say(&mut encoder) {
+            encoder = Self::open(card, size, bps, false)?.tested()?;
+        }
         encoder.key_next = true;
         Ok(encoder)
     }
 
-    fn open(card: gpu::Card, size: (u32, u32), bps: u32) -> Result<Self> {
+    fn open(card: gpu::Card, size: (u32, u32), bps: u32, want_ltr: bool) -> Result<Self> {
         let runtime = runtime()?;
         let name = format!("AMD AMF ({})", card.name);
         let device = Rc::new(Device::open(card)?);
@@ -479,7 +491,8 @@ impl Amf {
                 .context("the encoder refuses the Baseline profile")?;
         }
         component.set("ProfileLevel", Variant::int(42))?;
-        let ltr = std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
+        let ltr = want_ltr
+            && std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
             && component.set("MaxOfLTRFrames", Variant::int(2)).is_ok()
             // Keep the one every viewer confirmed while the other is marked.
             && component.set("LTRMode", Variant::int(1)).is_ok();
@@ -641,7 +654,7 @@ impl HardwareEncoder for Amf {
             }
             match (step, self.ltr) {
                 (Step::Mark(slot), true) => {
-                    surface.set("MarkCurrentWithLTRIndex", Variant::int(i64::from(slot)))?
+                    surface.set("MarkCurrentWithLTRIndex", Variant::int(i64::from(slot)))?;
                 }
                 (Step::Refer(slot), true) => {
                     surface.set("ForceLTRReferenceBitfield", Variant::int(1 << slot))?;
@@ -739,7 +752,7 @@ mod tests {
         assert_eq!(size_of::<Variant>(), 24);
         assert_eq!(std::mem::offset_of!(Variant, value), 8);
         let rate = Variant::rate(60, 1);
-        assert_eq!(rate.value[0], 60 | (1 << 32));
+        assert_eq!(rate.value[0], 0x0000_0001_0000_003c);
         assert_eq!(Variant::int(-1).as_int(), Some(-1));
         assert_eq!(Variant::boolean(true).value[0], 1);
     }
@@ -778,8 +791,8 @@ mod tests {
         assert_eq!(code_name(25), "AMF_INPUT_FULL");
         assert_eq!(code_name(36), "AMF_ENCODER_NOT_PRESENT");
         assert_eq!(code_name(9999), "an unknown AMF result");
-        let error = check(10, "usage").unwrap_err().to_string();
-        assert_eq!(error, "usage: AMF_NOT_SUPPORTED (10)");
+        let error = check(10, "usage").map_err(|error| error.to_string());
+        assert_eq!(error, Err("usage: AMF_NOT_SUPPORTED (10)".to_owned()));
         assert!(check(0, "usage").is_ok());
     }
 

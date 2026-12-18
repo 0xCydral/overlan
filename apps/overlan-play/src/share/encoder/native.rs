@@ -2,6 +2,8 @@
 //! front end, whoever made it (Media Foundation or a graphics card maker's
 //! own runtime), and what the native ones have in common.
 
+#![cfg_attr(not(windows), allow(dead_code))] // only the tests use it off Windows
+
 use anyhow::Result;
 
 use super::backend::Kind;

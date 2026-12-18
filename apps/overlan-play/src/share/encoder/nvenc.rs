@@ -1,5 +1,5 @@
 //! NVIDIA's own encoder (NVENC), through `nvEncodeAPI64.dll`, which the
-//! GeForce driver installs. Loaded when needed; nothing of NVIDIA's is
+//! `GeForce` driver installs. Loaded when needed; nothing of NVIDIA's is
 //! shipped or linked, and the structures it takes are in [`super::nvenc_sys`]
 //! (NVENC API 11.1, which every driver from 470 on understands; an older
 //! one is refused up front).
@@ -19,13 +19,14 @@
 //! next encoder takes over).
 
 #![allow(unsafe_code)] // NVIDIA's unions, and its runtime below
+#![cfg_attr(not(windows), allow(dead_code))] // only the tests use it off Windows
 
 use std::ffi::c_void;
 
+use super::KEY_EVERY_FRAMES;
 use super::native::{RATE, vbv_bits};
 use super::nvenc_sys as sys;
 use super::slots::Step;
-use super::KEY_EVERY_FRAMES;
 
 /// The API version this code speaks, the way the driver reports its own:
 /// `(major << 4) | minor`.
@@ -79,10 +80,12 @@ fn status_name(code: u32) -> &'static str {
 /// in this code but the PC: an old driver, no encoder on this card.
 fn status_advice(code: u32) -> Option<&'static str> {
     match code {
-        sys::NV_ENC_ERR_NO_ENCODE_DEVICE | sys::NV_ENC_ERR_UNSUPPORTED_DEVICE | sys::NV_ENC_ERR_DEVICE_NOT_EXIST => {
-            Some("this card has no NVENC encoder")
+        sys::NV_ENC_ERR_NO_ENCODE_DEVICE
+        | sys::NV_ENC_ERR_UNSUPPORTED_DEVICE
+        | sys::NV_ENC_ERR_DEVICE_NOT_EXIST => Some("this card has no NVENC encoder"),
+        sys::NV_ENC_ERR_INVALID_VERSION => {
+            Some("the NVIDIA driver is older than this program's NVENC (update the driver)")
         }
-        sys::NV_ENC_ERR_INVALID_VERSION => Some("the NVIDIA driver is older than this program's NVENC (update the driver)"),
         sys::NV_ENC_ERR_OUT_OF_MEMORY | sys::NV_ENC_ERR_ENCODER_BUSY => {
             Some("the NVIDIA encoder is busy or short of memory (too many sessions?)")
         }
@@ -121,7 +124,11 @@ fn configure(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool) {
     // The sequence header with every key picture: a viewer that joins
     // later, or a repair that falls back to a key picture, needs it.
     set_bits(&mut h264.bits1, sys::NV_ENC_CONFIG_H264_repeatSPSPPS, 1);
-    set_bits(&mut h264.bits1, sys::NV_ENC_CONFIG_H264_enableFillerDataInsertion, 0);
+    set_bits(
+        &mut h264.bits1,
+        sys::NV_ENC_CONFIG_H264_enableFillerDataInsertion,
+        0,
+    );
     set_bits(&mut h264.bits1, sys::NV_ENC_CONFIG_H264_enableIntraRefresh, 0);
     set_bits(&mut h264.bits1, sys::NV_ENC_CONFIG_H264_enableLTR, u32::from(ltr));
     if ltr {
@@ -169,7 +176,11 @@ fn initialization(size: (u32, u32), config: *mut sys::NV_ENC_CONFIG) -> sys::NV_
         bufferFormat: sys::NV_ENC_BUFFER_FORMAT_NV12,
         ..sys::NV_ENC_INITIALIZE_PARAMS::default()
     };
-    set_bits(&mut init.bits1, sys::NV_ENC_INITIALIZE_PARAMS_enableOutputInVidmem, 0);
+    set_bits(
+        &mut init.bits1,
+        sys::NV_ENC_INITIALIZE_PARAMS_enableOutputInVidmem,
+        0,
+    );
     init
 }
 
@@ -222,12 +233,19 @@ mod session {
     use crate::share::video::VideoDecoder;
 
     type Status = u32;
-    type OpenEx = unsafe extern "system" fn(*mut sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, *mut *mut c_void) -> Status;
-    type PresetEx =
-        unsafe extern "system" fn(*mut c_void, sys::Guid, sys::Guid, u32, *mut sys::NV_ENC_PRESET_CONFIG) -> Status;
+    type OpenEx =
+        unsafe extern "system" fn(*mut sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, *mut *mut c_void) -> Status;
+    type PresetEx = unsafe extern "system" fn(
+        *mut c_void,
+        sys::Guid,
+        sys::Guid,
+        u32,
+        *mut sys::NV_ENC_PRESET_CONFIG,
+    ) -> Status;
     type Initialize = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_INITIALIZE_PARAMS) -> Status;
     type Reconfigure = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_RECONFIGURE_PARAMS) -> Status;
-    type CreateBitstream = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_CREATE_BITSTREAM_BUFFER) -> Status;
+    type CreateBitstream =
+        unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_CREATE_BITSTREAM_BUFFER) -> Status;
     type Release = unsafe extern "system" fn(*mut c_void, *mut c_void) -> Status;
     type Register = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_REGISTER_RESOURCE) -> Status;
     type Map = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_MAP_INPUT_RESOURCE) -> Status;
@@ -271,13 +289,16 @@ mod session {
         // SAFETY: the signatures are NVIDIA's `NvEncodeAPIGetMaxSupportedVersion`
         // and `NvEncodeAPICreateInstance`.
         unsafe {
-            let supported: libloading::Symbol<'static, unsafe extern "system" fn(*mut u32) -> Status> = library
-                .get(b"NvEncodeAPIGetMaxSupportedVersion\0")
-                .context("the NVIDIA runtime has no NvEncodeAPIGetMaxSupportedVersion")?;
-            let create: libloading::Symbol<'static, unsafe extern "system" fn(*mut sys::NV_ENCODE_API_FUNCTION_LIST) -> Status> =
+            let supported: libloading::Symbol<'static, unsafe extern "system" fn(*mut u32) -> Status> =
                 library
-                    .get(b"NvEncodeAPICreateInstance\0")
-                    .context("the NVIDIA runtime has no NvEncodeAPICreateInstance")?;
+                    .get(b"NvEncodeAPIGetMaxSupportedVersion\0")
+                    .context("the NVIDIA runtime has no NvEncodeAPIGetMaxSupportedVersion")?;
+            let create: libloading::Symbol<
+                'static,
+                unsafe extern "system" fn(*mut sys::NV_ENCODE_API_FUNCTION_LIST) -> Status,
+            > = library
+                .get(b"NvEncodeAPICreateInstance\0")
+                .context("the NVIDIA runtime has no NvEncodeAPICreateInstance")?;
             let mut version = 0u32;
             check(supported(&raw mut version), "NvEncodeAPIGetMaxSupportedVersion")?;
             if version < API_VERSION {
@@ -301,12 +322,18 @@ mod session {
                 Ok(pointer)
             };
             Ok(Api {
-                open: std::mem::transmute::<*const c_void, OpenEx>(entry(list.nvEncOpenEncodeSessionEx, "nvEncOpenEncodeSessionEx")?),
+                open: std::mem::transmute::<*const c_void, OpenEx>(entry(
+                    list.nvEncOpenEncodeSessionEx,
+                    "nvEncOpenEncodeSessionEx",
+                )?),
                 preset: std::mem::transmute::<*const c_void, PresetEx>(entry(
                     list.nvEncGetEncodePresetConfigEx,
                     "nvEncGetEncodePresetConfigEx",
                 )?),
-                initialize: std::mem::transmute::<*const c_void, Initialize>(entry(list.nvEncInitializeEncoder, "nvEncInitializeEncoder")?),
+                initialize: std::mem::transmute::<*const c_void, Initialize>(entry(
+                    list.nvEncInitializeEncoder,
+                    "nvEncInitializeEncoder",
+                )?),
                 reconfigure: std::mem::transmute::<*const c_void, Reconfigure>(entry(
                     list.nvEncReconfigureEncoder,
                     "nvEncReconfigureEncoder",
@@ -319,30 +346,56 @@ mod session {
                     list.nvEncDestroyBitstreamBuffer,
                     "nvEncDestroyBitstreamBuffer",
                 )?),
-                register: std::mem::transmute::<*const c_void, Register>(entry(list.nvEncRegisterResource, "nvEncRegisterResource")?),
+                register: std::mem::transmute::<*const c_void, Register>(entry(
+                    list.nvEncRegisterResource,
+                    "nvEncRegisterResource",
+                )?),
                 unregister: std::mem::transmute::<*const c_void, Release>(entry(
                     list.nvEncUnregisterResource,
                     "nvEncUnregisterResource",
                 )?),
-                map: std::mem::transmute::<*const c_void, Map>(entry(list.nvEncMapInputResource, "nvEncMapInputResource")?),
-                unmap: std::mem::transmute::<*const c_void, Release>(entry(list.nvEncUnmapInputResource, "nvEncUnmapInputResource")?),
-                encode: std::mem::transmute::<*const c_void, Encode>(entry(list.nvEncEncodePicture, "nvEncEncodePicture")?),
-                lock: std::mem::transmute::<*const c_void, Lock>(entry(list.nvEncLockBitstream, "nvEncLockBitstream")?),
-                unlock: std::mem::transmute::<*const c_void, Release>(entry(list.nvEncUnlockBitstream, "nvEncUnlockBitstream")?),
-                destroy: std::mem::transmute::<*const c_void, Destroy>(entry(list.nvEncDestroyEncoder, "nvEncDestroyEncoder")?),
+                map: std::mem::transmute::<*const c_void, Map>(entry(
+                    list.nvEncMapInputResource,
+                    "nvEncMapInputResource",
+                )?),
+                unmap: std::mem::transmute::<*const c_void, Release>(entry(
+                    list.nvEncUnmapInputResource,
+                    "nvEncUnmapInputResource",
+                )?),
+                encode: std::mem::transmute::<*const c_void, Encode>(entry(
+                    list.nvEncEncodePicture,
+                    "nvEncEncodePicture",
+                )?),
+                lock: std::mem::transmute::<*const c_void, Lock>(entry(
+                    list.nvEncLockBitstream,
+                    "nvEncLockBitstream",
+                )?),
+                unlock: std::mem::transmute::<*const c_void, Release>(entry(
+                    list.nvEncUnlockBitstream,
+                    "nvEncUnlockBitstream",
+                )?),
+                destroy: std::mem::transmute::<*const c_void, Destroy>(entry(
+                    list.nvEncDestroyEncoder,
+                    "nvEncDestroyEncoder",
+                )?),
                 last_error: (!list.nvEncGetLastErrorString.is_null())
                     .then(|| std::mem::transmute::<*const c_void, LastError>(list.nvEncGetLastErrorString)),
             })
         }
     }
 
+    fn failed(code: Status, what: &str) -> anyhow::Error {
+        match status_advice(code) {
+            Some(advice) => anyhow::anyhow!("{what}: {} ({code}): {advice}", status_name(code)),
+            None => anyhow::anyhow!("{what}: {} ({code})", status_name(code)),
+        }
+    }
+
     fn check(code: Status, what: &str) -> Result<()> {
         if code == sys::NV_ENC_SUCCESS {
-            return Ok(());
-        }
-        match status_advice(code) {
-            Some(advice) => bail!("{what}: {} ({code}): {advice}", status_name(code)),
-            None => bail!("{what}: {} ({code})", status_name(code)),
+            Ok(())
+        } else {
+            Err(failed(code, what))
         }
     }
 
@@ -381,15 +434,18 @@ mod session {
 
     impl Nvenc {
         /// An encoder for `size` (even) pictures at `bps` bits per second on
-        /// the first GeForce, if it passes the test pictures.
+        /// the first `GeForce`, if it passes the test pictures.
         pub(in crate::share::encoder) fn new(size: (u32, u32), bps: u32) -> Result<Self> {
             let card = gpu::card_of(Vendor::Nvidia).context("no GeForce graphics card")?;
-            let mut encoder = Self::open(card, size, bps)?.tested()?;
+            let mut encoder = Self::open(card.clone(), size, bps, true)?.tested()?;
+            if encoder.ltr && !super::super::selftest::repairs_or_say(&mut encoder) {
+                encoder = Self::open(card, size, bps, false)?.tested()?;
+            }
             encoder.key_next = true;
             Ok(encoder)
         }
 
-        fn open(card: gpu::Card, size: (u32, u32), bps: u32) -> Result<Self> {
+        fn open(card: gpu::Card, size: (u32, u32), bps: u32, want_ltr: bool) -> Result<Self> {
             let api = api()?;
             let name = format!("NVIDIA NVENC ({})", card.name);
             let device = Rc::new(Device::open(card)?);
@@ -403,7 +459,10 @@ mod session {
             };
             let mut encoder = std::ptr::null_mut();
             // SAFETY: the parameters and the out-pointer outlive the call.
-            check(unsafe { (api.open)(&raw mut open, &raw mut encoder) }, "cannot open the NVENC session")?;
+            check(
+                unsafe { (api.open)(&raw mut open, &raw mut encoder) },
+                "cannot open the NVENC session",
+            )?;
             // From here on the session is released if anything fails.
             let mut session = Session {
                 api,
@@ -412,7 +471,7 @@ mod session {
                 bitstream: std::ptr::null_mut(),
                 converter,
             };
-            let ltr = std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0");
+            let ltr = want_ltr && std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0");
             let mut preset = sys::NV_ENC_PRESET_CONFIG {
                 version: sys::NV_ENC_PRESET_CONFIG_VER,
                 presetCfg: sys::NV_ENC_CONFIG {
@@ -459,7 +518,10 @@ mod session {
                     ..sys::NV_ENC_REGISTER_RESOURCE::default()
                 };
                 // SAFETY: a live session and texture.
-                check(unsafe { (api.register)(encoder, &raw mut register) }, "NVENC cannot take the NV12 texture")?;
+                check(
+                    unsafe { (api.register)(encoder, &raw mut register) },
+                    "NVENC cannot take the NV12 texture",
+                )?;
                 session.registered.push(register.registeredResource);
             }
             let mut buffer = sys::NV_ENC_CREATE_BITSTREAM_BUFFER {
@@ -467,7 +529,10 @@ mod session {
                 ..sys::NV_ENC_CREATE_BITSTREAM_BUFFER::default()
             };
             // SAFETY: a live session.
-            check(unsafe { (api.create_bitstream)(encoder, &raw mut buffer) }, "NVENC has no room for the stream")?;
+            check(
+                unsafe { (api.create_bitstream)(encoder, &raw mut buffer) },
+                "NVENC has no room for the stream",
+            )?;
             session.bitstream = buffer.bitstreamBuffer;
             tracing::debug!(encoder = %name, ltr, "NVIDIA encoder set up");
             Ok(Self {
@@ -508,8 +573,12 @@ mod session {
         }
 
         fn last_error(&self) -> String {
-            let Some(session) = &self.session else { return String::new() };
-            let Some(last) = session.api.last_error else { return String::new() };
+            let Some(session) = &self.session else {
+                return String::new();
+            };
+            let Some(last) = session.api.last_error else {
+                return String::new();
+            };
             // SAFETY: a live session; the text is NVIDIA's, kept by the session.
             unsafe {
                 let text = last(session.encoder);
@@ -540,7 +609,9 @@ mod session {
         }
 
         fn set_bitrate(&mut self, bps: u32) -> bool {
-            let Some(session) = &self.session else { return false };
+            let Some(session) = &self.session else {
+                return false;
+            };
             rate(&mut self.config, bps);
             let mut again = sys::NV_ENC_RECONFIGURE_PARAMS {
                 version: sys::NV_ENC_RECONFIGURE_PARAMS_VER,
@@ -578,7 +649,10 @@ mod session {
                 ..sys::NV_ENC_MAP_INPUT_RESOURCE::default()
             };
             // SAFETY: a live session and a texture it registered.
-            check(unsafe { (api.map)(session.encoder, &raw mut map) }, "NVENC cannot use the picture")?;
+            check(
+                unsafe { (api.map)(session.encoder, &raw mut map) },
+                "NVENC cannot use the picture",
+            )?;
             let mapped = map.mappedResource;
             let mut picture = sys::NV_ENC_PIC_PARAMS {
                 version: sys::NV_ENC_PIC_PARAMS_VER,
@@ -598,8 +672,16 @@ mod session {
             // SAFETY: the codec parameters are a union; this one is H.264's.
             unsafe {
                 let h264 = &mut picture.codecPicParams.h264PicParams;
-                set_bits(&mut h264.bits1, sys::NV_ENC_PIC_PARAMS_H264_ltrMarkFrame, u32::from(mark));
-                set_bits(&mut h264.bits1, sys::NV_ENC_PIC_PARAMS_H264_ltrUseFrames, u32::from(refer));
+                set_bits(
+                    &mut h264.bits1,
+                    sys::NV_ENC_PIC_PARAMS_H264_ltrMarkFrame,
+                    u32::from(mark),
+                );
+                set_bits(
+                    &mut h264.bits1,
+                    sys::NV_ENC_PIC_PARAMS_H264_ltrUseFrames,
+                    u32::from(refer),
+                );
                 h264.ltrMarkFrameIdx = mark_slot;
                 h264.ltrUseFrameBitmap = refer_slots;
             }
@@ -610,7 +692,7 @@ mod session {
             self.pictures += 1;
             if status != sys::NV_ENC_SUCCESS {
                 let detail = self.last_error();
-                bail!("{}{detail}", check(status, "NVENC refuses the picture").unwrap_err());
+                bail!("{}{detail}", failed(status, "NVENC refuses the picture"));
             }
             let session = self.session.as_ref().context("the encoder is closed")?;
             let mut lock = sys::NV_ENC_LOCK_BITSTREAM {
@@ -620,10 +702,16 @@ mod session {
             };
             // SAFETY: a live session and its stream buffer; the driver keeps
             // the bytes until the unlock.
-            check(unsafe { (api.lock)(session.encoder, &raw mut lock) }, "cannot take the encoded picture")?;
+            check(
+                unsafe { (api.lock)(session.encoder, &raw mut lock) },
+                "cannot take the encoded picture",
+            )?;
             // SAFETY: the buffer holds `bitstreamSizeInBytes` bytes while locked.
             let bytes = unsafe {
-                std::slice::from_raw_parts(lock.bitstreamBufferPtr.cast::<u8>(), lock.bitstreamSizeInBytes as usize)
+                std::slice::from_raw_parts(
+                    lock.bitstreamBufferPtr.cast::<u8>(),
+                    lock.bitstreamSizeInBytes as usize,
+                )
             }
             .to_vec();
             let kind = lock.pictureType;
@@ -640,7 +728,11 @@ mod session {
             if is_key && !h264::kinds(&stream).any(|kind| kind == h264::SPS) {
                 bail!("a key picture comes without its sequence header");
             }
-            let stream = if is_key { h264::allow_frame_num_gaps(stream) } else { stream };
+            let stream = if is_key {
+                h264::allow_frame_num_gaps(stream)
+            } else {
+                stream
+            };
             Ok((stream, is_key))
         }
     }
@@ -690,8 +782,14 @@ mod tests {
         // Each picture predicted from the one before; nothing held back.
         assert_eq!(config.frameIntervalP, 1);
         assert_eq!(config.rcParams.lookaheadDepth, 0);
-        assert_eq!(get_bits(config.rcParams.bits1, sys::NV_ENC_RC_PARAMS_enableLookahead), 0);
-        assert_eq!(get_bits(config.rcParams.bits1, sys::NV_ENC_RC_PARAMS_zeroReorderDelay), 1);
+        assert_eq!(
+            get_bits(config.rcParams.bits1, sys::NV_ENC_RC_PARAMS_enableLookahead),
+            0
+        );
+        assert_eq!(
+            get_bits(config.rcParams.bits1, sys::NV_ENC_RC_PARAMS_zeroReorderDelay),
+            1
+        );
         assert_eq!(config.rcParams.multiPass, sys::NV_ENC_MULTI_PASS_DISABLED);
         assert_eq!(config.profileGUID, sys::NV_ENC_H264_PROFILE_BASELINE_GUID);
         assert_eq!(config.gopLength, KEY_EVERY_FRAMES);
@@ -706,7 +804,10 @@ mod tests {
         assert_eq!(h264.idrPeriod, KEY_EVERY_FRAMES);
         assert_eq!(get_bits(h264.bits1, sys::NV_ENC_CONFIG_H264_repeatSPSPPS), 1);
         assert_eq!(get_bits(h264.bits1, sys::NV_ENC_CONFIG_H264_outputAUD), 0);
-        assert_eq!(get_bits(h264.bits1, sys::NV_ENC_CONFIG_H264_enableIntraRefresh), 0);
+        assert_eq!(
+            get_bits(h264.bits1, sys::NV_ENC_CONFIG_H264_enableIntraRefresh),
+            0
+        );
         assert_eq!(h264.sliceMode, 0);
         assert_eq!(h264.chromaFormatIDC, 1);
     }
@@ -779,7 +880,10 @@ mod tests {
     #[test]
     fn statuses_have_names_and_advice() {
         assert_eq!(status_name(0), "NV_ENC_SUCCESS");
-        assert_eq!(status_name(sys::NV_ENC_ERR_INVALID_VERSION), "NV_ENC_ERR_INVALID_VERSION");
+        assert_eq!(
+            status_name(sys::NV_ENC_ERR_INVALID_VERSION),
+            "NV_ENC_ERR_INVALID_VERSION"
+        );
         assert_eq!(status_name(9999), "an unknown NVENC status");
         assert!(status_advice(sys::NV_ENC_ERR_INVALID_VERSION).is_some_and(|text| text.contains("driver")));
         assert!(status_advice(sys::NV_ENC_ERR_NO_ENCODE_DEVICE).is_some());
@@ -802,7 +906,7 @@ mod tests {
 
     #[test]
     fn the_api_version_is_the_headers() {
-        assert_eq!(sys::NVENCAPI_VERSION, 11 | (1 << 24));
+        assert_eq!(sys::NVENCAPI_VERSION, 0x0100_000b);
         assert_eq!(API_VERSION, 0xB1);
     }
 }
