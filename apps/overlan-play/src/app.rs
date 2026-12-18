@@ -897,7 +897,10 @@ impl App {
         match self.rate_watch.look(runs, audio_frames, fps, rate) {
             RateVerdict::Waiting | RateVerdict::Fine => {}
             RateVerdict::Doubled => {
-                tracing::info!(fps, "the core makes sound for half the frame rate it reports; pacing by the sound");
+                tracing::info!(
+                    fps,
+                    "the core makes sound for half the frame rate it reports; pacing by the sound"
+                );
                 self.fix_timing();
             }
         }

@@ -77,7 +77,8 @@ fn store(cell: &Cell, samples: &[f32]) {
     for (i, sample) in samples.iter().enumerate() {
         tap.data[write.wrapping_add(i) & (CAPACITY - 1)].store(sample.to_bits(), Ordering::Relaxed);
     }
-    tap.write.store(write.wrapping_add(samples.len()), Ordering::Release);
+    tap.write
+        .store(write.wrapping_add(samples.len()), Ordering::Release);
 }
 
 fn writer(cell: &'static Cell, mut file: File) {

@@ -95,7 +95,11 @@ impl Jitter {
             Some((s, least)) if *s == second => *least = least.min(late),
             _ => {
                 self.least.push_back((second, late));
-                while self.least.front().is_some_and(|&(s, _)| s + REFERENCE_SECS < second) {
+                while self
+                    .least
+                    .front()
+                    .is_some_and(|&(s, _)| s + REFERENCE_SECS < second)
+                {
                     self.least.pop_front();
                 }
             }
@@ -107,7 +111,7 @@ impl Jitter {
             let gone = now.duration_since(last).as_secs_f64();
             let keep = (-gone * std::f64::consts::LN_2 / HALF_LIFE_SECS).exp();
             self.weight *= keep;
-            for bin in self.bins.iter_mut() {
+            for bin in &mut *self.bins {
                 *bin *= keep;
             }
         }
@@ -143,7 +147,7 @@ impl Jitter {
                 return ms as f64 + 1.0;
             }
         }
-        BINS as f64
+        f64::from(u8::try_from(BINS).unwrap_or(u8::MAX))
     }
 }
 
@@ -161,14 +165,24 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn unit(&mut self) -> f64 {
-            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
         }
     }
 
     /// Feeds `secs` seconds of 5 ms blocks, each late by `delay(second, i)`
     /// ms (the network's delay), sent in bursts of `burst` blocks.
-    fn feed(jitter: &mut Jitter, start: Instant, from: f64, secs: f64, burst: usize, mut delay: impl FnMut(f64) -> f64) {
+    fn feed(
+        jitter: &mut Jitter,
+        start: Instant,
+        from: f64,
+        secs: f64,
+        burst: usize,
+        mut delay: impl FnMut(f64) -> f64,
+    ) {
         let blocks = (secs * 200.0) as usize;
         let mut sent = 0.0;
         let mut i = 0;
@@ -249,6 +263,83 @@ mod tests {
         assert!(need < 15.0, "{need}");
     }
 
+    /// Sound the device holds ahead of the speakers, which a late block can still use.
+    const DEVICE_CUSHION_MS: f64 = 6.0;
+
+    /// A game that sends 16.7 ms of sound per frame in three blocks, over a
+    /// link that delays each by `30 + 0..spread` ms (in order), into the queue
+    /// the controller steers: returns (breaks after 12 s, mean queue in ms
+    /// after 12 s).
+    fn simulate_link(spread: f64, seconds: u64, seed: u64) -> (u32, f64) {
+        use super::super::rate::RateControl;
+        let mut rng = Lcg(seed);
+        let start = Instant::now();
+        // (arrival ms, block ms)
+        let mut arrivals: Vec<(f64, f64)> = Vec::new();
+        let mut last = 0.0f64;
+        let mut frame = 0.0;
+        while frame < seconds as f64 * 1000.0 {
+            for block in [5.0, 5.0, 16.667 - 10.0] {
+                let at = (frame + 16.667 + 30.0 + rng.unit() * spread).max(last);
+                last = at;
+                arrivals.push((at, block));
+            }
+            frame += 16.667;
+        }
+        let mut jitter = Jitter::default();
+        let mut control = RateControl::default();
+        control.set_floor(2.0);
+        let (mut queue, mut playing, mut breaks) = (0.0f64, false, 0u32);
+        let (mut sum, mut n) = (0.0, 0u32);
+        let mut next = 0;
+        for ms in 0..seconds * 1000 {
+            #[allow(clippy::cast_precision_loss)]
+            let t = ms as f64;
+            while next < arrivals.len() && arrivals[next].0 <= t {
+                let (_, block) = arrivals[next];
+                next += 1;
+                let now = start + Duration::from_secs_f64(t / 1000.0);
+                let late = jitter.observe(now, block);
+                control.set_live_need(jitter.need_ms());
+                let steer = control.steer(queue + late, 0.0, block);
+                queue += block / steer.bend;
+                if !playing && queue >= jitter.need_ms() / 2.0 + 3.0 + block {
+                    playing = true;
+                }
+            }
+            if playing {
+                queue -= 1.0;
+                // (The device holds a few milliseconds more than the queue.)
+                if queue <= -DEVICE_CUSHION_MS {
+                    queue = 0.0;
+                    playing = false;
+                    if ms > 12_000 {
+                        breaks += 1;
+                    }
+                }
+            }
+            if ms > 12_000 {
+                sum += queue;
+                n += 1;
+            }
+        }
+        (breaks, sum / f64::from(n.max(1)))
+    }
+
+    #[test]
+    fn a_jittery_stream_plays_without_breaks_at_a_queue_that_follows_the_jitter() {
+        let (breaks, calm) = simulate_link(2.0, 40, 11);
+        assert_eq!(breaks, 0, "a calm link");
+        assert!(calm < 30.0, "{calm}");
+        for seed in [1, 2, 3] {
+            let (breaks, rough) = simulate_link(25.0, 40, seed);
+            assert!(breaks <= 1, "a rough link broke {breaks} times");
+            assert!(
+                rough > calm + 5.0 && rough < 70.0,
+                "queue {rough} ms against {calm} ms calm"
+            );
+        }
+    }
     #[test]
     fn restarting_forgets_the_reference() {
         let mut jitter = Jitter::default();
