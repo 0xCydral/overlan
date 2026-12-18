@@ -33,15 +33,13 @@ impl SeatInput {
         if rising != 0 {
             self.pressed |= rising;
             self.first_press.get_or_insert(stamp);
-            for bit in 0..16 {
-                if rising & (1 << bit) != 0 {
-                    self.release_stamps[bit] = None;
-                }
-            }
         }
-        for bit in 0..16 {
-            if falling & (1 << bit) != 0 {
-                self.release_stamps[bit] = Some(stamp);
+        for (bit, released) in self.release_stamps.iter_mut().enumerate() {
+            let mask = 1 << bit;
+            if rising & mask != 0 {
+                *released = None;
+            } else if falling & mask != 0 {
+                *released = Some(stamp);
             }
         }
         if pad != self.latest {
