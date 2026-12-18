@@ -16,6 +16,7 @@
     windows_subsystem = "windows"
 )]
 
+mod adhoc;
 mod app;
 mod audio;
 mod bot;
@@ -50,7 +51,7 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use winit::event_loop::EventLoop;
 
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -58,7 +59,7 @@ use overlan_lobby::{Joiner, Listener, Mode, Refusal, Room, Seat, Table};
 
 use crate::cli::Args;
 use crate::libretro::{Core, SystemAvInfo, host, netpacket, pair};
-use crate::session::{Link, Lobby, Rollback, Session, SyncTest};
+use crate::session::{Lan, Link, Lobby, Rollback, Session, SyncTest};
 use crate::settings::Settings;
 use crate::share::{ShareHost, ShareViewer};
 
@@ -243,11 +244,22 @@ fn run(args: &Args) -> Result<()> {
             options.extend(seat.options.clone());
         }
     }
+    // An ad hoc game finds the others through the host.
+    let network = ad_hoc_address(args, joined.as_ref());
+    if let Some(server) = network {
+        let player = joined.as_ref().map_or(1, |(_, (seat, _))| seat.player);
+        options.extend(adhoc::options(server, player, joined.is_none()));
+    }
     if let Some(script) = &args.pair_test {
         return pairtest::run(core_path, game, &system_dir, &save_dir, options, script);
     }
     host::reset(&system_dir, &save_dir, &player_name(args), options);
-    let mut core = Core::load(core_path, game, args.console.as_deref())?;
+    let mut core = Core::load(
+        core_path,
+        game,
+        args.console.as_deref(),
+        args.address.and_then(v4).filter(|_| network.is_some()),
+    )?;
     if let Some(script) = &args.lag_test {
         let label = game
             .file_stem()
@@ -357,6 +369,7 @@ fn guest_session(
             bail!(overlan_lobby::Error::Refused(Refusal::Version))
         }
         Mode::Link => Session::Link(Link::join(stream, &player_name(args), &seat.host_name)?),
+        Mode::Lan => Session::Lan(Lan::guest(stream, seat.player)?),
         Mode::Share => bail!("a shared screen is watched without a core"),
     })
 }
@@ -401,7 +414,7 @@ fn host_session(
     let mode = if paired { Mode::Rollback } else { mode };
     let seats = match mode {
         Mode::Link => 1,
-        Mode::Rollback | Mode::Share => args.players.saturating_sub(1).max(1),
+        Mode::Rollback | Mode::Share | Mode::Lan => args.players.saturating_sub(1).max(1),
     };
     let table = Table {
         title,
@@ -430,6 +443,7 @@ fn host_session(
             ))
         }
         Mode::Link => Session::Link(Link::host(open(table)?, &name)?),
+        Mode::Lan => Session::Lan(Lan::host(open(table)?, &name)),
         Mode::Share => Session::Share(Box::new(ShareHost::start(
             open(table)?,
             args.udp_port,
@@ -437,4 +451,26 @@ fn host_session(
             &name,
         )?)),
     })
+}
+
+/// The address of the host's ad hoc server, when this game plays ad hoc:
+/// the friend's room for a guest, this PC's own address for the host (the
+/// PC itself, when it has none, so a test works without Overlan).
+fn ad_hoc_address(args: &Args, joined: Option<&(SocketAddr, (Seat, TcpStream))>) -> Option<Ipv4Addr> {
+    match joined {
+        Some((room, (seat, _))) if seat.mode == Mode::Lan => v4(room.ip()),
+        Some(_) => None,
+        None if args.host && args.mode.map(Mode::from) == Some(Mode::Lan) => {
+            Some(args.address.and_then(v4).unwrap_or(Ipv4Addr::LOCALHOST))
+        }
+        None => None,
+    }
+}
+
+/// `ip` as an IPv4 address (the ad hoc network has no IPv6).
+fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
 }

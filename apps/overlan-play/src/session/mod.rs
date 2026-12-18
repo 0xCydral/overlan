@@ -1,6 +1,7 @@
 //! How a game is played: alone, with rollback netplay (after a waiting
 //! room), over an emulated link cable, or on a shared screen.
 
+mod lan;
 mod link;
 mod lobby;
 mod netsim;
@@ -15,6 +16,7 @@ use crate::nerd::Insight;
 use crate::pad::Pad;
 use crate::share::{ShareHost, ShareViewer};
 
+pub(crate) use self::lan::Lan;
 pub(crate) use self::link::Link;
 pub(crate) use self::lobby::Lobby;
 pub(crate) use self::rollback::{DEFAULT_DELAY, Rollback, SyncTest, checksum};
@@ -96,6 +98,8 @@ pub(crate) enum Session {
     Lobby(Box<Lobby>),
     Rollback(Box<Rollback>),
     Link(Link),
+    /// Ad hoc play: every PC runs its own console, the core talks to the others.
+    Lan(Lan),
     /// Determinism self-check of the core (no network).
     SyncTest(Box<SyncTest>),
     /// Sharing the screen.
@@ -147,6 +151,15 @@ impl Session {
                 link.step(core, local);
                 Ok(1)
             }
+            Self::Lan(lan) => {
+                lan.step();
+                host::with(|h| {
+                    h.inputs = [Pad::default(); host::MAX_PORTS];
+                    h.inputs[0] = local;
+                });
+                core.run();
+                Ok(1)
+            }
         }
     }
 
@@ -179,7 +192,7 @@ impl Session {
             Self::Link(link) => link.report_speed(fps, nominal),
             Self::Share(share) => share.report_speed(fps, nominal),
             Self::View(viewer) => viewer.report_speed(fps),
-            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => {}
+            Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => {}
         }
     }
 
@@ -190,7 +203,7 @@ impl Session {
             Self::Link(link) => link.speeds(),
             Self::Share(share) => share.speeds(),
             Self::View(viewer) => viewer.speeds(),
-            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Vec::new(),
+            Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => Vec::new(),
         }
     }
 
@@ -201,7 +214,7 @@ impl Session {
             Self::Link(link) => link.insight(),
             Self::Share(share) => share.insight(),
             Self::View(viewer) => viewer.insight(),
-            Self::Solo | Self::Lobby(_) | Self::SyncTest(_) => Insight::default(),
+            Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => Insight::default(),
         }
     }
 
@@ -211,6 +224,7 @@ impl Session {
             Self::Lobby(lobby) => lobby.status(),
             Self::Rollback(rollback) => rollback.status(),
             Self::Link(link) => link.status(),
+            Self::Lan(lan) => lan.status(),
             Self::SyncTest(test) => test.status(),
             Self::Share(share) => share.status(),
             Self::View(viewer) => viewer.status(),
@@ -221,6 +235,7 @@ impl Session {
     pub(crate) fn players(&self) -> Vec<PlayerView> {
         match self {
             Self::Lobby(lobby) => lobby.players(),
+            Self::Lan(lan) => lan.players(),
             Self::Rollback(rollback) => rollback.players(),
             Self::Share(share) => share.players(),
             Self::View(viewer) => viewer.players(),
@@ -232,6 +247,7 @@ impl Session {
     pub(crate) fn take_news(&mut self) -> Vec<News> {
         match self {
             Self::Lobby(lobby) => lobby.take_news(),
+            Self::Lan(lan) => lan.take_news(),
             Self::Rollback(rollback) => rollback.take_news(),
             Self::Share(share) => share.take_news(),
             Self::View(viewer) => viewer.take_news(),
@@ -260,6 +276,7 @@ impl Session {
             Self::Solo
             | Self::Lobby(_)
             | Self::Link(_)
+            | Self::Lan(_)
             | Self::SyncTest(_)
             | Self::Share(_)
             | Self::View(_) => 1.0,

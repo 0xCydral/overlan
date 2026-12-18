@@ -24,6 +24,22 @@ use anyhow::{Result, bail};
 /// the library is loaded.
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub(super) unsafe fn redirect(inside: *const c_void, name: &str, with: *const c_void) -> Result<usize> {
+    // SAFETY: as for this function.
+    unsafe { redirect_by(inside, &Import::Name(name.as_bytes()), with) }
+}
+
+/// An import to look for.
+#[cfg(all(windows, target_pointer_width = "64"))]
+enum Import<'a> {
+    Name(&'a [u8]),
+    /// An ordinal of a library (compared without regard to case).
+    Ordinal(&'a str, u16),
+}
+
+/// # Safety
+/// As for [`redirect`].
+#[cfg(all(windows, target_pointer_width = "64"))]
+unsafe fn redirect_by(inside: *const c_void, wanted: &Import<'_>, with: *const c_void) -> Result<usize> {
     const FROM_ADDRESS: u32 = 0x4;
     const UNCHANGED_REFCOUNT: u32 = 0x2;
     #[link(name = "kernel32")]
@@ -38,7 +54,33 @@ pub(super) unsafe fn redirect(inside: *const c_void, name: &str, with: *const c_
         "no library contains this address"
     );
     // SAFETY: a loaded module is a mapped PE image starting at its handle.
-    unsafe { redirect_in(module, name.as_bytes(), with) }
+    unsafe { redirect_in(module, wanted, with) }
+}
+
+/// Like [`redirect`], for an import by ordinal: `ordinal` of `library`. MinGW
+/// builds import some `ws2_32` functions (such as `bind`) this way.
+///
+/// # Safety
+/// As for [`redirect`].
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub(super) unsafe fn redirect_ordinal(
+    inside: *const c_void,
+    library: &str,
+    ordinal: u16,
+    with: *const c_void,
+) -> Result<usize> {
+    // SAFETY: as for `redirect`.
+    unsafe { redirect_by(inside, &Import::Ordinal(library, ordinal), with) }
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+pub(super) unsafe fn redirect_ordinal(
+    _inside: *const c_void,
+    _library: &str,
+    _ordinal: u16,
+    _with: *const c_void,
+) -> Result<usize> {
+    bail!("only supported on 64-bit Windows")
 }
 
 #[cfg(not(all(windows, target_pointer_width = "64")))]
@@ -51,7 +93,7 @@ pub(super) unsafe fn redirect(_inside: *const c_void, _name: &str, _with: *const
 /// # Safety
 /// `base` must be the start of a mapped 64-bit PE image.
 #[cfg(all(windows, target_pointer_width = "64"))]
-unsafe fn redirect_in(base: *mut u8, name: &[u8], with: *const c_void) -> Result<usize> {
+unsafe fn redirect_in(base: *mut u8, wanted: &Import<'_>, with: *const c_void) -> Result<usize> {
     let read_u16 = |offset: usize| -> u16 {
         // SAFETY: offsets come from the image's own headers.
         unsafe { base.add(offset).cast::<u16>().read_unaligned() }
@@ -87,18 +129,26 @@ unsafe fn redirect_in(base: *mut u8, name: &[u8], with: *const c_void) -> Result
                     break;
                 }
                 // High bit: imported by ordinal, no name.
-                if entry & (1 << 63) == 0 {
+                let wanted_here = if entry & (1 << 63) == 0 {
                     // Hint (u16) then the NUL-terminated name.
                     #[allow(clippy::cast_possible_truncation)] // an RVA
                     // SAFETY: the name entry lies within the image.
                     let imported = unsafe { CStr::from_ptr(base.add(entry as usize + 2).cast()) };
-                    if imported.to_bytes() == name {
-                        #[allow(clippy::cast_ptr_alignment)] // table entries are 8-byte aligned
-                        let slot_address = base.wrapping_add(table + slot * 8).cast::<usize>();
-                        // SAFETY: the address table entry belongs to the image.
-                        unsafe { patch(slot_address, with as usize)? }
-                        changed += 1;
-                    }
+                    matches!(wanted, Import::Name(name) if imported.to_bytes() == *name)
+                } else if let Import::Ordinal(library, ordinal) = wanted {
+                    // SAFETY: the library name of a descriptor is a NUL-terminated string in the image.
+                    let from = unsafe { CStr::from_ptr(base.add(read_u32(descriptor + 12) as usize).cast()) };
+                    from.to_bytes().eq_ignore_ascii_case(library.as_bytes())
+                        && entry & 0xFFFF == u64::from(*ordinal)
+                } else {
+                    false
+                };
+                if wanted_here {
+                    #[allow(clippy::cast_ptr_alignment)] // table entries are 8-byte aligned
+                    let slot_address = base.wrapping_add(table + slot * 8).cast::<usize>();
+                    // SAFETY: the address table entry belongs to the image.
+                    unsafe { patch(slot_address, with as usize)? }
+                    changed += 1;
                 }
                 slot += 1;
             }

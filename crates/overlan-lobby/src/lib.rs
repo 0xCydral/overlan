@@ -70,6 +70,11 @@ pub enum Mode {
     /// Only the host runs the game; guests see its picture, hear its sound
     /// and play with their own controller (UDP). Guests need no copy.
     Share,
+    /// Every player runs their own game, and the game's own network play
+    /// (the PSP's ad hoc mode) goes over the Overlan network; the room only
+    /// tells who is playing. Rooms of this mode are new: an older player
+    /// cannot read their offer.
+    Lan,
 }
 
 impl Mode {
@@ -472,9 +477,13 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Sender<Guest>) -> Resul
         Request::Join { game, .. } if table.mode.needs_game() && game != table.game => Answer::Refused {
             reason: Refusal::DifferentGame,
         },
-        Request::Join { core, .. } if table.mode == Mode::Rollback && core != table.core => Answer::Refused {
-            reason: Refusal::DifferentCore,
-        },
+        Request::Join { core, .. }
+            if matches!(table.mode, Mode::Rollback | Mode::Lan) && core != table.core =>
+        {
+            Answer::Refused {
+                reason: Refusal::DifferentCore,
+            }
+        }
         Request::Join { .. } if started => Answer::Refused {
             reason: Refusal::Started,
         },
@@ -1076,6 +1085,14 @@ mod tests {
         // The link cable only needs the same game: each side runs its own.
         let link = Room::open(0, table(Mode::Link))?;
         assert!(join(local(&link), who("aa", "dd", 1), Duration::ZERO).is_ok());
+        // The ad hoc server and the game's network play are the core's: the
+        // same one on every PC.
+        let lan = Room::open(0, table(Mode::Lan))?;
+        assert!(matches!(
+            join(local(&lan), who("aa", "dd", 1), Duration::ZERO),
+            Err(Error::Refused(Refusal::DifferentCore))
+        ));
+        assert!(join(local(&lan), who("aa", "cc", 1), Duration::ZERO).is_ok());
         Ok(())
     }
 
