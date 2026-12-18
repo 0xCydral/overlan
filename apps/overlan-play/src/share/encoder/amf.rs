@@ -46,7 +46,6 @@ const HEADER_VERSION: u64 = (1 << 48) | (5 << 32) | (3 << 16);
 /// for the version they are asked, and every call used here is in 1.4.
 const OLDEST_VERSION: u64 = (1 << 48) | (4 << 32);
 
-const MEMORY_DX11: i32 = 3;
 const SURFACE_NV12: i32 = 1;
 const DX11_0: i32 = 110;
 const DATA_BUFFER: i32 = 0;
@@ -102,6 +101,7 @@ impl Variant {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::cast_possible_wrap)] // the bits are what is stored
     fn as_int(&self) -> Option<i64> {
         (self.kind == VARIANT_INT64).then_some(self.value[0] as i64)
@@ -402,7 +402,7 @@ fn settings(bps: u32) -> Vec<(&'static str, Variant)> {
     vec![
         // Usage resets the rest, so it goes first.
         ("Usage", Variant::int(1)),             // ultra low latency
-        ("QualityPreset", Variant::int(0)),     // balanced
+        ("QualityPreset", Variant::int(std::env::var("OVERLAN_PLAY_AMF_PRESET").ok().and_then(|v| v.parse().ok()).unwrap_or(0))),
         ("RateControlMethod", Variant::int(1)), // constant bit rate
         ("TargetBitrate", Variant::int(rate)),
         ("PeakBitrate", Variant::int(rate)),
