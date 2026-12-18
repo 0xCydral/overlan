@@ -130,7 +130,7 @@ the overlay says "Waiting for Akira..." with a countdown. The host decides:
 Start (or two minutes without them) goes on without the player, whose seat
 then gets neutral input (a `Left` notice, as before); otherwise the game keeps
 waiting. A room in a game that can go on from a state keeps the leaver's seat
-for five minutes for the same address and accepts joiners while it runs.
+for five minutes for the same player (see "A viewer's connection drops" for how players are told apart) and accepts joiners while it runs.
 
 When somebody comes back (the app joins again, or their own window retries
 every 2 s for 150 s after losing the game) the host saves a state, zlib
@@ -158,7 +158,7 @@ keeps the history of controller assignments (`Ports`), maps the inputs through
 it, and rewinds it with the game on a rollback. In screen share the host maps
 each viewer's pad to the port it was given (a viewer is only told, with
 `seats` at frame 0, if it announced `CAP_REJOIN`). A viewer that leaves has
-its seat and controller kept for five minutes for its address.
+its seat and controller kept for five minutes for that player.
 
 Measured on one PC (release build, zlib fast level, state half random bytes):
 1 MB packs in 5 ms (to 312 KB), 4 MB in 18 ms, 16 MB in 73 ms, 64 MB in 280 ms;
@@ -245,6 +245,38 @@ for 60 s. Viewers that did not announce the capability (v0.14.x) never move.
 Controller ports follow the highest seat taken (multitaps plug in when a
 third player joins). Viewers leave as soon as their seat connection
 closes.
+
+#### A viewer's connection drops
+
+A dropped connection is not the end of the game. The host drops a viewer
+that sent nothing for 10 s (and closes its seat connection), but keeps the
+seat and the controller for five minutes, and its buttons read as released
+after 2 s of silence. The seat is kept for the player, not for an address:
+`Join` carries a random token that a player's Overlan Play makes up when it
+starts (older versions send none), and the room gives a returning player the
+seat kept for their token, else the one kept for their address and name, so
+friends who reach the host from one address (a shared connection, two copies
+on one PC) never take each other's seats. A viewer whose old connection the
+host has not noticed losing yet is handed its own seat again by token.
+
+A viewer that is not heard from for 10 s, or whose seat connection closes,
+shows "Reconnecting..." instead of "the host left" and tries to take its
+seat again every half second for 150 s (a room that refuses the connection
+three times in a row has no host any more, which ends it). When the host is
+heard again after 2 s or more of silence, the viewer drops what it was
+assembling and asks for a key picture at once, and its sound queue starts
+over by itself (a push after a pause of 250 ms does). A host that ends the
+game sends `End` over every seat before closing it, which a viewer reads as
+the real end; a viewer that closes its window says `Bye` and closes its
+seat, which the host takes as leaving at once. Older viewers read `End` as
+the connection closing, as they always did, and older hosts end with no `End`
+(a viewer then finds the room refusing connections for about 6 s).
+
+The test hook `OVERLAN_PLAY_TEST_NET=delay_ms[,jitter_ms[,loss_percent[,outage_from_s,outage_for_s]]]`
+covers the shared screen's sockets as well as the rollback game's. The outage
+cuts everything the PC sends or receives over UDP, and its seat reconnection
+attempts, from that second (counting from the first use of the hook) for that
+long.
 
 Packets (version 3): `"OS" | version | kind`, then per kind: video (frame,
 index, count, parity group, flags: key, resent, recovery and lower stream, width, height, aspect

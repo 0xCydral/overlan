@@ -29,9 +29,12 @@ use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
 use crate::nerd::{Insight, Kind, Peer, Watching};
 use crate::pad::Pad;
+use crate::session::netsim::Udp;
 use crate::session::speed::{Rates, SpeedView};
-use crate::session::{News, PlayerView, Signal, Status};
+use crate::session::{News, PlayerView, RECONNECT_FOR, Reconnect, Rejoiner, Signal, Status};
 
+/// A viewer that lost the game tries to take its seat again this often.
+const TRY_AGAIN_EVERY: Duration = Duration::from_millis(500);
 /// Announce ourselves this often (keeps the host's seat and NAT mapping).
 const HELLO_EVERY: Duration = Duration::from_secs(1);
 /// Ask for a key frame at most this often.
@@ -137,7 +140,7 @@ impl QualityView {
 
 /// Watching a shared game.
 pub(crate) struct ShareViewer {
-    socket: UdpSocket,
+    socket: Udp,
     host: SocketAddr,
     inbox: Arc<Mutex<Inbox>>,
     stop: Arc<AtomicBool>,
@@ -151,7 +154,16 @@ pub(crate) struct ShareViewer {
     status: Status,
     /// The seat in the host's room: closes when the host stops sharing.
     seat: Option<Listener>,
+    /// The seat closed (the host dropped this viewer, or the network did).
+    seat_lost: bool,
+    /// How to take a seat again after a drop, and the try in progress.
+    who: Rejoiner,
+    again: Option<Reconnect>,
+    /// The shared game ended for good (the host left or never came back).
     host_gone: bool,
+    /// When the connection came back last (how long it has been quiet is
+    /// counted from the later of this and the last packet).
+    back: Instant,
     /// The host's name, this player's and their number.
     names: (String, String, u8),
     /// The controller port this viewer plays on (`None`: only watching).
@@ -202,12 +214,19 @@ fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
 
 impl ShareViewer {
     /// Watches the game shared from `host`, receiving on UDP `port`;
-    /// `seat` is the connection of the seat taken in the host's room.
-    pub(crate) fn start(host: SocketAddr, port: u16, seat: std::net::TcpStream) -> Result<Self> {
+    /// `seat` is the connection of the seat taken in the host's room; `who`
+    /// is how to take one again when the connection drops.
+    pub(crate) fn start(
+        host: SocketAddr,
+        port: u16,
+        seat: std::net::TcpStream,
+        who: Rejoiner,
+    ) -> Result<Self> {
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("cannot use UDP port {port}"))?;
         super::roomy(&socket);
         crate::net_priority::mark_inputs(&socket);
+        let socket = Udp::new(socket);
         let receiving = socket.try_clone()?;
         receiving.set_read_timeout(Some(RECEIVE_WAIT))?;
         tracing::info!(%host, port, "watching a shared game");
@@ -245,7 +264,11 @@ impl ShareViewer {
             seat: Listener::new(seat)
                 .map_err(|error| tracing::warn!(%error, "cannot keep the seat"))
                 .ok(),
+            seat_lost: false,
+            who,
+            again: None,
             host_gone: false,
+            back: Instant::now(),
             names: (String::new(), String::new(), 2),
             port: Some(1),
             changes: Vec::new(),
@@ -329,7 +352,7 @@ impl ShareViewer {
                 me: false,
                 signal: if self.host_gone {
                     Signal::Left
-                } else if self.status == Status::Unstable {
+                } else if self.status == Status::Unstable || self.again.is_some() {
                     Signal::Unstable
                 } else {
                     Signal::Good { ping_ms }
@@ -379,14 +402,27 @@ impl ShareViewer {
             self.send(&Packet::Hello { caps: self.caps });
         }
         self.watch_seat(now);
+        self.follow_reconnect(now);
         self.collect();
         let (last_packet, last_picture, ping_ms) = {
             let inbox = lock(&self.inbox);
             (inbox.last_packet, inbox.last_picture, inbox.ping_ms)
         };
-        let quiet = now.duration_since(last_packet.unwrap_or(self.started));
-        self.status = if self.host_gone || quiet >= QUIET_GONE {
+        let quiet = now.duration_since(last_packet.unwrap_or(self.started).max(self.back));
+        if !self.host_gone && self.again.is_none() && (self.seat_lost || quiet >= QUIET_GONE) {
+            tracing::warn!(
+                quiet_ms = quiet.as_millis(),
+                seat_lost = self.seat_lost,
+                "the shared game is out of reach: coming back"
+            );
+            self.again = Some(Reconnect::start(self.who.clone(), TRY_AGAIN_EVERY));
+        }
+        self.status = if self.host_gone {
             Status::HostLeft
+        } else if let Some(again) = &self.again {
+            Status::Reconnecting {
+                secs: u32::try_from(again.waited().as_secs()).unwrap_or(u32::MAX),
+            }
         } else if last_picture.is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE) {
             Status::Unstable
         } else if last_picture.is_some() {
@@ -450,10 +486,18 @@ impl ShareViewer {
         let mut moved = None;
         while let Some(heard) = seat.next() {
             match heard {
-                Heard::Gone => {
+                Heard::Notice(Notice::End) => {
                     tracing::info!("the host stopped sharing");
                     self.seat = None;
                     self.host_gone = true;
+                    return;
+                }
+                // The host drops a viewer it lost sight of, and a network that
+                // drops closes the seat as well: not the end of the game.
+                Heard::Gone => {
+                    tracing::info!("the seat closed");
+                    self.seat = None;
+                    self.seat_lost = true;
                     return;
                 }
                 Heard::Rates(rates) => {
@@ -470,6 +514,45 @@ impl ShareViewer {
         if let Some(ports) = moved {
             self.hear_ports(&ports);
         }
+    }
+
+    /// Takes the seat the host gave back after a drop, or gives up when the
+    /// host is not there any more.
+    fn follow_reconnect(&mut self, now: Instant) {
+        let Some(again) = &self.again else { return };
+        if again.room_closed() || again.waited() > RECONNECT_FOR {
+            tracing::info!("the host is gone for good");
+            self.host_gone = true;
+            self.again = None;
+            return;
+        }
+        let Some((seat, stream)) = again.seat() else {
+            return;
+        };
+        let listener = match Listener::new(stream) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(%error, "cannot keep the new seat");
+                return;
+            }
+        };
+        tracing::info!(
+            player = seat.player,
+            after_ms = again.waited().as_millis(),
+            "back in the shared game"
+        );
+        if seat.player != self.names.2 {
+            self.names.2 = seat.player;
+            self.port = Some(seat.player.saturating_sub(1));
+        }
+        self.seat = Some(listener);
+        self.seat_lost = false;
+        self.again = None;
+        self.back = now;
+        // Say we are here and ask for a picture without waiting for the
+        // next hello.
+        self.last_hello = None;
+        self.send(&Packet::KeyRequest);
     }
 
     /// The host moved controllers: where this viewer plays now.
@@ -558,7 +641,7 @@ impl Drop for ShareViewer {
 
 /// The receiving thread.
 struct Receiver {
-    socket: UdpSocket,
+    socket: Udp,
     host: SocketAddr,
     decoder: ViewerDecoder,
     repair: Repair,
@@ -599,6 +682,9 @@ struct Receiver {
     /// choice it is about.
     change: Option<Change>,
     change_seq: u8,
+    /// When the host was heard again after a long quiet (until the first
+    /// picture after it).
+    starting_over: Option<Instant>,
 }
 
 /// A change of quality, timed from the moment it was asked for.
@@ -778,7 +864,7 @@ impl Gaps {
 
 impl Receiver {
     fn new(
-        socket: UdpSocket,
+        socket: Udp,
         host: SocketAddr,
         decoder: ViewerDecoder,
         opus: Option<opus::Receiver>,
@@ -813,6 +899,7 @@ impl Receiver {
             prefer_sent: None,
             change: None,
             change_seq: 0,
+            starting_over: None,
             live: Live {
                 size: None,
                 since: now,
@@ -844,7 +931,13 @@ impl Receiver {
         let now = Instant::now();
         self.figures.bytes += datagram.len() as u64;
         self.totals.bytes += datagram.len() as u64;
-        lock(&self.inbox).last_packet = Some(now);
+        let before = lock(&self.inbox).last_packet.replace(now);
+        if let Some(quiet) = before
+            .map(|t| now.duration_since(t))
+            .filter(|q| *q >= QUIET_UNSTABLE)
+        {
+            self.start_over(quiet, now);
+        }
         match Packet::decode(datagram) {
             Some(Packet::Video { fragment, data }) => {
                 self.live.video_bytes += datagram.len() as u64;
@@ -912,6 +1005,24 @@ impl Receiver {
             }
             _ => {}
         }
+    }
+
+    /// The host is heard again after `quiet` of nothing: what was in flight
+    /// before is gone, so pictures start over from a key picture asked for
+    /// right now (the sound queue restarts by itself after such a pause).
+    fn start_over(&mut self, quiet: Duration, now: Instant) {
+        tracing::info!(
+            quiet_ms = quiet.as_millis(),
+            "the host is heard again: starting over from a key picture"
+        );
+        self.repair = Repair::default();
+        self.repair.set_recoverable(self.recovers());
+        self.broken = false;
+        self.recovering = None;
+        self.mark = None;
+        self.last_key_request = None;
+        self.starting_over = Some(now);
+        self.request_key(now);
     }
 
     /// Plays `sound` (interleaved stereo at `rate` Hz): straight into the
@@ -985,6 +1096,12 @@ impl Receiver {
             }
         }
         let Some(picture) = shown else { return };
+        if let Some(since) = self.starting_over.take() {
+            tracing::info!(
+                picture_ms = since.elapsed().as_millis(),
+                "share viewer: picture back"
+            );
+        }
         self.figures.shown += 1;
         self.totals.shown += 1;
         if self.totals.shown == 1 {

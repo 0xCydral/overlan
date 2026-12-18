@@ -25,9 +25,12 @@ use overlan_lobby::{CAP_REJOIN, Joiner, Notice, Outbox, Resume, Seat};
 pub(super) const PIECE: usize = 128 * 1024;
 
 /// How long a player who lost the game keeps trying to come back.
-pub(super) const RECONNECT_FOR: Duration = Duration::from_secs(150);
-/// Time between two tries to come back.
-const RECONNECT_EVERY: Duration = Duration::from_secs(2);
+pub(crate) const RECONNECT_FOR: Duration = Duration::from_secs(150);
+/// Time between two tries to come back (a game that waits for its players).
+pub(super) const RECONNECT_EVERY: Duration = Duration::from_secs(2);
+/// A room that refuses this many tries in a row, with the host's PC reachable,
+/// is not listening any more: its host left.
+const REFUSALS_FOR_CLOSED: u32 = 3;
 
 /// Compresses a state: zlib at its fastest level (a console's memory is
 /// mostly zeros and repeats, so even that shrinks it several times over).
@@ -153,22 +156,31 @@ pub(crate) struct Rejoiner {
     pub(crate) name: String,
     /// This PC's UDP port for the game.
     pub(crate) udp_port: u16,
+    /// Tells this PC apart from friends joining from the same address
+    /// (see [`overlan_lobby::Joiner::token`]).
+    pub(crate) token: u64,
 }
 
 /// A player who lost the game, trying to take their seat again from a
 /// thread of its own.
 #[derive(Debug)]
-pub(super) struct Reconnect {
+pub(crate) struct Reconnect {
     found: Receiver<(Seat, TcpStream)>,
     stop: Arc<AtomicBool>,
+    /// The room refused the last tries: nobody is listening.
+    closed: Arc<AtomicBool>,
     since: Instant,
 }
 
 impl Reconnect {
-    pub(super) fn start(who: Rejoiner) -> Self {
+    /// Tries every `every` (a refused or timed out try costs the room next to
+    /// nothing).
+    pub(crate) fn start(who: Rejoiner, every: Duration) -> Self {
         let (tell, found) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let refused = closed.clone();
         thread::spawn(move || {
             let joiner = Joiner {
                 game: &who.game,
@@ -176,33 +188,51 @@ impl Reconnect {
                 udp_port: who.udp_port,
                 name: &who.name,
                 caps: CAP_REJOIN,
+                token: who.token,
             };
+            let mut refusals = 0;
             let deadline = Instant::now() + RECONNECT_FOR;
             while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if super::netsim::outage() {
+                    thread::sleep(every);
+                    continue;
+                }
                 match overlan_lobby::join(who.room, joiner, Duration::ZERO) {
                     Ok(seat) => {
                         let _ = tell.send(seat);
                         return;
                     }
-                    Err(error) => tracing::debug!(%error, "the game is not taking us back yet"),
+                    Err(error) => {
+                        tracing::debug!(%error, "the game is not taking us back yet");
+                        let nobody = matches!(&error, overlan_lobby::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused);
+                        refusals = if nobody { refusals + 1 } else { 0 };
+                        refused.store(refusals >= REFUSALS_FOR_CLOSED, Ordering::Relaxed);
+                    }
                 }
-                thread::sleep(RECONNECT_EVERY);
+                thread::sleep(every);
             }
         });
         Self {
             found,
             stop,
+            closed,
             since: Instant::now(),
         }
     }
 
     /// The seat, once the host gave one.
-    pub(super) fn seat(&self) -> Option<(Seat, TcpStream)> {
+    pub(crate) fn seat(&self) -> Option<(Seat, TcpStream)> {
         self.found.try_recv().ok()
     }
 
+    /// The host's PC answers that nobody listens in the room any more: the
+    /// host left for good (a dropped network times out instead).
+    pub(crate) fn room_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
     /// How long this has been going on.
-    pub(super) fn waited(&self) -> Duration {
+    pub(crate) fn waited(&self) -> Duration {
         self.since.elapsed()
     }
 }

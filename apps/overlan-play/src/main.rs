@@ -210,9 +210,9 @@ fn run(args: &Args) -> Result<()> {
         console: args.console.clone(),
     };
     let joined = match joined {
-        Some((room, (seat, stream, _))) if seat.mode == Mode::Share => {
+        Some((room, (seat, stream, again))) if seat.mode == Mode::Share => {
             let host = SocketAddr::new(room.ip(), seat.udp_port);
-            let viewer = ShareViewer::start(host, args.udp_port, stream)?.with_players(
+            let viewer = ShareViewer::start(host, args.udp_port, stream, again)?.with_players(
                 &seat.host_name,
                 &player_name(args),
                 seat.player,
@@ -326,6 +326,7 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
         Some(core) => core_identity(core)?,
         None => overlan_lobby::NO_GAME.to_owned(),
     };
+    let token = overlan_lobby::new_token();
     tracing::info!(%room, "joining the game room");
     let who = Joiner {
         game: &game,
@@ -333,6 +334,7 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
         udp_port: args.udp_port,
         name: &player_name(args),
         caps: CAP_REJOIN,
+        token,
     };
     let (seat, stream) = overlan_lobby::join(room, who, JOIN_PATIENCE)?;
     tracing::info!(mode = ?seat.mode, player = seat.player, late = seat.late, "seat taken");
@@ -346,6 +348,7 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
         core,
         name: player_name(args),
         udp_port: args.udp_port,
+        token,
     };
     Ok((seat, stream, again))
 }
