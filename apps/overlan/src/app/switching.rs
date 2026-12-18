@@ -249,7 +249,10 @@ impl App {
             game,
             program,
             ryubing,
-            launch::Player { name: &me },
+            launch::Player {
+                name: &me,
+                lang: self.lang,
+            },
         ) {
             Ok(child) => self.run_hosted(child, &game.title),
             Err(error) => {
