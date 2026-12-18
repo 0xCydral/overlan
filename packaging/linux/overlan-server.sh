@@ -3,7 +3,7 @@
 #
 #   overlan-server.sh install --name NAME [--port 443] [--ip PUBLIC_IP] [--restore state.json]
 #                                         (run it again without --name to update the binary)
-#   overlan-server.sh status
+#   overlan-server.sh status                # also tells how many diagnostic reports are kept
 #   overlan-server.sh owner-code            # new owner code (only before the owner joined)
 #   overlan-server.sh set-address [--port P] [--ip IP]
 #   overlan-server.sh backup FILE           # copy of the network state (keep it secret)
@@ -138,6 +138,10 @@ cmd_status() {
     need_root
     systemctl --no-pager --lines=0 status overlan-server || true
     as_user "$BIN" status --data-dir "$DATA"
+    reports_dir="$DATA/reports"
+    if [ -d "$reports_dir" ]; then
+        echo "reports: $(find "$reports_dir" -name '*.json.gz' | wc -l) kept, $(du -sh "$reports_dir" | cut -f1) in $reports_dir"
+    fi
 }
 
 with_server_stopped() {

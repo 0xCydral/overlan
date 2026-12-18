@@ -205,6 +205,30 @@ the folder that holds `overlan-server.sh`:
 It downloads the latest release, checks it against the published
 `.sha256`, and reinstalls the binary keeping the network, port and members.
 
+### Diagnostic reports
+
+A server from this version on keeps the diagnostics members send (game
+summaries, crash reports, problem descriptions) in `/var/lib/overlan-server/reports`,
+one folder per member, 20 MiB each, 30 days; nothing to install or open on the
+firewall, and the unit file already lets the server write under its data
+directory. Updating the server is all it takes; members on older apps simply
+send nothing, and members on newer apps keep their reports until the server
+takes them.
+
+`./overlan-server.sh status` shows how many are kept and how much space they
+use. The owner reads them from their own PC, not from the VPS:
+
+```sh
+overlan-service ctl reports                  # the list, newest first
+overlan-service ctl reports get <id> --out .  # the report (and crash dump) as files
+```
+
+or in the app: *Manage*, *Reports*. Flags of `overlan-server run`, only when
+the defaults do not suit (put them in the unit's `ExecStart`):
+`--reports-dir DIR`, `--report-quota-mib N`, `--report-retention-days N`,
+`--no-reports`. The reports are not part of `backup`: they are for fixing bugs
+now, not worth keeping.
+
 ## 6. Back up
 
 The whole network (server key, members, pending invites) is one file:
