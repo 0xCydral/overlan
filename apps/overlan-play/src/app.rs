@@ -21,6 +21,7 @@ use crate::audio::Audio;
 use crate::bot::Bot;
 use crate::clock::{self, Percentiles, Spread, Waiter};
 use crate::diag;
+use crate::filter::{self, Filter};
 use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
 use crate::i18n::{Key, t, tf, tn};
@@ -403,21 +404,6 @@ impl App {
         diag.finish(&look, &self.session.insight(), (stats.underruns, stats.breaks));
     }
 
-    /// The size of the OpenGL framebuffer when this viewer is to be drawn
-    /// by OpenGL.
-    fn viewer_gl(&self) -> Option<(u32, u32)> {
-        let Session::View(viewer) = &self.session else {
-            return None;
-        };
-        let geometry = self.av.geometry;
-        viewer.wants_gl().then(|| {
-            (
-                geometry.max_width.max(geometry.base_width),
-                geometry.max_height.max(geometry.base_height),
-            )
-        })
-    }
-
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let geometry = self.av.geometry;
         let (width, height) = (
@@ -449,28 +435,29 @@ impl App {
             self.window = Some(window);
             // The context exists: the core may set up its graphics now.
             hw::context_reset();
-        } else if let Some(max) = self.viewer_gl() {
-            // A viewer with the graphics card's video decoder: its pictures
-            // are shown by OpenGL, without a copy. Without OpenGL it goes on
-            // with the plain window and the card's pictures are read back.
-            match GlPresenter::open_viewer(event_loop, attributes.clone(), max) {
+        } else {
+            // A core that draws in software, or a viewer: OpenGL too, so the
+            // picture filters work and a viewer with the graphics card's video
+            // decoder shows its pictures without a copy. Without OpenGL it
+            // goes on with the plain window (no filters; the card's pictures
+            // are read back).
+            let max = (
+                geometry.max_width.max(geometry.base_width),
+                geometry.max_height.max(geometry.base_height),
+            );
+            match GlPresenter::open_plain(event_loop, attributes.clone(), max) {
                 Ok((window, presenter)) => {
                     self.screen = Some(Screen::Gl(Box::new(presenter)));
                     self.window = Some(window);
                 }
                 Err(error) => {
-                    tracing::info!("no OpenGL window for the viewer: {error:#}");
+                    tracing::info!("no OpenGL window: {error:#}");
                     crate::share::decoder::set_interop(false);
                     let window = Arc::new(event_loop.create_window(attributes)?);
                     self.screen = Some(Screen::Soft(Presenter::new(&window)?));
                     self.window = Some(window);
                 }
             }
-        } else {
-            crate::share::decoder::set_interop(false);
-            let window = Arc::new(event_loop.create_window(attributes)?);
-            self.screen = Some(Screen::Soft(Presenter::new(&window)?));
-            self.window = Some(window);
         }
         self.next_frame = Instant::now();
         Ok(())
@@ -756,6 +743,7 @@ impl App {
             settings: self.settings.clone(),
             items: self.menu_items(),
             seats,
+            filter: self.picture_filter(),
             menu: self.menu,
             fullscreen: window.fullscreen().is_some(),
             paused: self.menu.is_some() && self.session.can_pause(),
@@ -822,7 +810,28 @@ impl App {
         navs
     }
 
-    /// The menu's entries: "Report a problem" only when diagnostics are on.
+    /// What the settings key of the picture filter is: the console, or the
+    /// viewer's own for a shared screen.
+    fn filter_key(&self) -> &str {
+        if self.session.watches() {
+            filter::VIEWER
+        } else {
+            self.console.as_deref().unwrap_or_default()
+        }
+    }
+
+    /// The picture filter in use.
+    fn picture_filter(&self) -> Filter {
+        self.settings.filter(self.filter_key())
+    }
+
+    /// Whether the window can filter the picture (OpenGL took the shader).
+    fn filters_available(&self) -> bool {
+        matches!(&self.screen, Some(Screen::Gl(presenter)) if presenter.filters())
+    }
+
+    /// The menu's entries for this session: "Report a problem" only when
+    /// diagnostics are on.
     fn menu_items(&self) -> Vec<Item> {
         let screen = if self.session.shares() {
             overlay::Screen::Sharing
@@ -834,6 +843,7 @@ impl App {
         overlay::items(overlay::Offers {
             screen,
             seats: !self.session.seat_rows().is_empty(),
+            filters: self.filters_available(),
             reporting: self.diag.is_some(),
         })
     }
@@ -1052,6 +1062,14 @@ impl App {
                     Key::ToastQuality,
                     &[("quality", self.settings.quality.label())],
                 ));
+                self.settings_changed();
+            }
+            Item::Filter => {
+                let key = self.filter_key().to_owned();
+                let next = self.picture_filter().step(&key, forward);
+                self.settings.filters.insert(key, next);
+                self.overlay
+                    .toast(tf(Key::ToastFilter, &[("filter", next.label())]));
                 self.settings_changed();
             }
             Item::WatchQuality => {
@@ -1310,6 +1328,11 @@ impl App {
         let geometry = self.av.geometry;
         let layer = self.overlay.layer();
         let watching = matches!(self.session, Session::View(_));
+        let filter = self.settings.filter(if watching {
+            filter::VIEWER
+        } else {
+            self.console.as_deref().unwrap_or_default()
+        });
         let mut fresh = false;
         let result = host::with(|h| {
             fresh = h.frame_ready;
@@ -1318,6 +1341,7 @@ impl App {
             match screen {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
                 Screen::Gl(presenter) => {
+                    presenter.set_filter(filter);
                     presenter.present(window, &h.frame, h.surface.as_ref(), aspect, layer)
                 }
             }

@@ -22,6 +22,7 @@ mod bot;
 mod cli;
 mod clock;
 mod diag;
+mod filter;
 mod gamepad;
 mod gba;
 mod gl;

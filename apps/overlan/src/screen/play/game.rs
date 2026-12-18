@@ -16,6 +16,7 @@ use overlan_ui::widget::kit::{
 use overlan_ui::widget::menu::more_button;
 use overlan_ui::widget::property::{help, label, property, value};
 use overlan_ui::widget::section::divider;
+use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::tooltip::{Position, tip};
 
 use super::{Msg, Setup, State, badge, busy_note, megabytes, mode_look, note_line, readiness};
@@ -54,9 +55,10 @@ enum Flow {
 }
 
 /// The ways to play `console` with friends and alone, best first.
-fn options(lang: Lang, console: Console) -> Vec<Option_> {
-    let players = console.max_players().to_string();
-    let friends = console.share_players().saturating_sub(1).to_string();
+fn options(lang: Lang, game: &Game) -> Vec<Option_> {
+    let console = game.console;
+    let players = game.max_players().to_string();
+    let friends = game.share_players().saturating_sub(1).max(1).to_string();
     let mut list = Vec::new();
     match console.together() {
         Together::Rollback => {
@@ -211,7 +213,7 @@ pub(super) fn view<'a>(
 
     let (tone, status) = readiness(state, console);
     let (mode_icon, mode_name, mode_help) = mode_look(console);
-    let max = console.max_players();
+    let max = game.max_players();
     let facts = stat_strip(vec![
         Stat {
             label: stat_label(lang.t(Key::PropStatus)),
@@ -225,6 +227,8 @@ pub(super) fn view<'a>(
                 player_dots(max, max),
                 text(if max == 1 {
                     lang.t(Key::PlayersOne).to_owned()
+                } else if game.players.is_exact() {
+                    lang.tf(Key::PlayersExact, &[("n", &max.to_string())])
                 } else {
                     lang.tf(Key::PlayersUpTo, &[("n", &max.to_string())])
                 })
@@ -269,6 +273,9 @@ pub(super) fn view<'a>(
         .into()
     };
     let mut right = column![heading, facts].spacing(24);
+    if console.max_players() > 1 {
+        right = right.push(players_picker(lang, game, index));
+    }
 
     if !installed {
         let installing = state.installing.contains(&console);
@@ -320,7 +327,7 @@ pub(super) fn view<'a>(
     }
 
     let mut ways = column![];
-    let all = options(lang, console);
+    let all = options(lang, game);
     let count = all.len();
     for (position, option) in all.into_iter().enumerate() {
         let needs_network = option.way != Way::Alone && console.together() != Together::Lan;
@@ -359,6 +366,20 @@ pub(super) fn view<'a>(
         right.into()
     };
     centered_page(vec![back_button(lang.t(Key::NavLibrary), Msg::Back), body])
+}
+
+/// Lets the user say how many players this game takes, when the app does not
+/// know or is wrong: automatic, or a number up to the console's top.
+fn players_picker<'a>(lang: Lang, game: &Game, index: usize) -> Element<'a, Msg> {
+    let choices = std::iter::once((lang.t(Key::PlayersAuto).to_owned(), None))
+        .chain((1..=game.console.max_players()).map(|n| (n.to_string(), Some(n))));
+    row![
+        help(lang.t(Key::PropPlayers), lang.t(Key::PlayersPickHelp)),
+        segmented(choices, &game.players.chosen(), move |n| Msg::Players(index, n)),
+    ]
+    .spacing(SPACE_LG)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// The cover in a bordered frame.

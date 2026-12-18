@@ -166,8 +166,6 @@ pub(crate) struct ShareViewer {
     /// stream sends (from the host).
     own_rate: Option<FrameRate>,
     stream: Option<FrameRate>,
-    /// The picture may be shown by OpenGL (the card's decoder is wanted).
-    gl: bool,
     /// The host's speed.
     rates: Rates,
 }
@@ -221,11 +219,9 @@ impl ShareViewer {
             } else {
                 wire::CAP_RECOVER | wire::CAP_PROFILES
             };
-        let gl;
         let worker = {
             let (inbox, stop) = (inbox.clone(), stop.clone());
             let decoder = ViewerDecoder::new()?;
-            gl = decoder.wants_gl();
             thread::Builder::new()
                 .name("share-viewer".into())
                 .spawn(move || Receiver::new(receiving, host, decoder, opus, inbox, caps).run(&stop))?
@@ -254,7 +250,6 @@ impl ShareViewer {
             own_rate: None,
             stream: None,
             rates: Rates::default(),
-            gl,
         })
     }
 
@@ -273,12 +268,6 @@ impl ShareViewer {
         self.names = (host.to_owned(), me, number);
         self.port = Some(number.saturating_sub(1));
         self
-    }
-
-    /// Whether the window should be one OpenGL draws (the card's video
-    /// decoder gives pictures that only OpenGL shows without a copy).
-    pub(crate) fn wants_gl(&self) -> bool {
-        self.gl
     }
 
     /// Chooses the picture quality this viewer gets (the host is told until

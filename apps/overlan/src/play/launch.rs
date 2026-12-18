@@ -128,7 +128,7 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
         "--settings".into(),
         settings_file(data).into(),
         "--players".into(),
-        game.console.max_players().max(2).to_string().into(),
+        game.max_players().max(2).to_string().into(),
     ];
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
@@ -234,7 +234,7 @@ pub(crate) fn share_program_arguments(
         "--settings".into(),
         settings_file(data).into(),
         "--players".into(),
-        game.console.share_players().max(2).to_string().into(),
+        game.share_players().max(2).to_string().into(),
     ];
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
@@ -297,6 +297,7 @@ fn command(player: &Path, data: &Path, args: Vec<OsString>, lang: Lang, diagnost
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::play::players::Players;
 
     fn game() -> Game {
         Game {
@@ -306,6 +307,7 @@ mod tests {
             size: 1,
             together: Together::Rollback,
             archive: None,
+            players: crate::play::players::Players::default(),
         }
     }
 
@@ -478,6 +480,36 @@ mod tests {
         let tail = ["--external", program.as_str(), "--", "--root-data-dir", "switch"];
         assert_eq!(&args[args.len() - 6..args.len() - 1], tail);
         assert!(args[args.len() - 1].ends_with("Kart.nsp"));
+    }
+
+    #[test]
+    fn a_room_takes_the_games_players_not_the_consoles() {
+        let data = Path::new("data");
+        let players = |game: &Game, way| {
+            let args = text(&arguments(data, game, way, ME));
+            args.iter()
+                .position(|a| a == "--players")
+                .map(|i| args[i + 1].clone())
+        };
+        let contra = Game {
+            title: "Contra".into(),
+            players: Players::of(Console::Nes, "Contra (USA)", None),
+            console: Console::Nes,
+            ..game()
+        };
+        assert_eq!(players(&contra, Way::Host).as_deref(), Some("2"));
+        assert_eq!(players(&contra, Way::Share).as_deref(), Some("2"));
+        // A game for one still opens a room with a seat for a friend to watch.
+        let one = Game {
+            players: Players::of(Console::Nes, "Duck Hunt (World)", None),
+            ..contra.clone()
+        };
+        assert_eq!(one.max_players(), 1);
+        assert_eq!(players(&one, Way::Share).as_deref(), Some("2"));
+        // What the user set wins.
+        let mut chosen = contra;
+        chosen.players.choose(Some(4), Console::Nes);
+        assert_eq!(players(&chosen, Way::Host).as_deref(), Some("4"));
     }
 
     #[test]

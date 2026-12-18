@@ -181,11 +181,6 @@ impl ViewerDecoder {
         })
     }
 
-    /// Whether the window should be one that can show the card's textures.
-    pub(crate) fn wants_gl(&self) -> bool {
-        cfg!(windows) && self.choice != Choice::Cpu
-    }
-
     /// Starts the card's decoder, on the thread that decodes with it.
     #[cfg_attr(not(windows), allow(clippy::unused_self))]
     pub(crate) fn start(&mut self) {

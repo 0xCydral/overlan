@@ -14,6 +14,7 @@ pub(crate) mod disc;
 pub(crate) mod import;
 pub(crate) mod launch;
 pub(crate) mod library;
+pub(crate) mod players;
 pub(crate) mod settings;
 pub(crate) mod switch;
 

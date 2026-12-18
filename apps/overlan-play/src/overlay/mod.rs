@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use self::text::{Fonts, Weight};
+use crate::filter::Filter;
 use crate::i18n::{Key, t, tf, tn};
 use crate::session::speed::{Pace, SpeedView};
 use crate::session::{PlayerView, SeatRow, Signal, Status};
@@ -77,6 +78,8 @@ pub(crate) enum Item {
     Quality,
     /// The quality a viewer gets from the host.
     WatchQuality,
+    /// How the picture is scaled to the window.
+    Filter,
     ShowPlayers,
     ShowFps,
     Nerd,
@@ -136,6 +139,8 @@ pub(crate) struct Facts {
     /// How fast each player's game runs (empty when playing alone).
     pub(crate) speeds: Vec<SpeedView>,
     pub(crate) settings: Settings,
+    /// The picture filter in use.
+    pub(crate) filter: Filter,
     /// The menu's entries (they depend on the session).
     pub(crate) items: Vec<Item>,
     pub(crate) menu: Option<Menu>,
@@ -349,6 +354,10 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
         Item::Quality => (
             t(Key::MenuPictureQuality),
             format!("‹  {}  ›", settings.quality.label()),
+        ),
+        Item::Filter => (
+            t(Key::MenuPictureFilter),
+            format!("‹  {}  ›", facts.filter.label()),
         ),
         Item::WatchQuality => (
             t(Key::MenuPictureQuality),
@@ -1179,6 +1188,8 @@ pub(crate) struct Offers {
     pub(crate) screen: Screen,
     /// The host can move players between controllers.
     pub(crate) seats: bool,
+    /// The picture filter can be chosen (OpenGL draws the picture).
+    pub(crate) filters: bool,
     /// Problems can be reported to the network's owner.
     pub(crate) reporting: bool,
 }
@@ -1188,6 +1199,7 @@ pub(crate) fn items(offers: Offers) -> Vec<Item> {
     let Offers {
         screen,
         seats,
+        filters,
         reporting,
     } = offers;
     let mut items = vec![Item::Resume, Item::Volume, Item::Mute];
@@ -1198,6 +1210,9 @@ pub(crate) fn items(offers: Offers) -> Vec<Item> {
     }
     if seats {
         items.push(Item::Seats);
+    }
+    if filters {
+        items.push(Item::Filter);
     }
     items.extend([
         Item::ShowPlayers,
@@ -1309,7 +1324,11 @@ mod tests {
             ],
             speeds: Vec::new(),
             settings: Settings::default(),
-            items: items(Offers::default()),
+            items: items(Offers {
+                filters: true,
+                ..Offers::default()
+            }),
+            filter: Filter::Original,
             menu: None,
             fullscreen: false,
             seats: Vec::new(),

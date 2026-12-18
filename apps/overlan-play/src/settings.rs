@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::filter::Filter;
 use crate::share::preference::Preference;
 use crate::share::quality::Quality;
 
@@ -39,6 +40,13 @@ pub(crate) struct Settings {
     /// The buttons the player set for a controller ("Configurar mando"), by
     /// the controller model's GUID: SDL mapping strings.
     pub(crate) pad_mappings: BTreeMap<String, String>,
+    /// The picture filter the player chose, by console id (`filter::VIEWER`
+    /// for a shared screen); a console not here has its default.
+    pub(crate) filters: BTreeMap<String, Filter>,
+    /// Fields only the app knows (the numbers of players it keeps per game),
+    /// written back untouched.
+    #[serde(flatten)]
+    pub(crate) others: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -54,6 +62,8 @@ impl Default for Settings {
             nerd: false,
             nerd_compact: false,
             pad_mappings: BTreeMap::new(),
+            filters: BTreeMap::new(),
+            others: serde_json::Map::new(),
         }
     }
 }
@@ -101,6 +111,14 @@ impl Settings {
         }
     }
 
+    /// The filter for the console (or viewer) of `key`.
+    pub(crate) fn filter(&self, key: &str) -> Filter {
+        self.filters
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| Filter::default_for(key))
+    }
+
     /// The volume as a gain, 0.0 to 1.0.
     pub(crate) fn gain(&self) -> f32 {
         if self.muted {
@@ -133,6 +151,11 @@ mod tests {
                 "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa,Pad,a:b1".to_owned(),
             )]),
+            filters: BTreeMap::from([("nes".to_owned(), Filter::Crt)]),
+            others: serde_json::Map::from_iter([(
+                "game_players".to_owned(),
+                serde_json::json!({"nes/contra": 3}),
+            )]),
         };
         settings.store(&path);
         assert_eq!(Settings::load(Some(&path)), settings);
@@ -154,6 +177,24 @@ mod tests {
             "older settings keep run-ahead on"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Settings::load(Some(&path)).filter("n64"), Filter::Smooth);
+        assert_eq!(Settings::default().filter("nes"), Filter::Original);
         assert!((Settings::default().gain() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn what_only_the_app_keeps_survives_a_save() {
+        let dir = std::env::temp_dir().join(format!("overlan-play-settings-app-{}", std::process::id()));
+        let path = dir.join("play.json");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, br#"{"volume":30,"game_players":{"nes/contra":3}}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut settings = Settings::load(Some(&path));
+        settings.volume = 80;
+        settings.store(&path);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(text.contains("nes/contra"), "{text}");
+        assert!(text.contains(r#""volume": 80"#), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

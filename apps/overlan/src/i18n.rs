@@ -774,6 +774,13 @@ catalog! {
     QualityHigh => ("High", "Alta"),
     QualityMedium => ("Medium", "Media"),
     QualityLow => ("Low", "Baja"),
+    FilterTitle => ("Picture filter", "Filtro de imagen"),
+    FilterViewerText => ("What you see when a friend shares their screen. All filters are also in the game menu (Esc) and only change your own screen.", "Lo que ves cuando un amigo comparte su pantalla. Todos los filtros tambi\u{e9}n est\u{e1}n en el men\u{fa} del juego (Esc) y solo cambian tu pantalla."),
+    FilterViewer => ("Shared screen", "Pantalla compartida"),
+    FilterOriginal => ("Original", "Original"),
+    FilterSmooth => ("Smooth", "Suave"),
+    FilterCrt => ("CRT", "CRT"),
+    FilterLcd => ("LCD grid", "Rejilla LCD"),
     ShowPlayersTitle => ("Show players and ping", "Mostrar jugadores y ping"),
     ShowPlayersText => ("A small panel in a corner of the game with who is playing and their ping.", "Un panel peque\u{f1}o en una esquina del juego con qui\u{e9}n juega y su ping."),
     ConsoleInstalled => ("Installed", "Instalada"),
@@ -887,6 +894,10 @@ catalog! {
     // States the UI audit found unclear
     MembersSummaryAlone => ("Only you for now", "Por ahora solo est\u{e1}s t\u{fa}"),
     PlayersOne => ("1 player", "1 jugador"),
+    PlayersExact => ("{n} players", "{n} jugadores"),
+    PlayersAuto => ("Auto", "Autom\u{e1}tico"),
+    MenuPlayers => ("Players\u{2026}", "Jugadores\u{2026}"),
+    PlayersPickHelp => ("Overlan knows how many players most games take. If this one takes a different number, set it here: its room waits for that many players and no more.", "Overlan sabe cu\u{e1}ntos jugadores admiten la mayor\u{ed}a de los juegos. Si este admite otra cantidad, ind\u{ed}cala aqu\u{ed}: su sala espera a esa cantidad de jugadores y no m\u{e1}s."),
     StatusInstalling => ("Installing\u{2026}", "Instalando\u{2026}"),
     LibraryScanning => ("Looking for games\u{2026}", "Buscando juegos\u{2026}"),
     PlayNeedsConnection => ("Connect to play with friends.", "Con\u{e9}ctate para jugar con amigos."),
@@ -1060,6 +1071,8 @@ mod tests {
             Key::NatEasy,
             Key::Seconds,
             Key::RdRollback,
+            Key::FilterOriginal,
+            Key::FilterCrt,
         ];
         for &key in Key::ALL {
             if !shared.contains(&key) {

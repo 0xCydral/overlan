@@ -269,6 +269,7 @@ mod tests {
             size: 1,
             together: console.together(),
             archive: None,
+            players: crate::play::players::Players::default(),
         }
     }
 

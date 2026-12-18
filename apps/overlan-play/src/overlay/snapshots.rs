@@ -64,7 +64,11 @@ fn facts(status: Status) -> Facts {
         ],
         speeds: vec![speed(1, "Jean", Some(60.0)), speed(2, "Ana", Some(59.7))],
         settings: Settings::default(),
-        items: items(Offers::default()),
+        filter: crate::filter::Filter::Original,
+        items: items(Offers {
+            filters: true,
+            ..Offers::default()
+        }),
         menu: None,
         fullscreen: false,
         seats: Vec::new(),
@@ -120,6 +124,7 @@ fn scenes() -> Vec<Scene> {
     let mut share_menu = menu(facts(Status::Sharing { viewers: 2 }), 3);
     share_menu.items = items(Offers {
         screen: Screen::Sharing,
+        filters: true,
         ..Offers::default()
     });
     share_menu.quality = host_note(&[
@@ -148,6 +153,7 @@ fn scenes() -> Vec<Scene> {
     let mut watch_menu = menu(facts(Status::Watching { ping_ms: Some(60) }), 3);
     watch_menu.items = items(Offers {
         screen: Screen::Watching,
+        filters: true,
         ..Offers::default()
     });
     watch_menu.settings.watch_quality = Preference::Max;
@@ -485,6 +491,7 @@ fn every_menu_item_has_a_label() {
         Item::Mute,
         Item::Quality,
         Item::WatchQuality,
+        Item::Filter,
         Item::ShowPlayers,
         Item::ShowFps,
         Item::Nerd,

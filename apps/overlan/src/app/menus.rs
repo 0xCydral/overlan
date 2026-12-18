@@ -141,6 +141,13 @@ impl App {
             entries.push(Entry::item(Icon::User, lang.t(Key::PlaySolo), start(Way::Alone)));
         }
         entries.push(Entry::Separator);
+        if console.max_players() > 1 {
+            entries.push(Entry::item(
+                Icon::Users,
+                lang.t(Key::MenuPlayers),
+                Message::Play(play::Msg::Open(index)),
+            ));
+        }
         entries.push(Entry::item(
             Icon::Info,
             lang.t(Key::MenuDetails),

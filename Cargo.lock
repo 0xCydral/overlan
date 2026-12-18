@@ -3865,6 +3865,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "overlan-players"
+version = "0.16.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "overlan-proto"
 version = "0.16.0"
 dependencies = [

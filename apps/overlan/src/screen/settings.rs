@@ -29,7 +29,7 @@ use crate::action::{Action, Dialog, Purpose, Tab};
 use crate::app::MAX_PROBLEM_CHARS;
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
-use crate::play::settings::{PlaySettings, Quality};
+use crate::play::settings::{Filter, PlaySettings, Quality};
 use crate::prefs::Prefs;
 use crate::screen::play::Request;
 use crate::validate;
@@ -109,6 +109,19 @@ impl std::fmt::Display for QualityChoice {
     }
 }
 
+/// A labelled filter, for the drop-down.
+#[derive(Debug, Clone, PartialEq)]
+struct FilterChoice {
+    value: Filter,
+    label: String,
+}
+
+impl std::fmt::Display for FilterChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 /// A labelled language, for the drop-down.
 #[derive(Debug, Clone, PartialEq)]
 struct LangChoice(Lang);
@@ -144,6 +157,7 @@ pub(crate) enum Msg {
     Volume(f32),
     Muted(bool),
     Quality(Quality),
+    Filter(Option<Console>, Filter),
     ShowPlayers(bool),
     Transport(TransportChoice),
     Path(PathChoice),
@@ -249,6 +263,11 @@ impl State {
             }
             Msg::Quality(quality) => {
                 game.quality = quality;
+                self.play_changed = true;
+                None
+            }
+            Msg::Filter(console, filter) => {
+                game.set_filter(console, filter);
                 self.play_changed = true;
                 None
             }
@@ -741,7 +760,49 @@ fn games_page<'a>(
                 ),
             ],
         ),
+        settings_section(
+            lang.t(Key::FilterTitle),
+            Console::ALL
+                .into_iter()
+                .filter(|console| *console != Console::Switch)
+                .map(|console| setting(console.name(), "", filter_select(lang, game, Some(console))))
+                .chain([setting(
+                    lang.t(Key::FilterViewer),
+                    lang.t(Key::FilterViewerText),
+                    filter_select(lang, game, None),
+                )])
+                .collect(),
+        ),
     ])
+}
+
+/// A drop-down of the filters `console` offers (`None`: a shared screen's
+/// viewer, which cannot know the console).
+fn filter_select<'a>(lang: Lang, game: &PlaySettings, console: Option<Console>) -> Element<'a, Msg> {
+    let choices: Vec<FilterChoice> = console
+        .map_or(
+            &[Filter::Original, Filter::Smooth, Filter::Crt][..],
+            Filter::choices,
+        )
+        .iter()
+        .map(|&value| FilterChoice {
+            value,
+            label: lang.t(filter_key(value)).to_owned(),
+        })
+        .collect();
+    let current = choices.iter().find(|c| c.value == game.filter(console)).cloned();
+    select(choices, current, move |choice: FilterChoice| {
+        Msg::Filter(console, choice.value)
+    })
+}
+
+const fn filter_key(filter: Filter) -> Key {
+    match filter {
+        Filter::Original => Key::FilterOriginal,
+        Filter::Smooth => Key::FilterSmooth,
+        Filter::Crt => Key::FilterCrt,
+        Filter::Lcd => Key::FilterLcd,
+    }
 }
 
 const fn quality_key(quality: Quality) -> Key {

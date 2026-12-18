@@ -181,6 +181,7 @@ fn game(title: &str, console: Console) -> Game {
         size: 64 * 1024 * 1024,
         together: console.together(),
         archive: None,
+        players: crate::play::players::Players::default(),
     }
 }
 

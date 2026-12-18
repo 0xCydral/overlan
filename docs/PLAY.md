@@ -26,7 +26,7 @@ Racing); PCSX2 is far too heavy to rewind.
 ### Waiting room
 
 A rollback game starts from a waiting room: the host's room takes up to the
-console's number of players (`--players`), every guest keeps its seat
+game's number of players (`--players`, see "Players per game" below), every guest keeps its seat
 connection open, and the host's game shows who is in. The host presses
 Start (Enter) to begin, or the game begins by itself once the room is full.
 Nobody has run a frame until then, so every PC starts the same. A guest who
@@ -325,6 +325,19 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share | 4 (multitap) |
 | Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`) | Local network | 8 consoles |
 
+The Players column is the console's top. The library shows each game's own
+number when it knows it: the app compiles in libretro-database's max-users
+lists for the NES, SNES, Genesis, Game Boy, GBA and N64
+(`third_party/libretro_maxusers`, regenerated with `tools/overlan-players`) and
+a short hand-made list (`apps/overlan/src/play/players/curated.txt`) for the
+PlayStation, GameCube, PS2 and popular Switch games, looked up by the name
+without tags (and a Switch title id in the file name). Games in neither show
+"up to" the console's top. The user can set a number for any game (game page,
+kept as `game_players` in `play-settings.json`). `--players` is that number
+(at least 2: a room always has a seat for a friend), so a two player game's
+room takes nobody else; on a shared Switch screen it is also capped by what
+the game shows on one screen and by Ryubing's four remote controllers.
+
 Every console can also be played alone.
 
 PS1 and PS2 discs share extensions (`.iso`, `.cue`, `.chd`), so the library
@@ -443,8 +456,11 @@ and then follow emulated time, so they match everywhere.
 
 ## Graphics and controls
 
-Most cores hand over plain pixels, drawn in software (softbuffer). Cores that
-draw with the GPU (`RETRO_ENVIRONMENT_SET_HW_RENDER`, OpenGL or OpenGL core
+Most cores hand over plain pixels. They are uploaded to a texture and shown
+through OpenGL like the rest (so the picture filters below work for every
+console and for viewers of a shared screen); only where no OpenGL context can
+be made does a software presenter (softbuffer) show them, without filters.
+Cores that draw with the GPU (`RETRO_ENVIRONMENT_SET_HW_RENDER`, OpenGL or OpenGL core
 profile) get a window with an OpenGL context of the requested kind
 (glutin), an offscreen framebuffer (colour texture plus depth/stencil when
 asked) whose name they draw into, and a function lookup for their OpenGL
@@ -536,6 +552,29 @@ and with either set every change of the local buttons and of what the core is
 handed, per player, is logged (`local pad changed`, `game input changed`). F11 toggles full screen; Esc (or
 a gamepad's Guide button, or Select and Start together) opens the menu.
 
+### Picture filters
+
+How the picture is scaled to the window is a local choice (nothing is sent
+over the network, so every player and every viewer of a shared screen picks
+their own): *Original* (nearest-neighbour, sharp pixels), *Smooth*
+(sharp-bilinear: whole-pixel steps with a one-pixel soft edge, no blur and
+no shimmer at fractional sizes), *CRT* (scanlines that fade in as the
+picture is scaled up, a faint aperture-grille mask, a little glow on bright
+lines) and *LCD grid* (the dark gaps between a handheld's pixels; GB, GBA,
+DS). *Original* is a plain `glBlitFramebuffer`; the others are one shader
+pass, drawn straight from the picture's texture to the window in the same
+step as the blit (no extra copy), with the viewport set to the picture's
+rectangle so the DS's two screens and the window's bars are untouched. The
+shader keeps and restores the OpenGL state it touches, like the blit.
+
+The choice is kept per console id in the settings (`filters`, e.g.
+`{"nes":"crt"}`; a viewer of a shared screen, who does not know the console,
+uses the key `viewer`). Defaults keep the look each console always had:
+Smooth for N64, GameCube, PS2 and viewers, Original for the rest. It is
+changed from the game menu (Esc, *Picture filter*, left/right, with an
+instant preview) or in the app's Games settings. Switch games shared from
+the Ryubing window have no Overlan presenter and so no filter.
+
 ## In the game
 
 The overlay (`overlay/`) draws flat, opaque panels with Inter (SIL Open
@@ -549,7 +588,7 @@ alone. It shows:
 - the waiting room, connection messages (for a few seconds when everyone
   left) and short notices (who joined or left);
 - the menu: resume, volume, sound on or off, shared picture quality (when
-  sharing), show players, advanced statistics, run-ahead, full screen, the
+  sharing), picture filter, show players, advanced statistics, run-ahead, full screen, the
   keyboard controls and quit.
   Playing alone the menu pauses the game; playing together it cannot (the
   others go on), so it only takes this player's controls while open.
