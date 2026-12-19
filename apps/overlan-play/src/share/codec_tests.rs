@@ -36,6 +36,7 @@ impl Guest {
             name: "Guest",
             caps: 0,
             token: 0,
+            way: overlan_lobby::JoinWay::Play,
         };
         let (_, seat) = overlan_lobby::join(
             SocketAddr::from(([127, 0, 0, 1], room.port())),
@@ -158,6 +159,7 @@ fn both_guests_decode_exact_rgb_then_h264_motion_and_key_recovery() -> Result<()
             options: BTreeMap::new(),
             seats: 2,
             host_name: "Host".into(),
+            screens: false,
         },
     )?;
     // A free port for the host (UDP on loopback).
