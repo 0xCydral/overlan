@@ -148,7 +148,16 @@ impl Painter<'_> {
             .map(|r| r.y + r.h + gap)
             .max()
             .unwrap_or(margin);
-        let room = h - margin - top_edge;
+        // Above a notice in the bottom-left corner (an unstable connection).
+        let floor = self
+            .layer
+            .rects
+            .iter()
+            .filter(|r| r.y > h / 2 && r.x < margin + width + gap)
+            .map(|r| r.y - gap)
+            .min()
+            .map_or(h - margin, |corner| corner.min(h - margin));
+        let room = floor - top_edge;
         // A window a little too short: everything shrinks to fit (down to
         // four fifths) before sections are left out.
         let saved = self.scale;
@@ -160,7 +169,7 @@ impl Painter<'_> {
         }
         let margin = self.px(12.0);
         let width = self.px(WIDTH).min(w - 2 * margin);
-        let room = h - margin - top_edge;
+        let room = floor - top_edge;
         // As many sections as fit the window's height.
         let mut shown = 0;
         let mut height = self.px(HEADER) + self.px(FOOTER);

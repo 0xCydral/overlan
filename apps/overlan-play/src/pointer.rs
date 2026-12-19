@@ -35,6 +35,11 @@ pub(crate) struct Mouse {
 }
 
 impl Mouse {
+    /// Where the cursor is over the window, in pixels.
+    pub(crate) fn cursor(&self) -> Option<(f64, f64)> {
+        self.cursor
+    }
+
     pub(crate) fn moved(&mut self, x: f64, y: f64) {
         self.motion |= self.cursor != Some((x, y));
         self.cursor = Some((x, y));

@@ -2,7 +2,8 @@
 //! wizard that asks for one button after another.
 
 use super::text::Weight;
-use super::{Facts, Menu, Rect, color, elide};
+use super::widgets::Look;
+use super::{Facts, Menu, Rect, Target, color, elide};
 use crate::gamepad::mapping::Role;
 use crate::gamepad::wizard::{Action, STEPS, View};
 use crate::i18n::{Key, t, tf, tn};
@@ -71,7 +72,8 @@ impl super::Painter<'_> {
             w: width,
             h: height,
         };
-        self.panel(rect);
+        self.dialog(rect);
+        self.header(rect, true);
         let left = rect.x + self.px(24.0);
         self.text(
             left,
@@ -109,17 +111,9 @@ impl super::Painter<'_> {
                 h: row - self.px(4.0),
             };
             let selected = index == menu.selected;
+            self.hit(line, Target::Row(index));
             if selected {
-                self.fill(line, color::SELECT);
-                self.fill(
-                    Rect {
-                        x: line.x,
-                        y: line.y,
-                        w: self.px(3.0),
-                        h: line.h,
-                    },
-                    color::ACCENT,
-                );
+                self.select(line);
             }
             let baseline = line.y + self.px(23.0);
             match facts.pads.get(index) {
@@ -132,28 +126,25 @@ impl super::Painter<'_> {
                         Weight::Regular,
                         color::TEXT,
                     );
-                    let value = if selected {
-                        if pad.custom && menu.action == 1 {
-                            t(Key::PadActionReset)
-                        } else if pad.custom {
-                            t(Key::PadActionSetup)
-                        } else {
-                            t(Key::PadSetupPlain)
+                    // The button the keyboard would press shows as chosen.
+                    let chosen = |reset: bool| selected && (menu.action == 1) == reset;
+                    let (h, y) = (self.px(28.0), line.y + (line.h - self.px(28.0)) / 2);
+                    let mut right = line.x + line.w - self.px(10.0);
+                    for (label, reset) in [(t(Key::PadSetupPlain), false), (t(Key::PadReset), true)] {
+                        if reset && !pad.custom {
+                            continue;
                         }
-                    } else if pad.custom {
-                        t(Key::PadCustom)
-                    } else {
-                        ""
-                    };
-                    let value_w = self.width(value, 14.0, Weight::Regular);
-                    self.text(
-                        line.x + line.w - self.px(14.0) - value_w,
-                        baseline,
-                        value,
-                        14.0,
-                        Weight::Regular,
-                        color::TEXT_2,
-                    );
+                        let w = self.button_width(label);
+                        right -= w;
+                        let look = if chosen(reset) { Look::Chosen } else { Look::Plain };
+                        self.button(
+                            Rect { x: right, y, w, h },
+                            label,
+                            look,
+                            Target::PadAction(index, reset),
+                        );
+                        right -= self.px(6.0);
+                    }
                 }
                 None => self.text(
                     line.x + self.px(14.0),

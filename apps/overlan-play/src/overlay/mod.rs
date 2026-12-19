@@ -13,11 +13,13 @@ mod seats;
 #[cfg(test)]
 mod snapshots;
 mod text;
+mod widgets;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use self::text::{Fonts, Weight};
+use self::widgets::Look;
 use crate::filter::Filter;
 use crate::i18n::{Key, t, tf, tn};
 use crate::session::speed::{Pace, SpeedView};
@@ -57,6 +59,34 @@ pub(crate) struct Rect {
     pub(crate) h: i32,
 }
 
+/// What the pointer reaches on the overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// The "Menu" button in the corner.
+    MenuButton,
+    /// Part of a dialog that does nothing: it takes the click so it does not
+    /// count as "outside".
+    Panel,
+    /// The X of a dialog.
+    Close,
+    /// "‹ Back" of a page of the menu.
+    Back,
+    /// A row of the page that is open (an entry, a controller, a player).
+    Row(usize),
+    /// An arrow of a row: the row and whether it goes forward.
+    Step(usize, bool),
+    /// The volume slider of a row.
+    Slider(usize),
+    /// A button on a controller's row: the row and whether it resets.
+    PadAction(usize, bool),
+    /// "Start" of the waiting room, or going on without the missing players.
+    Begin,
+    /// "Leave" of the waiting room.
+    Leave,
+    /// "Send" of the report page.
+    Send,
+}
+
 /// The drawn overlay: window-sized pixels (`0x00RRGGBB`) of which only
 /// `rects` are meant to be shown.
 #[derive(Debug, Default)]
@@ -65,6 +95,9 @@ pub(crate) struct Layer {
     pub(crate) height: u32,
     pub(crate) pixels: Vec<u32>,
     pub(crate) rects: Vec<Rect>,
+    /// What the pointer reaches, in drawing order: the last region that
+    /// contains a point wins.
+    pub(crate) hits: Vec<(Rect, Target)>,
     /// Changes every time the pixels do (presenters upload it again).
     pub(crate) version: u64,
 }
@@ -134,6 +167,7 @@ pub(crate) struct PadRow {
 
 /// Everything the overlay shows, gathered by the app every frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent flags of one picture
 pub(crate) struct Facts {
     pub(crate) title: String,
     pub(crate) status: Status,
@@ -169,6 +203,10 @@ pub(crate) struct Facts {
     pub(crate) report: String,
     /// How each player holds the Wii remote (empty unless this is a Wii game).
     pub(crate) styles: Vec<crate::wiimote::Style>,
+    /// What the pointer is over, while the overlay can be clicked.
+    pub(crate) hover: Option<Target>,
+    /// The mouse moved a moment ago: show the "Menu" button.
+    pub(crate) menu_button: bool,
 }
 
 /// The lines under the menu's entries about the shared picture: what a
@@ -239,6 +277,27 @@ impl Overlay {
         &self.layer
     }
 
+    /// What the pointer reaches at a point of the window (in pixels): the
+    /// last thing drawn there.
+    pub(crate) fn target_at(&self, x: i32, y: i32) -> Option<Target> {
+        self.layer
+            .hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h)
+            .map(|&(_, target)| target)
+    }
+
+    /// Where a target was drawn (a slider being dragged follows it).
+    pub(crate) fn rect_of(&self, target: Target) -> Option<Rect> {
+        self.layer
+            .hits
+            .iter()
+            .rev()
+            .find(|&&(_, t)| t == target)
+            .map(|&(rect, _)| rect)
+    }
+
     fn draw(&mut self, scene: &Scene) {
         let (width, height) = scene.size;
         let layer = &mut self.layer;
@@ -247,6 +306,7 @@ impl Overlay {
         layer.pixels.clear();
         layer.pixels.resize(width as usize * height as usize, 0);
         layer.rects.clear();
+        layer.hits.clear();
         layer.version = layer.version.wrapping_add(1);
         if width < 64 || height < 64 {
             return;
@@ -255,6 +315,7 @@ impl Overlay {
             fonts: &mut self.fonts,
             layer,
             scale: f64::from(scene.scale_milli) / 1000.0,
+            hover: scene.facts.hover,
         };
         let facts = &scene.facts;
         let lobby = matches!(facts.status, Status::Lobby { .. });
@@ -262,10 +323,16 @@ impl Overlay {
             painter.menu(facts, menu, scene.toasts.last().map(String::as_str));
         } else if lobby {
             painter.lobby(facts);
+        } else if facts.status == Status::Unstable {
+            // The game still runs: a small notice in a corner, not a message
+            // over its middle.
+            painter.pill(color::WARN, t(Key::UnstableTitle), t(Key::UnstableBody));
         } else if let Some((title, lines, tone)) = banner(&facts.status)
             && (facts.fresh || !matches!(facts.status, Status::Left))
         {
-            painter.banner(&title, &lines, tone);
+            let action = matches!(facts.status, Status::Paused { decides: true, .. })
+                .then(|| (t(Key::PausedGoOn), Target::Begin));
+            painter.banner(&title, &lines, tone, action);
         }
         if !lobby && facts.menu.is_none() && facts.settings.show_players && facts.players.len() > 1 {
             painter.players(&facts.players);
@@ -278,6 +345,9 @@ impl Overlay {
             && let Some(view) = &facts.nerd
         {
             painter.nerd(view);
+        }
+        if facts.menu.is_none() && facts.menu_button {
+            painter.menu_button();
         }
         // With the menu open the newest notice takes the menu's hint line
         // instead of covering its last rows.
@@ -293,7 +363,6 @@ fn banner(status: &Status) -> Option<(String, Vec<String>, u32)> {
     match status {
         Status::Connecting => plain(Key::ConnectingTitle, Key::ConnectingBody, color::ACCENT),
         Status::Waiting => plain(Key::WaitingTitle, Key::WaitingBody, color::ACCENT),
-        Status::Unstable => plain(Key::UnstableTitle, Key::UnstableBody, color::WARN),
         Status::Stalled { name, seconds } => Some((
             tf(Key::StalledTitle, &[("name", name)]),
             vec![seconds.map_or_else(|| t(Key::StalledBodySoon).to_owned(), |n| tn(Key::StalledBody, n))],
@@ -334,12 +403,52 @@ fn banner(status: &Status) -> Option<(String, Vec<String>, u32)> {
     }
 }
 
-/// "Yes" or "No".
-fn yes_no(on: bool) -> &'static str {
-    t(if on { Key::Yes } else { Key::No })
+/// How a menu entry shows its value, and so how the mouse changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    /// An action: nothing to show.
+    Action,
+    /// Opens a page: its value, if any, and a `›`.
+    Page,
+    /// A value that cannot be changed here.
+    Value,
+    /// A value with `‹` and `›` to choose another.
+    Choice,
+    /// A volume between 0 and 100.
+    Slider(u8),
+    /// Yes or no.
+    Switch(bool),
 }
 
-/// The text of a menu entry: its name and its value.
+impl Item {
+    /// Whether the left and right keys (and the wheel) change the entry.
+    pub(crate) fn adjustable(self) -> bool {
+        matches!(
+            self,
+            Self::Volume | Self::Quality | Self::WatchQuality | Self::Filter | Self::Nerd | Self::Wiimote(_)
+        )
+    }
+}
+
+/// How an entry looks and is changed.
+fn item_control(item: Item, facts: &Facts) -> Control {
+    let settings = &facts.settings;
+    match item {
+        Item::Resume | Item::Quit => Control::Action,
+        Item::Volume => Control::Slider(settings.volume),
+        Item::Mute => Control::Switch(!settings.muted),
+        Item::ShowPlayers => Control::Switch(settings.show_players),
+        Item::ShowFps => Control::Switch(settings.show_fps),
+        Item::RunAhead => Control::Switch(settings.run_ahead),
+        Item::Fullscreen => Control::Switch(facts.fullscreen),
+        Item::WatchQuality if facts.quality.unavailable => Control::Value,
+        Item::Quality | Item::WatchQuality | Item::Filter | Item::Nerd | Item::Wiimote(_) => Control::Choice,
+        Item::Controls | Item::Report | Item::PadSetup | Item::Seats => Control::Page,
+    }
+}
+
+/// The text of a menu entry: its name and its value (switches and sliders
+/// are drawn, not written; a slider has its percentage).
 fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
     let settings = &facts.settings;
     match item {
@@ -351,34 +460,20 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
             }),
             String::new(),
         ),
-        Item::Volume => (t(Key::MenuVolume), format!("‹  {} %  ›", settings.volume)),
-        Item::Mute => (
-            t(Key::MenuSound),
-            t(if settings.muted {
-                Key::SoundMuted
-            } else {
-                Key::SoundOn
-            })
-            .to_owned(),
-        ),
-        Item::Quality => (
-            t(Key::MenuPictureQuality),
-            format!("‹  {}  ›", settings.quality.label()),
-        ),
-        Item::Filter => (
-            t(Key::MenuPictureFilter),
-            format!("‹  {}  ›", facts.filter.label()),
-        ),
+        Item::Volume => (t(Key::MenuVolume), format!("{} %", settings.volume)),
+        Item::Mute => (t(Key::MenuSound), String::new()),
+        Item::Quality => (t(Key::MenuPictureQuality), settings.quality.label().to_owned()),
+        Item::Filter => (t(Key::MenuPictureFilter), facts.filter.label().to_owned()),
         Item::WatchQuality => (
             t(Key::MenuPictureQuality),
             if facts.quality.unavailable {
                 t(Key::Unavailable).to_owned()
             } else {
-                format!("‹  {}  ›", settings.watch_quality.label())
+                settings.watch_quality.label().to_owned()
             },
         ),
-        Item::ShowPlayers => (t(Key::MenuShowPlayers), yes_no(settings.show_players).to_owned()),
-        Item::ShowFps => (t(Key::MenuShowFps), yes_no(settings.show_fps).to_owned()),
+        Item::ShowPlayers => (t(Key::MenuShowPlayers), String::new()),
+        Item::ShowFps => (t(Key::MenuShowFps), String::new()),
         Item::Nerd => (
             t(Key::MenuAdvancedStats),
             t(if !settings.nerd {
@@ -390,16 +485,8 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
             })
             .to_owned(),
         ),
-        Item::RunAhead => (
-            t(Key::MenuRunAhead),
-            t(if settings.run_ahead {
-                Key::RunAheadAutomatic
-            } else {
-                Key::No
-            })
-            .to_owned(),
-        ),
-        Item::Fullscreen => (t(Key::MenuFullscreen), yes_no(facts.fullscreen).to_owned()),
+        Item::RunAhead => (t(Key::MenuRunAhead), String::new()),
+        Item::Fullscreen => (t(Key::MenuFullscreen), String::new()),
         Item::Controls => (t(Key::MenuControls), String::new()),
         Item::Report => (t(Key::MenuReport), String::new()),
         Item::PadSetup => (
@@ -413,7 +500,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
         Item::Seats => (t(Key::MenuSeats), tn(Key::SeatsCount, facts.seats.len())),
         Item::Wiimote(port) => {
             let style = facts.styles.get(usize::from(port)).copied().unwrap_or_default();
-            let value = format!("‹  {}  ›", t(style.key()));
+            let value = t(style.key()).to_owned();
             // Everyone at a shared screen has a remote: say whose it is.
             let value = if facts.styles.len() > 1 {
                 format!(
@@ -472,6 +559,8 @@ struct Painter<'a> {
     fonts: &'a mut Fonts,
     layer: &'a mut Layer,
     scale: f64,
+    /// What the pointer is over (drawn highlighted).
+    hover: Option<Target>,
 }
 
 impl Painter<'_> {
@@ -498,6 +587,31 @@ impl Painter<'_> {
             #[allow(clippy::cast_sign_loss)]
             self.layer.pixels[row + x0 as usize..row + x1 as usize].fill(colour);
         }
+    }
+
+    /// Makes `rect` something the pointer reaches.
+    fn hit(&mut self, rect: Rect, target: Target) {
+        self.layer.hits.push((rect, target));
+    }
+
+    /// A panel that takes the clicks inside it (the menu and its pages).
+    fn dialog(&mut self, rect: Rect) {
+        self.panel(rect);
+        self.hit(rect, Target::Panel);
+    }
+
+    /// The highlight of the selected row: its colour and a blue bar.
+    fn select(&mut self, line: Rect) {
+        self.fill(line, color::SELECT);
+        self.fill(
+            Rect {
+                x: line.x,
+                y: line.y,
+                w: self.px(3.0),
+                h: line.h,
+            },
+            color::ACCENT,
+        );
     }
 
     /// An opaque panel with a thin border, shown over the game.
@@ -662,14 +776,37 @@ impl Painter<'_> {
     fn toasts(&mut self, toasts: &[String]) {
         let (w, h) = self.window();
         let mut bottom = h - self.px(20.0);
+        let gap = self.px(8.0);
         for toast in toasts.iter().rev() {
             let text_w = self.width(toast, 14.0, Weight::Regular);
-            let rect = Rect {
+            let mut rect = Rect {
                 x: (w - text_w) / 2 - self.px(16.0),
                 y: bottom - self.px(36.0),
                 w: text_w + self.px(32.0),
                 h: self.px(36.0),
             };
+            // In a narrow window a corner notice (unstable connection, the
+            // Menu button) is in the way: the toast goes above it.
+            let blocker = self
+                .layer
+                .rects
+                .iter()
+                .filter(|r| {
+                    r.y > h / 2
+                        && widgets::overlaps(
+                            **r,
+                            Rect {
+                                y: rect.y - gap,
+                                h: rect.h + 2 * gap,
+                                ..rect
+                            },
+                        )
+                })
+                .map(|r| r.y - gap)
+                .min();
+            if let Some(top) = blocker {
+                rect.y = top - rect.h;
+            }
             self.panel(rect);
             self.text(
                 rect.x + self.px(16.0),
@@ -683,8 +820,9 @@ impl Painter<'_> {
         }
     }
 
-    /// A centred message: a title and lines of text.
-    fn banner(&mut self, title: &str, lines: &[String], tone: u32) {
+    /// A centred message: a title and lines of text, and a button when the
+    /// player has something to decide.
+    fn banner(&mut self, title: &str, lines: &[String], tone: u32, action: Option<(&str, Target)>) {
         let (w, h) = self.window();
         let mut text_w = self.width(title, 17.0, Weight::Bold);
         for line in lines {
@@ -692,7 +830,8 @@ impl Painter<'_> {
         }
         let text_w = text_w.min(w - self.px(72.0));
         let rows = i32::try_from(lines.len()).unwrap_or(1).max(1);
-        let height = self.px(60.0) + self.px(28.0) * rows;
+        let button_room = if action.is_some() { self.px(44.0) } else { 0 };
+        let height = self.px(60.0) + self.px(28.0) * rows + button_room;
         let rect = Rect {
             x: (w - text_w) / 2 - self.px(24.0),
             y: h / 2 - height / 2,
@@ -728,6 +867,21 @@ impl Painter<'_> {
                 color::TEXT_2,
             );
         }
+        if let Some((label, target)) = action {
+            let width = self.button_width(label);
+            let last = rect.y + self.px(64.0) + self.px(26.0) * (rows - 1);
+            self.button(
+                Rect {
+                    x: rect.x + self.px(24.0),
+                    y: last + self.px(14.0),
+                    w: width,
+                    h: self.px(30.0),
+                },
+                label,
+                Look::Primary,
+                target,
+            );
+        }
     }
 
     /// The waiting room.
@@ -745,7 +899,7 @@ impl Painter<'_> {
         let row = self.px(34.0);
         let slots = i32::try_from(max.max(players)).unwrap_or(0);
         let width = self.px(440.0).min(w - self.px(24.0));
-        let height = self.px(84.0) + row * slots + self.px(56.0);
+        let height = self.px(84.0) + row * slots + self.px(100.0);
         let rect = Rect {
             x: (w - width) / 2,
             y: (h - height) / 2,
@@ -862,6 +1016,23 @@ impl Painter<'_> {
             color::TEXT_2
         };
         self.text(left, top + self.px(24.0), &hint, 14.0, Weight::Bold, colour);
+        // Everyone can leave; the host starts once there are enough players.
+        let (leave, begin) = (t(Key::LobbyLeaveButton), t(Key::LobbyStartButton));
+        let (y, h) = (top + self.px(44.0), self.px(32.0));
+        let mut right = rect.x + rect.w - self.px(24.0);
+        let w = self.button_width(leave);
+        right -= w;
+        self.button(Rect { x: right, y, w, h }, leave, Look::Plain, Target::Leave);
+        if hosting {
+            let w = self.button_width(begin);
+            right -= self.px(8.0) + w;
+            let look = if players >= 2 {
+                Look::Primary
+            } else {
+                Look::Disabled
+            };
+            self.button(Rect { x: right, y, w, h }, begin, look, Target::Begin);
+        }
     }
 
     /// "Report a problem": one line of the player's words, sent with the
@@ -876,7 +1047,8 @@ impl Painter<'_> {
             w: width,
             h: height,
         };
-        self.panel(rect);
+        self.dialog(rect);
+        self.header(rect, false);
         let left = rect.x + self.px(24.0);
         let inner = rect.w - self.px(48.0);
         self.text(
@@ -923,9 +1095,23 @@ impl Painter<'_> {
             Weight::Regular,
             color::TEXT,
         );
+        let (cancel, send) = (t(Key::ActionCancel), t(Key::ReportSend));
+        let (y, h) = (rect.y + rect.h - self.px(20.0) - self.px(32.0), self.px(32.0));
+        let mut right = rect.x + rect.w - self.px(24.0);
+        let w = self.button_width(send);
+        right -= w;
+        let look = if facts.report.trim().is_empty() {
+            Look::Plain
+        } else {
+            Look::Primary
+        };
+        self.button(Rect { x: right, y, w, h }, send, look, Target::Send);
+        let w = self.button_width(cancel);
+        right -= self.px(8.0) + w;
+        self.button(Rect { x: right, y, w, h }, cancel, Look::Plain, Target::Back);
         self.text(
             left,
-            rect.y + rect.h - self.px(18.0),
+            y + h / 2 + self.px(5.0),
             t(Key::ReportHint),
             13.0,
             Weight::Regular,
@@ -933,7 +1119,7 @@ impl Painter<'_> {
         );
     }
 
-    /// The menu (or its controls page).
+    /// The menu (or one of its pages).
     #[allow(clippy::too_many_lines)] // one panel, drawn top to bottom
     fn menu(&mut self, facts: &Facts, menu: Menu, notice: Option<&str>) {
         let (w, h) = self.window();
@@ -947,76 +1133,27 @@ impl Painter<'_> {
                 return;
             }
             Page::Report => return self.report_page(facts),
-            Page::Entries | Page::Controls => {}
+            Page::Controls => return self.controls_page(facts),
+            Page::Entries => {}
         }
         let items = i32::try_from(facts.items.len()).unwrap_or(0);
         let notes = i32::try_from(facts.quality.lines.len()).unwrap_or(0);
-        let note_h = if notes > 0 {
+        let full_notes = if notes > 0 {
             self.px(18.0) * notes + self.px(16.0)
         } else {
             0
         };
-        // A small window closes the rows up so every entry still fits.
-        let row = self
-            .px(40.0)
-            .min((h - self.px(16.0) - self.px(120.0) - note_h) / items.max(1))
-            .max(self.px(26.0));
+        // A small window closes the rows up so every entry still fits; when
+        // that is not enough the lines about the quality give way first, so
+        // the title and the close button never leave the window.
+        let fit = |note_h: i32| (h - self.px(16.0) - self.px(120.0) - note_h) / items.max(1);
+        let note_h = if fit(full_notes) >= self.px(26.0) {
+            full_notes
+        } else {
+            0
+        };
+        let row = self.px(40.0).min(fit(note_h)).max(self.px(22.0));
         let width = self.px(420.0).min(w - self.px(24.0));
-        if menu.page == Page::Controls {
-            let pads = controller_lines(facts.controllers.as_deref());
-            let lines = i32::try_from(controls().len()).unwrap_or(0);
-            let pad_lines = i32::try_from(pads.len()).unwrap_or(0);
-            // On a small window the rows close up so the page still fits.
-            let fixed = self.px(104.0) + self.px(22.0) * pad_lines;
-            let step = self
-                .px(28.0)
-                .min((h - self.px(16.0) - fixed) / lines.max(1))
-                .max(self.px(18.0));
-            let height = fixed + step * lines;
-            let rect = Rect {
-                x: (w - width) / 2,
-                y: (h - height) / 2,
-                w: width,
-                h: height,
-            };
-            self.panel(rect);
-            let left = rect.x + self.px(24.0);
-            self.text(
-                left,
-                rect.y + self.px(38.0),
-                t(Key::KeyboardControls),
-                18.0,
-                Weight::Bold,
-                color::TEXT,
-            );
-            let mut baseline = rect.y + self.px(72.0);
-            for (keys, action) in controls() {
-                self.text(left, baseline, keys, 13.0, Weight::Bold, color::TEXT);
-                self.text(
-                    left + self.px(150.0),
-                    baseline,
-                    action,
-                    13.0,
-                    Weight::Regular,
-                    color::TEXT_2,
-                );
-                baseline += step;
-            }
-            baseline += self.px(8.0);
-            for line in &pads {
-                self.text(left, baseline, line, 13.0, Weight::Regular, color::TEXT_2);
-                baseline += self.px(22.0);
-            }
-            self.text(
-                left,
-                rect.y + rect.h - self.px(14.0),
-                t(Key::ControlsBack),
-                12.0,
-                Weight::Regular,
-                color::MUTED,
-            );
-            return;
-        }
         let height = self.px(84.0) + row * items + note_h + self.px(36.0);
         let rect = Rect {
             x: (w - width) / 2,
@@ -1024,7 +1161,8 @@ impl Painter<'_> {
             w: width,
             h: height,
         };
-        self.panel(rect);
+        self.dialog(rect);
+        self.header(rect, false);
         let left = rect.x + self.px(24.0);
         let heading = t(if facts.paused {
             Key::HeadingPause
@@ -1043,7 +1181,7 @@ impl Painter<'_> {
             let note = t(Key::GameKeepsRunning);
             let note_w = self.width(note, 12.0, Weight::Regular);
             self.text(
-                rect.x + rect.w - self.px(24.0) - note_w,
+                rect.x + rect.w - self.px(52.0) - note_w,
                 rect.y + self.px(37.0),
                 note,
                 12.0,
@@ -1059,17 +1197,9 @@ impl Painter<'_> {
                 w: rect.w - self.px(24.0),
                 h: row - self.px(4.0),
             };
+            self.hit(line, Target::Row(index));
             if index == menu.selected {
-                self.fill(line, color::SELECT);
-                self.fill(
-                    Rect {
-                        x: line.x,
-                        y: line.y,
-                        w: self.px(3.0),
-                        h: line.h,
-                    },
-                    color::ACCENT,
-                );
+                self.select(line);
             }
             let (name, value) = item_text(item, facts);
             let colour = if item == Item::Quit {
@@ -1086,20 +1216,10 @@ impl Painter<'_> {
                 Weight::Regular,
                 colour,
             );
-            if !value.is_empty() {
-                let value_w = self.width(&value, 14.0, Weight::Regular);
-                self.text(
-                    line.x + line.w - self.px(14.0) - value_w,
-                    baseline,
-                    &value,
-                    14.0,
-                    Weight::Regular,
-                    color::TEXT_2,
-                );
-            }
+            self.entry_control(line, index, item_control(item, facts), &value);
             top += row;
         }
-        if notes > 0 {
+        if note_h > 0 {
             // What the quality entry gives, below the entries.
             self.fill(
                 Rect {
@@ -1124,6 +1244,150 @@ impl Painter<'_> {
             12.0,
             Weight::Regular,
             tone,
+        );
+    }
+
+    /// The right end of a menu row: its value and what changes it.
+    fn entry_control(&mut self, line: Rect, index: usize, control: Control, value: &str) {
+        let right = line.x + line.w - self.px(14.0);
+        let middle = line.y + line.h / 2;
+        let baseline = middle + self.px(5.0);
+        match control {
+            Control::Action => {}
+            Control::Value => {
+                let value_w = self.width(value, 14.0, Weight::Regular);
+                self.text(
+                    right - value_w,
+                    baseline,
+                    value,
+                    14.0,
+                    Weight::Regular,
+                    color::TEXT_2,
+                );
+            }
+            Control::Page => {
+                let chevron_w = self.width("\u{203a}", 16.0, Weight::Bold);
+                self.text(
+                    right - chevron_w,
+                    baseline,
+                    "\u{203a}",
+                    16.0,
+                    Weight::Bold,
+                    color::MUTED,
+                );
+                if !value.is_empty() {
+                    let value_w = self.width(value, 14.0, Weight::Regular);
+                    self.text(
+                        right - chevron_w - self.px(10.0) - value_w,
+                        baseline,
+                        value,
+                        14.0,
+                        Weight::Regular,
+                        color::TEXT_2,
+                    );
+                }
+            }
+            Control::Choice => {
+                let side = self.px(22.0).min(line.h - self.px(4.0));
+                let arrow = |x| Rect {
+                    x,
+                    y: middle - side / 2,
+                    w: side,
+                    h: side,
+                };
+                self.arrow(arrow(right - side), true, index);
+                let value_w = self.width(value, 14.0, Weight::Regular);
+                let text_right = right - side - self.px(8.0);
+                self.text(
+                    text_right - value_w,
+                    baseline,
+                    value,
+                    14.0,
+                    Weight::Regular,
+                    color::TEXT_2,
+                );
+                self.arrow(arrow(text_right - value_w - self.px(8.0) - side), false, index);
+            }
+            Control::Slider(percent) => {
+                let reserved = self.width("100 %", 14.0, Weight::Regular);
+                let value_w = self.width(value, 14.0, Weight::Regular);
+                self.text(
+                    right - value_w,
+                    baseline,
+                    value,
+                    14.0,
+                    Weight::Regular,
+                    color::TEXT_2,
+                );
+                let track_w = self.px(110.0);
+                let track = Rect {
+                    x: right - reserved - self.px(14.0) - track_w,
+                    y: line.y,
+                    w: track_w,
+                    h: line.h,
+                };
+                self.slider(track, percent, Target::Slider(index));
+            }
+            Control::Switch(on) => self.switch(right, middle, on),
+        }
+    }
+
+    /// The keyboard layout and the controllers connected.
+    fn controls_page(&mut self, facts: &Facts) {
+        let (w, h) = self.window();
+        let width = self.px(420.0).min(w - self.px(24.0));
+        let pads = controller_lines(facts.controllers.as_deref());
+        let lines = i32::try_from(controls().len()).unwrap_or(0);
+        let pad_lines = i32::try_from(pads.len()).unwrap_or(0);
+        // On a small window the rows close up so the page still fits.
+        let fixed = self.px(104.0) + self.px(22.0) * pad_lines;
+        let step = self
+            .px(28.0)
+            .min((h - self.px(16.0) - fixed) / lines.max(1))
+            .max(self.px(18.0));
+        let height = fixed + step * lines;
+        let rect = Rect {
+            x: (w - width) / 2,
+            y: (h - height) / 2,
+            w: width,
+            h: height,
+        };
+        self.dialog(rect);
+        self.header(rect, true);
+        let left = rect.x + self.px(24.0);
+        self.text(
+            left,
+            rect.y + self.px(38.0),
+            t(Key::KeyboardControls),
+            18.0,
+            Weight::Bold,
+            color::TEXT,
+        );
+        let mut baseline = rect.y + self.px(72.0);
+        for (keys, action) in controls() {
+            self.text(left, baseline, keys, 13.0, Weight::Bold, color::TEXT);
+            self.text(
+                left + self.px(150.0),
+                baseline,
+                action,
+                13.0,
+                Weight::Regular,
+                color::TEXT_2,
+            );
+            baseline += step;
+        }
+        baseline += self.px(8.0);
+        for line in &pads {
+            self.text(left, baseline, line, 13.0, Weight::Regular, color::TEXT_2);
+            baseline += self.px(22.0);
+        }
+        self.text(
+            left,
+            rect.y + rect.h - self.px(14.0),
+            t(Key::ControlsBack),
+            12.0,
+            Weight::Regular,
+            color::MUTED,
         );
     }
 }
@@ -1340,6 +1604,9 @@ pub(crate) fn next_quality(quality: Quality, forward: bool) -> Quality {
 
 #[cfg(test)]
 mod tests {
+    // Panicking is how tests fail.
+    #![allow(clippy::expect_used)]
+
     use super::*;
 
     fn facts(status: Status) -> Facts {
@@ -1382,6 +1649,8 @@ mod tests {
             quality: QualityNote::default(),
             report: String::new(),
             styles: Vec::new(),
+            hover: None,
+            menu_button: false,
         }
     }
 
@@ -1537,6 +1806,236 @@ mod tests {
         assert_eq!(overlay.layer().rects.len(), 1, "nothing to compare alone");
     }
 
+    #[test]
+    fn the_pointer_reaches_what_is_drawn() {
+        let mut overlay = Overlay::new();
+        let now = Instant::now();
+        let mut playing = facts(Status::Playing { ping_ms: Some(42) });
+        assert!(overlay.update(&playing, (800, 600), 1.0, now));
+        assert!(overlay.layer().hits.is_empty(), "nothing to click while playing");
+        playing.menu_button = true;
+        assert!(overlay.update(&playing, (800, 600), 1.0, now));
+        let button = overlay.rect_of(Target::MenuButton).expect("the button is drawn");
+        assert!(button.x > 400 && button.y > 300, "bottom right: {button:?}");
+        assert_eq!(
+            overlay.target_at(button.x + button.w / 2, button.y + button.h / 2),
+            Some(Target::MenuButton)
+        );
+        assert_eq!(
+            overlay.target_at(400, 300),
+            None,
+            "the game's middle is the game's"
+        );
+        // Moving onto it redraws once; resting on it does not.
+        playing.hover = Some(Target::MenuButton);
+        assert!(overlay.update(&playing, (800, 600), 1.0, now));
+        assert!(!overlay.update(&playing, (800, 600), 1.0, now));
+        playing.menu_button = false;
+        playing.hover = None;
+        assert!(overlay.update(&playing, (800, 600), 1.0, now));
+        assert_eq!(
+            overlay.target_at(button.x + 2, button.y + 2),
+            None,
+            "it went away"
+        );
+    }
+
+    #[test]
+    fn every_control_of_the_menu_can_be_clicked() {
+        let mut overlay = Overlay::new();
+        let mut open = facts(Status::Solo);
+        open.menu = Some(Menu {
+            selected: 0,
+            page: Page::Entries,
+            action: 0,
+        });
+        assert!(overlay.update(&open, (800, 600), 1.0, Instant::now()));
+        let at = |target| overlay.rect_of(target).expect("drawn");
+        let middle = |r: Rect| (r.x + r.w / 2, r.y + r.h / 2);
+        for index in 0..open.items.len() {
+            let (x, y) = middle(at(Target::Row(index)));
+            assert!(
+                matches!(
+                    overlay.target_at(x, y),
+                    Some(Target::Row(row) | Target::Step(row, _) | Target::Slider(row)) if row == index
+                ),
+                "row {index}"
+            );
+        }
+        let volume = open
+            .items
+            .iter()
+            .position(|i| *i == Item::Volume)
+            .expect("a volume row");
+        let track = at(Target::Slider(volume));
+        assert_eq!(
+            overlay.target_at(track.x, track.y + 2),
+            Some(Target::Slider(volume))
+        );
+        assert_eq!(
+            overlay.target_at(track.x + track.w - 1, track.y + 2),
+            Some(Target::Slider(volume))
+        );
+        let filter = open
+            .items
+            .iter()
+            .position(|i| *i == Item::Filter)
+            .expect("a filter row");
+        let (back, forward) = (at(Target::Step(filter, false)), at(Target::Step(filter, true)));
+        assert!(back.x + back.w <= forward.x, "‹ then ›");
+        let switch = open
+            .items
+            .iter()
+            .position(|i| *i == Item::Mute)
+            .expect("a sound row");
+        let (x, y) = middle(at(Target::Row(switch)));
+        assert_eq!(
+            overlay.target_at(x + 100, y),
+            Some(Target::Row(switch)),
+            "the whole row toggles"
+        );
+        let panel = overlay.layer().rects[0];
+        assert_eq!(
+            overlay.target_at(panel.x + 3, panel.y + panel.h - 3),
+            Some(Target::Panel),
+            "inside, between rows"
+        );
+        let close = at(Target::Close);
+        assert!(close.x > panel.x + panel.w / 2 && close.y < panel.y + panel.h / 4);
+        assert_eq!(overlay.target_at(2, 2), None, "outside the panel");
+        assert_eq!(overlay.target_at(panel.x - 1, panel.y + 40), None);
+    }
+
+    #[test]
+    fn every_page_can_be_left_with_the_mouse() {
+        for (page, back, close) in [
+            (Page::Controls, true, true),
+            (Page::Pads, true, true),
+            (Page::Seats, true, true),
+            (Page::Report, true, true),
+        ] {
+            let mut overlay = Overlay::new();
+            let mut scene = facts(Status::Solo);
+            scene.menu = Some(Menu {
+                selected: 0,
+                page,
+                action: 0,
+            });
+            scene.seats = vec![SeatRow {
+                name: "Jean".into(),
+                me: true,
+                port: Some(0),
+            }];
+            assert!(overlay.update(&scene, (800, 600), 1.0, Instant::now()));
+            assert_eq!(overlay.rect_of(Target::Back).is_some(), back, "{page:?}");
+            assert_eq!(overlay.rect_of(Target::Close).is_some(), close, "{page:?}");
+        }
+        // The controllers list has a button for each action of a pad.
+        let mut overlay = Overlay::new();
+        let mut pads = facts(Status::Solo);
+        pads.pads[0].custom = true;
+        pads.menu = Some(Menu {
+            selected: 0,
+            page: Page::Pads,
+            action: 0,
+        });
+        assert!(overlay.update(&pads, (800, 600), 1.0, Instant::now()));
+        let (set_up, reset) = (
+            overlay.rect_of(Target::PadAction(0, false)).expect("set up"),
+            overlay.rect_of(Target::PadAction(0, true)).expect("reset"),
+        );
+        assert!(reset.x + reset.w <= set_up.x);
+        assert!(overlay.rect_of(Target::Row(1)).is_some(), "the way back");
+    }
+
+    #[test]
+    fn the_waiting_room_and_a_pause_have_buttons() {
+        let mut overlay = Overlay::new();
+        let now = Instant::now();
+        let room = |players, hosting| {
+            facts(Status::Lobby {
+                players,
+                max: 4,
+                hosting,
+            })
+        };
+        assert!(overlay.update(&room(2, true), (800, 600), 1.0, now));
+        assert!(overlay.rect_of(Target::Begin).is_some() && overlay.rect_of(Target::Leave).is_some());
+        // Alone, the host cannot start yet; a guest only leaves.
+        assert!(overlay.update(&room(1, true), (800, 600), 1.0, now));
+        assert!(overlay.rect_of(Target::Begin).is_none());
+        assert!(overlay.update(&room(2, false), (800, 600), 1.0, now));
+        assert!(overlay.rect_of(Target::Begin).is_none() && overlay.rect_of(Target::Leave).is_some());
+        let paused = |decides| {
+            facts(Status::Paused {
+                waiting: vec!["Ana".into()],
+                secs: 90,
+                decides,
+            })
+        };
+        assert!(overlay.update(&paused(true), (800, 600), 1.0, now));
+        assert!(
+            overlay.rect_of(Target::Begin).is_some(),
+            "the host goes on without them"
+        );
+        assert!(overlay.update(&paused(false), (800, 600), 1.0, now));
+        assert!(overlay.rect_of(Target::Begin).is_none(), "a guest cannot decide");
+    }
+
+    #[test]
+    fn an_unstable_connection_is_a_corner_pill_but_a_stop_stays_centred() {
+        let mut overlay = Overlay::new();
+        let now = Instant::now();
+        let centre = (400, 300);
+        let covers = |overlay: &Overlay, (x, y): (i32, i32)| {
+            overlay
+                .layer()
+                .rects
+                .iter()
+                .any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+        };
+        let mut unstable = facts(Status::Unstable);
+        unstable.menu_button = true;
+        assert!(overlay.update(&unstable, (800, 600), 1.0, now));
+        assert!(!covers(&overlay, centre), "the game stays visible");
+        let pill = overlay
+            .layer()
+            .rects
+            .iter()
+            .copied()
+            .find(|r| r.y > 500 && r.x < 100)
+            .expect("a pill at the bottom left");
+        assert!(pill.h < 50 && pill.w < 450, "small: {pill:?}");
+        assert!(
+            overlay
+                .layer()
+                .hits
+                .iter()
+                .all(|(r, _)| !widgets::overlaps(*r, pill)),
+            "not clickable"
+        );
+        // A toast in a narrow window goes above it, never over it.
+        overlay.toast("AkiraRub entró a la partida".into());
+        assert!(overlay.update(&unstable, (512, 448), 1.0, now));
+        let rects = &overlay.layer().rects;
+        for (index, a) in rects.iter().enumerate() {
+            for b in &rects[index + 1..] {
+                assert!(!widgets::overlaps(*a, *b), "{a:?} over {b:?}");
+            }
+        }
+        for status in [
+            Status::Reconnecting { secs: 4 },
+            Status::Desynced,
+            Status::Paused {
+                waiting: vec!["Ana".into()],
+                secs: 30,
+                decides: false,
+            },
+        ] {
+            assert!(overlay.update(&facts(status.clone()), (800, 600), 1.0, now));
+            assert!(covers(&overlay, centre), "{status:?} is shown in the middle");
+        }
+    }
     #[test]
     fn the_controls_page_lists_the_connected_pads() {
         assert_eq!(controller_lines(None), ["Mandos no disponibles: solo teclado"]);

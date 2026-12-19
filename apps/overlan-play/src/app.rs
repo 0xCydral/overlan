@@ -29,7 +29,7 @@ use crate::input::Input;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::nerd::{self, Nerd};
-use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page, QualityNote};
+use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page, QualityNote, Rect};
 use crate::pad::Pad;
 use crate::pointer::{Aim, Buttons, Mouse, Touch};
 use crate::route::Watcher;
@@ -42,6 +42,8 @@ use crate::share::preference::Preference;
 use crate::share::quality::Quality;
 use crate::video::Presenter;
 use crate::wiimote::Style;
+
+mod mouse;
 
 /// How the picture reaches the window.
 #[derive(Debug)]
@@ -110,6 +112,16 @@ pub(crate) struct App {
     mouse: Mouse,
     /// Whether the mouse or the right stick aims the Wii remote.
     aim: Aim,
+    /// When the mouse last moved (the "Menu" button and the cursor go away
+    /// after a while, see `mouse.rs`).
+    pointer_moved: Instant,
+    /// The track of the volume slider being dragged.
+    drag: Option<Rect>,
+    /// A click on a button of the overlay presses Start on the next frame
+    /// (the waiting room, going on without a player who dropped).
+    click_start: bool,
+    /// Wheel travel that is not a whole notch yet.
+    wheel_travel: f32,
     /// The cursor is hidden over the picture (the game draws its own).
     cursor_hidden: bool,
     audio: Audio,
@@ -328,6 +340,10 @@ impl App {
             },
             mouse: Mouse::default(),
             aim: Aim::default(),
+            pointer_moved: Instant::now(),
+            drag: None,
+            click_start: false,
+            wheel_travel: 0.0,
             cursor_hidden: false,
             audio,
             game: window.title,
@@ -563,6 +579,16 @@ impl App {
                         }
                     }
                     None => pad,
+                };
+                // A click on a button of the waiting room (or of a pause for a
+                // missing player) is a press of Start for this frame.
+                let pad = if std::mem::take(&mut self.click_start) {
+                    Pad {
+                        buttons: pad.buttons | 1 << button::START,
+                        ..pad
+                    }
+                } else {
+                    pad
                 };
                 let local = if self.menu.is_some() { Pad::default() } else { pad };
                 let started = Instant::now();
@@ -840,6 +866,8 @@ impl App {
                     styles
                 },
             ),
+            hover: self.hovered(),
+            menu_button: self.menu.is_none() && self.pointer_awake(now),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
@@ -1409,18 +1437,6 @@ impl App {
         self.console.as_deref() == Some("wii") && self.core.is_some()
     }
 
-    /// Hides the cursor while the mouse aims in the game (which draws its
-    /// own pointer); shows it again for the menu and when the stick aims.
-    fn sync_cursor(&mut self) {
-        let hide = self.wii_pointer() && self.menu.is_none() && self.aim.mouse_aims();
-        if hide != self.cursor_hidden
-            && let Some(window) = &self.window
-        {
-            window.set_cursor_visible(!hide);
-            self.cursor_hidden = hide;
-        }
-    }
-
     /// Picks up what the core produced during a frame and plays its sound;
     /// returns that sound, which a shared game also sends to its viewers.
     fn after_frame(&mut self) -> Vec<i16> {
@@ -1622,13 +1638,14 @@ impl ApplicationHandler for App {
                 self.input.release_keys();
                 self.mouse.release();
             }
-            WindowEvent::CursorMoved { position, .. } => self.mouse.moved(position.x, position.y),
+            WindowEvent::CursorMoved { position, .. } => self.cursor_moved(position.x, position.y),
             WindowEvent::CursorLeft { .. } => self.mouse.left(),
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta, event_loop),
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
-            } => self.mouse.button(state == ElementState::Pressed),
+            } => self.left_button(state == ElementState::Pressed, event_loop),
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Right,

@@ -155,10 +155,7 @@ catalog! {
         "Tus amigos ver\u{e1}n tu partida en Overlan y podr\u{e1}n unirse."
     ),
     UnstableTitle => ("Unstable connection", "Conexi\u{f3}n inestable"),
-    UnstableBody => (
-        "Waiting for the connection to recover\u{2026}",
-        "Esperando a que la conexi\u{f3}n se recupere\u{2026}"
-    ),
+    UnstableBody => ("waiting for it to recover", "esperando a que se recupere"),
     StalledTitle => ("Waiting for {name}", "Esperando a {name}"),
     StalledBody => (
         "Their connection dropped. The game goes on without them in {n} s.",
@@ -195,9 +192,10 @@ catalog! {
     ),
     PausedTitle => ("Waiting for {names}\u{2026}", "Esperando a {names}\u{2026}"),
     PausedBodyHost => (
-        "Press Start (Enter) to go on without them.",
-        "Pulsa Start (Enter) para seguir sin ellos."
+        "Use the button or press Start (Enter) to go on without them.",
+        "Usa el bot\u{f3}n o pulsa Start (Enter) para seguir sin ellos."
     ),
+    PausedGoOn => ("Go on without them", "Seguir sin ellos"),
     PausedBodyGuest => (
         "The game goes on when they are back, or when the host decides to go on without them.",
         "El juego sigue cuando regresen, o cuando el anfitri\u{f3}n decida seguir sin ellos."
@@ -219,8 +217,6 @@ catalog! {
     MenuContinue => ("Continue", "Continuar"),
     MenuVolume => ("Volume", "Volumen"),
     MenuSound => ("Sound", "Sonido"),
-    SoundMuted => ("Muted", "Silenciado"),
-    SoundOn => ("On", "Activado"),
     MenuPictureQuality => ("Picture quality", "Calidad de imagen"),
     MenuPictureFilter => ("Picture filter", "Filtro de imagen"),
     FilterOriginal => ("Original", "Original"),
@@ -234,7 +230,6 @@ catalog! {
     StatsCompact => ("Compact", "Compactas"),
     StatsFull => ("Full", "Completas"),
     MenuRunAhead => ("Fast response (run-ahead)", "Respuesta r\u{e1}pida (run-ahead)"),
-    RunAheadAutomatic => ("Automatic", "Autom\u{e1}tica"),
     MenuFullscreen => ("Fullscreen", "Pantalla completa"),
     MenuControls => ("Controls", "Controles"),
     MenuPadSetup => ("Set up controller", "Configurar mando"),
@@ -255,6 +250,7 @@ catalog! {
         "Se adjuntan los n\u{fa}meros de la partida y el final del registro."
     ),
     ReportHint => ("Enter sends \u{b7} Esc cancels", "Enter env\u{ed}a \u{b7} Esc cancela"),
+    ReportSend => ("Send", "Enviar"),
     ToastReportSent => (
         "Report ready for your network's owner",
         "Informe listo para el due\u{f1}o de tu red"
@@ -268,15 +264,16 @@ catalog! {
     PadsOne => ("1 connected", "1 conectado"),
     PadsMany => ("{n} connected", "{n} conectados"),
     MenuQuit => ("Quit game", "Salir del juego"),
-    Yes => ("Yes", "S\u{ed}"),
     No => ("No", "No"),
     HeadingPause => ("Pause", "Pausa"),
     HeadingMenu => ("Menu", "Men\u{fa}"),
     GameKeepsRunning => ("The game keeps running for the others", "El juego sigue para los dem\u{e1}s"),
     MenuHint => (
-        "\u{2191}\u{2193} select   \u{2190}\u{2192} change   Enter confirm   Esc close",
-        "\u{2191}\u{2193} elegir   \u{2190}\u{2192} cambiar   Enter aceptar   Esc cerrar"
+        "Click or \u{2191}\u{2193} to select \u{b7} \u{2190}\u{2192} or wheel to change \u{b7} Esc closes",
+        "Clic o \u{2191}\u{2193} para elegir \u{b7} \u{2190}\u{2192} o rueda para cambiar \u{b7} Esc cierra"
     ),
+    MenuButton => ("Menu", "Men\u{fa}"),
+    PageBack => ("\u{2039} Back", "\u{2039} Volver"),
 
     // The controls page.
     KeyboardControls => ("Keyboard controls", "Controles del teclado"),
@@ -303,6 +300,8 @@ catalog! {
     HostTag => ("Host", "Anfitri\u{f3}n"),
     SlotFree => ("Open", "Libre"),
     LobbyStart => ("Press Start (Enter) to begin", "Pulsa Start (Enter) para empezar"),
+    LobbyStartButton => ("Start", "Empezar"),
+    LobbyLeaveButton => ("Leave", "Salir"),
     LobbyInvite => (
         "Your friends can join from Overlan",
         "Tus amigos pueden unirse desde Overlan"
@@ -445,10 +444,8 @@ catalog! {
         "Connect one and it will appear here right away.",
         "Conecta uno y aparecer\u{e1} aqu\u{ed} al instante."
     ),
-    PadActionReset => ("\u{2039}  Reset  \u{203a}", "\u{2039}  Restablecer  \u{203a}"),
-    PadActionSetup => ("\u{2039}  Set up  \u{203a}", "\u{2039}  Configurar  \u{203a}"),
+    PadReset => ("Reset", "Restablecer"),
     PadSetupPlain => ("Set up", "Configurar"),
-    PadCustom => ("Custom", "Personalizado"),
     Back => ("Back", "Volver"),
     PadsHintCustom => (
         "\u{2191}\u{2193} select   \u{2190}\u{2192} action   Enter confirm   Esc back",

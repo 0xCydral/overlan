@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{
-    Facts, Item, Layer, Menu, Offers, Overlay, PadRow, Page, QualityNote, Screen, host_note, items,
+    Facts, Item, Layer, Menu, Offers, Overlay, PadRow, Page, QualityNote, Screen, Target, host_note, items,
     viewer_note,
 };
 use crate::gamepad::mapping::Role;
@@ -25,7 +25,7 @@ use crate::i18n::{Key, Lang, t, tf, with_lang};
 use crate::nerd::{AudioStats, Cable, Hosting, Insight, Kind, Nerd, Peer, Rewinds, Sources, Watching};
 use crate::route::{Route, Routes, Way};
 use crate::session::speed::SpeedView;
-use crate::session::{PlayerView, Signal, Status};
+use crate::session::{PlayerView, SeatRow, Signal, Status};
 use crate::settings::Settings;
 use crate::share::preference::{Preference, State};
 use crate::share::quality::Quality;
@@ -84,6 +84,8 @@ fn facts(status: Status) -> Facts {
         quality: QualityNote::default(),
         report: String::new(),
         styles: Vec::new(),
+        hover: None,
+        menu_button: false,
     }
 }
 
@@ -235,6 +237,71 @@ fn scenes() -> Vec<Scene> {
         &[Role::East, Role::DpadUp, Role::DpadRight, Role::DpadDown],
         13,
     );
+    // The mouse: hovered controls, the corner button and the new screens.
+    let hovering = |mut scene: Facts, target| {
+        scene.hover = Some(target);
+        scene
+    };
+    let mut menu_volume = menu(facts(Status::Solo), 1);
+    menu_volume.paused = true;
+    menu_volume.settings.volume = 40;
+    menu_volume.settings.muted = true;
+    menu_volume.settings.show_fps = false;
+    let hover_arrow = hovering(menu(facts(Status::Solo), 3), Target::Step(3, true));
+    let hover_close = hovering(menu(facts(Status::Solo), 0), Target::Close);
+    let mut playing_button = facts(Status::Playing { ping_ms: Some(38) });
+    playing_button.menu_button = true;
+    let button_hover = hovering(playing_button.clone(), Target::MenuButton);
+    let mut unstable = facts(Status::Unstable);
+    unstable.players[1].signal = Signal::Unstable;
+    unstable.menu_button = true;
+    let mut unstable_nerd = nerd_facts(unstable.clone(), Insight::default(), false);
+    unstable_nerd.menu_button = false;
+    let mut controls_hover = controls.clone();
+    controls_hover.hover = Some(Target::Back);
+    let mut seats = facts(Status::Playing { ping_ms: Some(38) });
+    seats.paused = false;
+    seats.menu = Some(page(Page::Seats, 1, 0));
+    seats.seats = vec![
+        SeatRow {
+            name: "Jean".into(),
+            me: true,
+            port: Some(0),
+        },
+        SeatRow {
+            name: "Ana".into(),
+            me: false,
+            port: Some(1),
+        },
+        SeatRow {
+            name: "Bruno".into(),
+            me: false,
+            port: None,
+        },
+    ];
+    let seats_hover = hovering(seats.clone(), Target::Step(1, true));
+    let pads_hover = hovering(pads_list.clone(), Target::PadAction(1, true));
+    let report_hover = hovering(report.clone(), Target::Send);
+    let lobby_hover = hovering(
+        facts(Status::Lobby {
+            players: 2,
+            max: 4,
+            hosting: true,
+        }),
+        Target::Begin,
+    );
+    let lobby_alone = facts(Status::Lobby {
+        players: 1,
+        max: 4,
+        hosting: true,
+    });
+    let pause = |decides| {
+        facts(Status::Paused {
+            waiting: vec!["Ana".into()],
+            secs: 94,
+            decides,
+        })
+    };
     let mut four = facts(Status::Playing { ping_ms: Some(140) });
     four.players = vec![
         player(1, "Jean", Signal::Me),
@@ -295,6 +362,29 @@ fn scenes() -> Vec<Scene> {
             facts(Status::Watching { ping_ms: Some(60) }),
             vec![tf(Key::ToastQuality, &[("quality", Preference::Max.label())])],
         ),
+        ("menu-volume-muted", menu_volume, vec![]),
+        ("menu-hover-arrow", hover_arrow, vec![]),
+        ("menu-hover-close", hover_close, vec![]),
+        ("menu-controls-hover", controls_hover, vec![]),
+        ("menu-seats", seats, vec![]),
+        ("menu-seats-hover", seats_hover, vec![]),
+        ("menu-pads-hover", pads_hover, vec![]),
+        ("menu-report-hover", report_hover, vec![]),
+        ("playing-menu-button", playing_button, vec![]),
+        ("playing-menu-button-hover", button_hover, vec![]),
+        (
+            "unstable-corner",
+            unstable.clone(),
+            vec![
+                t(Key::ToastGo).to_owned(),
+                tf(Key::ToastJoined, &[("name", "Bruno")]),
+            ],
+        ),
+        ("unstable-nerd", unstable_nerd, vec![]),
+        ("lobby-host-hover", lobby_hover, vec![]),
+        ("lobby-alone", lobby_alone, vec![]),
+        ("pause-host", pause(true), vec![]),
+        ("pause-guest", pause(false), vec![]),
         ("menu-controls", controls, vec![]),
         ("menu-controls-pads", many_pads, vec![]),
         ("menu-pads", pads_list, vec![]),
@@ -453,6 +543,17 @@ fn every_overlay_state_draws_inside_the_window() {
                                 && rect.x + rect.w <= i32::try_from(width).unwrap_or(i32::MAX)
                                 && rect.y + rect.h <= i32::try_from(height).unwrap_or(i32::MAX),
                             "{code} {name} at {width}x{height}: a panel leaves the window: {rect:?}"
+                        );
+                    }
+                    // Whatever the mouse can reach is on screen (a panel that
+                    // overflows the window would lose its close button).
+                    for (rect, target) in &layer.hits {
+                        assert!(
+                            rect.x >= 0
+                                && rect.y >= 0
+                                && rect.x + rect.w <= i32::try_from(width).unwrap_or(i32::MAX)
+                                && rect.y + rect.h <= i32::try_from(height).unwrap_or(i32::MAX),
+                            "{code} {name} at {width}x{height}: {target:?} leaves the window: {rect:?}"
                         );
                     }
                     if wanted
