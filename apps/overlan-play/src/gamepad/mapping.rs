@@ -7,6 +7,7 @@
 
 use std::fmt::{self, Write as _};
 
+use super::capture::Snapshot;
 use crate::i18n::{Key, t};
 
 /// A place on the controller that can be pressed.
@@ -35,6 +36,25 @@ pub(crate) enum Half {
 }
 
 impl Source {
+    /// Whether both read the same physical thing of the pad: an axis
+    /// turned round is still that axis, and a whole axis covers its halves.
+    fn same_input(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::Axis { index, half, .. },
+                Self::Axis {
+                    index: other_index,
+                    half: other_half,
+                    ..
+                },
+            ) => {
+                index == other_index
+                    && (half == other_half || half == Half::Whole || other_half == Half::Whole)
+            }
+            (one, other) => one == other,
+        }
+    }
+
     pub(crate) fn axis(index: u8) -> Self {
         Self::Axis {
             index,
@@ -43,8 +63,51 @@ impl Source {
         }
     }
 
+    /// Where an axis is, from -1 to 1 (as the controller reports it,
+    /// turned round when `inverted`).
+    fn axis_value(index: u8, inverted: bool, snapshot: &Snapshot) -> f32 {
+        let raw = snapshot.axes.get(usize::from(index)).copied().unwrap_or(0);
+        let value = (f32::from(raw) / 32767.0).clamp(-1.0, 1.0);
+        if inverted { -value } else { value }
+    }
+
+    /// How far the source is pressed in `snapshot`, from 0 to 1. A whole
+    /// axis travels from one end to the other (a trigger that rests at the
+    /// bottom); a half only counts when it moves its way.
+    pub(crate) fn level(self, snapshot: &Snapshot) -> f32 {
+        match self {
+            Self::Button(n) => f32::from(snapshot.buttons.get(usize::from(n)).copied().unwrap_or(false)),
+            Self::Hat(n, mask) => f32::from(
+                snapshot
+                    .hats
+                    .get(usize::from(n))
+                    .is_some_and(|hat| hat & mask != 0),
+            ),
+            Self::Axis {
+                index,
+                half,
+                inverted,
+            } => {
+                let value = Self::axis_value(index, inverted, snapshot);
+                match half {
+                    Half::Whole => f32::midpoint(value, 1.0),
+                    Half::Positive => value.max(0.0),
+                    Half::Negative => (-value).max(0.0),
+                }
+            }
+        }
+    }
+
+    /// Where the source is, from -1 to 1: the position of a stick's axis
+    /// (a button or a hat is 0 or 1).
+    pub(crate) fn deflection(self, snapshot: &Snapshot) -> f32 {
+        match self {
+            Self::Axis { index, inverted, .. } => Self::axis_value(index, inverted, snapshot),
+            _ => self.level(snapshot),
+        }
+    }
+
     /// Reads SDL's text form (`b3`, `h0.4`, `a2`, `+a4`, `a1~`).
-    #[cfg(test)]
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let (half, rest) = match text.as_bytes().first()? {
             b'+' => (Half::Positive, &text[1..]),
@@ -123,7 +186,42 @@ pub(crate) enum Role {
     RightStick,
 }
 
+/// What happened to the control that used a source another took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rebound {
+    /// Nobody used it.
+    Free,
+    /// That control now has the source the other let go of.
+    Swapped(Role),
+    /// That control is left without a source.
+    Dropped(Role),
+}
+
 impl Role {
+    /// Every role.
+    pub(crate) const ALL: [Self; 20] = [
+        Self::South,
+        Self::East,
+        Self::North,
+        Self::West,
+        Self::LeftShoulder,
+        Self::RightShoulder,
+        Self::LeftTrigger,
+        Self::RightTrigger,
+        Self::Back,
+        Self::Start,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::DpadLeft,
+        Self::DpadRight,
+        Self::LeftX,
+        Self::LeftY,
+        Self::RightX,
+        Self::RightY,
+        Self::LeftStick,
+        Self::RightStick,
+    ];
+
     /// SDL's name of the role in a mapping string.
     pub(crate) fn key(self) -> &'static str {
         match self {
@@ -212,8 +310,7 @@ impl Mapping {
     }
 
     /// The source of `role`, if the mapping has one.
-    #[cfg(test)]
-    pub(crate) fn get(&self, role: Role) -> Option<Source> {
+    pub(crate) fn source(&self, role: Role) -> Option<Source> {
         self.fields
             .iter()
             .find(|(key, _)| key == role.key())
@@ -236,15 +333,45 @@ impl Mapping {
         self
     }
 
-    /// Takes in what the wizard learned. A source that was used for another
-    /// control before is taken from it, so no two controls share a button.
-    pub(crate) fn assign(&mut self, found: &[(Role, Source)]) {
-        for &(role, source) in found {
-            let text = source.to_string();
-            self.fields
-                .retain(|(key, value)| *value != text || found.iter().any(|(other, _)| other.key() == key));
-            self.set(role, source);
+    /// Takes `source` away from `role`.
+    fn clear(&mut self, role: Role) {
+        self.fields.retain(|(key, _)| key != role.key());
+    }
+
+    /// Gives `role` the source the player chose. One that another control
+    /// used goes to that control, which gets the one `role` let go of; when
+    /// it cannot use it (a stick axis needs an axis) it is left without.
+    pub(crate) fn rebind(&mut self, role: Role, source: Source) -> Rebound {
+        let former = self.source(role);
+        let other = Role::ALL
+            .into_iter()
+            .find(|other| *other != role && self.source(*other).is_some_and(|used| used.same_input(source)));
+        self.set(role, source);
+        let Some(other) = other else {
+            return Rebound::Free;
+        };
+        match former {
+            Some(former) if !other.is_stick_axis() || matches!(former, Source::Axis { .. }) => {
+                self.set(other, former);
+                Rebound::Swapped(other)
+            }
+            _ => {
+                self.clear(other);
+                Rebound::Dropped(other)
+            }
         }
+    }
+
+    /// How far `role` is pressed (0 to 1) in `snapshot`; 0 when it has no
+    /// source.
+    pub(crate) fn level(&self, role: Role, snapshot: &Snapshot) -> f32 {
+        self.source(role).map_or(0.0, |source| source.level(snapshot))
+    }
+
+    /// Where a stick axis is (-1 to 1, positive is right or down).
+    pub(crate) fn deflection(&self, role: Role, snapshot: &Snapshot) -> f32 {
+        self.source(role)
+            .map_or(0.0, |source| source.deflection(snapshot))
     }
 
     /// A guess for a controller SDL has never heard of: the common layout of
@@ -426,10 +553,10 @@ mod tests {
                 off_center: 0,
             },
         );
-        assert_eq!(big.get(Role::LeftTrigger), Some(Source::Button(6)));
-        assert_eq!(big.get(Role::RightTrigger), Some(Source::Button(7)));
-        assert_eq!(big.get(Role::Back), Some(Source::Button(8)));
-        assert_eq!(big.get(Role::Start), Some(Source::Button(9)));
+        assert_eq!(big.source(Role::LeftTrigger), Some(Source::Button(6)));
+        assert_eq!(big.source(Role::RightTrigger), Some(Source::Button(7)));
+        assert_eq!(big.source(Role::Back), Some(Source::Button(8)));
+        assert_eq!(big.source(Role::Start), Some(Source::Button(9)));
 
         let axes = |rest_low| {
             Mapping::guess(
@@ -444,9 +571,9 @@ mod tests {
                 },
             )
         };
-        assert_eq!(axes(true).get(Role::LeftTrigger), Some(Source::axis(4)));
+        assert_eq!(axes(true).source(Role::LeftTrigger), Some(Source::axis(4)));
         assert_eq!(
-            axes(false).get(Role::RightTrigger),
+            axes(false).source(Role::RightTrigger),
             Some(Source::Axis {
                 index: 5,
                 half: Half::Positive,
@@ -465,9 +592,9 @@ mod tests {
             off_center: 0b0100,
         };
         let mapping = Mapping::guess(GUID, "Pad", shape);
-        assert_eq!(mapping.get(Role::LeftX), Some(Source::axis(0)));
-        assert_eq!(mapping.get(Role::RightX), None, "axis 2 rests at an end");
-        assert_eq!(mapping.get(Role::RightY), None);
+        assert_eq!(mapping.source(Role::LeftX), Some(Source::axis(0)));
+        assert_eq!(mapping.source(Role::RightX), None, "axis 2 rests at an end");
+        assert_eq!(mapping.source(Role::RightY), None);
     }
 
     #[test]
@@ -483,11 +610,11 @@ mod tests {
                 off_center: 0,
             },
         );
-        assert_eq!(tiny.get(Role::North), Some(Source::Button(3)));
-        assert_eq!(tiny.get(Role::LeftShoulder), None);
-        assert_eq!(tiny.get(Role::DpadUp), None, "no hat: the stick steers");
-        assert_eq!(tiny.get(Role::LeftX), Some(Source::axis(0)));
-        assert_eq!(tiny.get(Role::RightX), None);
+        assert_eq!(tiny.source(Role::North), Some(Source::Button(3)));
+        assert_eq!(tiny.source(Role::LeftShoulder), None);
+        assert_eq!(tiny.source(Role::DpadUp), None, "no hat: the stick steers");
+        assert_eq!(tiny.source(Role::LeftX), Some(Source::axis(0)));
+        assert_eq!(tiny.source(Role::RightX), None);
         assert!(tiny.to_string().contains(",Generic Controller,"), "{tiny}");
     }
 
@@ -502,15 +629,14 @@ mod tests {
         assert!(edited.contains("a:b1,b:b0"), "{edited}");
         assert!(edited.contains("misc1:b11"), "{edited}");
         assert!(edited.ends_with("platform:Windows,start:b7"), "{edited}");
-        assert_eq!(mapping.get(Role::South), Some(Source::Button(1)));
+        assert_eq!(mapping.source(Role::South), Some(Source::Button(1)));
         assert_eq!(mapping.guid(), "030000005e040000a102000000000000");
         assert!(Mapping::parse("nonsense").is_none());
         assert!(Mapping::parse("zz,name,a:b0").is_none());
     }
 
-    #[test]
-    fn learned_buttons_replace_the_old_ones_without_sharing() {
-        let mut mapping = Mapping::guess(
+    fn pad() -> Mapping {
+        Mapping::guess(
             GUID,
             "Pad",
             Shape {
@@ -520,24 +646,96 @@ mod tests {
                 triggers_rest_low: false,
                 off_center: 0,
             },
+        )
+    }
+
+    #[test]
+    fn a_source_in_use_is_swapped_with_the_control_that_had_it() {
+        let mut mapping = pad();
+        // A takes what B had: B gets A's old button.
+        assert_eq!(
+            mapping.rebind(Role::South, Source::Button(1)),
+            Rebound::Swapped(Role::East)
         );
-        // A and B swapped, and Select moved onto what Y used (button 2).
-        mapping.assign(&[
-            (Role::South, Source::Button(1)),
-            (Role::East, Source::Button(0)),
-            (Role::Back, Source::Button(2)),
-        ]);
-        assert_eq!(mapping.get(Role::South), Some(Source::Button(1)));
-        assert_eq!(mapping.get(Role::East), Some(Source::Button(0)));
-        assert_eq!(mapping.get(Role::Back), Some(Source::Button(2)));
-        assert_eq!(mapping.get(Role::West), None, "Y lost its button to Select");
-        assert_eq!(mapping.get(Role::Start), Some(Source::Button(7)));
+        assert_eq!(mapping.source(Role::South), Some(Source::Button(1)));
+        assert_eq!(mapping.source(Role::East), Some(Source::Button(0)));
+        // A free button just moves.
+        assert_eq!(
+            mapping.rebind(Role::Back, Source::Button(9)),
+            Rebound::Swapped(Role::RightStick)
+        );
+        assert_eq!(mapping.source(Role::Back), Some(Source::Button(9)));
+        assert_eq!(mapping.source(Role::RightStick), Some(Source::Button(6)));
+        assert_eq!(mapping.rebind(Role::West, Source::Button(12)), Rebound::Free);
+        assert_eq!(mapping.source(Role::West), Some(Source::Button(12)));
         let moved = mapping.with_guid("0300AABB00000000000000000000FFFF");
         assert!(
             moved
                 .to_string()
                 .starts_with("0300aabb00000000000000000000ffff,Pad,")
         );
+    }
+
+    #[test]
+    fn a_stick_axis_cannot_take_a_button_so_it_is_left_without() {
+        let mut mapping = pad();
+        // North takes the left stick's X axis: the stick cannot use North's
+        // button, so it is left without.
+        assert_eq!(
+            mapping.rebind(Role::North, Source::axis(0)),
+            Rebound::Dropped(Role::LeftX)
+        );
+        assert_eq!(mapping.source(Role::LeftX), None);
+        assert_eq!(mapping.source(Role::North), Some(Source::axis(0)));
+        // An axis for an axis role swaps properly.
+        let mut mapping = pad();
+        assert_eq!(
+            mapping.rebind(Role::LeftX, Source::axis(1)),
+            Rebound::Swapped(Role::LeftY)
+        );
+        assert_eq!(mapping.source(Role::LeftY), Some(Source::axis(0)));
+        // A control with nothing to give leaves the stick without.
+        let mut mapping = pad();
+        mapping.clear(Role::North);
+        assert_eq!(
+            mapping.rebind(Role::North, Source::axis(2)),
+            Rebound::Dropped(Role::RightX)
+        );
+        assert_eq!(mapping.source(Role::RightX), None);
+    }
+
+    #[test]
+    fn sources_read_what_a_snapshot_says() {
+        let mut snapshot = Snapshot {
+            buttons: vec![false, true],
+            hats: vec![4],
+            axes: vec![0, -32768, 20000, -20000],
+        };
+        assert!(Source::Button(1).level(&snapshot) > 0.99);
+        assert!(Source::Button(0).level(&snapshot) < 0.01);
+        assert!(Source::Button(9).level(&snapshot) < 0.01, "no such button");
+        assert!(Source::Hat(0, 4).level(&snapshot) > 0.99);
+        assert!(Source::Hat(0, 1).level(&snapshot) < 0.01);
+        // A whole axis runs from one end to the other.
+        assert!(Source::axis(1).level(&snapshot) < 0.01);
+        snapshot.axes[1] = 32767;
+        assert!(Source::axis(1).level(&snapshot) > 0.99);
+        let half = |index, half, inverted| Source::Axis {
+            index,
+            half,
+            inverted,
+        };
+        assert!(half(2, Half::Positive, false).level(&snapshot) > 0.5);
+        assert!(half(2, Half::Negative, false).level(&snapshot) < 0.01);
+        assert!(half(3, Half::Negative, false).level(&snapshot) > 0.5);
+        assert!(half(2, Half::Negative, true).level(&snapshot) > 0.5);
+        assert!(half(3, Half::Whole, true).deflection(&snapshot) > 0.5);
+        assert!(Source::axis(2).deflection(&snapshot) > 0.5);
+        assert!(Source::axis(7).deflection(&snapshot).abs() < 0.01, "no such axis");
+        let mapping = pad();
+        assert!(mapping.level(Role::East, &snapshot) > 0.99);
+        assert!(mapping.deflection(Role::RightX, &snapshot) > 0.5);
+        assert!(mapping.level(Role::LeftShoulder, &snapshot) < 0.01);
     }
 
     #[test]

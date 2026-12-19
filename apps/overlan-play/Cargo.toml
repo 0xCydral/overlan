@@ -58,6 +58,9 @@ fontdue = "0.9"
 opus = "0.4"
 # The system language, when Overlan does not say which to use.
 sys-locale.workspace = true
+# Anti-aliased drawing of the controller silhouettes of "Configurar mando"
+# (already built for the interface toolkit, so it adds nothing new).
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 
 # Only the joystick is built, so SDL must not insist on X11 or Wayland headers.
 [target.'cfg(target_os = "linux")'.dependencies]

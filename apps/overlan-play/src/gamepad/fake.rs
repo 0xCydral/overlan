@@ -61,13 +61,22 @@ impl Fake {
         let kind = std::env::var("OVERLAN_PLAY_FAKE_PAD")
             .ok()
             .filter(|k| !k.is_empty())?;
-        let script = parse_script(&std::env::var("OVERLAN_PLAY_FAKE_PAD_SCRIPT").unwrap_or_default());
-        let period = std::env::var("OVERLAN_PLAY_FAKE_PAD_LOOP")
+        let mut fake = Self::attach(&kind)?;
+        fake.script = parse_script(&std::env::var("OVERLAN_PLAY_FAKE_PAD_SCRIPT").unwrap_or_default());
+        fake.pressed = vec![false; fake.script.len()];
+        fake.period = std::env::var("OVERLAN_PLAY_FAKE_PAD_LOOP")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis);
-        let (name, gamepad, vendor, product, axes, buttons, hats) = match kind.as_str() {
+        tracing::warn!(%kind, entries = fake.script.len(), "a fake controller is attached (test knob)");
+        Some(fake)
+    }
+
+    /// A virtual controller of the named kind (see the module's docs), that
+    /// presses nothing until told to.
+    pub(super) fn attach(kind: &str) -> Option<Self> {
+        let (name, gamepad, vendor, product, axes, buttons, hats) = match kind {
             "generic" => ("USB Gamepad", false, 0x1234, 0x5678, 4, 10, 1),
             "generic12" => ("PC Game Controller", false, 0x1234, 0x5679, 6, 12, 1),
             "nohat" => ("Retro Pad Clone", false, 0x1234, 0x567a, 2, 8, 0),
@@ -111,15 +120,24 @@ impl Fake {
                 SDL_DetachVirtualJoystick(id);
                 return None;
             }
-            tracing::warn!(%kind, entries = script.len(), "a fake controller is attached (test knob)");
             Some(Self {
                 id: id.0,
                 joystick,
-                pressed: vec![false; script.len()],
-                script,
-                period,
+                pressed: Vec::new(),
+                script: Vec::new(),
+                period: None,
                 started: Instant::now(),
             })
+        }
+    }
+
+    /// Holds or lets go of a button by hand (tests).
+    #[cfg(test)]
+    pub(super) fn set_button(&self, button: u16, down: bool) {
+        // SAFETY: the joystick is open and virtual; SDL rejects indexes it
+        // does not have.
+        unsafe {
+            SDL_SetJoystickVirtualButton(self.joystick, c_int::from(button), down);
         }
     }
 

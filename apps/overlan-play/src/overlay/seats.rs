@@ -1,7 +1,7 @@
 //! The menu's page for the host to choose who plays on which controller.
 
 use super::text::Weight;
-use super::{Facts, Menu, Rect, color, elide};
+use super::{Control, Facts, Menu, Rect, Target, color, elide};
 use crate::i18n::{Key, t, tn};
 
 /// Rows of the list that fit before it scrolls.
@@ -28,7 +28,8 @@ impl super::Painter<'_> {
             w: width,
             h: height,
         };
-        self.panel(rect);
+        self.dialog(rect);
+        self.header(rect, true);
         let left = rect.x + self.px(24.0);
         self.text(
             left,
@@ -46,17 +47,9 @@ impl super::Painter<'_> {
                 w: rect.w - self.px(24.0),
                 h: row - self.px(4.0),
             };
+            self.hit(line, Target::Row(index));
             if index == menu.selected {
-                self.fill(line, color::SELECT);
-                self.fill(
-                    Rect {
-                        x: line.x,
-                        y: line.y,
-                        w: self.px(3.0),
-                        h: line.h,
-                    },
-                    color::ACCENT,
-                );
+                self.select(line);
             }
             let baseline = line.y + self.px(23.0);
             match facts.seats.get(index) {
@@ -77,20 +70,7 @@ impl super::Painter<'_> {
                         || t(Key::SeatWatching).to_owned(),
                         |p| tn(Key::SeatPlayer, usize::from(p) + 1),
                     );
-                    let value = if index == menu.selected {
-                        format!("\u{2039}  {port}  \u{203a}")
-                    } else {
-                        port
-                    };
-                    let value_w = self.width(&value, 14.0, Weight::Regular);
-                    self.text(
-                        line.x + line.w - self.px(14.0) - value_w,
-                        baseline,
-                        &value,
-                        14.0,
-                        Weight::Regular,
-                        color::TEXT_2,
-                    );
+                    self.entry_control(line, index, Control::Choice, &port);
                 }
                 None => {
                     self.text(

@@ -3857,6 +3857,7 @@ dependencies = [
  "socket2",
  "softbuffer",
  "sys-locale",
+ "tiny-skia",
  "tokio",
  "tracing",
  "tracing-subscriber",
