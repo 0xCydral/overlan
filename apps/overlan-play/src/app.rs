@@ -114,7 +114,7 @@ pub(crate) struct App {
     aim: Aim,
     /// When the mouse last moved (the "Menu" button and the cursor go away
     /// after a while, see `mouse.rs`).
-    pointer_moved: Instant,
+    pointer_moved: Option<Instant>,
     /// The track of the volume slider being dragged.
     drag: Option<Rect>,
     /// A click on a button of the overlay presses Start on the next frame
@@ -340,7 +340,7 @@ impl App {
             },
             mouse: Mouse::default(),
             aim: Aim::default(),
-            pointer_moved: Instant::now(),
+            pointer_moved: None,
             drag: None,
             click_start: false,
             wheel_travel: 0.0,

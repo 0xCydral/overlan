@@ -36,9 +36,10 @@ impl App {
             )
     }
 
-    /// The mouse moved a moment ago while inside the window.
+    /// The mouse moved a moment ago.
     pub(super) fn pointer_awake(&self, now: Instant) -> bool {
-        self.mouse.cursor().is_some() && now.duration_since(self.pointer_moved) < POINTER_IDLE
+        self.pointer_moved
+            .is_some_and(|moved| now.duration_since(moved) < POINTER_IDLE)
     }
 
     /// What the cursor is over on the overlay (nothing for a plain panel).
@@ -62,8 +63,11 @@ impl App {
     /// screens with buttons and when the mouse moves.
     pub(super) fn sync_cursor(&mut self) {
         let aiming = self.wii_pointer() && self.menu.is_none() && self.aim.mouse_aims();
-        let resting =
-            !self.interactive() && !self.mouse.buttons().left && self.pointer_moved.elapsed() >= POINTER_IDLE;
+        let resting = !self.interactive()
+            && !self.mouse.buttons().left
+            && self
+                .pointer_moved
+                .is_some_and(|moved| moved.elapsed() >= POINTER_IDLE);
         let hide = aiming || resting;
         if hide != self.cursor_hidden
             && let Some(window) = &self.window
@@ -76,7 +80,7 @@ impl App {
     /// The cursor moved to a window pixel.
     pub(super) fn cursor_moved(&mut self, x: f64, y: f64) {
         self.mouse.moved(x, y);
-        self.pointer_moved = Instant::now();
+        self.pointer_moved = Some(Instant::now());
         if let Some(track) = self.drag {
             self.drag_volume(track, x);
         } else if self.menu.is_some() {
