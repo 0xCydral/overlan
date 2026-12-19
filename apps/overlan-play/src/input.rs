@@ -373,6 +373,7 @@ fn stick(x: f32, y: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remap::Control;
 
     #[test]
     fn keys_set_and_clear_their_button() {
@@ -384,6 +385,58 @@ mod tests {
         assert_eq!(input.poll().buttons, 1 << button::START);
         input.release_keys();
         assert_eq!(input.poll(), Pad::default());
+    }
+
+    /// The whole trip of a key: chosen on the screen, saved, taken by the
+    /// settings, and what the game then gets.
+    #[test]
+    #[allow(clippy::expect_used)] // panicking is how tests fail
+    fn a_key_chosen_on_the_screen_is_what_the_game_gets_once_saved() {
+        use crate::keymap::Action;
+        let mut input = Input::none();
+        assert!(input.open_setup());
+        // Without controllers the keyboard is the device. Testing lights
+        // keys and presses nothing in the game.
+        input.setup_key(KeyCode::KeyA, true, false);
+        input.setup_key(KeyCode::KeyA, false, false);
+        assert_eq!(input.poll(), Pad::default());
+        // West (Y) gets C: the screen asks, C answers.
+        input.setup_click(Part::Control(Control::West));
+        input.setup_key(KeyCode::KeyC, true, false);
+        input.setup_key(KeyCode::KeyC, false, false);
+        // Nothing is kept until the screen says so.
+        assert!(input.take_saved_keys().is_none());
+        assert_eq!(input.keymap().action(KeyCode::KeyA), Some(Action::West));
+        input.setup_click(Part::Save);
+        assert!(!input.setup_open(), "saving leaves the screen");
+        let saved = input
+            .take_saved_keys()
+            .expect("the new layout is handed to the settings");
+        assert_eq!(saved.action(KeyCode::KeyC), Some(Action::West));
+        assert_eq!(saved.action(KeyCode::KeyA), None, "the old key is let go");
+        // The game follows the new key and ignores the old one.
+        input.key(KeyCode::KeyC, true);
+        assert_eq!(input.poll().buttons, 1 << button::Y);
+        input.key(KeyCode::KeyC, false);
+        input.key(KeyCode::KeyA, true);
+        assert_eq!(input.poll(), Pad::default());
+        // The settings keep it and the next start has it.
+        assert_eq!(KeyMap::from_saved(&saved.to_saved()), saved);
+    }
+
+    /// Leaving without saving changes nothing.
+    #[test]
+    fn cancelling_the_screen_keeps_the_keys_as_they_were() {
+        let mut input = Input::none();
+        assert!(input.open_setup());
+        input.setup_click(Part::Control(Control::East));
+        input.setup_key(KeyCode::KeyC, true, false);
+        input.setup_key(KeyCode::KeyC, false, false);
+        input.setup_click(Part::Cancel);
+        assert!(!input.setup_open());
+        assert!(input.take_saved_keys().is_none());
+        input.key(KeyCode::KeyX, true);
+        assert_eq!(input.poll().buttons, 1 << button::A);
     }
 
     #[test]
