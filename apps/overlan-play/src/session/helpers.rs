@@ -30,6 +30,10 @@ pub(crate) struct Helpers {
     /// player is as it sees them.
     room: SocketAddr,
     running: Vec<Running>,
+    /// Ends the helpers when the host ends, even when it does not get to
+    /// say goodbye (a crash, the task manager).
+    #[cfg(windows)]
+    job: Option<job::Job>,
 }
 
 #[derive(Debug)]
@@ -48,6 +52,8 @@ impl Helpers {
             args: args.clone(),
             room: SocketAddr::new(address, room_port),
             running: Vec::new(),
+            #[cfg(windows)]
+            job: job::Job::new(),
         }
     }
 
@@ -56,6 +62,10 @@ impl Helpers {
         while let Some(friend) = room.screen_guest() {
             match self.start(&friend) {
                 Ok(child) => {
+                    #[cfg(windows)]
+                    if let Some(job) = &self.job {
+                        job.adopt(&child);
+                    }
                     tracing::info!(
                         player = friend.player,
                         pid = child.id(),
@@ -157,6 +167,66 @@ impl Drop for Helpers {
         for helper in &mut self.running {
             let _ = helper.child.kill();
             let _ = helper.child.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // Windows APIs
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows::core::PCWSTR;
+
+    /// A job object whose processes Windows ends once its last handle closes:
+    /// only the host holds it, so they end with the host however it ends.
+    #[derive(Debug)]
+    pub(super) struct Job(HANDLE);
+
+    // SAFETY: the handle is owned by this value alone and job object handles
+    // may be used from any thread.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        pub(super) fn new() -> Option<Self> {
+            // SAFETY: plain Win32 calls on a handle this function owns; the
+            // information block outlives the call that reads it.
+            unsafe {
+                let handle = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+                let job = Self(handle);
+                let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&limits).cast(),
+                    u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok()?,
+                )
+                .ok()?;
+                Some(job)
+            }
+        }
+
+        /// Puts `child` in the job.
+        pub(super) fn adopt(&self, child: &Child) {
+            // SAFETY: both handles are valid for the duration of the call.
+            let result = unsafe { AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle())) };
+            if let Err(error) = result {
+                tracing::warn!(%error, "a screen helper may outlive a crash of the host");
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this value and closed once.
+            let _ = unsafe { CloseHandle(self.0) };
         }
     }
 }
