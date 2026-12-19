@@ -315,6 +315,8 @@ catalog! {
     PingLeft => ("left", "sali\u{f3}"),
     DefaultHostName => ("Host", "Anfitri\u{f3}n"),
     DefaultPlayerName => ("Player {n}", "Jugador {n}"),
+    // A friend who plays by watching the host's screen, in the player lists.
+    ScreenPlayer => ("{name} (screen)", "{name} (pantalla)"),
 
     // Window titles ({game} is the game's name).
     TitleSolo => ("{game} \u{b7} Overlan Play", "{game} \u{b7} Overlan Play"),

@@ -2,6 +2,7 @@
 //! also handy for testing by hand.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -16,8 +17,9 @@ pub(crate) const UDP_PORT: u16 = 7310;
 
 /// Overlan Play: plays a game alone or with friends (rollback netplay or an
 /// emulated link cable).
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(version, group(ArgGroup::new("together").args(["host", "join", "synctest"])))]
+#[allow(clippy::struct_excessive_bools)] // one flag per command line switch
 pub(crate) struct Args {
     /// The emulator core (libretro .dll / .so). Not needed to watch a
     /// shared screen.
@@ -66,6 +68,37 @@ pub(crate) struct Args {
     /// `IP:port`).
     #[arg(long, value_parser = parse_room)]
     pub(crate) join: Option<SocketAddr>,
+
+    /// Join by watching the host's screen, with no copy of the game: a
+    /// helper the host starts plays this seat and shows its screen.
+    #[arg(long, requires = "join", conflicts_with_all = ["core", "game"])]
+    pub(crate) screen: bool,
+
+    /// Plays the seat the room kept for a friend who watches the host's
+    /// screen, with the token the room gave the host. Only the host's own
+    /// Overlan Play starts it, with `--serve-room`, `--share-port` and
+    /// `--hidden`.
+    #[arg(
+        long,
+        hide = true,
+        requires_all = ["join", "serve_room", "share_port", "hidden", "core", "game"],
+        conflicts_with = "screen"
+    )]
+    pub(crate) proxy_token: Option<u64>,
+
+    /// TCP port of the room where the helper shows its screen to the friend
+    /// it plays for.
+    #[arg(long, hide = true, requires = "proxy_token")]
+    pub(crate) serve_room: Option<u16>,
+
+    /// UDP port the helper streams its screen from.
+    #[arg(long, hide = true, requires = "proxy_token")]
+    pub(crate) share_port: Option<u16>,
+
+    /// Runs without a window, sound or controls of its own (the host's
+    /// helper).
+    #[arg(long, hide = true, requires = "proxy_token")]
+    pub(crate) hidden: bool,
 
     /// TCP port of the game room when hosting.
     #[arg(long, default_value_t = ROOM_PORT)]
@@ -165,6 +198,11 @@ impl Args {
             host: false,
             mode: None,
             join: None,
+            screen: false,
+            proxy_token: None,
+            serve_room: None,
+            share_port: None,
+            hidden: false,
             room_port: ROOM_PORT,
             udp_port: UDP_PORT,
             delay: DEFAULT_DELAY,
@@ -184,6 +222,62 @@ impl Args {
     pub(crate) fn option_map(&self) -> BTreeMap<String, String> {
         self.options.iter().cloned().collect()
     }
+
+    /// The command line of the helper that plays a seat of this host's game
+    /// for a friend who watches its screen (see `session::Helpers`): the game as the
+    /// host runs it, minus everything that only makes sense for the host
+    /// (its room, ports, name, delay, players, settings), and the way into
+    /// the room as that seat's helper.
+    pub(crate) fn helper_arguments(&self, helper: &HelperLaunch<'_>) -> Vec<OsString> {
+        let mut out: Vec<OsString> = Vec::new();
+        let mut flag = |name: &str, value: OsString| {
+            out.push(name.into());
+            out.push(value);
+        };
+        if let Some(core) = &self.core {
+            flag("--core", core.into());
+        }
+        if let Some(game) = &self.game {
+            flag("--game", game.into());
+        }
+        if let Some(dir) = &self.system_dir {
+            flag("--system-dir", dir.into());
+        }
+        if let Some(title) = &self.title {
+            flag("--title", title.into());
+        }
+        if let Some(console) = &self.console {
+            flag("--console", console.into());
+        }
+        if let Some(lang) = self.lang.and_then(|lang| lang.to_possible_value()) {
+            flag("--lang", lang.get_name().into());
+        }
+        flag("--join", helper.room.to_string().into());
+        flag("--proxy-token", helper.token.to_string().into());
+        flag("--serve-room", helper.serve_room.to_string().into());
+        flag("--share-port", helper.share_port.to_string().into());
+        flag("--udp-port", helper.udp_port.to_string().into());
+        flag("--name", helper.name.into());
+        out.push("--hidden".into());
+        out
+    }
+}
+
+/// What a helper needs to know that the host's command line does not say.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HelperLaunch<'a> {
+    /// The host's room, at the address the host's friends know it by: the
+    /// helper's address is the one the other players are told to send to.
+    pub(crate) room: SocketAddr,
+    /// What the room handed out for the helper to take the seat with.
+    pub(crate) token: u64,
+    /// Where the helper shows its screen to the friend.
+    pub(crate) serve_room: u16,
+    pub(crate) share_port: u16,
+    /// The helper's own UDP port for the game.
+    pub(crate) udp_port: u16,
+    /// The friend's name.
+    pub(crate) name: &'a str,
 }
 
 fn parse_option(raw: &str) -> Result<(String, String), String> {
@@ -279,6 +373,127 @@ mod tests {
         assert_eq!(args.title.as_deref(), Some("- - Mario Kart 8 Deluxe"));
         assert_eq!(args.name, "-Ana-");
         assert!(args.host);
+    }
+
+    fn launch() -> HelperLaunch<'static> {
+        HelperLaunch {
+            room: "10.88.0.2:7312".parse().unwrap_or_else(|e| panic!("{e}")),
+            token: 77,
+            serve_room: 7500,
+            share_port: 7502,
+            udp_port: 7501,
+            name: "-Akira",
+        }
+    }
+
+    #[test]
+    fn a_helper_runs_the_hosts_game_but_nothing_that_belongs_to_the_host() {
+        let host = parse(&[
+            "--host",
+            "--mode",
+            "rollback",
+            "--room-port",
+            "7400",
+            "--udp-port",
+            "7410",
+            "--delay",
+            "3",
+            "--players",
+            "4",
+            "--name",
+            "Jean",
+            "--settings",
+            "s.json",
+            "--address",
+            "10.88.0.2",
+            "--system-dir",
+            "sys",
+            "--console",
+            "snes",
+            "--title",
+            "- Game",
+            "--option",
+            "a=b",
+            "--save-dir",
+            "saves",
+            "--save",
+            "g.sav",
+            "--lang",
+            "es",
+        ])
+        .unwrap_or_else(|e| panic!("{e}"));
+        let line = host.helper_arguments(&launch());
+        let line: Vec<&str> = line.iter().filter_map(|a| a.to_str()).collect();
+        for only_the_hosts in [
+            "--host",
+            "--mode",
+            "--room-port",
+            "--delay",
+            "--players",
+            "--settings",
+            "--address",
+            "--option",
+            "--save-dir",
+            "--save",
+        ] {
+            assert!(!line.contains(&only_the_hosts), "{only_the_hosts} in {line:?}");
+        }
+        let helper = Args::try_parse_from(std::iter::once("overlan-play").chain(line.iter().copied()))
+            .unwrap_or_else(|e| panic!("{e}: {line:?}"));
+        assert_eq!(helper.core.as_deref(), host.core.as_deref());
+        assert_eq!(helper.game.as_deref(), host.game.as_deref());
+        assert_eq!(helper.system_dir.as_deref(), Some(std::path::Path::new("sys")));
+        assert_eq!(helper.title.as_deref(), Some("- Game"));
+        assert_eq!(helper.console.as_deref(), Some("snes"));
+        assert_eq!(helper.lang, Some(Lang::Es));
+        // The host's name and UDP port stay the host's.
+        assert_eq!(helper.name, "-Akira");
+        assert_eq!(helper.udp_port, 7501);
+        assert_eq!(helper.join, Some(launch().room));
+        assert_eq!(
+            (
+                helper.proxy_token,
+                helper.serve_room,
+                helper.share_port,
+                helper.hidden
+            ),
+            (Some(77), Some(7500), Some(7502), true)
+        );
+        assert!(!helper.host && helper.settings.is_none());
+    }
+
+    #[test]
+    fn watching_a_screen_to_play_needs_a_room_and_no_game() {
+        assert!(Args::try_parse_from(["overlan-play", "--join", "10.88.0.2", "--screen"]).is_ok());
+        assert!(Args::try_parse_from(["overlan-play", "--screen"]).is_err());
+        assert!(parse(&["--join", "10.88.0.2", "--screen"]).is_err());
+    }
+
+    #[test]
+    fn a_helper_needs_everything_it_is_started_with() {
+        let ok = [
+            "--join",
+            "10.88.0.2",
+            "--proxy-token",
+            "5",
+            "--serve-room",
+            "7500",
+            "--share-port",
+            "7502",
+            "--hidden",
+        ];
+        assert!(parse(&ok).is_ok());
+        for (missing, count) in [("--serve-room", 2), ("--share-port", 2), ("--hidden", 1)] {
+            let mut args = ok.to_vec();
+            let at = args
+                .iter()
+                .position(|a| *a == missing)
+                .unwrap_or_else(|| panic!("{missing}"));
+            args.drain(at..at + count);
+            assert!(parse(&args).is_err(), "without {missing}");
+        }
+        assert!(parse(&["--proxy-token", "5"]).is_err());
+        assert!(parse(&["--hidden"]).is_err(), "only a helper hides");
     }
 
     #[test]

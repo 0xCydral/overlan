@@ -1,6 +1,8 @@
 //! How a game is played: alone, with rollback netplay (after a waiting
 //! room), over an emulated link cable, or on a shared screen.
 
+mod helper;
+mod helpers;
 mod lan;
 mod link;
 mod lobby;
@@ -17,6 +19,8 @@ use crate::nerd::Insight;
 use crate::pad::Pad;
 use crate::share::{ShareHost, ShareViewer};
 
+pub(crate) use self::helper::Helper;
+pub(crate) use self::helpers::Helpers;
 pub(crate) use self::lan::Lan;
 pub(crate) use self::link::Link;
 pub(crate) use self::lobby::Lobby;
@@ -128,6 +132,16 @@ pub(crate) enum Signal {
     Left,
 }
 
+/// A player's name as the player lists show it: a friend who plays by
+/// watching the host's screen is marked as such.
+pub(crate) fn shown_name(name: &str, screen: bool) -> String {
+    if screen {
+        crate::i18n::tf(crate::i18n::Key::ScreenPlayer, &[("name", name)])
+    } else {
+        name.to_owned()
+    }
+}
+
 /// One way of playing.
 #[derive(Debug)]
 pub(crate) enum Session {
@@ -144,6 +158,9 @@ pub(crate) enum Session {
     Share(Box<ShareHost>),
     /// Watching a shared screen (no core runs here).
     View(Box<ShareViewer>),
+    /// A host's helper: plays a seat for a friend who watches the host's
+    /// screen, and shows them its own.
+    Helper(Box<Helper>),
 }
 
 impl Session {
@@ -160,6 +177,7 @@ impl Session {
         };
         match self {
             Self::View(_) => Ok(0),
+            Self::Helper(helper) => helper.step(core),
             Self::Share(share) => {
                 share.step(core, local);
                 Ok(1)
@@ -214,18 +232,30 @@ impl Session {
     /// before the next one, so the session never sees it). Not on a link
     /// cable, whose packets must not be sent twice.
     pub(crate) fn allows_run_ahead(&self) -> bool {
-        matches!(self, Self::Solo | Self::Share(_) | Self::Rollback(_))
+        match self {
+            Self::Solo | Self::Share(_) | Self::Rollback(_) => true,
+            Self::Helper(helper) => helper.play().allows_run_ahead(),
+            _ => false,
+        }
     }
 
     /// Whether the last step replayed old frames (rollback only).
     pub(crate) fn rewound(&self) -> bool {
-        matches!(self, Self::Rollback(rollback) if rollback.rewound())
+        match self {
+            Self::Rollback(rollback) => rollback.rewound(),
+            Self::Helper(helper) => helper.play().rewound(),
+            _ => false,
+        }
     }
 
     /// Whether this game waits for the other players' (rollback): their
     /// slowness then shows up as waiting here, see [`speed::Meter`].
     pub(crate) fn waits_for_others(&self) -> bool {
-        matches!(self, Self::Rollback(_))
+        match self {
+            Self::Rollback(_) => true,
+            Self::Helper(helper) => helper.play().waits_for_others(),
+            _ => false,
+        }
     }
 
     /// This PC's speed, once a second: `fps` frames per second (`None`
@@ -236,6 +266,10 @@ impl Session {
             Self::Rollback(rollback) => rollback.report_speed(fps, nominal),
             Self::Link(link) => link.report_speed(fps, nominal),
             Self::Share(share) => share.report_speed(fps, nominal),
+            Self::Helper(helper) => {
+                helper.play_mut().report_speed(fps, nominal);
+                helper.share().report_speed(fps, nominal);
+            }
             Self::View(viewer) => viewer.report_speed(fps),
             Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => {}
         }
@@ -247,6 +281,7 @@ impl Session {
             Self::Rollback(rollback) => rollback.speeds(),
             Self::Link(link) => link.speeds(),
             Self::Share(share) => share.speeds(),
+            Self::Helper(helper) => helper.play().speeds(),
             Self::View(viewer) => viewer.speeds(),
             Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => Vec::new(),
         }
@@ -258,6 +293,7 @@ impl Session {
             Self::Rollback(rollback) => rollback.insight(),
             Self::Link(link) => link.insight(),
             Self::Share(share) => share.insight(),
+            Self::Helper(helper) => helper.play().insight(),
             Self::View(viewer) => viewer.insight(),
             Self::Solo | Self::Lan(_) | Self::Lobby(_) | Self::SyncTest(_) => Insight::default(),
         }
@@ -272,6 +308,7 @@ impl Session {
             Self::Lan(lan) => lan.status(),
             Self::SyncTest(test) => test.status(),
             Self::Share(share) => share.status(),
+            Self::Helper(helper) => helper.play().status(),
             Self::View(viewer) => viewer.status(),
         }
     }
@@ -283,6 +320,7 @@ impl Session {
             Self::Lan(lan) => lan.players(),
             Self::Rollback(rollback) => rollback.players(),
             Self::Share(share) => share.players(),
+            Self::Helper(helper) => helper.play().players(),
             Self::View(viewer) => viewer.players(),
             Self::Solo | Self::Link(_) | Self::SyncTest(_) => Vec::new(),
         }
@@ -295,6 +333,11 @@ impl Session {
             Self::Lan(lan) => lan.take_news(),
             Self::Rollback(rollback) => rollback.take_news(),
             Self::Share(share) => share.take_news(),
+            Self::Helper(helper) => {
+                // What happens on the friend's screen is not news here.
+                let _ = helper.share().take_news();
+                helper.play_mut().take_news()
+            }
             Self::View(viewer) => viewer.take_news(),
             Self::Solo | Self::Link(_) | Self::SyncTest(_) => Vec::new(),
         }
@@ -304,6 +347,7 @@ impl Session {
     pub(crate) fn local_player(&self) -> Option<usize> {
         match self {
             Self::Rollback(rollback) => Some(rollback.local()),
+            Self::Helper(helper) => helper.play().local_player(),
             _ => None,
         }
     }
@@ -339,6 +383,7 @@ impl Session {
     pub(crate) fn pace(&self) -> f64 {
         match self {
             Self::Rollback(rollback) => rollback.pace(),
+            Self::Helper(helper) => helper.play().pace(),
             Self::Solo
             | Self::Lobby(_)
             | Self::Link(_)
@@ -373,13 +418,14 @@ impl Session {
 
     /// Whether this session streams its picture to viewers.
     pub(crate) fn shares(&self) -> bool {
-        matches!(self, Self::Share(_))
+        matches!(self, Self::Share(_) | Self::Helper(_))
     }
 
     /// The shared screen's settings, when sharing.
     pub(crate) fn share_host(&mut self) -> Option<&mut ShareHost> {
         match self {
             Self::Share(share) => Some(share),
+            Self::Helper(helper) => Some(helper.share()),
             _ => None,
         }
     }
@@ -388,8 +434,15 @@ impl Session {
     pub(crate) fn send_shared(&mut self, core: Option<&Core>, sound: &[i16]) -> Result<()> {
         match (self, core) {
             (Self::Share(share), Some(core)) => share.send(core, sound),
+            (Self::Helper(helper), Some(core)) => helper.share().send(core, sound),
             _ => Ok(()),
         }
+    }
+
+    /// Whether the session is over and the program should end by itself: a
+    /// host's helper whose game or friend is gone.
+    pub(crate) fn finished(&self) -> bool {
+        matches!(self, Self::Helper(helper) if helper.finished())
     }
 
     /// Whether the cartridge save is kept: rollback needs every game to
@@ -397,7 +450,7 @@ impl Session {
     pub(crate) fn keeps_saves(&self) -> bool {
         !matches!(
             self,
-            Self::Lobby(_) | Self::Rollback(_) | Self::SyncTest(_) | Self::View(_)
+            Self::Lobby(_) | Self::Rollback(_) | Self::SyncTest(_) | Self::View(_) | Self::Helper(_)
         )
     }
 }

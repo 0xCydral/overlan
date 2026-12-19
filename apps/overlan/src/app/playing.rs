@@ -21,10 +21,12 @@ use crate::play::bios::{self, BiosError};
 use crate::play::catalog::Console;
 use crate::play::components::{self, InstallError};
 use crate::play::covers;
+use crate::play::join::{self, Choice, Pick};
 use crate::play::launch::{self, Stopped, Way};
 use crate::play::library::{self, Game};
 use crate::play::settings::PlaySettings;
 use crate::play::switch;
+use crate::screen::play::choose;
 use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event, Request};
 use crate::validate::MAX_GAME_CHARS;
@@ -124,15 +126,6 @@ impl PlayFound {
     }
 }
 
-/// What joining a friend's room leads to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Joinable {
-    /// Play the local copy of the game.
-    Play(Game),
-    /// Watch the shared screen (no copy needed); the game's title.
-    Watch(String),
-}
-
 /// Why joining a friend's game did not work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JoinError {
@@ -145,7 +138,6 @@ pub(crate) enum JoinError {
     Version {
         friend_newer: Option<bool>,
     },
-    NoCopy(String),
 }
 
 impl App {
@@ -463,15 +455,18 @@ impl App {
         )
     }
 
+    /// The friend's room answered: ask how to join it, or say why not.
     pub(super) fn join_resolved(
         &mut self,
-        address: IpAddr,
-        result: Result<Joinable, JoinError>,
+        _address: IpAddr,
+        result: Result<Box<Choice>, JoinError>,
     ) -> Task<Message> {
         self.play.update(screen::Msg::Event(Event::Joining(None)));
-        let game = match result {
-            Ok(Joinable::Play(game)) => game,
-            Ok(Joinable::Watch(title)) => return self.start_watching(address, title),
+        match result {
+            Ok(choice) => {
+                self.choosing = Some(*choice);
+                Task::none()
+            }
             Err(error) => {
                 if let Some(problem) = join_problem(self.lang, &error) {
                     return self.show_problem(problem);
@@ -479,12 +474,41 @@ impl App {
                 let key = match error {
                     JoinError::Full => Key::PlayJoinFull,
                     JoinError::Started => Key::PlayJoinStarted,
-                    JoinError::Version { .. } | JoinError::Gone | JoinError::NoCopy(_) => Key::PlayJoinGone,
+                    JoinError::Version { .. } | JoinError::Gone => Key::PlayJoinGone,
                 };
-                return self.show_toast(toast::Kind::Err, key);
+                self.show_toast(toast::Kind::Err, key)
             }
-        };
-        self.start_game(&game, Way::Join(address))
+        }
+    }
+
+    /// The user answered the box that asks how to join.
+    pub(super) fn choose_message(&mut self, msg: choose::Msg) -> Task<Message> {
+        match msg {
+            choose::Msg::Close => {
+                self.choosing = None;
+                Task::none()
+            }
+            choose::Msg::AddGames => {
+                self.choosing = None;
+                self.pick_games()
+            }
+            choose::Msg::Pick(pick) => {
+                let Some(choice) = self.choosing.take() else {
+                    return Task::none();
+                };
+                match (pick, choice.game()) {
+                    (Pick::Screen, _) if choice.screen.is_ok() => {
+                        self.start_watching(choice.address, choice.title, choice.helper)
+                    }
+                    (Pick::Copy, Some(game)) => {
+                        let game = game.clone();
+                        self.start_game(&game, Way::Join(choice.address))
+                    }
+                    // A way that was off (the box does not offer a button).
+                    _ => Task::none(),
+                }
+            }
+        }
     }
 
     pub(super) fn start_game(&mut self, game: &Game, way: Way) -> Task<Message> {
@@ -586,7 +610,9 @@ impl App {
         )
     }
 
-    fn start_watching(&mut self, address: IpAddr, title: String) -> Task<Message> {
+    /// Starts the player to watch the screen of the room at `address`; with
+    /// `helper`, a helper on the host's PC plays the seat.
+    fn start_watching(&mut self, address: IpAddr, title: String, helper: bool) -> Task<Message> {
         if self.running.is_some() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
@@ -600,6 +626,7 @@ impl App {
             &data,
             address,
             &title,
+            helper,
             launch::Player {
                 name: &me,
                 lang: self.lang,
@@ -807,8 +834,9 @@ fn reveal(path: &Path) {
     }
 }
 
-/// Looks into the member's room and finds the local copy of its game.
-fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Joinable, JoinError> {
+/// Looks into the member's room: the ways to join it, and which of them
+/// work with the games in this library.
+fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Box<Choice>, JoinError> {
     let offer = overlan_lobby::query(overlan_lobby::room_address(address)).map_err(|error| match error {
         overlan_lobby::Error::Refused(Refusal::Version) => JoinError::Version { friend_newer: None },
         overlan_lobby::Error::Refused(Refusal::Full) => JoinError::Full,
@@ -827,23 +855,14 @@ fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Joinable, J
     if !offer.open {
         return Err(JoinError::Full);
     }
-    if !offer.mode.needs_game() {
-        return Ok(Joinable::Watch(offer.title));
-    }
-    let console = offer.console.as_deref().and_then(Console::from_id);
-    library::find_copy(games, console, offer.size, &offer.game, data)
-        .cloned()
-        .map(Joinable::Play)
-        .ok_or(JoinError::NoCopy(offer.title))
+    let found = join::find_local_copy(&offer, games, data);
+    Ok(Box::new(Choice::new(address, &offer, found)))
 }
 
 /// A friend's room that refuses, when there is something to do about it.
 pub(crate) fn join_problem(lang: Lang, error: &JoinError) -> Option<Problem> {
     let title = lang.t(Key::ProblemJoinTitle);
     match error {
-        JoinError::NoCopy(game) => {
-            Some(Problem::new(title, lang.tf(Key::ProblemNoCopyText, &[("game", game)])).fix(Fix::AddGames))
-        }
         JoinError::Version {
             friend_newer: Some(false),
         } => Some(Problem::new(title, lang.t(Key::PlayJoinFriendOlder))),
@@ -987,6 +1006,7 @@ mod tests {
         let member = |name: &str| overlan_lobby::Member {
             player: 2,
             name: name.into(),
+            screen: false,
         };
         running.querying = true;
         running.heard(game.wrapping_add(1), Some(vec![member("Old")]));
@@ -1070,8 +1090,6 @@ mod tests {
         assert!(matches!(version, Told::Problem(p) if p.fix == Some(Fix::CheckUpdates)));
         let different = stopped_problem(Lang::En, Stopped::DifferentGame, "Kart", None, None);
         assert!(matches!(different, Told::Problem(p) if p.fix == Some(Fix::AddGames)));
-        let no_copy = join_problem(Lang::Es, &JoinError::NoCopy("Kart".into()));
-        assert!(no_copy.is_some_and(|p| p.fix == Some(Fix::AddGames) && p.body.contains("Kart")));
         assert_eq!(join_problem(Lang::Es, &JoinError::Full), None);
     }
 
@@ -1095,15 +1113,16 @@ mod tests {
             options: BTreeMap::new(),
             seats: 1,
             host_name: "Jean".into(),
+            screens: false,
         };
         let room = Room::open(overlan_lobby::ROOM_PORT, table)?;
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let found = find_game(local, &games, &dir);
-        assert!(matches!(found, Ok(Joinable::Play(g)) if g.title == "Kart"));
-        assert_eq!(
-            find_game(local, &games[..0], &dir),
-            Err(JoinError::NoCopy("Super Mario Kart".into()))
-        );
+        assert!(matches!(&found, Ok(c) if c.game().is_some_and(|g| g.title == "Kart")));
+        // An older host: watching is shown, off, and says why.
+        assert!(matches!(&found, Ok(c) if c.screen == Err(join::Unavailable::FriendOld)));
+        let lacking = find_game(local, &games[..0], &dir);
+        assert!(matches!(&lacking, Ok(c) if c.game().is_none() && c.title == "Super Mario Kart"));
         drop(room);
         std::fs::remove_dir_all(&dir)
     }

@@ -50,6 +50,7 @@ impl Lan {
             members: vec![Member {
                 player: 1,
                 name: name.to_owned(),
+                screen: false,
             }],
             number: 1,
             news: Vec::new(),
@@ -87,6 +88,7 @@ impl Lan {
                                 Member {
                                     player: guest.player,
                                     name,
+                                    screen: false,
                                 },
                                 seat,
                             ));

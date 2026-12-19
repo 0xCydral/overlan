@@ -34,6 +34,7 @@ use crate::play::bios::BiosError;
 use crate::play::catalog::Console;
 use crate::play::components::InstallError;
 use crate::play::covers::Cover;
+use crate::play::join::Choice;
 use crate::play::launch::Way;
 use crate::play::library::Game;
 use crate::play::settings::PlaySettings;
@@ -42,7 +43,7 @@ use crate::prefs::{self, Prefs};
 use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, settings};
 
 use self::importing::ImportUpdate;
-use self::playing::{JoinError, Joinable, PlayFound, Running};
+use self::playing::{JoinError, PlayFound, Running};
 pub(crate) use self::reporting::MAX_PROBLEM_CHARS;
 use self::switching::{SwitchFile, SwitchStartError};
 
@@ -106,7 +107,9 @@ pub(crate) enum Message {
     PlayUpdated(Console, Result<(), InstallError>),
     /// The BIOS dialog closed (`None`) or the picked file was added.
     BiosAdded(Console, Option<Result<String, BiosError>>),
-    JoinResolved(IpAddr, Result<Joinable, JoinError>),
+    JoinResolved(IpAddr, Result<Box<Choice>, JoinError>),
+    /// A button of the box that asks how to join a friend's game.
+    Choose(play::choose::Msg),
     /// A game kept in an archive was unpacked (or could not be).
     GameUnpacked(Box<Game>, Way, Result<PathBuf, String>),
     /// Setting the Switch up went this far (with what is in place now).
@@ -248,6 +251,8 @@ pub(crate) struct App {
     last_start: Option<(Game, Way)>,
     /// A problem shown with the button that fixes it.
     problem: Option<play::problem::Problem>,
+    /// How to join a friend's game, asked while the user decides.
+    choosing: Option<Choice>,
     /// Files are being dragged over the window.
     hovering: bool,
     /// Files of a drop still arriving.
@@ -319,6 +324,7 @@ impl App {
             pending_start: None,
             last_start: None,
             problem: None,
+            choosing: None,
             hovering: false,
             dropped: Vec::new(),
             import_cancel: None,
@@ -529,6 +535,7 @@ impl App {
             Message::GamesPicked(files) => self.import(files.unwrap_or_default()),
             Message::Import(update) => self.import_update(update),
             Message::Problem(msg) => self.problem_message(msg),
+            Message::Choose(msg) => self.choose_message(msg),
             // Pressing the current tab again goes back to its list.
             Message::Navigate(tab) if tab == self.current_tab() => self.go_back(),
             Message::Navigate(tab) => self.navigate(tab),
@@ -632,6 +639,7 @@ impl App {
                 if self.palette.take().is_some()
                     || self.dialog.take().is_some()
                     || self.problem.take().is_some()
+                    || self.choosing.take().is_some()
                 {
                     return Task::none();
                 }
@@ -649,6 +657,8 @@ impl App {
                         play::problem::Msg::Close
                     };
                     self.problem_message(msg)
+                } else if let Some(pick) = self.choosing.as_ref().and_then(Choice::recommended) {
+                    self.choose_message(play::choose::Msg::Pick(pick))
                 } else {
                     Task::none()
                 }
@@ -1172,14 +1182,21 @@ impl App {
             _ => base,
         };
         if let Some(dialog) = self.dialog_view() {
-            modal(base, Some(dialog), Some(Message::CloseDialog))
-        } else {
-            let problem = self
-                .problem
-                .as_ref()
-                .map(|p| play::problem::view(p, self.lang).map(Message::Problem));
-            modal(base, problem, Some(Message::Problem(play::problem::Msg::Close)))
+            return modal(base, Some(dialog), Some(Message::CloseDialog));
         }
+        if let Some(problem) = &self.problem {
+            let problem = play::problem::view(problem, self.lang).map(Message::Problem);
+            return modal(
+                base,
+                Some(problem),
+                Some(Message::Problem(play::problem::Msg::Close)),
+            );
+        }
+        let choose = self
+            .choosing
+            .as_ref()
+            .map(|choice| play::choose::view(choice, self.lang).map(Message::Choose));
+        modal(base, choose, Some(Message::Choose(play::choose::Msg::Close)))
     }
 
     /// The screens that fill the whole window.

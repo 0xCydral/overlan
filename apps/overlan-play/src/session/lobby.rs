@@ -10,9 +10,10 @@ use ggrs::UdpNonBlockingSocket;
 use overlan_lobby::{CAP_REJOIN, Heard, Listener, Member, Notice, Peer, Room};
 use serde::{Deserialize, Serialize};
 
+use super::helpers::Helpers;
 use super::rejoin::{Incoming, Rejoiner};
 use super::rollback::{Player, Rollback};
-use super::{News, PlayerView, Signal, Status};
+use super::{News, PlayerView, Signal, Status, shown_name};
 use crate::libretro::button;
 use crate::pad::Pad;
 
@@ -94,6 +95,8 @@ pub(crate) struct Lobby {
     late: bool,
     /// The state on its way (late guests).
     incoming: Option<Incoming>,
+    /// The host's helpers for friends who watch its screen (see [`Helpers`]).
+    helpers: Option<Helpers>,
     news: Vec<News>,
 }
 
@@ -141,6 +144,7 @@ impl Lobby {
             members: vec![Member {
                 player: 1,
                 name: name.to_owned(),
+                screen: false,
             }],
             max_players,
             start_held: true,
@@ -151,6 +155,7 @@ impl Lobby {
             who: None,
             late: false,
             incoming: None,
+            helpers: None,
             news: Vec::new(),
         }
     }
@@ -184,6 +189,7 @@ impl Lobby {
             who: None,
             late: false,
             incoming: None,
+            helpers: None,
             news: Vec::new(),
         }
     }
@@ -195,6 +201,12 @@ impl Lobby {
         self.rejoin = true;
         self.who = who;
         self.late = late;
+        self
+    }
+
+    /// Starts helpers for friends who join by watching the host's screen.
+    pub(crate) fn with_helpers(mut self, helpers: Helpers) -> Self {
+        self.helpers = Some(helpers);
         self
     }
 
@@ -222,12 +234,18 @@ impl Lobby {
             return Ok(None);
         };
         let mut changed = false;
+        if let Some(helpers) = &mut self.helpers {
+            helpers.follow(room);
+        }
         while let Some(guest) = room.guest() {
             let name = if guest.name.is_empty() {
                 crate::i18n::tn(crate::i18n::Key::DefaultPlayerName, guest.player)
             } else {
                 guest.name.clone()
             };
+            if let Some(helpers) = &mut self.helpers {
+                helpers.took_seat(&guest);
+            }
             match Listener::new(guest.stream) {
                 Ok(seat) => {
                     tracing::info!(player = guest.player, %name, "a friend joined the room");
@@ -236,6 +254,7 @@ impl Lobby {
                         member: Member {
                             player: guest.player,
                             name,
+                            screen: guest.screen,
                         },
                         address: guest.udp,
                         seat,
@@ -290,7 +309,11 @@ impl Lobby {
             }
         }
         let players = self.members.len();
-        let ready = guests.iter().all(|g| g.save.is_some());
+        let ready = guests.iter().all(|g| g.save.is_some())
+            && !self
+                .helpers
+                .as_mut()
+                .is_some_and(|helpers| helpers.arriving(room));
         let full = players >= self.max_players && players >= MIN_PLAYERS;
         if ready && (full || (start && players >= MIN_PLAYERS)) {
             return self.host_start(fps).map(Some);
@@ -349,6 +372,7 @@ impl Lobby {
             name: self.members[0].name.clone(),
             seat: 1,
             address: None,
+            screen: false,
         }];
         let mut seats = Vec::new();
         for guest in guests {
@@ -357,6 +381,7 @@ impl Lobby {
                 name: guest.member.name,
                 seat: guest.member.player,
                 address: Some(guest.address),
+                screen: guest.member.screen,
             });
         }
         let names = players.iter().map(|p| p.name.clone()).collect();
@@ -369,6 +394,10 @@ impl Lobby {
         let rollback = Rollback::start(players, socket, self.delay, fps, self.lockstep, rejoin)?
             .with_seats(seats, true)
             .with_room(room);
+        let rollback = match self.helpers.take() {
+            Some(helpers) => rollback.with_helpers(helpers),
+            None => rollback,
+        };
         let rollback = if rejoin {
             rollback.with_rejoin(capacity, count, None, None)
         } else {
@@ -477,6 +506,7 @@ impl Lobby {
                 name: member.name.clone(),
                 seat: member.player,
                 address,
+                screen: member.screen,
             });
         }
         let names = players.iter().map(|p| p.name.clone()).collect();
@@ -539,6 +569,7 @@ impl Lobby {
                 name: member.name.clone(),
                 seat: member.player,
                 address,
+                screen: member.screen,
             });
         }
         let local = local.ok_or_else(|| anyhow::anyhow!("this PC is not among the players"))?;
@@ -594,7 +625,7 @@ impl Lobby {
             .enumerate()
             .map(|(index, member)| PlayerView {
                 number: index + 1,
-                name: member.name.clone(),
+                name: shown_name(&member.name, member.screen && member.player != number),
                 me: member.player == number,
                 signal: if member.player == number {
                     Signal::Me

@@ -157,7 +157,12 @@ pub(crate) fn arguments(data: &Path, game: &Game, way: Way, player: Player<'_>) 
     if sav.is_file() {
         args.extend(["--save".into(), sav.into()]);
     }
-    if let (Console::Psp, Some(address)) = (game.console, player.address) {
+    // A PSP game's ad hoc server listens at this address, and a host's helpers
+    // (friends who play by watching its screen) join through it: the host tells
+    // every guest where each player is as it sees them.
+    if let Some(address) = player.address
+        && (game.console == Console::Psp || way == Way::Host)
+    {
         args.extend(["--address".into(), address.to_string().into()]);
     }
     match way {
@@ -199,16 +204,16 @@ pub(crate) fn start(
     spawn(program, data, arguments(data, game, way, player), player)
 }
 
-/// Starts the player to watch the screen shared from `address` (no game
-/// or emulator needed).
-pub(crate) fn watch(
-    program: &Path,
+/// The arguments to watch the screen shared from `address`. With `helper`
+/// the room is one where every player runs the game, and the host's PC
+/// starts a helper that plays this seat (`--screen`).
+pub(crate) fn watch_arguments(
     data: &Path,
     address: IpAddr,
     title: &str,
+    helper: bool,
     player: Player<'_>,
-) -> io::Result<Child> {
-    tracing::info!(%address, "watching a shared screen");
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "--join".into(),
         address.to_string().into(),
@@ -217,10 +222,32 @@ pub(crate) fn watch(
         "--settings".into(),
         settings_file(data).into(),
     ];
+    if helper {
+        args.push("--screen".into());
+    }
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
-    spawn(program, data, args, player)
+    args
+}
+
+/// Starts the player to watch the screen shared from `address` (no game
+/// or emulator needed); see [`watch_arguments`].
+pub(crate) fn watch(
+    program: &Path,
+    data: &Path,
+    address: IpAddr,
+    title: &str,
+    helper: bool,
+    player: Player<'_>,
+) -> io::Result<Child> {
+    tracing::info!(%address, helper, "watching a shared screen");
+    spawn(
+        program,
+        data,
+        watch_arguments(data, address, title, helper, player),
+        player,
+    )
 }
 
 /// The arguments to share the window of `program` (an emulator of its own,
@@ -412,6 +439,22 @@ mod tests {
     }
 
     #[test]
+    fn watching_needs_no_game_and_asks_for_a_helper_only_in_rooms_that_play_on_each_pc() {
+        let data = Path::new("data");
+        let ip: IpAddr = [10, 88, 0, 5].into();
+        let shared = text(&watch_arguments(data, ip, "Kart", false, ME));
+        assert!(shared.windows(2).any(|w| w == ["--join", "10.88.0.5"]));
+        assert!(shared.windows(2).any(|w| w == ["--title", "Kart"]));
+        assert!(shared.windows(2).any(|w| w == ["--name", "Jean"]));
+        assert!(!shared.iter().any(|a| a == "--screen"));
+        let helper = text(&watch_arguments(data, ip, "Kart", true, ME));
+        assert!(helper.iter().any(|a| a == "--screen"));
+        for forbidden in ["--game", "--core", "--host"] {
+            assert!(!helper.iter().any(|a| a == forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
     fn gamecube_runs_with_ubershaders_and_its_own_saves() {
         let data = Path::new("data");
         let cube = Game {
@@ -463,6 +506,23 @@ mod tests {
         );
         let alone = text(&arguments(data, &psp, Way::Alone, me));
         assert!(!alone.iter().any(|a| a == "--host"));
+    }
+
+    #[test]
+    fn a_rollback_host_says_its_address_so_its_helpers_join_through_it() {
+        let me = Player {
+            address: Some([10, 88, 0, 5].into()),
+            ..ME
+        };
+        let host = text(&arguments(Path::new("data"), &game(), Way::Host, me));
+        assert!(host.windows(2).any(|w| w == ["--address", "10.88.0.5"]));
+        let guest = text(&arguments(
+            Path::new("data"),
+            &game(),
+            Way::Join([10, 88, 0, 2].into()),
+            me,
+        ));
+        assert!(!guest.iter().any(|a| a == "--address"));
     }
 
     #[test]

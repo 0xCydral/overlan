@@ -9,12 +9,12 @@ service, server and protocol do not change for it.
 
 | Mode | Who runs the game | What travels | Used for |
 | --- | --- | --- | --- |
-| Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5) |
+| Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5). Friends without the game can play by watching the host's screen (a helper on the host's PC plays their seat) |
 | Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
 | Linked DSs | Every player runs every DS of the game | Buttons and touches (lockstep) | DS wireless play for up to 4: Skyjo, Mario Kart DS… each PC shows its own console |
 | Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube, Wii and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
 | Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
-| Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles) |
+| Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles). On Windows the host's Ryubing is also shared: friends without the game play on its screen, the rest with their own Ryubing |
 | Ad hoc | Every player, in PPSSPP | The PSP's own ad hoc wireless traffic, through the host's built-in ad hoc server, over the Overlan network | PSP games with ad hoc multiplayer (up to 8 consoles) |
 
 A handheld (Game Boy, GBA) is one player's screen, so it is never shared;
@@ -174,6 +174,45 @@ Measured on one PC (release build, zlib fast level, state half random bytes):
 1 MB packs in 5 ms (to 312 KB), 4 MB in 18 ms, 16 MB in 73 ms, 64 MB in 280 ms;
 unpacking takes about half that. A real SNES state is 823 KB raw and a piece
 or two.
+
+#### Friends who watch the host's screen
+
+A rollback room (`Offer::screens`) also takes friends with no copy of the
+game: they join with `--screen` (`JoinWay::Screen`) and the room keeps a seat
+for a *helper*. The host starts it on its own PC: the same program, hidden
+(`--hidden`: no window, no sound, no controls of its own, nothing written or
+reported), with the host's command line minus what is the host's (see
+`Args::helper_arguments`) plus `--join <host's Overlan address>:<room>
+--proxy-token <what the room handed out> --serve-room <port> --share-port
+<port> --name <the friend>`. The helper joins through the host's Overlan
+address, not 127.0.0.1, because the host tells every guest where each player
+is as it sees them. It takes the kept seat as an ordinary guest (rejoin
+works as for any other, and the lobby marks the seat `screen` so the player
+lists read "Name (screen)") and runs the game with the others.
+
+Next to it the helper opens a shared screen of its own (`Session::Helper`: a
+`ShareHost` that does not run the core). Its one viewer is the friend, who
+joins that room as any shared screen's viewer. After every frame the
+helper's picture and sound go to the friend; the friend's buttons, polled
+before every frame, are the helper's local input (neutral while they are
+away). The friend's overlay lists the real game's players: the helper tells
+the viewer the roster renumbered into the screen's seats (the host, the
+viewer, the rest) and each player's controller (`share/relay.rs`). The
+helper ends with the game (the host left, the games stopped matching), or
+when its friend has been gone for three minutes (a friend who comes back
+sooner finds the game going on); the host also ends every helper when it
+quits. A DS pair works the same way, but a game that cannot resume from a
+state takes no new screen seats after it started.
+
+In the lobby a screen join is a `Join` with `screen: true` and no game; the
+answer is an ordinary `Seat` whose `screen.room_port` says where the
+helper's screen will be, and the host hears of it on a channel of its own
+(`Room::screen_guest`). The helper joins with `proxy` set to the token the
+room handed out, and only that token takes the kept seat. Every new field
+has a default and the friend announces `CAP_SCREEN` (bit 4), so older players
+read these rooms and rosters unchanged; an older host ignores `screen` and
+refuses the join as a different game. On Windows the host keeps its helpers
+in a job object that ends them with the host, even when the host crashes.
 
 ### Screen share
 
