@@ -9,12 +9,12 @@ service, server and protocol do not change for it.
 
 | Mode | Who runs the game | What travels | Used for |
 | --- | --- | --- | --- |
-| Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5) |
+| Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5). Friends without the game can play by watching the host's screen (a helper on the host's PC plays their seat) |
 | Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
 | Linked DSs | Every player runs every DS of the game | Buttons and touches (lockstep) | DS wireless play for up to 4: Skyjo, Mario Kart DS… each PC shows its own console |
 | Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube, Wii and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
 | Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
-| Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles) |
+| Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles). On Windows the host's Ryubing is also shared: friends without the game play on its screen, the rest with their own Ryubing |
 | Ad hoc | Every player, in PPSSPP | The PSP's own ad hoc wireless traffic, through the host's built-in ad hoc server, over the Overlan network | PSP games with ad hoc multiplayer (up to 8 consoles) |
 
 A handheld (Game Boy, GBA) is one player's screen, so it is never shared;
@@ -203,6 +203,16 @@ when its friend has been gone for three minutes (a friend who comes back
 sooner finds the game going on); the host also ends every helper when it
 quits. A DS pair works the same way, but a game that cannot resume from a
 state takes no new screen seats after it started.
+
+In the lobby a screen join is a `Join` with `screen: true` and no game; the
+answer is an ordinary `Seat` whose `screen.room_port` says where the
+helper's screen will be, and the host hears of it on a channel of its own
+(`Room::screen_guest`). The helper joins with `proxy` set to the token the
+room handed out, and only that token takes the kept seat. Every new field
+has a default and the friend announces `CAP_SCREEN` (bit 4), so older players
+read these rooms and rosters unchanged; an older host ignores `screen` and
+refuses the join as a different game. On Windows the host keeps its helpers
+in a job object that ends them with the host, even when the host crashes.
 
 ### Screen share
 
