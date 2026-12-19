@@ -484,7 +484,8 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
         Item::PadSetup => (
             t(Key::MenuPadSetup),
             match facts.controllers.as_ref().map_or(0, Vec::len) {
-                0 => t(Key::PadsNone).to_owned(),
+                // With no controller the screen sets up the keyboard.
+                0 => t(Key::Keyboard).to_owned(),
                 1 => t(Key::PadsOne).to_owned(),
                 n => tn(Key::PadsMany, n),
             },

@@ -260,7 +260,6 @@ catalog! {
     WiiSideways => ("Sideways", "De lado"),
     WiiNunchuk => ("Nunchuk", "Nunchuk"),
     WiiClassic => ("Classic Controller", "Control cl\u{e1}sico"),
-    PadsNone => ("None connected", "Ninguno conectado"),
     PadsOne => ("1 connected", "1 conectado"),
     PadsMany => ("{n} connected", "{n} conectados"),
     MenuQuit => ("Quit game", "Salir del juego"),
