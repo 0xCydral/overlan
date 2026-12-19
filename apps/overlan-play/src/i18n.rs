@@ -283,7 +283,6 @@ catalog! {
     ControlsBack => ("Esc or B to go back", "Esc o B para volver"),
     ArrowsRow => ("Arrows", "Flechas"),
     ActionDpad => ("D-pad / left stick", "Cruceta / stick izquierdo"),
-    EnterBackspaceKeys => ("Enter  \u{b7}  Backspace", "Enter  \u{b7}  Retroceso"),
     ActionRightStick => ("Right stick", "Stick derecho"),
     ActionToggleFps => ("Show or hide the FPS", "Mostrar u ocultar los FPS"),
     ActionStatsView => ("Advanced stats  \u{b7}  view", "Estad\u{ed}sticas avanzadas  \u{b7}  vista"),
@@ -384,11 +383,6 @@ catalog! {
     ToastPadDisconnected => ("Controller disconnected: {name}", "Mando desconectado: {name}"),
     ToastPadConfigured => ("Controller set up: {name}", "Mando configurado: {name}"),
     ToastPadReset => ("Controller reset: {name}", "Mando restablecido: {name}"),
-    ToastPadNoButton => (
-        "No button detected: setup cancelled",
-        "No se detect\u{f3} ning\u{fa}n bot\u{f3}n: configuraci\u{f3}n cancelada"
-    ),
-    ToastPadUnchanged => ("Controller unchanged: {name}", "Sin cambios en el mando: {name}"),
     ToastQuality => ("Quality: {quality}", "Calidad: {quality}"),
     ToastFilter => ("Filter: {filter}", "Filtro: {filter}"),
     ToastHostOld => ("The host runs an older version", "El anfitri\u{f3}n usa una versi\u{f3}n anterior"),
@@ -439,78 +433,89 @@ catalog! {
     JoyConLeft => ("Joy-Con (left)", "Joy-Con (izquierdo)"),
     JoyConRight => ("Joy-Con (right)", "Joy-Con (derecho)"),
 
-    // The controller list and the setup wizard.
-    PadsPageNone => ("No controller connected", "Ning\u{fa}n mando conectado"),
-    PadsPagePlugIn => (
-        "Connect one and it will appear here right away.",
-        "Conecta uno y aparecer\u{e1} aqu\u{ed} al instante."
+    // "Configurar mando": testing and changing the buttons and keys.
+    SetupSubtitle => (
+        "Press each button and check it lights up in the right place. Click a name to change it.",
+        "Pulsa cada bot\u{f3}n y comprueba que se ilumina en su sitio. Haz clic en un nombre para cambiarlo."
     ),
-    PadActionReset => ("\u{2039}  Reset  \u{203a}", "\u{2039}  Restablecer  \u{203a}"),
-    PadActionSetup => ("\u{2039}  Set up  \u{203a}", "\u{2039}  Configurar  \u{203a}"),
-    PadSetupPlain => ("Set up", "Configurar"),
-    PadCustom => ("Custom", "Personalizado"),
-    Back => ("Back", "Volver"),
-    PadsHintCustom => (
-        "\u{2191}\u{2193} select   \u{2190}\u{2192} action   Enter confirm   Esc back",
-        "\u{2191}\u{2193} elegir   \u{2190}\u{2192} acci\u{f3}n   Enter aceptar   Esc volver"
+    SetupSubtitleKeys => (
+        "Press each key and check it lights up in the right place. Click a name to change it.",
+        "Pulsa cada tecla y comprueba que se ilumina en su sitio. Haz clic en un nombre para cambiarla."
     ),
-    PadsHint => (
-        "\u{2191}\u{2193} select   Enter confirm   Esc back",
-        "\u{2191}\u{2193} elegir   Enter aceptar   Esc volver"
+    Keyboard => ("Keyboard", "Teclado"),
+    SetupOk => ("Works", "Correcto"),
+    SetupUntested => ("Not tested", "Sin probar"),
+    SetupUnbound => ("Not set", "Sin asignar"),
+    SetupPressAny => ("Press the button you want", "Pulsa el bot\u{f3}n que quieras"),
+    SetupKeyAny => ("Press the key you want", "Pulsa la tecla que quieras"),
+    SetupUp => ("Press up", "Pulsa arriba"),
+    SetupRight => ("Press right", "Pulsa a la derecha"),
+    SetupDown => ("Press down", "Pulsa abajo"),
+    SetupLeft => ("Press left", "Pulsa a la izquierda"),
+    SetupKeyUp => ("Key for up", "Tecla para arriba"),
+    SetupKeyRight => ("Key for right", "Tecla para la derecha"),
+    SetupKeyDown => ("Key for down", "Tecla para abajo"),
+    SetupKeyLeft => ("Key for left", "Tecla para la izquierda"),
+    SetupPushRight => ("Push it to the right", "Emp\u{fa}jalo a la derecha"),
+    SetupPushDown => ("Push it down", "Emp\u{fa}jalo hacia abajo"),
+    SetupClickStick => ("Press the stick in", "Presiona el stick (clic)"),
+    SetupSwapped => ("Swapped with {name}", "Se intercambi\u{f3} con {name}"),
+    SetupDropped => ("{name} is now unassigned", "{name} se qued\u{f3} sin asignar"),
+    SetupKeyReserved => ("That key cannot be used", "Esa tecla no se puede usar"),
+    SetupWasReset => ("Back to the defaults", "Valores originales restaurados"),
+    SetupTested => ("{n} of {total}", "{n} de {total}"),
+    SetupTestedWord => ("controls tested", "controles comprobados"),
+    SetupReset => ("Reset", "Restablecer"),
+    SetupCancel => ("Cancel", "Cancelar"),
+    SetupSave => ("Save", "Guardar"),
+    SetupHintTest => (
+        "Tab picks a control \u{b7} Esc leaves",
+        "Tab elige un control \u{b7} Esc sale"
     ),
-    WizardStep => ("Step {n} of {total}", "Paso {n} de {total}"),
-    WizardCountdown => ("Skips in {n} s", "Se omite en {n} s"),
-    WizardHint => (
-        "\u{2190}\u{2192} select   Enter confirm   Esc cancel",
-        "\u{2190}\u{2192} elegir   Enter aceptar   Esc cancelar"
+    SetupHintPad => (
+        "Guide, or Select + Start, picks a control with the controller \u{b7} Esc leaves",
+        "Guide, o Select + Start, elige un control con el mando \u{b7} Esc sale"
     ),
-    ActionSkip => ("Skip", "Omitir"),
-    ActionFinish => ("Finish and save", "Terminar y guardar"),
-    ActionCancel => ("Cancel", "Cancelar"),
-    PressA => ("Press A", "Pulsa A"),
-    PressB => ("Press B", "Pulsa B"),
-    PressX => ("Press X", "Pulsa X"),
-    PressY => ("Press Y", "Pulsa Y"),
-    PressL => ("Press L", "Pulsa L"),
-    PressR => ("Press R", "Pulsa R"),
-    PressZl => ("Press ZL", "Pulsa ZL"),
-    PressZr => ("Press ZR", "Pulsa ZR"),
-    PressSelect => ("Press Select", "Pulsa Select"),
-    PressStart => ("Press Start", "Pulsa Start"),
-    HintEast => ("The button on the right", "El bot\u{f3}n de la derecha"),
-    HintSouth => ("The bottom button", "El bot\u{f3}n de abajo"),
-    HintNorth => ("The top button", "El bot\u{f3}n de arriba"),
-    HintWest => ("The button on the left", "El bot\u{f3}n de la izquierda"),
-    HintLeftShoulder => ("The left shoulder button", "El bot\u{f3}n de hombro izquierdo"),
-    HintRightShoulder => ("The right shoulder button", "El bot\u{f3}n de hombro derecho"),
-    HintLeftTrigger => (
-        "The left trigger (skip it if there is none)",
-        "El gatillo izquierdo (si no tiene, omite)"
+    SetupHintMove => (
+        "Arrows move \u{b7} Enter changes \u{b7} Esc lets go",
+        "Flechas mueven \u{b7} Intro cambia \u{b7} Esc suelta"
     ),
-    HintRightTrigger => (
-        "The right trigger (skip it if there is none)",
-        "El gatillo derecho (si no tiene, omite)"
+    SetupHintAsk => (
+        "Esc cancels \u{b7} Enter skips this step",
+        "Esc cancela \u{b7} Intro omite este paso"
     ),
-    HintBack => ("The button left of the centre", "El bot\u{f3}n de la izquierda del centro"),
-    HintStart => ("The button right of the centre", "El bot\u{f3}n de la derecha del centro"),
-    DpadUp => ("D-pad: up", "Cruceta: arriba"),
-    DpadRight => ("D-pad: right", "Cruceta: derecha"),
-    DpadDown => ("D-pad: down", "Cruceta: abajo"),
-    DpadLeft => ("D-pad: left", "Cruceta: izquierda"),
-    HintDpadUp => ("Press the D-pad up", "Pulsa la cruceta hacia arriba"),
-    HintDpadRight => ("Press the D-pad right", "Pulsa la cruceta hacia la derecha"),
-    HintDpadDown => ("Press the D-pad down", "Pulsa la cruceta hacia abajo"),
-    HintDpadLeft => ("Press the D-pad left", "Pulsa la cruceta hacia la izquierda"),
-    StickLeftX => ("Left stick \u{2192}", "Stick izquierdo \u{2192}"),
-    StickLeftY => ("Left stick \u{2193}", "Stick izquierdo \u{2193}"),
-    StickRightX => ("Right stick \u{2192}", "Stick derecho \u{2192}"),
-    StickRightY => ("Right stick \u{2193}", "Stick derecho \u{2193}"),
-    HintPushRight => ("Push it all the way to the right", "Mu\u{e9}velo hasta el fondo a la derecha"),
-    HintPushDown => ("Push it all the way down", "Mu\u{e9}velo hasta el fondo hacia abajo"),
-    PressLeftStick => ("Press the left stick", "Pulsa el stick izquierdo"),
-    PressRightStick => ("Press the right stick", "Pulsa el stick derecho"),
-    HintClickL3 => ("Click it like a button (L3)", "Presi\u{f3}nalo como un bot\u{f3}n (L3)"),
-    HintClickR3 => ("Click it like a button (R3)", "Presi\u{f3}nalo como un bot\u{f3}n (R3)"),
+    SetupHintAskKeys => ("Esc cancels", "Esc cancela"),
+    ToastKeysSaved => ("Keyboard keys saved", "Teclas del teclado guardadas"),
+    PadView => ("View", "Ver"),
+    PadMenu => ("Menu", "Men\u{fa}"),
+    PadCreate => ("Create", "Crear"),
+    PadOptions => ("Options", "Opciones"),
+    PadStickLeft => ("Left stick", "Stick izquierdo"),
+    PadStickRight => ("Right stick", "Stick derecho"),
+    PadDpad => ("D-pad", "Cruceta"),
+    PadCross => ("Cross", "Equis"),
+    PadCircle => ("Circle", "C\u{ed}rculo"),
+    PadSquare => ("Square", "Cuadrado"),
+    PadTriangle => ("Triangle", "Tri\u{e1}ngulo"),
+
+    // The names of the keys.
+    KbEnter => ("Enter", "Intro"),
+    KbSpace => ("Space", "Espacio"),
+    KbBackspace => ("Backspace", "Retroceso"),
+    KbShiftLeft => ("Left Shift", "May\u{fa}s izq."),
+    KbShiftRight => ("Right Shift", "May\u{fa}s der."),
+    KbCtrlLeft => ("Left Ctrl", "Ctrl izq."),
+    KbCtrlRight => ("Right Ctrl", "Ctrl der."),
+    KbAltLeft => ("Left Alt", "Alt izq."),
+    KbAltRight => ("Right Alt", "Alt der."),
+    KbCapsLock => ("Caps Lock", "Bloq May\u{fa}s"),
+    KbInsert => ("Insert", "Insertar"),
+    KbDelete => ("Delete", "Suprimir"),
+    KbHome => ("Home", "Inicio"),
+    KbEnd => ("End", "Fin"),
+    KbPageUp => ("Page Up", "Re P\u{e1}g"),
+    KbPageDown => ("Page Down", "Av P\u{e1}g"),
+    KbNumpadEnter => ("Num Enter", "Num Intro"),
 
     // The advanced stats panel.
     StatsTitle => ("Stats", "Estad\u{ed}sticas"),

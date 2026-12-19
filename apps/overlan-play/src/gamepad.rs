@@ -7,7 +7,7 @@
 //! button layout. Controllers nobody has mapped (cheap USB pads, unusual
 //! adapters) are given a sensible guess (see `mapping.rs`) and become normal
 //! gamepads too; the player can fix the guess, or change any pad, with
-//! "Configurar mando" (see `wizard.rs`), and the result is kept per
+//! "Configurar mando" (see `remap.rs`), and the result is kept per
 //! controller. Only the joystick and gamepad subsystems are started; the
 //! window stays winit's.
 //!
@@ -15,10 +15,10 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod capture;
 mod database;
 mod fake;
 pub(crate) mod mapping;
-pub(crate) mod wizard;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int};
@@ -59,9 +59,10 @@ use sdl3_sys::joystick::{
 };
 use sdl3_sys::stdinc::SDL_free;
 
-use self::mapping::{Mapping, Role, Shape, friendly_name};
-use self::wizard::{Outcome, Snapshot, Wizard};
+use self::capture::Snapshot;
+use self::mapping::{Mapping, Shape, friendly_name};
 use crate::i18n::{Key, t};
+use crate::remap::PadMode;
 
 /// A gamepad button, by position (south = the bottom face button).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +145,16 @@ impl Reading {
         self.buttons & button.bit() != 0
     }
 
+    /// What a pad that only tests keeps: Guide, and Select and Start (which
+    /// together open the menu), so the menu can still be reached.
+    fn menu_only(self) -> Self {
+        let kept = Button::Back.bit() | Button::Start.bit() | Button::Guide.bit();
+        Self {
+            buttons: self.buttons & kept,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with(mut self, button: Button) -> Self {
         self.buttons |= button.bit();
@@ -206,6 +217,41 @@ impl Kind {
     }
 }
 
+/// The look a controller is drawn with and the names its buttons go by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Family {
+    /// Switch Pro, Joy-Con, GameCube, and anything unknown with a Nintendo
+    /// layout (A at the right, B at the bottom).
+    Nintendo,
+    Xbox,
+    PlayStation,
+}
+
+impl Family {
+    /// The family of a pad: by what SDL says it is, and for the ones it
+    /// does not know, by what its name says.
+    fn of(kind: Kind, name: &str) -> Self {
+        match kind {
+            Kind::Xbox360 | Kind::XboxOne | Kind::Steam => Self::Xbox,
+            Kind::DualShock3 | Kind::DualShock4 | Kind::DualSense => Self::PlayStation,
+            Kind::SwitchPro | Kind::JoyConLeft | Kind::JoyConRight | Kind::JoyConPair | Kind::GameCube => {
+                Self::Nintendo
+            }
+            Kind::Other => {
+                let name = name.to_lowercase();
+                let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+                if has(&["xbox", "xinput", "x-box"]) {
+                    Self::Xbox
+                } else if has(&["playstation", "dualshock", "dualsense", "ps3", "ps4", "ps5"]) {
+                    Self::PlayStation
+                } else {
+                    Self::Nintendo
+                }
+            }
+        }
+    }
+}
+
 /// A connected controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Controller {
@@ -219,6 +265,11 @@ pub(crate) struct Controller {
 }
 
 impl Controller {
+    /// How it is drawn and its buttons are called.
+    pub(crate) fn family(&self) -> Family {
+        Family::of(self.kind, &self.name)
+    }
+
     /// What to call it on screen: the family, or its name, or "Mando
     /// genérico" when it has none worth showing.
     pub(crate) fn label(&self) -> String {
@@ -245,12 +296,6 @@ pub(crate) enum Event {
         label: String,
         guid: String,
     },
-    /// The wizard ended without changing anything (`idle`: nothing was
-    /// pressed, so it gave up).
-    Aborted {
-        label: String,
-        idle: bool,
-    },
 }
 
 /// An open pad.
@@ -262,13 +307,29 @@ struct Open {
     controller: Controller,
 }
 
-/// A running "Configurar mando".
+/// The pad "Configurar mando" is reading: opened as a plain joystick, to
+/// see every button, hat and axis it has whatever SDL makes of them.
 #[derive(Debug)]
-struct Learning {
-    /// The pad being set up.
-    id: u32,
+struct Watch {
+    /// Its place among the open pads.
+    index: usize,
     joystick: *mut SDL_Joystick,
-    wizard: Wizard,
+    /// What the pad does in the menu meanwhile.
+    mode: PadMode,
+}
+
+/// A connected controller, for the screen that sets it up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PadInfo {
+    /// Its place among [`Gamepads::controllers`].
+    pub(crate) index: usize,
+    pub(crate) label: String,
+    pub(crate) family: Family,
+    pub(crate) guid: String,
+    /// What its buttons are now.
+    pub(crate) mapping: Mapping,
+    /// What they were before the player changed them.
+    pub(crate) default: Mapping,
 }
 
 /// The connected gamepads.
@@ -282,7 +343,7 @@ pub(crate) struct Gamepads {
     originals: HashMap<String, Option<String>>,
     /// Models SDL had no mapping for, whose mapping is our guess.
     guessed: HashSet<String>,
-    learning: Option<Learning>,
+    watch: Option<Watch>,
     events: Vec<Event>,
     /// The controllers' descriptions changed (a mapping was set).
     dirty: bool,
@@ -294,6 +355,10 @@ impl Gamepads {
     /// Starts SDL's gamepad support, teaches it the mapping database and the
     /// player's own mappings, and opens the pads already connected.
     pub(crate) fn new(custom: &BTreeMap<String, String>) -> Result<Self, String> {
+        Self::with_fake(custom, fake::Fake::from_env())
+    }
+
+    fn with_fake(custom: &BTreeMap<String, String>, fake: Option<fake::Fake>) -> Result<Self, String> {
         // SAFETY: plain C calls with valid NUL-terminated strings; SDL copies
         // hint values.
         unsafe {
@@ -314,10 +379,10 @@ impl Gamepads {
             custom: BTreeMap::new(),
             originals: HashMap::new(),
             guessed: HashSet::new(),
-            learning: None,
+            watch: None,
             events: Vec::new(),
             dirty: false,
-            fake: fake::Fake::from_env(),
+            fake,
         };
         for (guid, text) in custom {
             gamepads.install(guid, text);
@@ -386,17 +451,17 @@ impl Gamepads {
             // the queue stays empty.
             SDL_FlushEvents(SDL_EVENT_FIRST.0, SDL_EVENT_LAST.0);
         }
-        self.advance_wizard();
         changed |= std::mem::take(&mut self.dirty);
         readings.clear();
-        let learning = self.learning.as_ref().map(|learning| learning.id);
-        readings.extend(self.open.iter().map(|open| {
+        let watched = self.watch.as_ref().map(|watch| (watch.index, watch.mode));
+        readings.extend(self.open.iter().enumerate().map(|(index, open)| {
+            let reading = read(open.pad);
             // The pad being set up must not press anything in the menu or
-            // the game while its buttons are being asked for.
-            if Some(open.id) == learning {
-                Reading::default()
-            } else {
-                read(open.pad)
+            // the game, except what its screen lets it.
+            match watched {
+                Some((at, PadMode::Tests)) if at == index => reading.menu_only(),
+                Some((at, PadMode::Asking)) if at == index => Reading::default(),
+                _ => reading,
             }
         }));
         changed
@@ -527,9 +592,7 @@ impl Gamepads {
         };
         let open = self.open.remove(index);
         tracing::info!(name = %open.controller.name, "gamepad disconnected");
-        if self.learning.as_ref().is_some_and(|learning| learning.id == id.0) {
-            self.stop_learning();
-        }
+        self.stop_watching();
         self.events.push(Event::Disconnected(open.controller.label()));
         // SAFETY: the pad was opened by us and is closed once.
         unsafe { SDL_CloseGamepad(open.pad) };
@@ -538,171 +601,129 @@ impl Gamepads {
 
     // ---- "Configurar mando" ------------------------------------------------
 
-    /// Starts asking the controller at `index` (in [`Self::controllers`]
-    /// order) for its buttons. Returns whether it could.
-    pub(crate) fn start_wizard(&mut self, index: usize) -> bool {
-        if self.learning.is_some() {
-            return false;
+    /// The connected controllers as the setup screen needs them. A pad whose
+    /// mapping cannot be read is left out.
+    pub(crate) fn setup_pads(&mut self) -> Vec<PadInfo> {
+        let mut pads = Vec::new();
+        for index in 0..self.open.len() {
+            let open = &self.open[index];
+            let guid = open.controller.guid.clone();
+            let Some(current) = current_mapping(open.pad).and_then(|text| Mapping::parse(&text)) else {
+                tracing::warn!(name = %open.controller.name, "the controller's mapping cannot be read");
+                continue;
+            };
+            let mapping = current.with_guid(&guid);
+            // What it was before any change of the player is what Restablecer
+            // goes back to; a pad that was never changed is its own default.
+            let default = match self.originals.get(&guid) {
+                Some(Some(text)) => Mapping::parse(text).map(|m| m.with_guid(&guid)),
+                Some(None) => {
+                    Self::guess_for(SDL_JoystickID(open.id), &guid).and_then(|text| Mapping::parse(&text))
+                }
+                None => Some(mapping.clone()),
+            };
+            pads.push(PadInfo {
+                index,
+                label: open.controller.label(),
+                family: open.controller.family(),
+                guid,
+                default: default.unwrap_or_else(|| mapping.clone()),
+                mapping,
+            });
         }
-        let Some(open) = self.open.get(index) else {
-            return false;
+        pads
+    }
+
+    /// Reads the controller at `index` for the setup screen, or none.
+    pub(crate) fn watch(&mut self, index: Option<usize>) {
+        if self.watch.as_ref().map(|watch| watch.index) == index {
+            return;
+        }
+        self.stop_watching();
+        let Some(index) = index else {
+            return;
         };
-        let id = open.id;
+        let Some(open) = self.open.get(index) else {
+            return;
+        };
         // SAFETY: the id is of a connected pad; the joystick is closed in
-        // `stop_learning`.
-        let joystick = unsafe { SDL_OpenJoystick(SDL_JoystickID(id)) };
+        // `stop_watching`.
+        let joystick = unsafe { SDL_OpenJoystick(SDL_JoystickID(open.id)) };
         if joystick.is_null() {
             tracing::warn!(error = %error(), "cannot read the controller to set it up");
-            return false;
-        }
-        let rest = snapshot(joystick);
-        let wizard = Wizard::new(open.controller.label(), rest, Instant::now());
-        self.learning = Some(Learning { id, joystick, wizard });
-        true
-    }
-
-    /// Whether "Configurar mando" is asking for buttons.
-    pub(crate) fn wizard_active(&self) -> bool {
-        self.learning.is_some()
-    }
-
-    /// What the wizard's screen shows.
-    pub(crate) fn wizard_view(&self) -> Option<wizard::View> {
-        self.learning.as_ref()?.wizard.view(Instant::now())
-    }
-
-    /// Moves the highlight between the wizard's buttons.
-    pub(crate) fn wizard_select(&mut self, forward: bool) {
-        if let Some(learning) = &mut self.learning {
-            learning.wizard.select(forward);
-        }
-    }
-
-    /// Does what the wizard's highlighted button says.
-    pub(crate) fn wizard_accept(&mut self) {
-        let outcome = self
-            .learning
-            .as_mut()
-            .map(|learning| learning.wizard.accept(Instant::now()));
-        if let Some(outcome) = outcome {
-            self.finish_wizard(outcome);
-        }
-    }
-
-    /// Leaves the wizard, keeping nothing.
-    pub(crate) fn wizard_cancel(&mut self) {
-        self.finish_wizard(Outcome::Cancelled);
-    }
-
-    /// Feeds the wizard what the controller does now.
-    fn advance_wizard(&mut self) {
-        let Some(learning) = &mut self.learning else {
             return;
-        };
-        let state = snapshot(learning.joystick);
-        let outcome = learning.wizard.feed(&state, Instant::now());
-        self.finish_wizard(outcome);
+        }
+        self.watch = Some(Watch {
+            index,
+            joystick,
+            mode: PadMode::Tests,
+        });
     }
 
-    fn finish_wizard(&mut self, outcome: Outcome) {
-        let Some(learning) = &self.learning else {
-            return;
-        };
-        let id = learning.id;
-        let Some(label) = self
-            .open
-            .iter()
-            .find(|open| open.id == id)
-            .map(|open| open.controller.label())
-        else {
-            self.stop_learning();
-            return;
-        };
-        match outcome {
-            Outcome::Running => {}
-            Outcome::Cancelled | Outcome::GaveUp => {
-                self.stop_learning();
-                self.events.push(Event::Aborted {
-                    label,
-                    idle: outcome == Outcome::GaveUp,
-                });
-            }
-            Outcome::Done(found) => {
-                self.stop_learning();
-                if found.is_empty() {
-                    self.events.push(Event::Aborted { label, idle: false });
-                } else {
-                    self.apply(id, &found);
-                }
-            }
+    /// How the watched pad takes part in the menu from now on.
+    pub(crate) fn watch_mode(&mut self, mode: PadMode) {
+        if let Some(watch) = &mut self.watch {
+            watch.mode = mode;
         }
     }
 
-    fn stop_learning(&mut self) {
-        if let Some(learning) = self.learning.take() {
-            // SAFETY: opened in `start_wizard`, closed once.
-            unsafe { SDL_CloseJoystick(learning.joystick) };
+    /// What the watched pad reports now.
+    pub(crate) fn watched(&self) -> Option<Snapshot> {
+        self.watch.as_ref().map(|watch| snapshot(watch.joystick))
+    }
+
+    fn stop_watching(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            // SAFETY: opened in `watch`, closed once.
+            unsafe { SDL_CloseJoystick(watch.joystick) };
         }
     }
 
-    /// Changes the buttons of the pad `id` as `found` says and keeps them.
-    fn apply(&mut self, id: u32, found: &[(Role, mapping::Source)]) {
-        let Some(open) = self.open.iter().find(|open| open.id == id) else {
+    /// Keeps the buttons the player set for the controller at `index`, and
+    /// gives them to SDL now. Buttons equal to the defaults forget the
+    /// player's mapping instead. Players keep their order: the pad is
+    /// reopened under the same id.
+    pub(crate) fn keep(&mut self, index: usize, mapping: &Mapping) {
+        let Some(open) = self.open.get(index) else {
             return;
         };
         let guid = open.controller.guid.clone();
         let label = open.controller.label();
-        let current = current_mapping(open.pad);
-        let Some(mut mapping) = current.and_then(|text| Mapping::parse(&text)) else {
-            tracing::warn!("the controller's mapping cannot be read");
-            return;
-        };
-        self.originals
-            .entry(guid.clone())
-            .or_insert_with(|| Some(mapping.to_string()));
-        mapping = mapping.with_guid(&guid);
-        mapping.assign(found);
-        let text = mapping.to_string();
-        if !add_mapping(&text) {
-            tracing::warn!(error = %error(), "SDL refused the new mapping");
-            return;
+        if let Some(current) = current_mapping(open.pad) {
+            self.originals
+                .entry(guid.clone())
+                .or_insert_with(|| Some(current));
         }
-        tracing::info!(%label, %text, "controller buttons set");
-        self.custom.insert(guid.clone(), text.clone());
-        self.reopen(&guid);
-        self.events.push(Event::Configured {
-            label,
-            guid,
-            mapping: text,
-        });
-    }
-
-    /// Takes the controller at `index` back to its default buttons.
-    pub(crate) fn reset(&mut self, index: usize) {
-        let Some(open) = self.open.get(index) else {
-            return;
-        };
-        let (guid, label, id) = (
-            open.controller.guid.clone(),
-            open.controller.label(),
-            SDL_JoystickID(open.id),
-        );
-        let original = self
+        let default = self
             .originals
             .get(&guid)
             .cloned()
             .flatten()
             .and_then(|text| Mapping::parse(&text))
-            .map(|m| m.with_guid(&guid).to_string())
-            .or_else(|| Self::guess_for(id, &guid));
-        match original {
-            Some(text) if add_mapping(&text) => {
-                tracing::info!(%label, "controller buttons back to the default");
-                self.custom.remove(&guid);
-                self.reopen(&guid);
-                self.events.push(Event::Reset { label, guid });
-            }
-            _ => tracing::warn!(error = %error(), "cannot go back to the default mapping"),
+            .map(|m| m.with_guid(&guid))
+            .or_else(|| {
+                Self::guess_for(SDL_JoystickID(open.id), &guid).and_then(|text| Mapping::parse(&text))
+            });
+        let back_to_default = default.as_ref() == Some(mapping);
+        let text = mapping.to_string();
+        if !add_mapping(&text) {
+            tracing::warn!(error = %error(), "SDL refused the new mapping");
+            return;
+        }
+        if back_to_default {
+            tracing::info!(%label, "controller buttons back to the default");
+            self.custom.remove(&guid);
+            self.reopen(&guid);
+            self.events.push(Event::Reset { label, guid });
+        } else {
+            tracing::info!(%label, %text, "controller buttons set");
+            self.custom.insert(guid.clone(), text.clone());
+            self.reopen(&guid);
+            self.events.push(Event::Configured {
+                label,
+                guid,
+                mapping: text,
+            });
         }
     }
 
@@ -760,7 +781,7 @@ impl Gamepads {
 
 impl Drop for Gamepads {
     fn drop(&mut self) {
-        self.stop_learning();
+        self.stop_watching();
         // The fake controller goes before the subsystem does.
         self.fake = None;
         // SAFETY: every pad was opened by us and is closed once, before the
@@ -920,6 +941,84 @@ fn error() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gamepad::mapping::{Role, Source};
+
+    #[allow(clippy::expect_used)] // panicking is how tests fail
+    /// Two virtual pads through the real SDL: a saved mapping reaches SDL,
+    /// survives a restart, and neither changes which pad is which.
+    #[test]
+    fn changed_buttons_reach_sdl_and_come_back_without_reordering_the_pads() {
+        let first = fake::Fake::attach("generic").expect("the first virtual pad attaches");
+        let second = fake::Fake::attach("generic12").expect("the second virtual pad attaches");
+        let mut pads = Gamepads::with_fake(&BTreeMap::new(), None).expect("SDL starts");
+        let labels: Vec<String> = pads.controllers().map(Controller::label).collect();
+        // A real pad may be plugged in too: find the virtual ones.
+        let at = |name: &str| pads.controllers().position(|pad| pad.name == name).expect(name);
+        let (one, two) = (at("USB Gamepad"), at("PC Game Controller"));
+        let before = pads.setup_pads();
+        let other_before = before[two].mapping.clone();
+
+        let mut mapping = before[one].mapping.clone();
+        mapping.rebind(Role::East, Source::Button(7));
+        pads.keep(one, &mapping);
+        assert!(matches!(
+            pads.take_events().last(),
+            Some(Event::Configured { .. })
+        ));
+        assert_eq!(
+            pads.controllers().map(Controller::label).collect::<Vec<_>>(),
+            labels
+        );
+        assert!(pads.controllers().nth(one).is_some_and(|pad| pad.custom));
+        let after = pads.setup_pads();
+        assert_eq!(after[one].mapping.source(Role::East), Some(Source::Button(7)));
+        assert_eq!(after[two].mapping, other_before, "the other pad is untouched");
+        assert_eq!(
+            after[one].default, before[one].default,
+            "Restablecer still goes to the original"
+        );
+
+        // The pad being set up shows the screen what it presses, and the
+        // menu and the game nothing (except its Guide, Select and Start).
+        let mut readings = Vec::new();
+        pads.watch(Some(one));
+        first.set_button(3, true);
+        pads.update(&mut readings);
+        assert!(pads.watched().is_some_and(|snapshot| snapshot.buttons[3]));
+        assert!(!readings[one].pressed(Button::North), "testing only reads");
+        pads.watch_mode(PadMode::Moves);
+        pads.update(&mut readings);
+        assert!(readings[one].pressed(Button::North), "moving through the screen");
+        pads.watch_mode(PadMode::Asking);
+        pads.update(&mut readings);
+        assert_eq!(readings[one], Reading::default(), "asking takes everything");
+        pads.watch(None);
+        first.set_button(3, false);
+
+        // A restart with what the settings kept.
+        // The virtual pads go before the subsystem does, as in the program.
+        let (guid, text) = (before[one].guid.clone(), mapping.to_string());
+        drop((first, second));
+        drop(pads);
+        let first = fake::Fake::attach("generic").expect("the first virtual pad attaches again");
+        let second = fake::Fake::attach("generic12").expect("the second virtual pad attaches again");
+        let mut again = Gamepads::with_fake(&BTreeMap::from([(guid, text)]), None).expect("SDL starts again");
+        let reloaded = again.setup_pads();
+        assert_eq!(reloaded[one].mapping.source(Role::East), Some(Source::Button(7)));
+        assert_eq!(
+            again.controllers().map(Controller::label).collect::<Vec<_>>(),
+            labels
+        );
+
+        // Back to the original.
+        again.keep(one, &before[one].default);
+        assert!(matches!(again.take_events().last(), Some(Event::Reset { .. })));
+        assert_eq!(
+            again.setup_pads()[one].mapping.source(Role::East),
+            before[one].default.source(Role::East)
+        );
+        drop((first, second));
+    }
 
     #[test]
     fn controllers_are_called_by_their_family() {

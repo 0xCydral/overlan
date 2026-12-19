@@ -2,42 +2,24 @@
 //!
 //! Buttons use the libretro joypad layout (a SNES pad): bit `n` of the mask
 //! is libretro button id `n`. Every gamepad drives the local player; the
-//! keyboard works at the same time.
+//! keyboard works at the same time, with the keys of [`KeyMap`].
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use winit::keyboard::KeyCode;
 
-use crate::gamepad::wizard::View as WizardView;
 use crate::gamepad::{Button, Controller, Event, Gamepads, Reading};
+use crate::keymap::{Effect, KeyMap};
 use crate::libretro::button;
 use crate::pad::{Pad, quantize};
+use crate::remap::{Nav, Outcome, Part, Remap, View};
 
 /// Stick deflection that counts as a direction press.
 const STICK_THRESHOLD: f32 = 0.5;
 
 /// Analog trigger travel that counts as an L2 or R2 press.
 const TRIGGER_THRESHOLD: f32 = 0.5;
-
-/// Keyboard layout: arrows, Z/X/A/S for the face buttons, Q/W shoulders,
-/// Enter = Start, Backspace or right Shift = Select.
-const KEYS: [(KeyCode, u16); 15] = [
-    (KeyCode::ArrowUp, button::UP),
-    (KeyCode::ArrowDown, button::DOWN),
-    (KeyCode::ArrowLeft, button::LEFT),
-    (KeyCode::ArrowRight, button::RIGHT),
-    (KeyCode::KeyZ, button::B),
-    (KeyCode::KeyX, button::A),
-    (KeyCode::KeyA, button::Y),
-    (KeyCode::KeyS, button::X),
-    (KeyCode::KeyQ, button::L),
-    (KeyCode::KeyW, button::R),
-    (KeyCode::KeyE, button::L2),
-    (KeyCode::KeyR, button::R2),
-    (KeyCode::Enter, button::START),
-    (KeyCode::Backspace, button::SELECT),
-    (KeyCode::ShiftRight, button::SELECT),
-];
 
 /// Gamepad layout by position (south = bottom face button = libretro B).
 /// The analog triggers are L2 and R2 (see [`TRIGGER_THRESHOLD`]).
@@ -67,6 +49,12 @@ pub(crate) struct Input {
     readings: Vec<Reading>,
     /// The controllers connected, kept in step with `gamepads`.
     controllers: Vec<Controller>,
+    /// Which key does what.
+    keymap: KeyMap,
+    /// "Configurar mando", while it is open.
+    remap: Option<Remap>,
+    /// The layout the player saved there, until the settings take it.
+    saved_keys: Option<KeyMap>,
     keys: u16,
     /// Right-stick keys held (bits: left, right, up, down).
     right_keys: u8,
@@ -77,26 +65,16 @@ pub(crate) struct Input {
     trace: Option<u16>,
 }
 
-/// Keys that move the right stick: left, right, up, down.
-const RIGHT_STICK_KEYS: [KeyCode; 4] = [KeyCode::KeyJ, KeyCode::KeyL, KeyCode::KeyI, KeyCode::KeyK];
-
 impl Input {
     /// No controls at all: neither this PC's keyboard nor its gamepads (a
     /// host's helper plays for a friend, and those belong to the host).
     pub(crate) fn none() -> Self {
-        Self {
-            gamepads: None,
-            readings: Vec::new(),
-            controllers: Vec::new(),
-            keys: 0,
-            right_keys: 0,
-            guide: false,
-            trace: None,
-        }
+        Self::with(None, Vec::new(), KeyMap::default(), None)
     }
 
-    /// `mappings` are the buttons the player set for their controllers.
-    pub(crate) fn new(mappings: &BTreeMap<String, String>) -> Self {
+    /// `mappings` are the buttons the player set for their controllers and
+    /// `keymap` the keys they chose.
+    pub(crate) fn new(mappings: &BTreeMap<String, String>, keymap: KeyMap) -> Self {
         let gamepads = match Gamepads::new(mappings) {
             Ok(gamepads) => Some(gamepads),
             Err(error) => {
@@ -105,14 +83,27 @@ impl Input {
             }
         };
         let controllers = gamepads.iter().flat_map(Gamepads::controllers).cloned().collect();
+        let trace = std::env::var_os("OVERLAN_PLAY_FAKE_PAD").map(|_| 0);
+        Self::with(gamepads, controllers, keymap, trace)
+    }
+
+    fn with(
+        gamepads: Option<Gamepads>,
+        controllers: Vec<Controller>,
+        keymap: KeyMap,
+        trace: Option<u16>,
+    ) -> Self {
         Self {
             gamepads,
             readings: Vec::new(),
             controllers,
+            keymap,
+            remap: None,
+            saved_keys: None,
             keys: 0,
             right_keys: 0,
             guide: false,
-            trace: std::env::var_os("OVERLAN_PLAY_FAKE_PAD").map(|_| 0),
+            trace,
         }
     }
 
@@ -120,6 +111,11 @@ impl Input {
     /// unavailable.
     pub(crate) fn controllers(&self) -> Option<&[Controller]> {
         self.gamepads.as_ref().map(|_| self.controllers.as_slice())
+    }
+
+    /// The keys in use.
+    pub(crate) fn keymap(&self) -> &KeyMap {
+        &self.keymap
     }
 
     /// What happened to the controllers since the last call (plugged,
@@ -131,64 +127,135 @@ impl Input {
             .unwrap_or_default()
     }
 
-    /// Starts "Configurar mando" for the controller at `index`.
-    pub(crate) fn start_wizard(&mut self, index: usize) -> bool {
-        self.gamepads.as_mut().is_some_and(|g| g.start_wizard(index))
+    /// The keyboard layout the player saved in "Configurar mando", once.
+    pub(crate) fn take_saved_keys(&mut self) -> Option<KeyMap> {
+        self.saved_keys.take()
     }
 
-    pub(crate) fn wizard_active(&self) -> bool {
-        self.gamepads.as_ref().is_some_and(Gamepads::wizard_active)
+    // ---- "Configurar mando" ------------------------------------------------
+
+    /// Opens "Configurar mando". Returns whether it did.
+    pub(crate) fn open_setup(&mut self) -> bool {
+        if self.remap.is_some() {
+            return false;
+        }
+        let pads = self
+            .gamepads
+            .as_mut()
+            .map(Gamepads::setup_pads)
+            .unwrap_or_default();
+        self.release_keys();
+        self.remap = Some(Remap::new(pads, self.keymap.clone()));
+        true
     }
 
-    pub(crate) fn wizard_view(&self) -> Option<WizardView> {
-        self.gamepads.as_ref()?.wizard_view()
+    pub(crate) fn setup_open(&self) -> bool {
+        self.remap.is_some()
     }
 
-    pub(crate) fn wizard_select(&mut self, forward: bool) {
-        if let Some(gamepads) = &mut self.gamepads {
-            gamepads.wizard_select(forward);
+    /// What the screen shows.
+    pub(crate) fn setup_view(&self, now: Instant) -> Option<View> {
+        self.remap.as_ref().map(|remap| remap.view(now))
+    }
+
+    /// A key, while the screen is open.
+    pub(crate) fn setup_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
+        if let Some(remap) = &mut self.remap {
+            remap.key(code, pressed, repeat, Instant::now());
+        }
+        self.follow_setup();
+    }
+
+    pub(crate) fn setup_click(&mut self, part: Part) {
+        if let Some(remap) = &mut self.remap {
+            remap.click(part, Instant::now());
+        }
+        self.follow_setup();
+    }
+
+    pub(crate) fn setup_nav(&mut self, nav: Nav) {
+        if let Some(remap) = &mut self.remap {
+            remap.nav(nav, Instant::now());
+        }
+        self.follow_setup();
+    }
+
+    /// Esc.
+    pub(crate) fn setup_back(&mut self) {
+        if let Some(remap) = &mut self.remap {
+            remap.back();
+        }
+        self.follow_setup();
+    }
+
+    /// A controller's Guide button, or Select with Start.
+    pub(crate) fn setup_toggle(&mut self) {
+        if let Some(remap) = &mut self.remap {
+            remap.toggle();
         }
     }
 
-    pub(crate) fn wizard_accept(&mut self) {
-        if let Some(gamepads) = &mut self.gamepads {
-            gamepads.wizard_accept();
+    /// Drops the screen without keeping anything (the menu went away).
+    pub(crate) fn close_setup(&mut self) {
+        if self.remap.take().is_some()
+            && let Some(gamepads) = &mut self.gamepads
+        {
+            gamepads.watch(None);
         }
     }
 
-    pub(crate) fn wizard_cancel(&mut self) {
+    /// Closes the screen when it ended, keeping or dropping what it changed;
+    /// otherwise tells the controller how to behave and reads it.
+    fn follow_setup(&mut self) {
+        let Some(remap) = &mut self.remap else {
+            return;
+        };
+        if let Some(outcome) = remap.outcome() {
+            self.finish_setup(outcome);
+            return;
+        }
         if let Some(gamepads) = &mut self.gamepads {
-            gamepads.wizard_cancel();
+            gamepads.watch(remap.watched());
+            gamepads.watch_mode(remap.pad_mode());
+            if let Some(snapshot) = gamepads.watched() {
+                remap.tick(&snapshot, Instant::now());
+            }
         }
     }
 
-    /// Takes the controller at `index` back to its default buttons.
-    pub(crate) fn reset_pad(&mut self, index: usize) {
+    fn finish_setup(&mut self, outcome: Outcome) {
+        let Some(remap) = self.remap.take() else {
+            return;
+        };
         if let Some(gamepads) = &mut self.gamepads {
-            gamepads.reset(index);
+            gamepads.watch(None);
+        }
+        if outcome != Outcome::Saved {
+            return;
+        }
+        let changes = remap.changes(&self.keymap);
+        if let Some(gamepads) = &mut self.gamepads {
+            for (index, mapping) in &changes.pads {
+                gamepads.keep(*index, mapping);
+            }
             self.controllers.clear();
             self.controllers.extend(gamepads.controllers().cloned());
+        }
+        if let Some(keys) = changes.keys {
+            self.keymap = keys.clone();
+            self.saved_keys = Some(keys);
+            self.release_keys();
         }
     }
 
     /// A key changed state.
     pub(crate) fn key(&mut self, code: KeyCode, pressed: bool) {
-        if let Some(bit) = RIGHT_STICK_KEYS.iter().position(|&k| k == code) {
-            let bit = 1 << bit;
-            if pressed {
-                self.right_keys |= bit;
-            } else {
-                self.right_keys &= !bit;
-            }
+        let Some(action) = self.keymap.action(code) else {
             return;
-        }
-        if let Some(&(_, id)) = KEYS.iter().find(|(key, _)| *key == code) {
-            let bit = 1 << id;
-            if pressed {
-                self.keys |= bit;
-            } else {
-                self.keys &= !bit;
-            }
+        };
+        match action.effect() {
+            Effect::Stick(bit) => set_bit(&mut self.right_keys, 1 << bit, pressed),
+            Effect::Button(id) => set_bit(&mut self.keys, 1 << id, pressed),
         }
     }
 
@@ -205,7 +272,13 @@ impl Input {
         {
             self.controllers.clear();
             self.controllers.extend(gamepads.controllers().cloned());
+            // The screen lists the controllers it found: one coming or going
+            // closes it, and nothing it changed is kept.
+            if self.remap.take().is_some() {
+                gamepads.watch(None);
+            }
         }
+        self.follow_setup();
         let mut pad = Pad {
             buttons: self.keys,
             sticks: self.key_sticks(),
@@ -242,6 +315,18 @@ impl Input {
 }
 
 /// Adds one pad's reading to `pad`; returns whether its Guide is held.
+/// Sets or clears `bit` of `mask`.
+fn set_bit<T>(mask: &mut T, bit: T, on: bool)
+where
+    T: Copy + std::ops::BitOrAssign + std::ops::BitAndAssign + std::ops::Not<Output = T>,
+{
+    if on {
+        *mask |= bit;
+    } else {
+        *mask &= !bit;
+    }
+}
+
 fn apply(reading: &Reading, pad: &mut Pad) -> bool {
     for &(pad_button, id) in &PAD {
         if reading.pressed(pad_button) {
@@ -291,15 +376,7 @@ mod tests {
 
     #[test]
     fn keys_set_and_clear_their_button() {
-        let mut input = Input {
-            gamepads: None,
-            readings: Vec::new(),
-            controllers: Vec::new(),
-            keys: 0,
-            right_keys: 0,
-            guide: false,
-            trace: None,
-        };
+        let mut input = Input::none();
         input.key(KeyCode::KeyZ, true);
         input.key(KeyCode::Enter, true);
         assert_eq!(input.poll().buttons, (1 << button::B) | (1 << button::START));
@@ -351,7 +428,7 @@ mod bench {
     #[ignore = "a measurement: run with --ignored --nocapture"]
     #[allow(clippy::print_stdout)] // the measurement is the output
     fn polling_is_cheap() {
-        let mut input = Input::new(&BTreeMap::new());
+        let mut input = Input::new(&BTreeMap::new(), KeyMap::default());
         let measure = |input: &mut Input, label: &str| {
             for _ in 0..2000 {
                 input.poll();

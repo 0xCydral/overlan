@@ -26,12 +26,14 @@ use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
 use crate::i18n::{Key, t, tf, tn};
 use crate::input::Input;
+use crate::keymap::KeyMap;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::nerd::{self, Nerd};
-use crate::overlay::{self, Facts, Item, Menu, Overlay, PadRow, Page, QualityNote};
+use crate::overlay::{self, Facts, Item, Menu, Overlay, Page, QualityNote, Target};
 use crate::pad::Pad;
 use crate::pointer::{Aim, Buttons, Mouse, Touch};
+use crate::remap;
 use crate::route::Watcher;
 use crate::runahead::{Ran, RunAhead};
 use crate::save;
@@ -108,6 +110,8 @@ pub(crate) struct App {
     input: Input,
     /// The mouse: the DS touch screen, and the Wii remote's pointer.
     mouse: Mouse,
+    /// Where the pointer is over the window, in pixels (for the menu).
+    cursor: Option<(i32, i32)>,
     /// Whether the mouse or the right stick aims the Wii remote.
     aim: Aim,
     /// The cursor is hidden over the picture (the game draws its own).
@@ -324,9 +328,13 @@ impl App {
             input: if window.hidden {
                 Input::none()
             } else {
-                Input::new(&window.settings.pad_mappings)
+                Input::new(
+                    &window.settings.pad_mappings,
+                    KeyMap::from_saved(&window.settings.key_bindings),
+                )
             },
             mouse: Mouse::default(),
+            cursor: None,
             aim: Aim::default(),
             cursor_hidden: false,
             audio,
@@ -754,6 +762,26 @@ impl App {
         }
     }
 
+    /// What the pointer is over, while the setup page answers to it.
+    fn hover(&self) -> Option<Target> {
+        let (x, y) = self.cursor?;
+        self.menu
+            .as_ref()
+            .filter(|menu| menu.page == Page::Setup)
+            .and_then(|_| self.overlay.target_at(x, y))
+    }
+
+    /// A click on the setup page; whether it was one.
+    fn click_overlay(&mut self) -> bool {
+        match self.hover() {
+            Some(Target::Setup(part)) => {
+                self.input.setup_click(part);
+                true
+            }
+            None => self.menu.as_ref().is_some_and(|menu| menu.page == Page::Setup),
+        }
+    }
+
     fn update_overlay(&mut self, window: &OsWindow, now: Instant) -> bool {
         let size = window.inner_size();
         let wiimote_count = self.wiimote_count();
@@ -814,17 +842,9 @@ impl App {
                 .input
                 .controllers()
                 .map(|pads| pads.iter().map(Controller::label).collect()),
-            pads: self
-                .input
-                .controllers()
-                .unwrap_or_default()
-                .iter()
-                .map(|pad| PadRow {
-                    label: pad.label(),
-                    custom: pad.custom,
-                })
-                .collect(),
-            wizard: self.input.wizard_view(),
+            setup: self.input.setup_view(now),
+            keys: self.input.keymap().clone(),
+            hover: self.hover(),
             nerd,
             quality: if self.menu.is_some() {
                 self.quality_note()
@@ -968,7 +988,6 @@ impl App {
                 self.menu = Some(Menu {
                     selected: 0,
                     page: Page::Entries,
-                    action: 0,
                 });
             }
             return;
@@ -980,22 +999,21 @@ impl App {
                 }
                 return;
             }
-            Page::Pads => {
-                self.navigate_pads(nav, &items);
+            Page::Setup => {
+                let nav = match nav {
+                    Nav::Toggle => return self.input.setup_toggle(),
+                    Nav::Up => remap::Nav::Up,
+                    Nav::Down => remap::Nav::Down,
+                    Nav::Left => remap::Nav::Left,
+                    Nav::Right => remap::Nav::Right,
+                    Nav::Accept => remap::Nav::Accept,
+                    Nav::Back => remap::Nav::Back,
+                };
+                self.input.setup_nav(nav);
                 return;
             }
             Page::Seats => {
                 self.navigate_seats(nav, &items);
-                return;
-            }
-            Page::Learn => {
-                match nav {
-                    Nav::Left => self.input.wizard_select(false),
-                    Nav::Right => self.input.wizard_select(true),
-                    Nav::Accept => self.input.wizard_accept(),
-                    Nav::Back | Nav::Toggle => self.input.wizard_cancel(),
-                    Nav::Up | Nav::Down => {}
-                }
                 return;
             }
             Page::Report => {
@@ -1017,44 +1035,6 @@ impl App {
             Nav::Left | Nav::Right | Nav::Accept => {
                 let Some(item) = item else { return };
                 self.use_item(item, nav, event_loop);
-            }
-        }
-    }
-
-    /// Commands on the controllers page: pick a pad, then set it up or take
-    /// it back to its default buttons.
-    fn navigate_pads(&mut self, nav: Nav, items: &[Item]) {
-        let pads = self.input.controllers().unwrap_or_default().to_vec();
-        let Some(menu) = &mut self.menu else { return };
-        // The pads and a last row, "Volver".
-        let rows = pads.len() + 1;
-        let custom = pads.get(menu.selected).is_some_and(|pad| pad.custom);
-        let leave = |menu: &mut Menu| {
-            menu.page = Page::Entries;
-            menu.selected = items.iter().position(|item| *item == Item::PadSetup).unwrap_or(0);
-            menu.action = 0;
-        };
-        match nav {
-            Nav::Toggle | Nav::Back => leave(menu),
-            Nav::Up => {
-                menu.selected = (menu.selected + rows - 1) % rows;
-                menu.action = 0;
-            }
-            Nav::Down => {
-                menu.selected = (menu.selected + 1) % rows;
-                menu.action = 0;
-            }
-            Nav::Left | Nav::Right if custom => menu.action = 1 - menu.action.min(1),
-            Nav::Left | Nav::Right => {}
-            Nav::Accept if menu.selected >= pads.len() => leave(menu),
-            Nav::Accept => {
-                let index = menu.selected;
-                if custom && menu.action == 1 {
-                    menu.action = 0;
-                    self.input.reset_pad(index);
-                } else if self.input.start_wizard(index) {
-                    menu.page = Page::Learn;
-                }
             }
         }
     }
@@ -1097,16 +1077,23 @@ impl App {
                     self.settings_changed();
                     tf(Key::ToastPadReset, &[("name", &label)])
                 }
-                PadEvent::Aborted { idle: true, .. } => t(Key::ToastPadNoButton).to_owned(),
-                PadEvent::Aborted { label, idle: false } => tf(Key::ToastPadUnchanged, &[("name", &label)]),
             };
             self.overlay.toast(text);
         }
-        if let Some(menu) = &mut self.menu
-            && menu.page == Page::Learn
-            && !self.input.wizard_active()
-        {
-            menu.page = Page::Pads;
+        if let Some(keys) = self.input.take_saved_keys() {
+            self.settings.key_bindings = keys.to_saved();
+            self.settings_changed();
+            self.overlay.toast(t(Key::ToastKeysSaved).to_owned());
+        }
+        let on_setup = self.menu.as_ref().is_some_and(|menu| menu.page == Page::Setup);
+        if !on_setup {
+            self.input.close_setup();
+        } else if !self.input.setup_open() {
+            let items = self.menu_items();
+            if let Some(menu) = &mut self.menu {
+                menu.page = Page::Entries;
+                menu.selected = items.iter().position(|item| *item == Item::PadSetup).unwrap_or(0);
+            }
         }
     }
 
@@ -1183,18 +1170,16 @@ impl App {
                     menu.page = Page::Report;
                 }
             }
-            Item::PadSetup if nav == Nav::Accept => {
+            Item::PadSetup if nav == Nav::Accept && self.input.open_setup() => {
                 if let Some(menu) = &mut self.menu {
-                    menu.page = Page::Pads;
+                    menu.page = Page::Setup;
                     menu.selected = 0;
-                    menu.action = 0;
                 }
             }
             Item::Seats if nav == Nav::Accept => {
                 if let Some(menu) = &mut self.menu {
                     menu.page = Page::Seats;
                     menu.selected = 0;
-                    menu.action = 0;
                 }
             }
             Item::Wiimote(port) => self.change_wiimote(usize::from(port), forward),
@@ -1331,7 +1316,6 @@ impl App {
                 self.menu = Some(Menu {
                     selected,
                     page: Page::Entries,
-                    action: 0,
                 });
             }
             _ => {}
@@ -1559,6 +1543,10 @@ impl App {
                     self.settings_changed();
                     return;
                 }
+                KeyCode::Escape if self.menu.as_ref().is_some_and(|menu| menu.page == Page::Setup) => {
+                    self.input.setup_back();
+                    return;
+                }
                 KeyCode::Escape => {
                     self.navigate(Nav::Toggle, event_loop);
                     return;
@@ -1570,6 +1558,10 @@ impl App {
             if pressed {
                 self.type_report(event);
             }
+            return;
+        }
+        if self.menu.as_ref().is_some_and(|menu| menu.page == Page::Setup) {
+            self.input.setup_key(code, pressed, event.repeat);
             return;
         }
         if self.menu.is_some() {
@@ -1622,13 +1614,27 @@ impl ApplicationHandler for App {
                 self.input.release_keys();
                 self.mouse.release();
             }
-            WindowEvent::CursorMoved { position, .. } => self.mouse.moved(position.x, position.y),
-            WindowEvent::CursorLeft { .. } => self.mouse.left(),
+            WindowEvent::CursorMoved { position, .. } => {
+                #[allow(clippy::cast_possible_truncation)] // a position inside the window
+                {
+                    self.cursor = Some((position.x as i32, position.y as i32));
+                }
+                self.mouse.moved(position.x, position.y);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                self.mouse.left();
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
-            } => self.mouse.button(state == ElementState::Pressed),
+            } => {
+                let pressed = state == ElementState::Pressed;
+                if !(pressed && self.click_overlay()) {
+                    self.mouse.button(pressed);
+                }
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Right,

@@ -40,6 +40,9 @@ pub(crate) struct Settings {
     /// The buttons the player set for a controller ("Configurar mando"), by
     /// the controller model's GUID: SDL mapping strings.
     pub(crate) pad_mappings: BTreeMap<String, String>,
+    /// The keys the player gave to the keyboard's actions, by action name
+    /// (empty while the keyboard keeps its original layout).
+    pub(crate) key_bindings: BTreeMap<String, Vec<String>>,
     /// The picture filter the player chose, by console id (`filter::VIEWER`
     /// for a shared screen); a console not here has its default.
     pub(crate) filters: BTreeMap<String, Filter>,
@@ -64,6 +67,7 @@ impl Default for Settings {
             nerd: false,
             nerd_compact: false,
             pad_mappings: BTreeMap::new(),
+            key_bindings: BTreeMap::new(),
             filters: BTreeMap::new(),
             others: serde_json::Map::new(),
             wiimote_style: crate::wiimote::Style::default(),
@@ -154,6 +158,7 @@ mod tests {
                 "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 "0300aaaaaaaaaaaaaaaaaaaaaaaaaaaa,Pad,a:b1".to_owned(),
             )]),
+            key_bindings: BTreeMap::from([("East".to_owned(), vec!["KeyC".to_owned()])]),
             filters: BTreeMap::from([("nes".to_owned(), Filter::Crt)]),
             others: serde_json::Map::from_iter([(
                 "game_players".to_owned(),

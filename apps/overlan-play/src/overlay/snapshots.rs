@@ -16,13 +16,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{
-    Facts, Item, Layer, Menu, Offers, Overlay, PadRow, Page, QualityNote, Screen, host_note, items,
-    viewer_note,
+    Facts, Item, Layer, Menu, Offers, Overlay, Page, QualityNote, Screen, host_note, items, viewer_note,
 };
-use crate::gamepad::mapping::Role;
-use crate::gamepad::wizard::{Action, STEPS, View};
+use crate::gamepad::capture::Snapshot;
+use crate::gamepad::mapping::{Mapping, Shape};
+use crate::gamepad::{Family, PadInfo};
 use crate::i18n::{Key, Lang, t, tf, with_lang};
+use crate::keymap::KeyMap;
 use crate::nerd::{AudioStats, Cable, Hosting, Insight, Kind, Nerd, Peer, Rewinds, Sources, Watching};
+use crate::remap::{Control, Part, Remap, View};
 use crate::route::{Route, Routes, Way};
 use crate::session::speed::SpeedView;
 use crate::session::{PlayerView, Signal, Status};
@@ -31,6 +33,7 @@ use crate::share::preference::{Preference, State};
 use crate::share::quality::Quality;
 use crate::share::stream::Which;
 use crate::share::{QualityView, ViewerQuality};
+use winit::keyboard::KeyCode;
 
 /// Window sizes (and scale factors): a small window, the default ones and
 /// full HD at 150 %.
@@ -75,11 +78,9 @@ fn facts(status: Status) -> Facts {
         paused: false,
         fresh: true,
         controllers: Some(vec!["Xbox Wireless Controller".into()]),
-        pads: vec![PadRow {
-            label: "Xbox Wireless Controller".into(),
-            custom: false,
-        }],
-        wizard: None,
+        setup: None,
+        keys: KeyMap::default(),
+        hover: None,
         nerd: None,
         quality: QualityNote::default(),
         report: String::new(),
@@ -110,7 +111,6 @@ fn menu(mut facts: Facts, selected: usize) -> Facts {
     facts.menu = Some(Menu {
         selected,
         page: Page::Entries,
-        action: 0,
     });
     facts
 }
@@ -174,67 +174,14 @@ fn scenes() -> Vec<Scene> {
     controls.menu = Some(Menu {
         selected: 0,
         page: Page::Controls,
-        action: 0,
     });
     let mut many_pads = controls.clone();
     many_pads.controllers = Some((1..=6).map(|n| format!("Generic gamepad number {n}")).collect());
-    let page = |page, selected, action| Menu {
-        selected,
-        page,
-        action,
-    };
-    let pad = |label: &str, custom| PadRow {
-        label: label.into(),
-        custom,
-    };
-    let mut pads_list = facts(Status::Solo);
-    pads_list.paused = true;
-    pads_list.menu = Some(page(Page::Pads, 1, 1));
-    pads_list.pads = vec![
-        pad("DualSense", false),
-        pad(t(Key::PadGeneric), true),
-        pad("8BitDo SN30 Pro", false),
-    ];
-    let mut pads_none = pads_list.clone();
-    pads_none.pads.clear();
-    pads_none.menu = Some(page(Page::Pads, 0, 0));
+    let page = |page, selected, _action: usize| Menu { selected, page };
     let mut report = facts(Status::Solo);
     report.paused = true;
     report.menu = Some(page(Page::Report, 0, 0));
     report.report = "The sound crackles after the second level".into();
-    let wizard = |role, learned: &[Role], step| {
-        let mut scene = facts(Status::Solo);
-        scene.paused = true;
-        scene.menu = Some(page(Page::Learn, 0, 0));
-        scene.wizard = Some(View {
-            pad: t(Key::PadGeneric).into(),
-            step,
-            total: STEPS.len(),
-            role,
-            learned: learned.to_vec(),
-            seconds_left: 6,
-            selected: Action::Skip,
-        });
-        scene
-    };
-    let wizard_face = wizard(Role::South, &[Role::East], 1);
-    let wizard_stick = wizard(
-        Role::LeftY,
-        &[
-            Role::East,
-            Role::South,
-            Role::North,
-            Role::West,
-            Role::LeftShoulder,
-            Role::LeftX,
-        ],
-        15,
-    );
-    let wizard_dpad = wizard(
-        Role::DpadLeft,
-        &[Role::East, Role::DpadUp, Role::DpadRight, Role::DpadDown],
-        13,
-    );
     let mut four = facts(Status::Playing { ping_ms: Some(140) });
     four.players = vec![
         player(1, "Jean", Signal::Me),
@@ -283,7 +230,8 @@ fn scenes() -> Vec<Scene> {
     ];
     let mut fps_players_hidden = fps_slow.clone();
     fps_players_hidden.settings.show_players = false;
-    let mut all = vec![
+    let mut all = setup_scenes();
+    all.extend(vec![
         ("solo", facts(Status::Solo), vec![]),
         ("menu-solo", solo_menu, vec![]),
         ("menu-sharing", share_menu, vec![]),
@@ -297,16 +245,7 @@ fn scenes() -> Vec<Scene> {
         ),
         ("menu-controls", controls, vec![]),
         ("menu-controls-pads", many_pads, vec![]),
-        ("menu-pads", pads_list, vec![]),
-        ("menu-pads-none", pads_none, vec![]),
         ("menu-report", report, vec![]),
-        ("pad-wizard-face", wizard_face, vec![]),
-        ("pad-wizard-stick", wizard_stick, vec![]),
-        (
-            "pad-wizard-dpad",
-            wizard_dpad,
-            vec![tf(Key::ToastPadConnected, &[("name", t(Key::PadGeneric))])],
-        ),
         (
             "lobby-host",
             facts(Status::Lobby {
@@ -370,13 +309,136 @@ fn scenes() -> Vec<Scene> {
                 .collect(),
         ),
         ("watching", facts(Status::Watching { ping_ms: Some(60) }), vec![]),
-    ];
+    ]);
     all.extend(nerd_scenes());
     all
 }
 
 /// The stand-in game: large flat blocks, bright and dark, so the panels
 /// are judged over both.
+const PAD_GUID: &str = "030000001234000056780000ee020000";
+
+/// What a generic pad reports at rest.
+fn pad_rest() -> Snapshot {
+    Snapshot {
+        buttons: vec![false; 10],
+        hats: vec![0],
+        axes: vec![0, 0, 0, 0, -32768, -32768],
+    }
+}
+
+fn pad_info(family: Family, name: &str) -> PadInfo {
+    let mapping = Mapping::guess(
+        PAD_GUID,
+        name,
+        Shape {
+            buttons: 10,
+            axes: 6,
+            hats: 1,
+            triggers_rest_low: true,
+            off_center: 0,
+        },
+    );
+    PadInfo {
+        index: 0,
+        label: name.to_owned(),
+        family,
+        guid: PAD_GUID.to_owned(),
+        default: mapping.clone(),
+        mapping,
+    }
+}
+
+/// "Configurar mando" with some controls tested and one held down.
+fn testing(family: Family, name: &str) -> View {
+    let now = Instant::now();
+    let mut remap = Remap::new(vec![pad_info(family, name)], KeyMap::default());
+    remap.tick(&pad_rest(), now);
+    for button in [0, 1, 2, 4, 5, 6] {
+        let mut pressed = pad_rest();
+        pressed.buttons[button] = true;
+        remap.tick(&pressed, now);
+        remap.tick(&pad_rest(), now);
+    }
+    let mut hat = pad_rest();
+    hat.hats[0] = 1;
+    remap.tick(&hat, now);
+    remap.tick(&pad_rest(), now);
+    let mut held = pad_rest();
+    held.buttons[3] = true;
+    held.axes[0] = 20_000;
+    held.axes[1] = -12_000;
+    held.axes[4] = 0;
+    remap.tick(&held, now);
+    remap.view(now)
+}
+
+fn setup_scene(view: View) -> Facts {
+    let mut scene = facts(Status::Solo);
+    scene.paused = true;
+    scene.menu = Some(Menu {
+        selected: 0,
+        page: Page::Setup,
+    });
+    scene.setup = Some(view);
+    scene
+}
+
+#[allow(clippy::too_many_lines)] // one list of scenes
+fn setup_scenes() -> Vec<Scene> {
+    let now = Instant::now();
+    let mut scenes: Vec<Scene> = Vec::new();
+    for (name, family, label) in [
+        ("setup-switch", Family::Nintendo, "8BitDo SN30 Pro"),
+        ("setup-xbox", Family::Xbox, "Xbox Wireless Controller"),
+        ("setup-playstation", Family::PlayStation, "DualSense"),
+    ] {
+        scenes.push((name, setup_scene(testing(family, label)), vec![]));
+    }
+    // Asking for a button (the pad is waiting for what the player presses).
+    let mut remap = Remap::new(
+        vec![pad_info(Family::Nintendo, "8BitDo SN30 Pro")],
+        KeyMap::default(),
+    );
+    remap.tick(&pad_rest(), now);
+    remap.click(Part::Control(Control::East), now);
+    scenes.push(("setup-remap", setup_scene(remap.view(now)), vec![]));
+    let mut remap = Remap::new(
+        vec![pad_info(Family::Xbox, "Xbox Wireless Controller")],
+        KeyMap::default(),
+    );
+    remap.tick(&pad_rest(), now);
+    remap.click(Part::Control(Control::RightStick), now);
+    scenes.push(("setup-remap-stick", setup_scene(remap.view(now)), vec![]));
+    // The list of devices.
+    let mut remap = Remap::new(
+        vec![pad_info(Family::Nintendo, "8BitDo SN30 Pro")],
+        KeyMap::default(),
+    );
+    remap.tick(&pad_rest(), now);
+    remap.click(Part::Device, now);
+    scenes.push(("setup-devices", setup_scene(remap.view(now)), vec![]));
+    // The keyboard: tested, and asking for a key.
+    let mut remap = Remap::new(
+        vec![pad_info(Family::Nintendo, "8BitDo SN30 Pro")],
+        KeyMap::default(),
+    );
+    remap.tick(&pad_rest(), now);
+    remap.click(Part::Choice(1), now);
+    for code in [KeyCode::KeyZ, KeyCode::KeyX, KeyCode::ArrowUp, KeyCode::KeyQ] {
+        remap.key(code, true, false, now);
+        remap.key(code, false, false, now);
+    }
+    remap.key(KeyCode::KeyE, true, false, now);
+    scenes.push(("setup-keyboard", setup_scene(remap.view(now)), vec![]));
+    remap.key(KeyCode::KeyE, false, false, now);
+    remap.click(Part::Control(Control::North), now);
+    let mut asking = setup_scene(remap.view(now));
+    asking.hover = Some(super::Target::Setup(Part::Control(Control::Back)));
+    scenes.push(("setup-keyboard-remap", asking, vec![]));
+    scenes
+}
+
 fn game_pixel(x: u32, y: u32) -> u32 {
     match ((x / 96) + (y / 80)) % 4 {
         0 => 0x5C_94FC,
@@ -800,4 +862,59 @@ fn nerd_scenes() -> Vec<Scene> {
         ("nerd-share-viewer", nerd_facts(view_facts, viewer, false), vec![]),
         ("nerd-link", nerd_facts(link_facts, link_insight, false), vec![]),
     ]
+}
+
+#[test]
+fn the_setup_page_answers_to_the_pointer() {
+    let found = |facts: &Facts, size: (u32, u32)| {
+        let mut overlay = Overlay::new();
+        assert!(overlay.update(facts, size, 1.0, Instant::now()));
+        let mut parts = Vec::new();
+        for y in (0..size.1).step_by(3) {
+            for x in (0..size.0).step_by(3) {
+                let at = overlay.target_at(i32::try_from(x).unwrap_or(0), i32::try_from(y).unwrap_or(0));
+                if let Some(super::Target::Setup(part)) = at
+                    && !parts.contains(&part)
+                {
+                    parts.push(part);
+                }
+            }
+        }
+        parts
+    };
+    with_lang(Lang::Es, || {
+        for size in [(512, 448), (800, 600), (1280, 720), (1920, 1080)] {
+            let scene = setup_scene(testing(Family::Nintendo, "8BitDo SN30 Pro"));
+            let parts = found(&scene, size);
+            for control in Control::ALL {
+                assert!(parts.contains(&Part::Control(control)), "{control:?} at {size:?}");
+            }
+            for part in [Part::Device, Part::Reset, Part::Cancel, Part::Save] {
+                assert!(parts.contains(&part), "{part:?} at {size:?}");
+            }
+            assert!(!parts.iter().any(|part| matches!(part, Part::Choice(_))));
+            // With the list open its rows answer, and nothing outside the
+            // window or the page does.
+            let now = Instant::now();
+            let mut remap = Remap::new(
+                vec![pad_info(Family::Nintendo, "8BitDo SN30 Pro")],
+                KeyMap::default(),
+            );
+            remap.tick(&pad_rest(), now);
+            remap.click(Part::Device, now);
+            let open = found(&setup_scene(remap.view(now)), size);
+            assert!(
+                open.contains(&Part::Choice(0)) && open.contains(&Part::Choice(1)),
+                "{size:?}"
+            );
+        }
+        let mut overlay = Overlay::new();
+        let scene = setup_scene(testing(Family::Nintendo, "8BitDo SN30 Pro"));
+        assert!(overlay.update(&scene, (1280, 720), 1.0, Instant::now()));
+        assert_eq!(
+            overlay.target_at(2, 2),
+            None,
+            "the game around the page is not the page"
+        );
+    });
 }
