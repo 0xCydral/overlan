@@ -19,8 +19,6 @@ const ACCENT_HOVER: u32 = 0x5C_92FF;
 pub(super) enum Look {
     /// An ordinary choice.
     Plain,
-    /// An ordinary choice the keyboard has selected.
-    Chosen,
     /// The choice that goes ahead (blue).
     Primary,
     /// Not available right now: drawn dim and not reachable.
@@ -57,7 +55,6 @@ impl Painter<'_> {
     pub(super) fn button(&mut self, rect: Rect, label: &str, look: Look, target: Target) {
         let hovered = look != Look::Disabled && self.hovered(target);
         let (inner, outline, ink) = match look {
-            Look::Chosen => (color::SELECT, color::ACCENT, color::TEXT),
             Look::Plain if hovered => (color::SELECT, color::ACCENT, color::TEXT),
             Look::Plain => (color::RAISED, color::BORDER, color::TEXT),
             Look::Primary if hovered => (ACCENT_HOVER, ACCENT_HOVER, 0xFF_FFFF),

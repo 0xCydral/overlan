@@ -93,19 +93,11 @@ impl App {
     fn select_under_cursor(&mut self) {
         let target = self.hovered();
         let Some(menu) = &mut self.menu else { return };
-        if !matches!(menu.page, Page::Entries | Page::Pads | Page::Seats) {
+        if !matches!(menu.page, Page::Entries | Page::Seats) {
             return;
         }
-        match target {
-            Some(Target::Row(row) | Target::Step(row, _) | Target::Slider(row)) => {
-                menu.selected = row;
-                menu.action = 0;
-            }
-            Some(Target::PadAction(row, reset)) => {
-                menu.selected = row;
-                menu.action = usize::from(reset);
-            }
-            _ => {}
+        if let Some(Target::Row(row) | Target::Step(row, _) | Target::Slider(row)) = target {
+            menu.selected = row;
         }
     }
 
@@ -146,20 +138,17 @@ impl App {
             Target::Back => self.navigate(Nav::Back, event_loop),
             Target::Row(row) => self.click_row(row, event_loop),
             Target::Step(row, forward) => {
-                self.select_row(row, 0);
+                self.select_row(row);
                 self.navigate(if forward { Nav::Right } else { Nav::Left }, event_loop);
             }
             Target::Slider(row) => {
-                self.select_row(row, 0);
+                self.select_row(row);
                 if let Some(track) = self.overlay.rect_of(target) {
                     self.drag = Some(track);
                     self.drag_volume(track, x);
                 }
             }
-            Target::PadAction(row, reset) => {
-                self.select_row(row, usize::from(reset));
-                self.navigate(Nav::Accept, event_loop);
-            }
+            Target::Setup(part) => self.input.setup_click(part),
             // Start is the same press of a button, from the keyboard or here.
             Target::Begin => self.click_start = true,
             Target::Leave => event_loop.exit(),
@@ -167,17 +156,16 @@ impl App {
         }
     }
 
-    fn select_row(&mut self, row: usize, action: usize) {
+    fn select_row(&mut self, row: usize) {
         if let Some(menu) = &mut self.menu {
             menu.selected = row;
-            menu.action = action;
         }
     }
 
     /// A click on a row: what pressing Enter on it does. The volume only
     /// moves with its slider, and a player's seat only with its arrows.
     fn click_row(&mut self, row: usize, event_loop: &ActiveEventLoop) {
-        self.select_row(row, 0);
+        self.select_row(row);
         let Some(page) = self.menu.map(|menu| menu.page) else {
             return;
         };
@@ -186,9 +174,8 @@ impl App {
                 .menu_items()
                 .get(row)
                 .is_some_and(|item| *item != Item::Volume),
-            Page::Pads => true,
             Page::Seats => row >= self.session.seat_rows().len(),
-            Page::Controls | Page::Learn | Page::Report => false,
+            Page::Controls | Page::Setup | Page::Report => false,
         };
         if accept {
             self.navigate(Nav::Accept, event_loop);
@@ -235,14 +222,14 @@ impl App {
                     Nav::Left
                 }
             }
-            Page::Entries | Page::Pads | Page::Seats => {
+            Page::Entries | Page::Seats => {
                 if up {
                     Nav::Up
                 } else {
                     Nav::Down
                 }
             }
-            Page::Controls | Page::Learn | Page::Report => return,
+            Page::Controls | Page::Setup | Page::Report => return,
         };
         for _ in 0..steps.abs() {
             self.navigate(nav, event_loop);
@@ -269,8 +256,8 @@ enum Press {
 fn route(target: Option<Target>, menu: Option<Page>) -> Press {
     match (target, menu) {
         (Some(target), _) => Press::Overlay(target),
-        // The controller setup keeps asking for its button.
-        (None, Some(Page::Learn)) => Press::Absorbed,
+        // The setup screen keeps what is half done: leaving it is its own button.
+        (None, Some(Page::Setup)) => Press::Absorbed,
         (None, Some(_)) => Press::CloseMenu,
         (None, None) => Press::Game,
     }
@@ -310,8 +297,7 @@ mod tests {
     fn a_click_that_hits_nothing_goes_to_the_game_unless_the_menu_is_open() {
         assert_eq!(route(None, None), Press::Game);
         assert_eq!(route(None, Some(Page::Entries)), Press::CloseMenu);
-        assert_eq!(route(None, Some(Page::Pads)), Press::CloseMenu);
-        assert_eq!(route(None, Some(Page::Learn)), Press::Absorbed);
+        assert_eq!(route(None, Some(Page::Setup)), Press::Absorbed);
         assert_eq!(
             route(Some(Target::Panel), Some(Page::Entries)),
             Press::Overlay(Target::Panel),

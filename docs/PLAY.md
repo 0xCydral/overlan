@@ -763,8 +763,9 @@ The mode defaults to the link cable when the core has one (GBA), otherwise
 rollback. `--room-port` and `--udp-port` change the ports (two players on one
 PC need different UDP ports). `--option key=value` sets a core option, `--save`
 picks a save file, `--system-dir` the BIOS folder, `--settings` the file
-for the player's own settings. Keys: arrows, Z/X/A/S, Q/W, Enter (Start),
-Backspace (Select); any gamepad works too (read through SDL3: Xbox,
+for the player's own settings. Keys (the defaults, changeable in
+"Configurar mando"): arrows, Z/X/A/S, Q/W, E/R, Enter (Start), Backspace or
+right Shift (Select), I/J/K/L (right stick); any gamepad works too (read through SDL3: Xbox,
 PlayStation, Switch Pro and Joy-Cons, the Steam Controller and the pads in
 SDL's controller database and in the community one built into the program,
 `third_party/sdl_gamecontrollerdb`; with Steam running, Steam may keep the
@@ -774,14 +775,36 @@ controllers (and a toast says when one is plugged or unplugged).
 A controller nobody has mapped (cheap USB pads, odd adapters) is given a
 guessed layout when it appears (face buttons first, then the shoulders, Select
 and Start, the first hat as the d-pad, the first axes as the sticks) and
-plays like any other. "Configurar mando" in the menu (also while watching a
-shared screen) asks for one control after another, with a drawing of the pad,
-Omitir, Terminar y guardar and Cancelar, and also works for known pads (to
-swap A and B, say); the result is kept per controller model in the player's
-settings (`pad_mappings`, SDL mapping strings) and applied at every start, and
-"Restablecer" goes back to the default. Only buttons travel, so nothing of
-this touches the wire format. The pad being set up is ignored by the menu and
-the game meanwhile; the keyboard or another pad drives the screen.
+plays like any other.
+
+"Configurar mando" in the menu (also while watching a shared screen) tests
+and changes the buttons of a controller or the keys of the keyboard, chosen
+in the selector at the top right (the connected controllers, then the
+keyboard). It opens showing live input over a drawing of the controller (a
+Switch Pro / generic Nintendo, Xbox or PlayStation silhouette, by what SDL
+says the pad is): every control that is used lights up and counts as tested
+("9 de 13 controles comprobados"), sticks and triggers show how far they are
+pushed. To change a control, click its name or its place on the drawing (or
+select it with Tab and the arrows on the keyboard, or with the controller
+itself after Guide / Select and Start), then press the button, push the
+axis or press the key you want; there is no countdown and Esc cancels. A
+stick asks for its two axes (pushed right, then down, so an inverted axis is
+detected) and the optional click; a d-pad for its four directions, hats and
+buttons alike. What another control already used is swapped with it (a short
+line says so). Pads nobody mapped are mapped from scratch the same way.
+Restablecer goes back to the defaults of that device, Cancelar throws the
+changes away and Guardar keeps them: a controller's per model in the player's
+settings (`pad_mappings`, SDL mapping strings, applied at every start), the
+keyboard's as `key_bindings` (action name to key names, empty while it is the
+default layout; the controls page of the menu shows the current keys). F11,
+F3, F4 and Esc, and the Windows key, cannot be given to a control. Only
+buttons travel, so nothing of this touches the wire format, and the order of
+the players and seats does not change. The pad being set up does not move the
+menu or press anything in the game meanwhile (its Guide button, or Select with
+Start, still reach the menu); the keyboard or another pad drives the screen.
+The silhouettes are Kenney's Input Prompts (CC0,
+`third_party/kenney-input-prompts`), compiled into the program and drawn
+anti-aliased with tiny-skia.
 
 Test knobs: `OVERLAN_PLAY_FAKE_PAD=generic|generic12|nohat|blank|xbox` attaches
 a virtual controller of that kind (SDL virtual joystick; `none` attaches
@@ -831,6 +854,18 @@ alone. It shows:
   keyboard controls and quit.
   Playing alone the menu pauses the game; playing together it cannot (the
   others go on), so it only takes this player's controls while open.
+
+The overlay works with the mouse too. A small "Menú" button appears in the
+bottom-right corner while the pointer moves and goes away after 3 s of rest,
+together with the cursor itself; hidden, it comes back with the next movement.
+In the menu and its pages a click on a row does what Enter does, the arrows
+(‹ ›) of a row change it, the volume slider is dragged, the wheel changes the
+row under the cursor (or moves through a list), "‹ Volver" and the X leave a
+page, and a click outside the menu closes it. The waiting room and the pause
+have Start and Leave buttons. "Configurar mando" takes its own clicks and
+never closes on an outside click, so nothing half changed is lost: only
+Cancelar and Guardar leave it. With nothing of the overlay under the cursor
+the click is the game's (the DS touch screen, a light gun, the Wii pointer).
 
 ### Stats for nerds
 
@@ -939,7 +974,9 @@ Overlan itself will start the player with full arguments.
 | `video` | Software scaling into the window (softbuffer), aspect-correct, sharp pixels |
 | `audio` | Sound output: lock-free queue, cubic resampling with dynamic rate control, a queue length that adapts to glitches, WASAPI `IAudioClient3` on Windows (cpal elsewhere) |
 | `input` | Keyboard and gamepads as a libretro joypad mask |
-| `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings, guessed mappings for unknown pads (`mapping`), the compiled-in controller database (`database`), "Configurar mando" (`wizard`) |
+| `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings, guessed mappings for unknown pads (`mapping`), the compiled-in controller database (`database`), "Configurar mando": the capture of a pressed control (`capture`) |
+| `remap` | The logic of "Configurar mando" (testing, asking, swapping, saving), without SDL or a window |
+| `keymap` | The keyboard's layout (what each key does, the defaults, what is saved) |
 | `save` | Cartridge saves with a one-time backup |
 | `guide` | The guided console start for testers |
 
@@ -949,4 +986,6 @@ Overlan Play loads GPL emulator cores into its own process, so it is licensed
 under the GPL version 3 or later (`apps/overlan-play/LICENSE`); its source is
 published with it. The rest of Overlan is proprietary and only starts Overlan
 Play as a separate program. Each bundled core keeps its own license, listed in
-the app's About section.
+the app's About section. The controller silhouettes of "Configurar mando" are
+Kenney's Input Prompts, in the public domain (CC0 1.0,
+`third_party/kenney-input-prompts`).

@@ -8,8 +8,9 @@
 //! the game picture (see [`Layer::rects`]).
 
 pub(crate) mod nerd;
-mod pads;
 mod seats;
+mod setup;
+mod silhouette;
 #[cfg(test)]
 mod snapshots;
 mod text;
@@ -22,6 +23,7 @@ use self::text::{Fonts, Weight};
 use self::widgets::Look;
 use crate::filter::Filter;
 use crate::i18n::{Key, t, tf, tn};
+use crate::keymap::{self, Action, KeyMap};
 use crate::session::speed::{Pace, SpeedView};
 use crate::session::{PlayerView, SeatRow, Signal, Status};
 use crate::settings::Settings;
@@ -71,14 +73,14 @@ pub(crate) enum Target {
     Close,
     /// "‹ Back" of a page of the menu.
     Back,
-    /// A row of the page that is open (an entry, a controller, a player).
+    /// A row of the page that is open (an entry, a player).
     Row(usize),
     /// An arrow of a row: the row and whether it goes forward.
     Step(usize, bool),
     /// The volume slider of a row.
     Slider(usize),
-    /// A button on a controller's row: the row and whether it resets.
-    PadAction(usize, bool),
+    /// A part of "Configurar mando".
+    Setup(setup::Hit),
     /// "Start" of the waiting room, or going on without the missing players.
     Begin,
     /// "Leave" of the waiting room.
@@ -137,10 +139,8 @@ pub(crate) enum Page {
     Entries,
     /// The keyboard layout and the connected pads.
     Controls,
-    /// The controllers, to set up or reset one.
-    Pads,
-    /// Asking a controller for its buttons.
-    Learn,
+    /// "Configurar mando": testing and changing a controller or the keyboard.
+    Setup,
     /// Who plays on which controller.
     Seats,
     /// One line about a problem, to send to the network's owner.
@@ -152,17 +152,6 @@ pub(crate) enum Page {
 pub(crate) struct Menu {
     pub(crate) selected: usize,
     pub(crate) page: Page,
-    /// On the controllers page: the action of the selected row (0 set up,
-    /// 1 reset).
-    pub(crate) action: usize,
-}
-
-/// A connected controller, for the controllers page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PadRow {
-    pub(crate) label: String,
-    /// The player set its buttons themselves.
-    pub(crate) custom: bool,
 }
 
 /// Everything the overlay shows, gathered by the app every frame.
@@ -189,12 +178,12 @@ pub(crate) struct Facts {
     /// What to call each connected controller, or `None` when gamepads
     /// are unavailable (the controls page lists them).
     pub(crate) controllers: Option<Vec<String>>,
-    /// The controllers, for the page that sets them up.
-    pub(crate) pads: Vec<PadRow>,
     /// Who plays on which controller (the host's menu).
     pub(crate) seats: Vec<SeatRow>,
-    /// "Configurar mando" asking for a button, when it does.
-    pub(crate) wizard: Option<crate::gamepad::wizard::View>,
+    /// "Configurar mando", while it is open.
+    pub(crate) setup: Option<crate::remap::View>,
+    /// The keys of the keyboard, for the controls page.
+    pub(crate) keys: crate::keymap::KeyMap,
     /// The advanced panel, when it is on (refreshed a few times a second).
     pub(crate) nerd: Option<std::sync::Arc<nerd::View>>,
     /// What the menu says about the picture quality (only while it is open).
@@ -231,6 +220,7 @@ struct Scene {
 #[derive(Debug)]
 pub(crate) struct Overlay {
     fonts: Fonts,
+    bodies: silhouette::Bodies,
     layer: Layer,
     scene: Option<Scene>,
     toasts: VecDeque<(String, Instant)>,
@@ -240,6 +230,7 @@ impl Overlay {
     pub(crate) fn new() -> Self {
         Self {
             fonts: Fonts::new(),
+            bodies: silhouette::Bodies::default(),
             layer: Layer::default(),
             scene: None,
             toasts: VecDeque::new(),
@@ -313,6 +304,7 @@ impl Overlay {
         }
         let mut painter = Painter {
             fonts: &mut self.fonts,
+            bodies: &mut self.bodies,
             layer,
             scale: f64::from(scene.scale_milli) / 1000.0,
             hover: scene.facts.hover,
@@ -491,7 +483,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
         Item::Report => (t(Key::MenuReport), String::new()),
         Item::PadSetup => (
             t(Key::MenuPadSetup),
-            match facts.pads.len() {
+            match facts.controllers.as_ref().map_or(0, Vec::len) {
                 0 => t(Key::PadsNone).to_owned(),
                 1 => t(Key::PadsOne).to_owned(),
                 n => tn(Key::PadsMany, n),
@@ -516,21 +508,51 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
     }
 }
 
-/// The keyboard layout, for the controls page: keys and what they do.
-fn controls() -> [(&'static str, &'static str); 12] {
-    [
-        (t(Key::ArrowsRow), t(Key::ActionDpad)),
-        ("X  ·  Z", "A  ·  B"),
-        ("S  ·  A", "X  ·  Y"),
-        ("Q  ·  W", "L  ·  R"),
-        ("E  ·  R", "L2  ·  R2"),
-        (t(Key::EnterBackspaceKeys), "Start  ·  Select"),
-        ("I  J  K  L", t(Key::ActionRightStick)),
-        ("F11", t(Key::MenuFullscreen)),
-        ("F3", t(Key::ActionToggleFps)),
-        ("Ctrl+F3  ·  F4", t(Key::ActionStatsView)),
-        ("Esc", t(Key::HeadingMenu)),
-        (t(Key::ControllerRow), t(Key::ActionGuide)),
+/// The keys of some actions, as the controls page writes them.
+fn key_row(keys: &KeyMap, actions: &[Action], separator: &str) -> String {
+    actions
+        .iter()
+        .map(|action| keys.key(*action).map_or("\u{2013}", keymap::label))
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// The keyboard layout, for the controls page: keys and what they do. The
+/// first rows follow what the player set in "Configurar mando".
+fn controls(keys: &KeyMap) -> Vec<(String, &'static str)> {
+    let arrows = [Action::Up, Action::Right, Action::Down, Action::Left];
+    let default = KeyMap::default();
+    let arrows_row = if arrows.iter().all(|a| keys.key(*a) == default.key(*a)) {
+        t(Key::ArrowsRow).to_owned()
+    } else {
+        key_row(keys, &arrows, "  ")
+    };
+    let pair = |a: Action, b: Action| key_row(keys, &[a, b], "  \u{b7}  ");
+    vec![
+        (arrows_row, t(Key::ActionDpad)),
+        (pair(Action::East, Action::South), "A  ·  B"),
+        (pair(Action::North, Action::West), "X  ·  Y"),
+        (pair(Action::LeftShoulder, Action::RightShoulder), "L  ·  R"),
+        (pair(Action::LeftTrigger, Action::RightTrigger), "L2  ·  R2"),
+        (pair(Action::Start, Action::Select), "Start  ·  Select"),
+        (
+            key_row(
+                keys,
+                &[
+                    Action::StickUp,
+                    Action::StickLeft,
+                    Action::StickDown,
+                    Action::StickRight,
+                ],
+                "  ",
+            ),
+            t(Key::ActionRightStick),
+        ),
+        ("F11".to_owned(), t(Key::MenuFullscreen)),
+        ("F3".to_owned(), t(Key::ActionToggleFps)),
+        ("Ctrl+F3  ·  F4".to_owned(), t(Key::ActionStatsView)),
+        ("Esc".to_owned(), t(Key::HeadingMenu)),
+        (t(Key::ControllerRow).to_owned(), t(Key::ActionGuide)),
     ]
 }
 
@@ -557,6 +579,7 @@ fn controller_lines(controllers: Option<&[String]>) -> Vec<String> {
 /// Draws panels and text onto the layer.
 struct Painter<'a> {
     fonts: &'a mut Fonts,
+    bodies: &'a mut silhouette::Bodies,
     layer: &'a mut Layer,
     scale: f64,
     /// What the pointer is over (drawn highlighted).
@@ -1124,14 +1147,8 @@ impl Painter<'_> {
     fn menu(&mut self, facts: &Facts, menu: Menu, notice: Option<&str>) {
         let (w, h) = self.window();
         match menu.page {
-            Page::Pads => return self.pads_page(facts, menu),
+            Page::Setup => return self.setup_page(facts),
             Page::Seats => return self.seats_page(facts, menu),
-            Page::Learn => {
-                if let Some(view) = &facts.wizard {
-                    self.learn_page(view);
-                }
-                return;
-            }
             Page::Report => return self.report_page(facts),
             Page::Controls => return self.controls_page(facts),
             Page::Entries => {}
@@ -1337,7 +1354,8 @@ impl Painter<'_> {
         let (w, h) = self.window();
         let width = self.px(420.0).min(w - self.px(24.0));
         let pads = controller_lines(facts.controllers.as_deref());
-        let lines = i32::try_from(controls().len()).unwrap_or(0);
+        let rows = controls(&facts.keys);
+        let lines = i32::try_from(rows.len()).unwrap_or(0);
         let pad_lines = i32::try_from(pads.len()).unwrap_or(0);
         // On a small window the rows close up so the page still fits.
         let fixed = self.px(104.0) + self.px(22.0) * pad_lines;
@@ -1364,7 +1382,7 @@ impl Painter<'_> {
             color::TEXT,
         );
         let mut baseline = rect.y + self.px(72.0);
-        for (keys, action) in controls() {
+        for (keys, action) in &rows {
             self.text(left, baseline, keys, 13.0, Weight::Bold, color::TEXT);
             self.text(
                 left + self.px(150.0),
@@ -1640,16 +1658,13 @@ mod tests {
             paused: false,
             fresh: true,
             controllers: Some(vec!["DualSense".into()]),
-            pads: vec![PadRow {
-                label: "DualSense".into(),
-                custom: false,
-            }],
-            wizard: None,
+            setup: None,
+            keys: KeyMap::default(),
+            hover: None,
             nerd: None,
             quality: QualityNote::default(),
             report: String::new(),
             styles: Vec::new(),
-            hover: None,
             menu_button: false,
         }
     }
@@ -1690,7 +1705,6 @@ mod tests {
         menu.menu = Some(Menu {
             selected: 2,
             page: Page::Entries,
-            action: 0,
         });
         menu.paused = true;
         assert!(overlay.update(&menu, (800, 600), 1.0, now));
@@ -1847,7 +1861,6 @@ mod tests {
         open.menu = Some(Menu {
             selected: 0,
             page: Page::Entries,
-            action: 0,
         });
         assert!(overlay.update(&open, (800, 600), 1.0, Instant::now()));
         let at = |target| overlay.rect_of(target).expect("drawn");
@@ -1910,17 +1923,12 @@ mod tests {
     fn every_page_can_be_left_with_the_mouse() {
         for (page, back, close) in [
             (Page::Controls, true, true),
-            (Page::Pads, true, true),
             (Page::Seats, true, true),
             (Page::Report, true, true),
         ] {
             let mut overlay = Overlay::new();
             let mut scene = facts(Status::Solo);
-            scene.menu = Some(Menu {
-                selected: 0,
-                page,
-                action: 0,
-            });
+            scene.menu = Some(Menu { selected: 0, page });
             scene.seats = vec![SeatRow {
                 name: "Jean".into(),
                 me: true,
@@ -1930,22 +1938,6 @@ mod tests {
             assert_eq!(overlay.rect_of(Target::Back).is_some(), back, "{page:?}");
             assert_eq!(overlay.rect_of(Target::Close).is_some(), close, "{page:?}");
         }
-        // The controllers list has a button for each action of a pad.
-        let mut overlay = Overlay::new();
-        let mut pads = facts(Status::Solo);
-        pads.pads[0].custom = true;
-        pads.menu = Some(Menu {
-            selected: 0,
-            page: Page::Pads,
-            action: 0,
-        });
-        assert!(overlay.update(&pads, (800, 600), 1.0, Instant::now()));
-        let (set_up, reset) = (
-            overlay.rect_of(Target::PadAction(0, false)).expect("set up"),
-            overlay.rect_of(Target::PadAction(0, true)).expect("reset"),
-        );
-        assert!(reset.x + reset.w <= set_up.x);
-        assert!(overlay.rect_of(Target::Row(1)).is_some(), "the way back");
     }
 
     #[test]
@@ -2053,7 +2045,6 @@ mod tests {
         page.menu = Some(Menu {
             selected: 0,
             page: Page::Controls,
-            action: 0,
         });
         assert!(overlay.update(&page, (800, 600), 1.0, Instant::now()));
     }
