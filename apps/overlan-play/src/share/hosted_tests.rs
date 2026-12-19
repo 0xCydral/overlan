@@ -263,9 +263,18 @@ fn a_screen_played_elsewhere_takes_its_buttons_from_its_one_viewer() -> Result<(
     let cable = seat.try_clone()?;
     let mut host = ShareHost::start(room, host_port, Quality::Auto, "P1")?;
     let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
-    // The viewer sat down but has said nothing: neutral buttons.
+    // The viewer sat down but has said nothing: neutral buttons. The host
+    // hears about the seat from the room on its own thread, so wait for it.
     assert_eq!(host.viewer_pad(), Pad::default());
-    assert_eq!(host.viewer_count(), 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        host.poll();
+        if host.viewer_count() == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the seated viewer was never counted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let mut guest = ShareViewer::start(host_addr, viewer_port, seat, again(room_addr, viewer_port))?
         .with_players("P1", "P2", 2);
     let deadline = Instant::now() + Duration::from_secs(3);
