@@ -518,6 +518,10 @@ impl Gamepads {
             tracing::warn!(%guid, "a saved controller mapping is damaged: ignored");
             return;
         };
+        // Restablecer goes back to what SDL or the community database says
+        // for the model, so that must be known before the player's own
+        // mapping takes its place.
+        database::load_for(mapping.guid());
         self.originals
             .entry(mapping.guid().to_owned())
             .or_insert_with(|| mapping_for_guid(mapping.guid()));
@@ -978,6 +982,24 @@ mod tests {
             "Restablecer still goes to the original"
         );
 
+        // Restablecer goes back to the original, and the change can be made again.
+        pads.keep(one, &before[one].default);
+        assert!(
+            pads.take_events()
+                .iter()
+                .any(|event| matches!(event, Event::Reset { .. }))
+        );
+        assert_eq!(
+            pads.setup_pads()[one].mapping.source(Role::East),
+            before[one].default.source(Role::East)
+        );
+        pads.keep(one, &mapping);
+        assert!(
+            pads.take_events()
+                .iter()
+                .any(|event| matches!(event, Event::Configured { .. }))
+        );
+
         // The pad being set up shows the screen what it presses, and the
         // menu and the game nothing (except its Guide, Select and Start).
         let mut readings = Vec::new();
@@ -1010,13 +1032,6 @@ mod tests {
             labels
         );
 
-        // Back to the original.
-        again.keep(one, &before[one].default);
-        assert!(matches!(again.take_events().last(), Some(Event::Reset { .. })));
-        assert_eq!(
-            again.setup_pads()[one].mapping.source(Role::East),
-            before[one].default.source(Role::East)
-        );
         drop((first, second));
     }
 
