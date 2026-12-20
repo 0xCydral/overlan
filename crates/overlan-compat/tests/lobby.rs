@@ -29,6 +29,7 @@ fn new_table() -> new::Table {
         seats: 1,
         host_name: "New".into(),
         screens: false,
+        content: None,
     }
 }
 
@@ -230,4 +231,30 @@ fn a_v0_14_0_player_reads_and_joins_a_room_with_a_screen_player() {
         panic!("v0.14.0 did not read the roster: {heard:?}");
     };
     assert_eq!(players[1].name, "Screen");
+}
+
+#[test]
+fn a_v014_player_reads_a_room_that_tells_its_update_and_dlcs() {
+    let mut table = new_table();
+    table.content = Some(new::Content {
+        version: 196_608,
+        version_name: Some("3.0.3".into()),
+        addons: vec![new::Addon {
+            id: 0x0100_1520_0002_3001,
+            name: "Booster Course Pass".into(),
+        }],
+    });
+    let room = new::Room::open(0, table).unwrap_or_else(|e| panic!("{e}"));
+    let offer = old::query(local(room.port())).unwrap_or_else(|e| panic!("{e}"));
+    assert!(offer.open);
+    assert_eq!(offer.title, "Super Bomberman 3");
+    let joiner = old::Joiner {
+        game: GAME,
+        core: CORE,
+        udp_port: 3,
+        name: "Old",
+    };
+    let (seat, _stream) =
+        old::join(local(room.port()), joiner, Duration::from_secs(2)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(seat.player, 2);
 }

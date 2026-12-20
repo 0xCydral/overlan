@@ -11,6 +11,7 @@ use super::archive::{self, Inside};
 use super::catalog::{Console, Together};
 use super::disc;
 use super::players::{self, Players};
+use super::switch::content::{self, Extras};
 
 /// How deep the scan goes into sub-folders.
 const MAX_DEPTH: usize = 4;
@@ -31,6 +32,9 @@ pub(crate) struct Game {
     pub(crate) archive: Option<Inside>,
     /// How many players it takes.
     pub(crate) players: Players,
+    /// A Switch game's update and DLCs (see [`content`]); `None` for other
+    /// consoles and Switch games that could not be read.
+    pub(crate) extras: Option<Extras>,
 }
 
 impl Game {
@@ -61,10 +65,12 @@ impl Game {
 
 /// Finds the games under `root` (blocking: run it off the UI thread),
 /// sorted by console and title. `choices` are the numbers of players the
-/// user set, by [`Game::choice_key`].
-pub(crate) fn scan(root: &Path, choices: &BTreeMap<String, u8>) -> Vec<Game> {
+/// user set, by [`Game::choice_key`]. Switch updates and DLCs are joined to
+/// their games, read with the keys in `data` (the app's data folder).
+pub(crate) fn scan(root: &Path, data: Option<&Path>, choices: &BTreeMap<String, u8>) -> Vec<Game> {
     let mut games = Vec::new();
     visit(root, 0, &mut games);
+    content::sort_out(&mut games, data);
     for game in &mut games {
         let stem = game.path.file_stem().unwrap_or_default().to_string_lossy();
         let chosen = choices.get(&game.choice_key()).copied();
@@ -105,6 +111,7 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
                     together: inside.console.together(),
                     archive: Some(inside),
                     players: Players::default(),
+                    extras: None,
                     path,
                 });
             }
@@ -124,6 +131,7 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             together: console.together(),
             archive: None,
             players: Players::default(),
+            extras: None,
         });
     }
 }
@@ -239,7 +247,7 @@ mod tests {
         fs::write(root.join("Gauntlet II (USA).nes"), b"b")?;
         fs::write(root.join("Homebrew Thing.nes"), b"c")?;
         let choices = BTreeMap::from([("nes/gauntletii".to_owned(), 3)]);
-        let games = scan(&root, &choices);
+        let games = scan(&root, None, &choices);
         let players: Vec<_> = games
             .iter()
             .map(|g| (g.title.as_str(), g.max_players(), g.players.is_exact()))
@@ -265,7 +273,7 @@ mod tests {
         fs::write(root.join("Emerald.gba"), b"emerald")?;
         fs::write(root.join("notes.txt"), b"x")?;
         fs::write(root.join(".hidden").join("Secret.nes"), b"x")?;
-        let games = scan(&root, &BTreeMap::new());
+        let games = scan(&root, None, &BTreeMap::new());
         let found: Vec<_> = games.iter().map(|g| (g.title.as_str(), g.console)).collect();
         assert_eq!(found, vec![("Zelda", Console::Snes), ("Emerald", Console::Gba)]);
 

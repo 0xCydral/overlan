@@ -212,8 +212,14 @@ pub(super) mod tests {
 
     /// An encrypted NCA header of `generation` (0 = oldest).
     pub(in crate::play::switch) fn sealed(generation: u8, title_id: u64) -> [u8; HEADER_LEN] {
+        sealed_as(generation, title_id, 0)
+    }
+
+    /// An encrypted NCA header of `generation` and content type `kind`.
+    pub(in crate::play::switch) fn sealed_as(generation: u8, title_id: u64, kind: u8) -> [u8; HEADER_LEN] {
         let mut plain = [0u8; HEADER_LEN];
         plain[0x200..0x204].copy_from_slice(b"NCA3");
+        plain[0x205] = kind;
         plain[0x210..0x218].copy_from_slice(&title_id.to_le_bytes());
         plain[0x220] = generation + 1;
         let cipher = Xts128::<Aes128>::new(
@@ -225,14 +231,14 @@ pub(super) mod tests {
     }
 
     /// A header followed by the rest of a whole NCA header.
-    fn padded(header: &[u8; HEADER_LEN]) -> Vec<u8> {
+    pub(in crate::play::switch) fn padded(header: &[u8; HEADER_LEN]) -> Vec<u8> {
         let mut nca = header.to_vec();
         nca.resize(FULL_HEADER_LEN, 0);
         nca
     }
 
     /// A PFS0 holding the given files.
-    fn pfs0(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub(in crate::play::switch) fn pfs0(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut names = Vec::new();
         let mut table = Vec::new();
         let mut offset = 0u64;

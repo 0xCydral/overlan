@@ -224,6 +224,10 @@ impl App {
                 self.set_players(key, players);
                 Task::none()
             }
+            Request::DisabledDlc(disabled) => {
+                self.set_disabled_dlc(disabled);
+                Task::none()
+            }
             Request::FinishSetup => {
                 self.prefs.play_picked = true;
                 self.save_prefs();
@@ -259,15 +263,31 @@ impl App {
         self.play_settings.game_players = settings.game_players;
     }
 
+    /// Keeps the Switch DLCs the user switched off (the file is read again
+    /// first, as for the number of players). Ryubing is told at the next
+    /// start.
+    fn set_disabled_dlc(&mut self, disabled: BTreeSet<String>) {
+        if let Some(data) = &self.play_data {
+            let mut settings = PlaySettings::load(data);
+            settings.disabled_dlc.clone_from(&disabled);
+            if let Err(error) = settings.store(data) {
+                tracing::warn!(%error, "cannot save the DLCs switched off");
+            }
+        }
+        self.play_settings.disabled_dlc = disabled;
+    }
+
     pub(super) fn scan_games(&mut self) -> Task<Message> {
         let Some(folder) = self.prefs.games_dir.clone() else {
             return Task::none();
         };
         self.play.update(screen::Msg::Event(Event::Scanning));
         let choices = self.play_settings.game_players.clone();
-        Task::perform(blocking(move || library::scan(&folder, &choices)), |games| {
-            Message::LibraryScanned(games.unwrap_or_default())
-        })
+        let data = self.play_data.clone();
+        Task::perform(
+            blocking(move || library::scan(&folder, data.as_deref(), &choices)),
+            |games| Message::LibraryScanned(games.unwrap_or_default()),
+        )
     }
 
     /// Shows the scanned library and its covers.
@@ -449,8 +469,9 @@ impl App {
             .update(screen::Msg::Event(Event::Joining(Some(address))));
         let games = self.play.games.clone();
         let data = self.play_data.clone().unwrap_or_default();
+        let disabled = self.play_settings.disabled_dlc.clone();
         Task::perform(
-            blocking(move || find_game(address, &games, &data)),
+            blocking(move || find_game(address, &games, &data, &disabled)),
             move |result| Message::JoinResolved(address, result.unwrap_or(Err(JoinError::Gone))),
         )
     }
@@ -836,7 +857,12 @@ fn reveal(path: &Path) {
 
 /// Looks into the member's room: the ways to join it, and which of them
 /// work with the games in this library.
-fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Box<Choice>, JoinError> {
+fn find_game(
+    address: IpAddr,
+    games: &[Game],
+    data: &Path,
+    disabled: &BTreeSet<String>,
+) -> Result<Box<Choice>, JoinError> {
     let offer = overlan_lobby::query(overlan_lobby::room_address(address)).map_err(|error| match error {
         overlan_lobby::Error::Refused(Refusal::Version) => JoinError::Version { friend_newer: None },
         overlan_lobby::Error::Refused(Refusal::Full) => JoinError::Full,
@@ -856,7 +882,7 @@ fn find_game(address: IpAddr, games: &[Game], data: &Path) -> Result<Box<Choice>
         return Err(JoinError::Full);
     }
     let found = join::find_local_copy(&offer, games, data);
-    Ok(Box::new(Choice::new(address, &offer, found)))
+    Ok(Box::new(Choice::new(address, &offer, found, disabled)))
 }
 
 /// A friend's room that refuses, when there is something to do about it.
@@ -1056,6 +1082,7 @@ mod tests {
             together: Console::Snes.together(),
             archive: None,
             players: crate::play::players::Players::default(),
+            extras: None,
         }
     }
 
@@ -1100,7 +1127,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("Kart.sfc"), b"kart")?;
         std::fs::write(dir.join("Other.sfc"), b"else")?;
-        let games = library::scan(&dir, &BTreeMap::new());
+        let games = library::scan(&dir, None, &BTreeMap::new());
         let table = Table {
             title: "Super Mario Kart".into(),
             console: Some("snes".into()),
@@ -1114,14 +1141,15 @@ mod tests {
             seats: 1,
             host_name: "Jean".into(),
             screens: false,
+            content: None,
         };
         let room = Room::open(overlan_lobby::ROOM_PORT, table)?;
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let found = find_game(local, &games, &dir);
+        let found = find_game(local, &games, &dir, &BTreeSet::new());
         assert!(matches!(&found, Ok(c) if c.game().is_some_and(|g| g.title == "Kart")));
         // An older host: watching is shown, off, and says why.
         assert!(matches!(&found, Ok(c) if c.screen == Err(join::Unavailable::FriendOld)));
-        let lacking = find_game(local, &games[..0], &dir);
+        let lacking = find_game(local, &games[..0], &dir, &BTreeSet::new());
         assert!(matches!(&lacking, Ok(c) if c.game().is_none() && c.title == "Super Mario Kart"));
         drop(room);
         std::fs::remove_dir_all(&dir)

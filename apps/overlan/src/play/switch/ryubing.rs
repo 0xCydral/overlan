@@ -300,7 +300,7 @@ fn parse_id(line: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_owned())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut partial: OsString = path.as_os_str().to_owned();
     partial.push(".part");
     let partial = PathBuf::from(partial);

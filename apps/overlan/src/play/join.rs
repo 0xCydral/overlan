@@ -7,6 +7,7 @@
 //! shown, so a friend always sees that it exists; when it cannot be used the
 //! card says why.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -14,6 +15,7 @@ use overlan_lobby::{Mode, Offer};
 
 use super::catalog::Console;
 use super::library::{self, Game};
+use super::switch::content::Mismatch;
 
 /// Why a way to join is not available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,9 @@ pub(crate) struct CopyWay {
     pub(crate) kind: CopyKind,
     /// The copy to play, or why there is none.
     pub(crate) game: Result<Game, Unavailable>,
+    /// How that copy differs from the host's (its version, its DLCs), when
+    /// the host tells.
+    pub(crate) mismatch: Option<Mismatch>,
 }
 
 /// What the user picks.
@@ -71,8 +76,14 @@ pub(crate) struct Choice {
 
 impl Choice {
     /// The ways to join the room that made `offer`; `found` is the local copy
-    /// of its game, when there is one (see [`find_local_copy`]).
-    pub(crate) fn new(address: IpAddr, offer: &Offer, found: Option<Game>) -> Self {
+    /// of its game, when there is one (see [`find_local_copy`]), and
+    /// `disabled` the DLCs the user switched off.
+    pub(crate) fn new(
+        address: IpAddr,
+        offer: &Offer,
+        found: Option<Game>,
+        disabled: &BTreeSet<String>,
+    ) -> Self {
         let console = offer.console.as_deref().and_then(Console::from_id);
         let (screen, copy) = match offer.mode {
             // Made to be watched: nobody needs anything to take part.
@@ -95,17 +106,31 @@ impl Choice {
             title: offer.title.clone(),
             screen,
             helper: offer.mode != Mode::Share,
-            copy: copy.map(|(kind, found)| CopyWay {
-                kind,
-                game: found.ok_or(Unavailable::NoCopy),
+            copy: copy.map(|(kind, found)| {
+                let mismatch = offer.content.as_ref().and_then(|theirs| {
+                    let mine = found.as_ref()?.extras.as_ref()?.content(disabled);
+                    Mismatch::between(theirs, &mine)
+                });
+                CopyWay {
+                    kind,
+                    game: found.ok_or(Unavailable::NoCopy),
+                    mismatch,
+                }
             }),
         }
     }
 
     /// The way that suits best: the copy of one's own when there is one (the
-    /// game runs here, so it answers sooner), else the screen.
+    /// game runs here, so it answers sooner), else the screen. A copy of
+    /// another version than the host's would not find the host's game: the
+    /// screen suits better then.
     pub(crate) fn recommended(&self) -> Option<Pick> {
-        if self.copy.as_ref().is_some_and(|copy| copy.game.is_ok()) {
+        let other_version = |copy: &CopyWay| copy.mismatch.as_ref().is_some_and(|m| m.versions.is_some());
+        if self
+            .copy
+            .as_ref()
+            .is_some_and(|copy| copy.game.is_ok() && !(other_version(copy) && self.screen.is_ok()))
+        {
             Some(Pick::Copy)
         } else if self.screen.is_ok() {
             Some(Pick::Screen)
@@ -185,7 +210,12 @@ mod tests {
             members: Vec::new(),
             rejoin: false,
             screens,
+            content: None,
         }
+    }
+
+    fn choice(offer: &Offer, found: Option<Game>) -> Choice {
+        Choice::new(ADDRESS, offer, found, &BTreeSet::new())
     }
 
     fn game(console: Console, file: &str, size: u64) -> Game {
@@ -197,20 +227,21 @@ mod tests {
             together: console.together(),
             archive: None,
             players: Players::default(),
+            extras: None,
         }
     }
 
     #[test]
     fn a_rollback_room_with_screens_offers_both_and_prefers_the_own_copy() {
         let offer = offer(Mode::Rollback, "snes", true);
-        let with = Choice::new(ADDRESS, &offer, Some(game(Console::Snes, "Kart.sfc", 4)));
+        let with = choice(&offer, Some(game(Console::Snes, "Kart.sfc", 4)));
         assert_eq!(with.screen, Ok(()));
         assert!(with.helper);
         assert_eq!(with.recommended(), Some(Pick::Copy));
         assert_eq!(with.copy.as_ref().map(|c| c.kind), Some(CopyKind::Emulator));
         assert!(with.game().is_some());
 
-        let without = Choice::new(ADDRESS, &offer, None);
+        let without = choice(&offer, None);
         assert_eq!(
             without.screen,
             Ok(()),
@@ -227,25 +258,24 @@ mod tests {
     #[test]
     fn the_screen_is_shown_but_off_when_the_room_cannot_take_screen_players() {
         // A host that predates screen seats.
-        let old = Choice::new(ADDRESS, &offer(Mode::Rollback, "gba", false), None);
+        let old = choice(&offer(Mode::Rollback, "gba", false), None);
         assert_eq!(old.screen, Err(Unavailable::FriendOld));
         assert_eq!(old.recommended(), None, "nothing works without the game");
-        let old = Choice::new(
-            ADDRESS,
+        let old = choice(
             &offer(Mode::Link, "ds", false),
             Some(game(Console::Ds, "Mk.nds", 4)),
         );
         assert_eq!(old.screen, Err(Unavailable::FriendOld));
         assert_eq!(old.recommended(), Some(Pick::Copy));
         // The PSP's own network play has no screen to watch.
-        let psp = Choice::new(ADDRESS, &offer(Mode::Lan, "psp", false), None);
+        let psp = choice(&offer(Mode::Lan, "psp", false), None);
         assert_eq!(psp.screen, Err(Unavailable::EachPc));
         assert!(psp.copy.is_some());
     }
 
     #[test]
     fn a_shared_room_is_watched_without_anything() {
-        let n64 = Choice::new(ADDRESS, &offer(Mode::Share, "n64", false), None);
+        let n64 = choice(&offer(Mode::Share, "n64", false), None);
         assert_eq!(n64.screen, Ok(()));
         assert!(!n64.helper, "the room is made to be watched: no helper");
         assert_eq!(n64.copy, None, "an N64 game only runs on the host's PC");
@@ -255,19 +285,94 @@ mod tests {
     #[test]
     fn a_shared_switch_room_also_offers_ryubing() {
         let offer = offer(Mode::Share, "switch", false);
-        let without = Choice::new(ADDRESS, &offer, None);
+        let without = choice(&offer, None);
         assert_eq!(without.screen, Ok(()));
         assert_eq!(
             without.copy,
             Some(CopyWay {
                 kind: CopyKind::Ryubing,
-                game: Err(Unavailable::NoCopy)
+                game: Err(Unavailable::NoCopy),
+                mismatch: None,
             })
         );
         assert_eq!(without.recommended(), Some(Pick::Screen));
-        let with = Choice::new(ADDRESS, &offer, Some(game(Console::Switch, "Kart.nsp", 4)));
+        let with = choice(&offer, Some(game(Console::Switch, "Kart.nsp", 4)));
         assert_eq!(with.recommended(), Some(Pick::Copy));
         assert_eq!(with.copy.map(|c| c.kind), Some(CopyKind::Ryubing));
+    }
+
+    #[test]
+    fn a_switch_copy_of_another_version_is_told_and_the_screen_suggested() {
+        use overlan_lobby::{Addon, Content};
+
+        use crate::play::switch::content::{Extras, Update, addon_key};
+
+        let addon = |id: u64, name: &str| Addon {
+            id,
+            name: name.into(),
+        };
+        let mut offer = offer(Mode::Share, "switch", false);
+        offer.content = Some(Content {
+            version: 0x30000,
+            version_name: Some("3.0.3".into()),
+            addons: vec![
+                addon(0x0100_1520_0002_3001, "Wave 1"),
+                addon(0x0100_1520_0002_3002, "Wave 2"),
+            ],
+        });
+        let wave = |id: u64, name: &str| crate::play::switch::content::Addon {
+            id,
+            name: name.into(),
+            path: "pass.nsp".into(),
+            nca: "a.nca".into(),
+            generation: 0,
+        };
+        let mut mine = game(Console::Switch, "Kart.nsp", 4);
+        mine.extras = Some(Extras {
+            id: 0x0100_1520_0002_2000,
+            updates: vec![Update {
+                path: "update.nsp".into(),
+                version: 0x30000,
+                version_name: Some("3.0.3".into()),
+                generation: 0,
+            }],
+            addons: vec![
+                wave(0x0100_1520_0002_3001, "Wave 1"),
+                wave(0x0100_1520_0002_3002, "Wave 2"),
+            ],
+            ..Extras::default()
+        });
+
+        // The same copy: nothing to tell, and the own copy suits best.
+        let same = choice(&offer, Some(mine.clone()));
+        assert_eq!(same.copy.as_ref().and_then(|c| c.mismatch.clone()), None);
+        assert_eq!(same.recommended(), Some(Pick::Copy));
+
+        // A DLC switched off: told, but the copy still finds the host.
+        let off = BTreeSet::from([addon_key(0x0100_1520_0002_3002)]);
+        let without_wave = Choice::new(ADDRESS, &offer, Some(mine.clone()), &off);
+        let mismatch = without_wave
+            .copy
+            .as_ref()
+            .and_then(|c| c.mismatch.clone())
+            .unwrap_or_default();
+        assert_eq!(mismatch.missing, ["Wave 2"]);
+        assert_eq!(mismatch.versions, None);
+        assert_eq!(without_wave.recommended(), Some(Pick::Copy));
+
+        // Another version: told, and the screen suggested.
+        if let Some(extras) = &mut mine.extras {
+            extras.updates.clear();
+            extras.version_name = Some("1.0.0".into());
+        }
+        let older = choice(&offer, Some(mine));
+        let mismatch = older
+            .copy
+            .as_ref()
+            .and_then(|c| c.mismatch.clone())
+            .unwrap_or_default();
+        assert_eq!(mismatch.versions, Some(("3.0.3".into(), "1.0.0".into())));
+        assert_eq!(older.recommended(), Some(Pick::Screen));
     }
 
     #[test]

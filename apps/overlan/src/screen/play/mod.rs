@@ -75,6 +75,9 @@ pub(crate) enum Request {
         key: String,
         players: Option<u8>,
     },
+    /// Keep the Switch DLCs the user switched off (see
+    /// `switch::content::addon_key`).
+    DisabledDlc(BTreeSet<String>),
 }
 
 /// Results of the application's work.
@@ -145,6 +148,10 @@ pub(crate) enum Msg {
     /// The user's own number of players for a game, or `None` for the
     /// app's.
     Players(usize, Option<u8>),
+    /// Switch a game's DLC (by title id) on or off.
+    Dlc(u64, bool),
+    /// Show or hide the list of a Switch game's updates and DLCs.
+    Extras(bool),
     Join(IpAddr),
     Event(Event),
 }
@@ -179,6 +186,10 @@ pub(crate) struct State {
     pub(crate) switch: switch::Status,
     /// They are being set up.
     pub(crate) setting_up_switch: bool,
+    /// The Switch DLCs the user switched off.
+    pub(crate) disabled_dlc: BTreeSet<String>,
+    /// The open game's updates and DLCs are listed.
+    extras_open: bool,
     /// Games being copied into the library: how far.
     pub(crate) importing: Option<Progress>,
     /// Fetched covers, by game file.
@@ -220,6 +231,7 @@ impl State {
             }
             Msg::Open(index) => {
                 self.open = (index < self.games.len()).then_some(index);
+                self.extras_open = false;
                 return None;
             }
             Msg::Back => {
@@ -263,6 +275,19 @@ impl State {
                     key: game.choice_key(),
                     players: game.players.chosen(),
                 }
+            }
+            Msg::Dlc(id, on) => {
+                let key = switch::content::addon_key(id);
+                if on {
+                    self.disabled_dlc.remove(&key);
+                } else {
+                    self.disabled_dlc.insert(key);
+                }
+                Request::DisabledDlc(self.disabled_dlc.clone())
+            }
+            Msg::Extras(open) => {
+                self.extras_open = open;
+                return None;
             }
             Msg::Join(address) => Request::Join { address },
             Msg::Event(event) => {
@@ -754,6 +779,7 @@ mod tests {
             together: console.together(),
             archive: None,
             players: crate::play::players::Players::default(),
+            extras: None,
         }
     }
 

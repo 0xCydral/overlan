@@ -154,10 +154,66 @@ pub struct Offer {
     /// false from older hosts and from rooms that cannot.
     #[serde(default)]
     pub screens: bool,
+    /// What the host's copy has on top of the game (see [`Content`]);
+    /// `None` from older hosts and for games without such things.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Content>,
 }
 
 const fn first_version() -> u32 {
     1
+}
+
+/// Most add-ons a room tells about, and the longest name it gives one: an
+/// offer has to fit in one line ([`MAX_LINE`]) with everything else.
+const MAX_ADDONS: usize = 64;
+const MAX_ADDON_NAME: usize = 64;
+
+/// What the host's copy of the game has on top of the game itself: its
+/// update and its downloadable content (a Switch game's). Friends who play
+/// with a copy of their own compare it with theirs before joining: the
+/// Switch's local wireless play only finds copies of the same version, and
+/// some modes need the same add-ons.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Content {
+    /// The game's version number (0 for the version it came out with).
+    #[serde(default)]
+    pub version: u32,
+    /// The version as the game shows it ("3.0.3"), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    /// The add-ons in use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addons: Vec<Addon>,
+}
+
+/// One add-on (a DLC) of a game.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Addon {
+    /// The add-on's own title id: the same on every copy.
+    pub id: u64,
+    /// Its name, for people.
+    pub name: String,
+}
+
+impl Content {
+    /// The content as a room tells it: at most [`MAX_ADDONS`] add-ons with
+    /// names of at most [`MAX_ADDON_NAME`] characters.
+    #[must_use]
+    pub fn bounded(mut self) -> Self {
+        self.addons.truncate(MAX_ADDONS);
+        for addon in &mut self.addons {
+            if let Some((cut, _)) = addon.name.char_indices().nth(MAX_ADDON_NAME) {
+                addon.name.truncate(cut);
+            }
+        }
+        if let Some(name) = &mut self.version_name
+            && let Some((cut, _)) = name.char_indices().nth(MAX_ADDON_NAME)
+        {
+            name.truncate(cut);
+        }
+        self
+    }
 }
 
 /// The fingerprint a guest sends when joining a [`Mode::Share`] room, where
@@ -659,6 +715,8 @@ pub struct Table {
     /// Friends may play by watching the host's screen ([`JoinWay::Screen`]):
     /// the host starts a helper for each (see [`Room::screen_guest`]).
     pub screens: bool,
+    /// What the host's copy has on top of the game, told to those who ask.
+    pub content: Option<Content>,
 }
 
 impl Table {
@@ -685,7 +743,8 @@ impl Table {
 impl Room {
     /// Opens a room on `port` (0 picks a free one) with `table.seats` free
     /// seats.
-    pub fn open(port: u16, table: Table) -> io::Result<Self> {
+    pub fn open(port: u16, mut table: Table) -> io::Result<Self> {
+        table.content = table.content.map(Content::bounded);
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         let port = listener.local_addr()?.port();
         let (guests_found, guests) = mpsc::channel();
@@ -870,6 +929,7 @@ fn offer(shared: &Shared, ip: IpAddr, started: bool, rejoin: bool) -> Offer {
         members: members(shared),
         rejoin,
         screens: shared.table.screens,
+        content: shared.table.content.clone(),
     }
 }
 
@@ -1472,6 +1532,7 @@ mod tests {
             seats: 1,
             host_name: "Jean".into(),
             screens: false,
+            content: None,
         }
     }
 
@@ -2098,6 +2159,50 @@ mod tests {
         assert_eq!(offer.size, 16 * 1024 * 1024);
         assert!(offer.open);
         assert!(query(local(&room))?.open);
+        Ok(())
+    }
+
+    #[test]
+    fn a_query_tells_the_hosts_update_and_add_ons_within_bounds() -> Result<(), Error> {
+        let mut with = table(Mode::Share);
+        let long = "x".repeat(200);
+        with.content = Some(Content {
+            version: 196_608,
+            version_name: Some("3.0.3".into()),
+            addons: (0..100u64)
+                .map(|n| Addon {
+                    id: 0x0100_1520_0002_3000 + n,
+                    name: long.clone(),
+                })
+                .collect(),
+        });
+        let room = Room::open(0, with)?;
+        let offer = query(local(&room))?;
+        let content = offer.content.ok_or(Error::Protocol)?;
+        assert_eq!(content.version, 196_608);
+        assert_eq!(content.version_name.as_deref(), Some("3.0.3"));
+        assert_eq!(content.addons.len(), MAX_ADDONS);
+        assert!(
+            content
+                .addons
+                .iter()
+                .all(|a| a.name.chars().count() == MAX_ADDON_NAME)
+        );
+        // The whole answer still fits in a line older players read.
+        let line = serde_json::to_vec(&Answer::Offer(query(local(&room))?)).map_err(|_| Error::Protocol)?;
+        assert!(line.len() < MAX_LINE, "{}", line.len());
+
+        // Rooms without any say nothing, and offers from older hosts read
+        // as having none.
+        let plain = Room::open(0, table(Mode::Rollback))?;
+        assert_eq!(query(local(&plain))?.content, None);
+        let mut old = serde_json::to_value(query(local(&plain))?).map_err(|_| Error::Protocol)?;
+        assert!(old.get("content").is_none());
+        if let Some(map) = old.as_object_mut() {
+            map.remove("screens");
+        }
+        let read: Offer = serde_json::from_value(old).map_err(|_| Error::Protocol)?;
+        assert_eq!(read.content, None);
         Ok(())
     }
 

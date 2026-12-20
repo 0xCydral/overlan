@@ -14,6 +14,10 @@ use overlan_ui::widget::kit::{Tone, icon_box, pill};
 
 use crate::i18n::{Key, Lang};
 use crate::play::join::{Choice, CopyKind, Pick, Unavailable};
+use crate::play::switch::content::Mismatch;
+
+/// DLC names a warning lists before it says how many more there are.
+const LISTED: usize = 3;
 
 /// Width of the box.
 const WIDTH: f32 = 480.0;
@@ -40,6 +44,7 @@ pub(crate) fn view(choice: &Choice, lang: Lang) -> Element<'_, Msg> {
         recommended == Some(Pick::Screen),
         Key::JoinScreenButton,
         Msg::Pick(Pick::Screen),
+        Vec::new(),
     );
     let mut ways = column![screen].spacing(10);
     if let Some(copy) = &choice.copy {
@@ -57,6 +62,10 @@ pub(crate) fn view(choice: &Choice, lang: Lang) -> Element<'_, Msg> {
             recommended == Some(Pick::Copy),
             Key::WaySoloButton,
             Msg::Pick(Pick::Copy),
+            copy.mismatch
+                .as_ref()
+                .map(|m| warnings(lang, m))
+                .unwrap_or_default(),
         ));
     }
     let mut actions = row![space::horizontal()].spacing(8).align_y(Alignment::Center);
@@ -107,6 +116,7 @@ fn card<'a>(
     recommended: bool,
     button_label: Key,
     pressed: Msg,
+    warnings: Vec<String>,
 ) -> Element<'a, Msg> {
     let enabled = available.is_ok();
     let ink = if enabled { color::TEXT } else { color::MUTED };
@@ -147,7 +157,16 @@ fn card<'a>(
     container(
         row![
             icon_box(icon, 40.0),
-            column![name, note, container(action).padding([6.0, 0.0])]
+            column![name, note]
+                .extend(warnings.into_iter().map(|line| {
+                    text(line)
+                        .size(TEXT_SMALL)
+                        .color(color::WARN)
+                        .line_height(1.5)
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .into()
+                }))
+                .push(container(action).padding([6.0, 0.0]))
                 .spacing(4)
                 .width(Length::Fill),
         ]
@@ -174,5 +193,53 @@ fn why_off(lang: Lang, why: Unavailable, game: &str) -> String {
         Unavailable::NoCopy => lang.tf(Key::JoinNoCopy, &[("game", game)]),
         Unavailable::FriendOld => lang.t(Key::JoinFriendOld).to_owned(),
         Unavailable::EachPc => lang.t(Key::JoinEachPc).to_owned(),
+    }
+}
+
+/// What to tell about a copy that differs from the host's.
+fn warnings(lang: Lang, mismatch: &Mismatch) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some((theirs, mine)) = &mismatch.versions {
+        lines.push(lang.tf(Key::JoinVersionDiffers, &[("theirs", theirs), ("mine", mine)]));
+    }
+    if !mismatch.missing.is_empty() {
+        lines.push(lang.tf(Key::JoinDlcMissing, &[("list", &listed(lang, &mismatch.missing))]));
+    }
+    if !mismatch.extra.is_empty() {
+        lines.push(lang.tf(Key::JoinDlcExtra, &[("list", &listed(lang, &mismatch.extra))]));
+    }
+    lines
+}
+
+/// The first few names, and how many more there are.
+fn listed(lang: Lang, names: &[String]) -> String {
+    let shown = names[..names.len().min(LISTED)].join(", ");
+    match names.len().checked_sub(LISTED) {
+        Some(more) if more > 0 => lang.tf(Key::ListAndMore, &[("list", &shown), ("n", &more.to_string())]),
+        _ => shown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_dlc_lists_say_how_many_more() {
+        let names: Vec<String> = ["A", "B", "C", "D", "E"].map(String::from).to_vec();
+        assert_eq!(listed(Lang::En, &names[..2]), "A, B");
+        assert_eq!(listed(Lang::En, &names[..3]), "A, B, C");
+        assert_eq!(listed(Lang::Es, &names), "A, B, C y 2 m\u{e1}s");
+        let mismatch = Mismatch {
+            versions: Some(("3.0.3".into(), "2.4.0".into())),
+            missing: names[..1].to_vec(),
+            extra: Vec::new(),
+        };
+        let lines = warnings(Lang::Es, &mismatch);
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains("(2.4.0)") && lines[0].contains("(3.0.3)"),
+            "{lines:?}"
+        );
     }
 }

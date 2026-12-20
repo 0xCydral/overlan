@@ -312,6 +312,23 @@ fn rooms<'a>(
 
 /// A friend's initial in a small circle. Not `overlan_ui::widget::avatar`: its
 /// stack, inside this list, left the window's dialogs clipped to the list.
+/// The console's name, and for a Switch game the update and DLCs it plays
+/// with ("Nintendo Switch · v3.0.3 · 2 DLC").
+fn console_line(lang: Lang, game: &Game) -> String {
+    let mut line = game.console.name().to_owned();
+    if let Some(extras) = &game.extras {
+        if let Some(version) = extras.update().and(extras.version_name()) {
+            line.push_str(" \u{b7} v");
+            line.push_str(version);
+        }
+        if !extras.addons.is_empty() {
+            line.push_str(" \u{b7} ");
+            line.push_str(&lang.tf(Key::ExtrasDlcCount, &[("n", &extras.addons.len().to_string())]));
+        }
+    }
+    line
+}
+
 fn initial<'a>(name: &str) -> Element<'a, Msg> {
     let letter: String = name
         .chars()
@@ -339,7 +356,9 @@ fn compact<'a>(state: &'a State, lang: Lang, shown: &[usize]) -> Element<'a, Msg
                     .font(font::SEMIBOLD)
                     .color(color::TEXT)
                     .wrapping(text::Wrapping::None),
-                text(game.console.name()).size(TEXT_SMALL).color(color::TEXT_2),
+                text(console_line(lang, game))
+                    .size(TEXT_SMALL)
+                    .color(color::TEXT_2),
             ]
             .spacing(2)
             .width(Length::Fill),
@@ -406,9 +425,13 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
             )
             .width(Length::FillPortion(3))
             .clip(true),
-            container(text(game.console.name()).size(TEXT_BASE).color(color::TEXT_2))
-                .width(Length::FillPortion(2))
-                .clip(true),
+            container(
+                text(console_line(lang, game))
+                    .size(TEXT_BASE)
+                    .color(color::TEXT_2)
+            )
+            .width(Length::FillPortion(2))
+            .clip(true),
             container(
                 row![
                     player_dots(max, 5),

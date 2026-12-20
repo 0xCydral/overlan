@@ -18,6 +18,7 @@ use crate::play::catalog::Console;
 use crate::play::components;
 use crate::play::launch::{self, Way};
 use crate::play::library::Game;
+use crate::play::switch::content::{self, UpdateError};
 use crate::play::switch::firmware::FirmwareError;
 use crate::play::switch::keys::KeysError;
 use crate::play::switch::{self, GameError, Missing, Setup, SetupError, ryubing};
@@ -35,6 +36,8 @@ pub(crate) enum SwitchFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SwitchStartError {
     Game(GameError),
+    /// The game's update cannot be played.
+    Update(UpdateError),
     /// Ryubing's folder could not be prepared.
     Disk(String),
 }
@@ -79,10 +82,17 @@ impl App {
         result: Result<Setup, SetupError>,
     ) -> Task<Message> {
         self.play.update(screen::Msg::Event(Event::SwitchStatus(status)));
-        // With keys in place, the Switch games' icons can be read.
-        let covers = self.load_covers();
+        // With keys in place, the Switch games' icons can be read, and their
+        // updates and DLCs told apart from them (a new scan loads the covers
+        // too).
+        let has_switch = self.play.games.iter().any(|game| game.console == Console::Switch);
+        let refresh = if has_switch {
+            self.scan_games()
+        } else {
+            self.load_covers()
+        };
         let next = self.after_set_up(result);
-        Task::batch([covers, next])
+        Task::batch([refresh, next])
     }
 
     fn after_set_up(&mut self, result: Result<Setup, SetupError>) -> Task<Message> {
@@ -169,16 +179,25 @@ impl App {
             self.play_settings.volume
         };
         let path = game.path.clone();
+        let extras = game.extras.clone();
+        let disabled = self.play_settings.disabled_dlc.clone();
         let game = game.clone();
         Task::perform(
             blocking(move || {
                 switch::check_game(&data, &path).map_err(SwitchStartError::Game)?;
+                let root = switch::root(&data);
+                if let Some(extras) = &extras {
+                    let newest = switch::status(&data).keys;
+                    content::check(extras, newest).map_err(SwitchStartError::Update)?;
+                    content::hand_over(&root, extras, &disabled, newest)
+                        .map_err(|error| SwitchStartError::Disk(error.to_string()))?;
+                }
                 let settings = ryubing::Prepare {
                     name: &name,
                     spanish,
                     volume,
                 };
-                ryubing::prepare(&program, &switch::root(&data), settings)
+                ryubing::prepare(&program, &root, settings)
                     .map_err(|error| SwitchStartError::Disk(error.to_string()))
             }),
             move |result| {
@@ -242,11 +261,17 @@ impl App {
         };
         let me = self.player_name();
         let ryubing = ryubing::arguments(&switch::root(data), &game.path);
+        // Friends who join with their own copy compare it with this one.
+        let content = game
+            .extras
+            .as_ref()
+            .map(|extras| extras.content(&self.play_settings.disabled_dlc));
         tracing::info!(game = %game.title, "sharing Ryubing's screen");
         match launch::share_program(
             &player,
             data,
             game,
+            content.as_ref(),
             program,
             ryubing,
             launch::Player {
@@ -280,6 +305,9 @@ pub(crate) fn switch_problem(lang: Lang, error: &SwitchStartError, game: &Game) 
         }
         SwitchStartError::Game(GameError::Unreadable) => {
             Problem::new(unreadable, lang.t(Key::SwitchGameUnreadable)).fix(Fix::SetUpSwitch)
+        }
+        SwitchStartError::Update(UpdateError::KeysTooOld) => {
+            Problem::new(unreadable, lang.t(Key::SwitchUpdateKeysTooOld)).fix(Fix::SetUpSwitch)
         }
         SwitchStartError::Disk(error) => Problem::new(
             lang.tf(Key::ProblemStartTitle, &[("game", &game.title)]),

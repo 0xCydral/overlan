@@ -563,6 +563,33 @@ keys (the section key from the key area, or the title key of the game's
 common ticket or of `title.keys`; AES-CTR; the `icon_AmericanEnglish.dat`
 JPEG of its RomFS), in memory only.
 
+**Updates and DLC** (`play/switch/content.rs`). They are `.nsp` files like
+the games, and the user only puts them in the games folder. The library
+reads each Switch file's NCA headers and tells what it is by title id: a
+game's ends in 13 zero bits, its update is the game's plus `0x800`, its
+DLCs the game's plus `0x1000` and up. Updates and DLCs are taken out of the
+games and joined to theirs; with no keys yet, the title id in the file name
+(`[0100152000023001]`) is enough to keep them out. The version comes from
+the meta NCA's `.cnmt` and, as the game shows it, from `control.nacp`. What
+a file is stays known until its size or time changes, so a new scan reads
+only new files. An update or DLC inside a `.zip`/`.7z` is not used (Ryubing
+needs the file).
+
+Ryubing, started with a game, loads what `games/<id>/updates.json` and
+`dlc.json` in its folder say (the files its own manager writes); its own
+search for them only runs from its library window, which Overlan never
+shows. Before every start Overlan writes both: the newest update (when it is
+newer than the game file) and every DLC the user did not switch off on the
+game's page (`disabled_dlc` in `play-settings.json`). A DLC that needs
+newer keys than those in place stays off; an update that does stops the
+start with a message.
+
+A shared Switch room tells friends the host's version and DLCs
+(`Offer::content`, an optional field older players skip). A friend joining with
+their own Ryubing sees, before joining, whether their version or DLCs
+differ, and the screen is suggested when the version does: the game's
+local wireless play does not find copies of another version.
+
 ## Linked GBAs
 
 Most GBA multiplayer games talk over the link cable many times a frame and

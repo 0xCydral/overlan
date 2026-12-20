@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser, ValueEnum};
-use overlan_lobby::{Mode, ROOM_PORT};
+use overlan_lobby::{Content, Mode, ROOM_PORT};
 
 use crate::i18n::Lang;
 use crate::session::DEFAULT_DELAY;
@@ -146,6 +146,12 @@ pub(crate) struct Args {
     #[arg(last = true, requires = "external")]
     pub(crate) external_arguments: Vec<std::ffi::OsString>,
 
+    /// What the shared game has on top of itself (its update and add-ons,
+    /// as JSON), told to friends who ask the room: those with a copy of
+    /// their own compare it with theirs.
+    #[arg(long, hide = true, requires = "external", value_parser = parse_content)]
+    pub(crate) content: Option<Content>,
+
     /// Runs the linked DS consoles without a window, driven by this script
     /// (a test of the DS link; see `pairtest.rs`).
     #[arg(long, hide = true)]
@@ -213,6 +219,7 @@ impl Args {
             synctest: false,
             external: None,
             external_arguments: Vec::new(),
+            content: None,
             pair_test: None,
             lag_test: None,
             lang: None,
@@ -290,6 +297,11 @@ fn parse_option(raw: &str) -> Result<(String, String), String> {
     Ok((key.trim().to_owned(), value.trim().to_owned()))
 }
 
+/// `--content`: the JSON the app writes.
+fn parse_content(raw: &str) -> Result<Content, String> {
+    serde_json::from_str(raw).map_err(|error| format!("not the game's content: {error}"))
+}
+
 /// A room address: `IP:port`, or a bare IP with the default room port.
 fn parse_room(raw: &str) -> Result<SocketAddr, String> {
     raw.parse::<SocketAddr>()
@@ -307,6 +319,41 @@ mod tests {
                 .iter()
                 .chain(args),
         )
+    }
+
+    #[test]
+    fn a_shared_program_tells_the_games_content() {
+        let args = Args::try_parse_from([
+            "overlan-play",
+            "--host",
+            "--mode",
+            "share",
+            "--game",
+            "Kart.nsp",
+            "--content",
+            r#"{"version":196608,"version_name":"3.0.3","addons":[{"id":1,"name":"Wave 1"}]}"#,
+            "--external",
+            "Ryujinx.exe",
+            "--",
+            "Kart.nsp",
+        ]);
+        let content = args.ok().and_then(|args| args.content);
+        assert_eq!(content.as_ref().map(|c| c.version), Some(196_608));
+        assert_eq!(content.map(|c| c.addons.len()), Some(1));
+        // Only what reads as the content is taken.
+        assert!(
+            Args::try_parse_from([
+                "overlan-play",
+                "--host",
+                "--game",
+                "g",
+                "--content",
+                "nope",
+                "--external",
+                "p"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
