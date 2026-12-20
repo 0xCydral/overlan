@@ -185,6 +185,7 @@ fn game(title: &str, console: Console) -> Game {
         together: console.together(),
         archive: None,
         players: crate::play::players::Players::default(),
+        extras: None,
     }
 }
 
@@ -302,6 +303,7 @@ fn joining(lang: Lang, console: &str, mode: Mode, screens: bool, copy: bool) -> 
         members: Vec::new(),
         rejoin: false,
         screens,
+        content: None,
     };
     let found = Console::from_id(console)
         .filter(|_| copy)
@@ -310,6 +312,97 @@ fn joining(lang: Lang, console: &str, mode: Mode, screens: bool, copy: bool) -> 
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 88, 0, 2)),
         &offer,
         found,
+        &std::collections::BTreeSet::new(),
+    ));
+    app
+}
+
+/// What Mario Kart 8 Deluxe has in a well-stocked games folder: two
+/// updates and three DLCs, the last made for newer keys than the test's.
+fn kart_extras() -> switch::content::Extras {
+    use switch::content::{Addon, Extras, Update};
+    let folder = Path::new("D:/Juegos/Switch");
+    let update = |name: &str, version: u32, shown: &str| Update {
+        path: folder.join(name),
+        version,
+        version_name: Some(shown.into()),
+        generation: 0x10,
+    };
+    let addon = |n: u64, name: &str, generation: u8| Addon {
+        id: 0x0100_1520_0002_3000 + n,
+        name: name.into(),
+        path: folder.join("Mario Kart 8 Deluxe - Booster Course Pass [0100152000023001].nsp"),
+        nca: format!("{n}.nca"),
+        generation,
+    };
+    Extras {
+        id: 0x0100_1520_0002_2000,
+        version: 0,
+        version_name: Some("1.0.0".into()),
+        updates: vec![
+            update(
+                "Mario Kart 8 Deluxe [0100152000022800][v196608].nsp",
+                0x30000,
+                "3.0.3",
+            ),
+            update(
+                "Mario Kart 8 Deluxe [0100152000022800][v131072].nsp",
+                0x20000,
+                "2.4.0",
+            ),
+        ],
+        addons: vec![
+            addon(1, "Booster Course Pass - Wave 1", 0x10),
+            addon(2, "Booster Course Pass - Wave 2", 0x10),
+            addon(3, "Booster Course Pass - Wave 6", 0x14),
+        ],
+    }
+}
+
+/// A library whose Switch game has updates and DLCs.
+fn with_kart_extras(app: &mut App) {
+    with_library(app);
+    for game in &mut app.play.games {
+        if game.console == Console::Switch {
+            game.extras = Some(kart_extras());
+        }
+    }
+}
+
+/// The box to join a Switch room whose host plays a newer version, with a
+/// DLC this copy has switched off.
+fn joining_other_version(lang: Lang) -> App {
+    let mut app = main_app(lang, 7);
+    with_library(&mut app);
+    let host = kart_extras();
+    let mut mine = game("Mario Kart 8 Deluxe", Console::Switch);
+    mine.extras = Some(switch::content::Extras {
+        updates: host.updates[1..].to_vec(),
+        ..kart_extras()
+    });
+    let offer = Offer {
+        title: "Mario Kart 8 Deluxe".into(),
+        console: Some("switch".into()),
+        game: "Mario Kart 8 Deluxe.nsp:4".into(),
+        size: 4,
+        core: "program:Ryujinx".into(),
+        mode: Mode::Share,
+        open: true,
+        version: overlan_lobby::VERSION,
+        players: 2,
+        max_players: 4,
+        started: false,
+        members: Vec::new(),
+        rejoin: false,
+        screens: false,
+        content: Some(host.content(&std::collections::BTreeSet::new())),
+    };
+    let off = std::collections::BTreeSet::from([switch::content::addon_key(0x0100_1520_0002_3002)]);
+    app.choosing = Some(Choice::new(
+        std::net::IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2)),
+        &offer,
+        Some(mine),
+        &off,
     ));
     app
 }
@@ -773,6 +866,40 @@ fn scenes() -> Vec<Scene> {
         }),
         scene("join-choice-switch-copy", || {
             joining(Lang::En, "switch", Mode::Share, false, true)
+        }),
+        scene("join-choice-switch-other-version", || {
+            joining_other_version(Lang::Es)
+        }),
+        scene("join-choice-switch-other-version-en", || {
+            joining_other_version(Lang::En)
+        }),
+        scene("library-switch-extras", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_kart_extras(&mut app);
+            app
+        }),
+        scene("game-switch-extras", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_kart_extras(&mut app);
+            open_game(&mut app, Console::Switch);
+            app
+        }),
+        scene("game-switch-extras-open", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_kart_extras(&mut app);
+            app.play
+                .disabled_dlc
+                .insert(switch::content::addon_key(0x0100_1520_0002_3002));
+            open_game(&mut app, Console::Switch);
+            app.play.update(play::Msg::Extras(true));
+            app
+        }),
+        scene("game-switch-extras-open-en", || {
+            let mut app = main_app(Lang::En, 7);
+            with_kart_extras(&mut app);
+            open_game(&mut app, Console::Switch);
+            app.play.update(play::Msg::Extras(true));
+            app
         }),
         scene("problem-bios", || {
             let mut app = main_app(Lang::Es, 7);

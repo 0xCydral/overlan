@@ -11,6 +11,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use overlan_lobby::Content;
+
 use super::catalog::{Console, Together};
 use super::components;
 use super::library::Game;
@@ -255,6 +257,7 @@ pub(crate) fn watch(
 pub(crate) fn share_program_arguments(
     data: &Path,
     game: &Game,
+    content: Option<&Content>,
     program: &Path,
     program_args: Vec<OsString>,
     player: Player<'_>,
@@ -277,6 +280,9 @@ pub(crate) fn share_program_arguments(
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
+    if let Some(json) = content.and_then(|content| serde_json::to_string(content).ok()) {
+        args.extend(["--content".into(), json.into()]);
+    }
     args.extend(["--external".into(), program.into(), "--".into()]);
     args.extend(program_args);
     args
@@ -288,6 +294,7 @@ pub(crate) fn share_program(
     player: &Path,
     data: &Path,
     game: &Game,
+    content: Option<&Content>,
     program: &Path,
     program_args: Vec<OsString>,
     me: Player<'_>,
@@ -296,7 +303,7 @@ pub(crate) fn share_program(
     spawn(
         player,
         data,
-        share_program_arguments(data, game, program, program_args, me),
+        share_program_arguments(data, game, content, program, program_args, me),
         me,
     )
 }
@@ -346,6 +353,7 @@ mod tests {
             together: Together::Rollback,
             archive: None,
             players: crate::play::players::Players::default(),
+            extras: None,
         }
     }
 
@@ -570,9 +578,15 @@ mod tests {
             ..game()
         };
         let program = Path::new("ryujinx").join("Ryujinx.exe");
+        let content = Content {
+            version: 0x30000,
+            version_name: Some("3.0.3".into()),
+            addons: Vec::new(),
+        };
         let args = text(&share_program_arguments(
             data,
             &kart,
+            Some(&content),
             &program,
             vec![
                 "--root-data-dir".into(),
@@ -585,6 +599,13 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--players", "4"]));
         assert!(args.windows(2).any(|w| w == ["--console", "switch"]));
         assert!(!args.iter().any(|a| a == "--core"));
+        // Told to the room, before the program's own arguments.
+        let told = args.iter().position(|a| a == "--content");
+        assert!(told < args.iter().position(|a| a == "--external"), "{args:?}");
+        assert!(
+            told.is_some_and(|at| args[at + 1].contains("\"version_name\":\"3.0.3\"")),
+            "{args:?}"
+        );
         let program = program.to_string_lossy().into_owned();
         let tail = ["--external", program.as_str(), "--", "--root-data-dir", "switch"];
         assert_eq!(&args[args.len() - 6..args.len() - 1], tail);

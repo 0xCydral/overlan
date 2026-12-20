@@ -1,7 +1,7 @@
 //! Overlan Play's own settings, edited from the app: the same file the
 //! player reads and writes from its in-game menu (`play-settings.json`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,9 @@ pub(crate) struct PlaySettings {
     /// The picture filter chosen per console id (and `"viewer"` for a shared
     /// screen), where it differs from the console's default.
     pub(crate) filters: BTreeMap<String, Filter>,
+    /// The Switch DLCs the user switched off, by title id (see
+    /// `switch::content::addon_key`): the rest are played with.
+    pub(crate) disabled_dlc: BTreeSet<String>,
     /// Everything else in the file, written back untouched.
     #[serde(flatten)]
     pub(crate) others: serde_json::Map<String, serde_json::Value>,
@@ -90,6 +93,7 @@ impl Default for PlaySettings {
             show_players: true,
             game_players: BTreeMap::new(),
             filters: BTreeMap::new(),
+            disabled_dlc: BTreeSet::new(),
             others: serde_json::Map::new(),
         }
     }
@@ -201,7 +205,7 @@ mod tests {
         let text = serde_json::to_string(&PlaySettings::default()).unwrap_or_default();
         assert_eq!(
             text,
-            r#"{"volume":100,"muted":false,"quality":"auto","show_players":true,"game_players":{},"filters":{}}"#
+            r#"{"volume":100,"muted":false,"quality":"auto","show_players":true,"game_players":{},"filters":{},"disabled_dlc":[]}"#
         );
     }
 

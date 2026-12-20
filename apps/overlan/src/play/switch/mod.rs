@@ -9,11 +9,13 @@
 //! looks. Playing with friends uses the games' own local wireless play,
 //! carried by the Overlan network (see [`ryubing`]).
 
+pub(crate) mod content;
 pub(crate) mod firmware;
 pub(crate) mod icon;
 pub(crate) mod keys;
 mod nca;
 pub(crate) mod ryubing;
+mod section;
 
 use std::fs;
 use std::path::{Path, PathBuf};

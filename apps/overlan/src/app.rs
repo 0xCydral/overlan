@@ -298,6 +298,8 @@ impl App {
         play_settings: PlaySettings,
     ) -> Self {
         let reports = reporting::Queue::new(play_data.as_deref());
+        let mut play = play::State::default();
+        play.disabled_dlc.clone_from(&play_settings.disabled_dlc);
         Self {
             lang: prefs.language.unwrap_or_else(Lang::detect),
             prefs,
@@ -315,7 +317,7 @@ impl App {
             chat: chat::State::default(),
             admin: admin::State::default(),
             settings: settings::State::default(),
-            play: play::State::default(),
+            play,
             palette: None,
             menu: None,
             play_data,

@@ -17,6 +17,7 @@ use overlan_ui::widget::menu::more_button;
 use overlan_ui::widget::property::{help, label, property, value};
 use overlan_ui::widget::section::divider;
 use overlan_ui::widget::segmented::segmented;
+use overlan_ui::widget::toggle::{toggle, toggle_disabled};
 use overlan_ui::widget::tooltip::{Position, tip};
 
 use super::{Msg, Setup, State, badge, busy_note, megabytes, mode_look, note_line, readiness};
@@ -25,6 +26,7 @@ use crate::play::catalog::{Console, Together};
 use crate::play::launch::Way;
 use crate::play::library::Game;
 use crate::play::switch::Missing;
+use crate::play::switch::content::Extras;
 use crate::screen::Ctx;
 use crate::screen::shell::centered_page;
 
@@ -372,6 +374,15 @@ pub(super) fn view<'a>(
         how = how.push(note_line(lang.t(Key::PlayNeedsConnection)));
     }
     right = right.push(how);
+    if console == Console::Switch {
+        right = right.push(
+            column![
+                section_title(lang.t(Key::ExtrasTitle)),
+                extras_card(lang, state, game)
+            ]
+            .spacing(12),
+        );
+    }
     right = right.push(
         column![
             section_title(lang.t(Key::PropFile)),
@@ -545,6 +556,188 @@ fn unavailable_row<'a>(lang: Lang, console: Console) -> Element<'a, Msg> {
     .into()
 }
 
+/// A Switch game's updates and DLCs: a line that says what the game plays
+/// with (or how to add them), and, opened, each file with a switch per DLC.
+#[allow(clippy::too_many_lines)]
+fn extras_card<'a>(lang: Lang, state: &'a State, game: &'a Game) -> Element<'a, Msg> {
+    let extras = game
+        .extras
+        .as_ref()
+        .filter(|e| !e.updates.is_empty() || !e.addons.is_empty());
+    let Some(extras) = extras else {
+        return bordered(extras_row(
+            Icon::Download,
+            lang.t(Key::ExtrasNone).to_owned(),
+            text(lang.t(Key::ExtrasHowTo))
+                .size(TEXT_SMALL)
+                .color(color::TEXT_2)
+                .line_height(1.5)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .into(),
+            None,
+        ))
+        .into();
+    };
+    let disabled = &state.disabled_dlc;
+    let keys = state.switch.keys;
+    let title = match extras.version_name() {
+        Some(version) => lang.tf(Key::ExtrasVersion, &[("version", version)]),
+        None => lang.t(Key::ExtrasOriginal).to_owned(),
+    };
+    let on = extras
+        .addons
+        .iter()
+        .filter(|addon| Extras::enabled(addon, disabled) && Some(addon.generation) <= keys)
+        .count();
+    let update = lang.t(if extras.update().is_some() {
+        Key::ExtrasUpdated
+    } else {
+        Key::ExtrasNotUpdated
+    });
+    let dlc = if extras.addons.is_empty() {
+        lang.t(Key::ExtrasNoDlc).to_owned()
+    } else {
+        lang.tf(
+            Key::ExtrasDlcOn,
+            &[("on", &on.to_string()), ("n", &extras.addons.len().to_string())],
+        )
+    };
+    let open = state.extras_open;
+    let toggle_list = button(lang.t(if open { Key::ExtrasHide } else { Key::ExtrasShow }))
+        .icon(if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        })
+        .on_press(Msg::Extras(!open));
+    let summary = extras_row(
+        Icon::Download,
+        title,
+        text(format!("{update} \u{b7} {dlc}"))
+            .size(TEXT_SMALL)
+            .color(color::TEXT_2)
+            .into(),
+        Some(toggle_list.into()),
+    );
+    let mut list = column![summary];
+    if open {
+        let in_use = extras.update().map(|update| &update.path);
+        for update in &extras.updates {
+            let name = update
+                .version_name
+                .clone()
+                .unwrap_or_else(|| format!("v{}", update.version));
+            let mark: Element<'a, Msg> = if in_use == Some(&update.path) {
+                pill(Tone::Accent, lang.t(Key::ExtrasInUse), false)
+            } else if in_use.is_none() {
+                text(lang.t(Key::ExtrasUpdateUnused))
+                    .size(TEXT_SMALL)
+                    .color(color::MUTED)
+                    .into()
+            } else {
+                space().into()
+            };
+            list = list.push(divider());
+            list = list.push(file_row(
+                lang.tf(Key::ExtrasUpdateRow, &[("version", &name)]),
+                &update.path,
+                None,
+                mark,
+            ));
+        }
+        for addon in &extras.addons {
+            let usable = Some(addon.generation) <= keys;
+            let switch: Element<'a, Msg> = if usable {
+                let id = addon.id;
+                toggle(Extras::enabled(addon, disabled), move |on| Msg::Dlc(id, on))
+            } else {
+                toggle_disabled(false)
+            };
+            list = list.push(divider());
+            list = list.push(file_row(
+                addon.name.clone(),
+                &addon.path,
+                (!usable).then(|| lang.t(Key::ExtrasDlcNeedsKeys)),
+                switch,
+            ));
+        }
+    }
+    bordered(list).into()
+}
+
+/// The first line of the updates and DLCs card: icon, title, detail and an
+/// optional button, laid out as the ways to play are.
+fn extras_row<'a>(
+    icon: Icon,
+    title: String,
+    detail: Element<'a, Msg>,
+    action: Option<Element<'a, Msg>>,
+) -> Element<'a, Msg> {
+    let mut line = row![
+        icon_box(icon, 44.0),
+        column![
+            text(title)
+                .size(TEXT_BASE)
+                .font(font::SEMIBOLD)
+                .color(color::TEXT),
+            detail,
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+    ]
+    .spacing(SPACE_LG)
+    .align_y(Alignment::Center);
+    if let Some(action) = action {
+        line = line.push(action);
+    }
+    container(line).padding([16.0, 18.0]).width(Length::Fill).into()
+}
+
+/// One update or DLC: its name, its file (and why it is off, when it has
+/// to be) and its mark or switch, lined up under the card's first line.
+fn file_row<'a>(
+    name: String,
+    path: &Path,
+    warning: Option<&'a str>,
+    control: Element<'a, Msg>,
+) -> Element<'a, Msg> {
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut texts = column![
+        text(name)
+            .size(TEXT_BASE)
+            .font(font::MEDIUM)
+            .color(color::TEXT)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        text(file)
+            .size(TEXT_SMALL)
+            .font(font::MONO)
+            .color(color::MUTED)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    if let Some(warning) = warning {
+        texts = texts.push(text(warning).size(TEXT_SMALL).color(color::WARN));
+    }
+    container(
+        row![texts, control]
+            .spacing(SPACE_LG)
+            .align_y(Alignment::Center),
+    )
+    // Text starts where the first line's title does (icon 44 + gap).
+    .padding(iced::Padding {
+        top: 12.0,
+        right: 18.0,
+        bottom: 12.0,
+        left: 18.0 + 44.0 + SPACE_LG,
+    })
+    .width(Length::Fill)
+    .into()
+}
+
 /// The game's file: its name, size, archive state and where it is.
 fn file_card<'a>(lang: Lang, index: usize, game: &'a Game, data: Option<&Path>) -> Element<'a, Msg> {
     let file = game
@@ -608,6 +801,7 @@ mod tests {
             together: console.together(),
             archive: None,
             players: Players::default(),
+            extras: None,
         }
     }
 
