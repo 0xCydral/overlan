@@ -212,6 +212,7 @@ fn run(args: &Args) -> Result<()> {
             host_name: &name,
             room_port: args.room_port,
             udp_port: args.udp_port,
+            content: args.content.as_ref(),
         };
         return share::external::run(&shared, &settings);
     }
@@ -556,6 +557,7 @@ fn host_session(
         host_name: host_name(args),
         // Friends with no copy of the game may play by watching this screen.
         screens: mode == Mode::Rollback,
+        content: None,
     };
     let open = |table| {
         Room::open(args.room_port, table)
@@ -611,6 +613,7 @@ fn helper_session(
         seats: 1,
         host_name: seat.host_name.clone(),
         screens: false,
+        content: None,
     };
     let room = Room::open(room_port, table)
         .with_context(|| format!("cannot open the room of the screen on port {room_port}"))?;

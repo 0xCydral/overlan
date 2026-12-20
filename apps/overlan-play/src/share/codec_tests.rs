@@ -160,6 +160,7 @@ fn both_guests_decode_exact_rgb_then_h264_motion_and_key_recovery() -> Result<()
             seats: 2,
             host_name: "Host".into(),
             screens: false,
+            content: None,
         },
     )?;
     // A free port for the host (UDP on loopback).

@@ -43,6 +43,7 @@ fn room(seats: u8) -> Result<Room> {
             seats,
             host_name: "P1".into(),
             screens: false,
+            content: None,
         },
     )?)
 }

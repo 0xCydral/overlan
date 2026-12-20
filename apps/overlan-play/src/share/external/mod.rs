@@ -47,6 +47,8 @@ pub(crate) struct Shared<'a> {
     pub(crate) host_name: &'a str,
     pub(crate) room_port: u16,
     pub(crate) udp_port: u16,
+    /// What the game has on top of itself, told in the room.
+    pub(crate) content: Option<&'a overlan_lobby::Content>,
 }
 
 /// Shares the program's window until the program closes.
@@ -430,6 +432,7 @@ mod host {
             seats: players - 1,
             host_name: shared.host_name.to_owned(),
             screens: false,
+            content: shared.content.cloned(),
         };
         let room = Room::open(shared.room_port, table)
             .with_context(|| format!("cannot open the game room on port {}", shared.room_port))?;
