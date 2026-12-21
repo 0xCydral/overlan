@@ -108,10 +108,15 @@ cmd_install() {
     if [ -z "$RESTORE" ] && [ ! -f "$STATE" ] && [ -z "$NAME" ]; then
         die "--name is required for a new network"
     fi
-    [ -n "$IP" ] || IP=$(detect_ip)
-    [ -n "$IP" ] || die "could not detect the public IP; pass --ip"
-    if is_private "$IP"; then
-        echo "warning: $IP is a private address; pass --ip with the public IP if the VPS is behind NAT" >&2
+    # The address only goes into a new or restored network's invites; an
+    # update keeps the stored one (set-address changes it). Cloud VMs behind
+    # 1:1 NAT (Oracle, AWS) only see their private address.
+    if [ -n "$RESTORE" ] || [ ! -f "$STATE" ]; then
+        [ -n "$IP" ] || IP=$(detect_ip)
+        [ -n "$IP" ] || die "could not detect the public IP; pass --ip"
+        if is_private "$IP"; then
+            echo "warning: $IP is a private address; pass --ip with the public IP if the VPS is behind NAT" >&2
+        fi
     fi
 
     if systemctl is-active --quiet overlan-server 2>/dev/null; then
@@ -181,7 +186,14 @@ cmd_set_address() {
     parse_address_args "$@"
     [ -n "$PORT" ] || PORT=$(current_port)
     [ -n "$PORT" ] || PORT=443
-    [ -n "$IP" ] || IP=$(detect_ip)
+    if [ -z "$IP" ]; then
+        IP=$(detect_ip)
+        [ -n "$IP" ] || die "could not detect the public IP; pass --ip"
+        # Invites with a private address would reach no one outside the VPS.
+        if is_private "$IP"; then
+            die "this VPS only sees its private address $IP; pass --ip with the public IP"
+        fi
+    fi
     write_defaults "$PORT"
     with_server_stopped as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT"
     open_firewall "$PORT"
