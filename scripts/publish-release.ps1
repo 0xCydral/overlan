@@ -42,8 +42,8 @@
     The key is only ever read by overlan-sign; this script never prints it.
 
 .PARAMETER ArtifactsDir
-    A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz
-    and overlan-linux-x86_64.tar.gz to use instead of waiting for CI (dry
+    A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz,
+    overlan-server-linux-aarch64.tar.gz and overlan-linux-x86_64.tar.gz to use instead of waiting for CI (dry
     runs, and recovery after a CI failure: the tag is still made and
     pushed, and the installer must report the released version).
 
@@ -83,6 +83,7 @@ $ReleaseBranch = if ($Nightly) { 'nightly' } else { 'main' }
 $Tag = if ($Nightly) { "v$Version-nightly" } else { "v$Version" }
 $SetupName = 'Overlan-Setup.exe'
 $ServerName = 'overlan-server-linux-x86_64.tar.gz'
+$ServerArmName = 'overlan-server-linux-aarch64.tar.gz'
 $LinuxName = 'overlan-linux-x86_64.tar.gz'
 $MaxNotesBytes = 4096
 
@@ -246,11 +247,12 @@ if ($Resume) {
 
 $SetupPath = Join-Path $OutDir $SetupName
 $ServerPath = Join-Path $OutDir $ServerName
+$ServerArmPath = Join-Path $OutDir $ServerArmName
 $LinuxPath = Join-Path $OutDir $LinuxName
 
 if ($ArtifactsDir) {
     Say "Using the artifacts in $ArtifactsDir"
-    foreach ($name in @($SetupName, $ServerName, $LinuxName)) {
+    foreach ($name in @($SetupName, $ServerName, $ServerArmName, $LinuxName)) {
         $source = Join-Path $ArtifactsDir $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "$source is missing." }
         Copy-Item -LiteralPath $source -Destination (Join-Path $OutDir $name) -Force
@@ -268,6 +270,7 @@ if ($ArtifactsDir) {
     $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
     if (-not (Test-Path -LiteralPath $tar)) { $tar = 'tar' }
     Run $tar -czf $ServerPath -C $stage .
+    Copy-Item -LiteralPath $ServerPath -Destination $ServerArmPath -Force
     Remove-Item -Recurse -Force $stage
     $stage = Join-Path $OutDir 'linux-placeholder'
     $files = Join-Path $stage 'overlan'
@@ -296,9 +299,11 @@ if ($ArtifactsDir) {
     if (Test-Path $download) { Remove-Item -Recurse -Force $download }
     Run gh run download $runId --name Overlan-Setup --dir (Join-Path $download 'setup')
     Run gh run download $runId --name overlan-server-tarball --dir (Join-Path $download 'server')
+    Run gh run download $runId --name overlan-server-tarball-aarch64 --dir (Join-Path $download 'server-arm')
     Run gh run download $runId --name overlan-linux-tarball --dir (Join-Path $download 'linux')
     Copy-Item (Join-Path $download "setup\$SetupName") $SetupPath -Force
     Copy-Item (Join-Path $download "server\$ServerName") $ServerPath -Force
+    Copy-Item (Join-Path $download "server-arm\$ServerArmName") $ServerArmPath -Force
     Copy-Item (Join-Path $download "linux\$LinuxName") $LinuxPath -Force
     # The symbols stay on this PC only: they turn members' crash reports
     # into files and lines.
@@ -335,9 +340,10 @@ function Write-Checksum([string]$Path) {
     "$Path.sha256"
 }
 $ServerChecksum = Write-Checksum $ServerPath
+$ServerArmChecksum = Write-Checksum $ServerArmPath
 $LinuxChecksum = Write-Checksum $LinuxPath
 
-$assets = @($SetupPath, $ManifestPath, $ServerPath, $ServerChecksum, $LinuxPath, $LinuxChecksum)
+$assets = @($SetupPath, $ManifestPath, $ServerPath, $ServerChecksum, $ServerArmPath, $ServerArmChecksum, $LinuxPath, $LinuxChecksum)
 Say 'Release files:'
 $assets | ForEach-Object { '    {0}  ({1:N0} bytes)' -f $_, (Get-Item -LiteralPath $_).Length } | Out-Host
 
@@ -398,5 +404,5 @@ if ($Nightly) {
 } else {
     Test-PublishedManifest "$base/latest/download/latest.json"
     Say "Overlan $Version is published. Installed apps update themselves within hours."
-    Say "To update the VPS: curl -fsSL $base/latest/download/$ServerName | tar xz  (then ./overlan-server.sh install)"
+    Say "To update the VPS: ./overlan-server.sh update  (it fetches $ServerName or $ServerArmName to match the machine)"
 }

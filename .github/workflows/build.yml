@@ -71,6 +71,26 @@ jobs:
           name: overlan-linux-tarball
           path: dist/tarball/overlan-linux-x86_64.tar.gz
 
+  # The server alone, for ARM VPSs (the relay runs on an Ampere VM).
+  linux-arm-server:
+    needs: release-tag
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p overlan-server
+      - name: Package
+        run: |
+          mkdir -p dist/server dist/tarball
+          cp target/release/overlan-server packaging/linux/overlan-server.sh packaging/linux/overlan-server.service dist/server/
+          chmod +x dist/server/overlan-server.sh
+          tar -czf dist/tarball/overlan-server-linux-aarch64.tar.gz -C dist/server .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: overlan-server-tarball-aarch64
+          path: dist/tarball/overlan-server-linux-aarch64.tar.gz
+
   windows:
     needs: release-tag
     runs-on: windows-latest

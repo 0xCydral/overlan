@@ -189,11 +189,21 @@ cmd_set_address() {
 
 # The latest server release, published with every Overlan release.
 RELEASES=https://github.com/Jchnc/overlan-releases/releases/latest/download
-TARBALL=overlan-server-linux-x86_64.tar.gz
+
+# The release built for this machine: installing another architecture's
+# binary would leave the server unable to start.
+release_tarball() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo overlan-server-linux-x86_64.tar.gz ;;
+        aarch64|arm64) echo overlan-server-linux-aarch64.tar.gz ;;
+        *) die "no server release for $(uname -m); build overlan-server from source" ;;
+    esac
+}
 
 cmd_update() {
     need_root
     command -v curl >/dev/null 2>&1 || die "curl is required"
+    TARBALL=$(release_tarball)
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     curl -fsSL -o "$work/$TARBALL" "$RELEASES/$TARBALL"

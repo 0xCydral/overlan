@@ -18,15 +18,19 @@ folder if that matters to you.
 
 ## 1. Install the server
 
-Requirements: a Linux VPS with systemd and a public IPv4 address. One UDP and
-TCP port must be reachable from the internet (443 by default; the TCP
-listener is the fallback for networks that block UDP), plus the next port up
-on UDP only (444 by default) for the NAT check. Open them in the provider's
+Requirements: a Linux VPS (x86_64 or aarch64) with systemd and a public IPv4
+address. One UDP and TCP port must be reachable from the internet (443 by
+default; the TCP listener is the fallback for networks that block UDP), plus
+the next port up on UDP only (444 by default) for the NAT check. Open them in the provider's
 firewall panel if there is one. Without the NAT check port everything still
-works, but members behind strict NATs stay on the relay more often.
+works, but members behind strict NATs stay on the relay more often. Some
+images (Oracle Cloud's Ubuntu) ship their own iptables rules that reject
+everything but SSH; there, allow the ports in iptables too and save them with
+`netfilter-persistent save`.
 
 Copy the release files (`overlan-server`, `overlan-server.sh`,
-`overlan-server.service`) to the VPS, then as root:
+`overlan-server.service`, from the tarball that matches the VPS: `x86_64` or
+`aarch64`) to the VPS, then as root:
 
 ```sh
 ./overlan-server.sh install --name "Friday LAN" [--port 443] [--ip PUBLIC_IP]
@@ -179,7 +183,8 @@ the tag and downloads the installer and the server tarball; signs
 `latest.json` (refusing a key that is not the one built into the apps) and
 verifies it the way an app will; creates the release in
 `Jchnc/overlan-releases` as a draft with `Overlan-Setup.exe`, `latest.json`,
-`overlan-server-linux-x86_64.tar.gz` and its `.sha256`, publishes it, and
+`overlan-server-linux-x86_64.tar.gz`, `overlan-server-linux-aarch64.tar.gz` and
+their `.sha256` files, publishes it, and
 downloads the public files once more to check them. Installed apps pick it up
 within hours. Without `-Notes` the notes are the `feat:` and `fix:` commit
 subjects since the previous tag.
