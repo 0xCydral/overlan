@@ -49,7 +49,8 @@ failure:
    (up to 0.21.0, one that is downloading an update) is ended with
    `taskkill`; if it still cannot be removed, it is left running.
 5. Rename the new files over the old ones. A file that is in use produces an
-   error that names the file; fix it and run the installer again.
+   error that names the file; fix it and run the installer again. The old file
+   stays in place when the new one cannot replace it.
 6. Run `overlan-service.exe install` (registers the service for the installed
    executable and starts it).
 7. Create the Start menu shortcut (`IShellLinkW`), write the "Apps & features"
