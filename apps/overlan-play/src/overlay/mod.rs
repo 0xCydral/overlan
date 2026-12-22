@@ -1061,7 +1061,8 @@ impl Painter<'_> {
 
     /// "Report a problem": one line of the player's words, sent with the
     /// numbers of this game to the network's owner.
-    fn report_page(&mut self, facts: &Facts) {
+    /// A notice (it could not be saved) takes the second line for a moment.
+    fn report_page(&mut self, facts: &Facts, notice: Option<&str>) {
         let (w, h) = self.window();
         let width = self.px(480.0).min(w - self.px(24.0));
         let height = self.px(216.0);
@@ -1091,14 +1092,8 @@ impl Painter<'_> {
             Weight::Regular,
             color::TEXT_2,
         );
-        self.text(
-            left,
-            rect.y + self.px(80.0),
-            t(Key::ReportHelpMore),
-            13.0,
-            Weight::Regular,
-            color::TEXT_2,
-        );
+        let (more, tone) = notice.map_or((t(Key::ReportHelpMore), color::TEXT_2), |n| (n, color::TEXT));
+        self.text(left, rect.y + self.px(80.0), more, 13.0, Weight::Regular, tone);
         let field = Rect {
             x: left,
             y: rect.y + self.px(100.0),
@@ -1150,7 +1145,7 @@ impl Painter<'_> {
         match menu.page {
             Page::Setup => return self.setup_page(facts),
             Page::Seats => return self.seats_page(facts, menu),
-            Page::Report => return self.report_page(facts),
+            Page::Report => return self.report_page(facts, notice),
             Page::Controls => return self.controls_page(facts),
             Page::Entries => {}
         }
@@ -1939,6 +1934,23 @@ mod tests {
             assert_eq!(overlay.rect_of(Target::Back).is_some(), back, "{page:?}");
             assert_eq!(overlay.rect_of(Target::Close).is_some(), close, "{page:?}");
         }
+    }
+
+    #[test]
+    fn a_failed_report_says_so_on_its_page() {
+        let mut overlay = Overlay::new();
+        let now = Instant::now();
+        let mut page = facts(Status::Solo);
+        page.menu = Some(Menu {
+            selected: 0,
+            page: Page::Report,
+        });
+        page.report = "The sound crackles".into();
+        assert!(overlay.update(&page, (800, 600), 1.0, now));
+        let before = overlay.layer().pixels.clone();
+        overlay.toast("It could not be saved".into());
+        assert!(overlay.update(&page, (800, 600), 1.0, now));
+        assert!(overlay.layer().pixels != before, "the notice shows");
     }
 
     #[test]

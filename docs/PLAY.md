@@ -893,11 +893,11 @@ In the menu and its pages a click on a row does what Enter does, the arrows
 (‹ ›) of a row change it, the volume slider is dragged, the wheel changes the
 row under the cursor (or moves through a list), "‹ Volver" and the X leave a
 page, and a click outside the menu closes it. The waiting room and the pause
-have Start and Leave buttons. "Configurar mando" takes its own clicks and
-never closes on an outside click, so nothing half changed is lost: only
-Cancelar and Guardar leave it. A button or key that acted on the menu reaches
-the game only once it is let go and pressed again. With nothing of the overlay
-under the cursor
+have Start and Leave buttons. "Configurar mando" and the report of a problem
+never close on an outside click, so nothing half done is lost; a report that
+could not be saved keeps its page and its text, and says so. A button or key
+that acted on the menu reaches the game only once it is let go and pressed
+again. With nothing of the overlay under the cursor
 the click is the game's (the DS touch screen, a light gun, the Wii pointer).
 
 ### Stats for nerds

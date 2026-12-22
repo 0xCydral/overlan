@@ -309,6 +309,11 @@ fn scenes() -> Vec<Scene> {
             facts(Status::Watching { ping_ms: Some(60) }),
             vec![tf(Key::ToastQuality, &[("quality", Preference::Max.label())])],
         ),
+        (
+            "menu-report-failed",
+            report.clone(),
+            vec![t(Key::ToastReportFailed).to_owned()],
+        ),
         ("menu-volume-muted", menu_volume, vec![]),
         ("menu-hover-arrow", hover_arrow, vec![]),
         ("menu-hover-close", hover_close, vec![]),

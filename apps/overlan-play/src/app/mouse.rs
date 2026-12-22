@@ -273,8 +273,8 @@ enum Press {
 fn route(target: Option<Target>, menu: Option<Page>) -> Press {
     match (target, menu) {
         (Some(target), _) => Press::Overlay(target),
-        // The setup screen keeps what is half done: leaving it is its own button.
-        (None, Some(Page::Setup)) => Press::Absorbed,
+        // These keep what is half done: leaving them is their own button.
+        (None, Some(Page::Setup | Page::Report)) => Press::Absorbed,
         (None, Some(_)) => Press::CloseMenu,
         (None, None) => Press::Game,
     }
@@ -328,6 +328,11 @@ mod tests {
         assert_eq!(route(None, None), Press::Game);
         assert_eq!(route(None, Some(Page::Entries)), Press::CloseMenu);
         assert_eq!(route(None, Some(Page::Setup)), Press::Absorbed);
+        assert_eq!(
+            route(None, Some(Page::Report)),
+            Press::Absorbed,
+            "what was written is not lost"
+        );
         assert_eq!(
             route(Some(Target::Panel), Some(Page::Entries)),
             Press::Overlay(Target::Panel),

@@ -971,24 +971,28 @@ impl App {
         })
     }
 
-    /// Queues what the player wrote on the report page and leaves it.
+    /// Queues what the player wrote on the report page and leaves it; when
+    /// that fails the page stays, with the text, to try again.
     fn send_report(&mut self) {
-        let text = std::mem::take(&mut self.report_text);
-        if let Some(menu) = &mut self.menu {
-            menu.page = Page::Entries;
-        }
-        if text.trim().is_empty() {
-            return;
-        }
         let look = self.report_look();
         let stats = self.audio.stats();
         let insight = self.session.insight();
-        let Some(diag) = &mut self.diag else {
-            return;
-        };
-        match diag.problem(&text, &look, &insight, (stats.underruns, stats.breaks)) {
-            Ok(()) => self.overlay.toast(t(Key::ToastReportSent).to_owned()),
-            Err(error) => tracing::warn!(%error, "the report of a problem could not be queued"),
+        let text = &self.report_text;
+        if !text.trim().is_empty()
+            && let Some(diag) = &mut self.diag
+        {
+            match diag.problem(text, &look, &insight, (stats.underruns, stats.breaks)) {
+                Ok(()) => self.overlay.toast(t(Key::ToastReportSent).to_owned()),
+                Err(error) => {
+                    tracing::warn!(%error, "the report of a problem could not be queued");
+                    self.overlay.toast(t(Key::ToastReportFailed).to_owned());
+                    return;
+                }
+            }
+        }
+        self.report_text.clear();
+        if let Some(menu) = &mut self.menu {
+            menu.page = Page::Entries;
         }
     }
 
