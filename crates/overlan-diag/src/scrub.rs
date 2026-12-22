@@ -15,6 +15,9 @@ use std::sync::OnceLock;
 
 /// What replaces a game file.
 const GAME_FILE: &str = "<game file>";
+/// The programs and libraries Windows loads, whose names a crash dump keeps.
+#[cfg(any(windows, test))]
+const MODULE_EXTENSIONS: &[&str] = &[".exe", ".dll", ".drv", ".ocx", ".ax", ".acm", ".asi", ".ime"];
 /// What replaces the user's login and the computer's name.
 const USER: &str = "<user>";
 
@@ -243,6 +246,51 @@ fn without_name(line: &str, name: &str) -> String {
     out
 }
 
+/// Blanks, in place, every path on a drive or a network share that a crash
+/// dump holds as UTF-16, but for the name of a program or library at its end.
+/// The length stays, because a dump refers to its contents by position.
+#[cfg(any(windows, test))]
+pub(crate) fn blank_dump_folders(dump: &mut [u8]) {
+    fn unit(dump: &[u8], at: usize) -> Option<char> {
+        let bytes = dump.get(at..at + 2)?;
+        // Half of a surrogate pair is part of a name like any other letter.
+        Some(char::from_u32(u16::from_le_bytes([bytes[0], bytes[1]]).into()).unwrap_or('_'))
+    }
+    let separator = |c: char| c == '\\' || c == '/';
+    let mut at = 0;
+    while at + 6 <= dump.len() {
+        let start = [unit(dump, at), unit(dump, at + 2), unit(dump, at + 4)];
+        let is_root = match start {
+            [Some(drive), Some(':'), Some(after)] => drive.is_ascii_alphabetic() && separator(after),
+            // `\\server\` or the long form `\\?\`; a pipe or a device (`\\.\`) is no folder.
+            [Some('\\'), Some('\\'), Some(server)] => server.is_alphanumeric() || server == '?',
+            _ => false,
+        };
+        if !is_root {
+            at += 1;
+            continue;
+        }
+        let (mut end, mut name) = (at + 6, String::new());
+        let mut name_at = end;
+        while let Some(c) = unit(dump, end).filter(|c| !c.is_control() && !"\"<>|*?".contains(*c)) {
+            end += 2;
+            if separator(c) {
+                name.clear();
+                name_at = end;
+            } else {
+                name.push(c.to_ascii_lowercase());
+            }
+        }
+        let is_module = MODULE_EXTENSIONS.iter().any(|ext| name.ends_with(ext));
+        // The separator before the name stays: debuggers look for it.
+        let until = if is_module { name_at - 2 } else { end };
+        for blank in dump[at..until].as_chunks_mut::<2>().0 {
+            *blank = [b'?', 0];
+        }
+        at = end;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +443,34 @@ mod tests {
     fn a_profile_with_an_apostrophe_loses_the_whole_name() {
         assert_eq!(scrub(r"in C:\Users\O'Brien\AppData"), r"in ~\AppData");
         assert_eq!(scrub(r"in 'C:\Users\Ana' now"), "in '~' now");
+    }
+
+    #[test]
+    fn a_dump_keeps_the_modules_but_no_folder() {
+        let utf16 = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        // One byte in front: a string may start at any position.
+        let mut dump = vec![7];
+        dump.extend(utf16(
+            "C:\\Users\\Ana\\cores\\mgba.DLL\0D:\\Juegos Ana\0E:/ana/Zelda.gb\0ntdll.dll\0a:b\0\\\\nas\\ana\\x.ax\0\\\\?\\C:\\ana\\y.dll\0\\\\?\\UNC\\nas\\ana\\z.gb\0\\\\.\\pipe\\x\0C:\\",
+        ));
+        let len = dump.len();
+        blank_dump_folders(&mut dump);
+        assert_eq!(dump.len(), len);
+        let units: Vec<u16> = dump[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(
+            String::from_utf16_lossy(&units),
+            format!(
+                "{}\\mgba.DLL\0{}\0{}\0ntdll.dll\0a:b\0?????????\\x.ax\0??????????\\y.dll\0{}\0\\\\.\\pipe\\x\0???",
+                "?".repeat(r"C:\Users\Ana\cores".len()),
+                "?".repeat(r"D:\Juegos Ana".len()),
+                "?".repeat("E:/ana/Zelda.gb".len()),
+                "?".repeat(r"\\?\UNC\nas\ana\z.gb".len())
+            )
+        );
     }
 }
