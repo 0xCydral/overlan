@@ -75,6 +75,56 @@ impl RuledOut {
             .find(|(k, _, _)| *k == kind)
             .map(|(_, reason, _)| reason.clone())
     }
+
+    /// When the first of `plan` that failed for a passing reason may be
+    /// tried again; `None` when none of them may.
+    pub(super) fn again(&self, plan: &[Kind]) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter(|(kind, _, _)| plan.contains(kind))
+            .filter_map(|(_, _, until)| *until)
+            .min()
+    }
+}
+
+/// Whether shared windows may be captured above 720p, as the encoders of
+/// this run turned out. It goes up once and down once, so the capture never
+/// swings between the two sizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Large {
+    /// No hardware encoder opened yet, but one may.
+    Unknown,
+    /// One works.
+    Works,
+    /// Not in this run.
+    No,
+}
+
+impl Large {
+    /// A hardware encoder opened.
+    pub(super) fn opened(self) -> Self {
+        if self == Self::Unknown { Self::Works } else { self }
+    }
+
+    /// No hardware encoder opened; `again` when that may pass.
+    pub(super) fn none_opened(self, again: bool) -> Self {
+        if again && self == Self::Unknown {
+            self
+        } else {
+            Self::No
+        }
+    }
+
+    /// The hardware encoder at work is too slow for pictures of `size`.
+    pub(super) fn too_slow(self, size: (u32, u32)) -> Self {
+        // Up to 720p it is no reason: a larger picture costs the CPU more,
+        // so the hardware may well win there.
+        if size.0 > 1280 || size.1 > 720 {
+            Self::No
+        } else {
+            self
+        }
+    }
 }
 
 /// What to do when an encoder refuses a new bitrate.
@@ -250,5 +300,51 @@ mod tests {
         }
         backoff.recovered();
         assert!(backoff.failed(now), "a new streak is told again");
+    }
+
+    #[test]
+    fn a_plan_is_due_again_only_after_a_passing_failure() {
+        let start = Instant::now();
+        let mut out = RuledOut::default();
+        let plan = [Kind::Amf, Kind::MediaFoundation];
+        assert_eq!(out.again(&plan), None);
+        out.add(Kind::MediaFoundation, "no hardware H.264 encoder", start);
+        assert_eq!(out.again(&plan), None, "a lasting failure stays");
+        out.add(Kind::Amf, "AMF_OUT_OF_MEMORY", start);
+        assert_eq!(out.again(&plan), Some(start + TRANSIENT_PAUSE));
+        assert_eq!(out.again(&plan[1..]), None, "not in the plan");
+        // The soonest one counts.
+        out.add(
+            Kind::Nvenc,
+            "NV_ENC_ERR_ENCODER_BUSY",
+            start + Duration::from_secs(9),
+        );
+        assert_eq!(
+            out.again(&[Kind::Nvenc, Kind::Amf]),
+            Some(start + TRANSIENT_PAUSE)
+        );
+        // Tried again once the pause is over, and not for ever after.
+        assert!(out.why(Kind::Amf, start + TRANSIENT_PAUSE).is_none());
+        assert_eq!(out.again(&plan), None);
+    }
+
+    #[test]
+    fn large_pictures_wait_out_a_passing_failure_and_never_swing() {
+        assert_eq!(Large::Unknown.opened(), Large::Works);
+        assert_eq!(Large::Unknown.none_opened(false), Large::No);
+        // Nothing opened at the start, for now: a later success still counts.
+        assert_eq!(Large::Unknown.none_opened(true).opened(), Large::Works);
+        // Once they worked and stopped, they stay off.
+        assert_eq!(Large::Works.none_opened(true).opened(), Large::No);
+        assert_eq!(Large::No.none_opened(true).opened(), Large::No);
+    }
+
+    #[test]
+    fn an_encoder_too_slow_for_large_pictures_ends_them() {
+        assert_eq!(Large::Works.too_slow((1920, 1080)).opened(), Large::No);
+        // Taller than 720p counts too.
+        assert_eq!(Large::Works.too_slow((960, 1080)), Large::No);
+        // Too slow for a small picture says nothing about a large one.
+        assert_eq!(Large::Works.too_slow((1280, 720)), Large::Works);
     }
 }

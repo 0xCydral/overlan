@@ -860,7 +860,7 @@ mod session {
             };
             let mut sync: *mut c_void = std::ptr::null_mut();
             let mut tries = 0;
-            loop {
+            let status = loop {
                 // SAFETY: a live session; every pointer is to a structure the
                 // encoder keeps until it is closed, and the stream buffer
                 // holds `MaxLength` bytes.
@@ -880,16 +880,20 @@ mod session {
                     continue;
                 }
                 check(status, "the Intel encoder refuses the picture")?;
-                break;
-            }
+                break status;
+            };
             if sync.is_null() {
+                if status == 2 {
+                    // Named, so that it counts as a passing failure.
+                    return Err(failed(status, "the Intel encoder takes no picture"));
+                }
                 bail!("the Intel encoder gave no picture");
             }
+            let wait = u32::try_from(wait_for(number).as_millis()).unwrap_or(u32::MAX);
             // Only "done" is done: a warning (still executing, after the
             // wait) means the runtime goes on using the picture's
             // structures, so the encoder is given up on and closed.
             // SAFETY: a live session and a sync point it just gave.
-            let wait = u32::try_from(wait_for(number).as_millis()).unwrap_or(u32::MAX);
             let status = unsafe { (api.sync)(open.session, sync, wait) };
             if status != 0 {
                 return Err(failed(status, "the Intel encoder did not finish the picture"));
