@@ -61,7 +61,7 @@ mod nvenc_sys;
 mod policy;
 #[cfg(any(windows, test))]
 mod probe;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod selftest;
 mod slots;
 #[cfg(any(windows, test))]
