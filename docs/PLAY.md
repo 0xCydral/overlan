@@ -265,7 +265,7 @@ other takes the next mark; the sequence set is patched to allow `frame_num`
 gaps). Each viewer’s decoder reports which picture it marked and the viewer
 tells the host (`LtrMark`, three copies); the host only refers to a mark that
 every recover-capable viewer of the stream confirmed (an unconfirmed one is
-given up after 1.5 s). A viewer that gave up a frame (after 1.8 round trips, at most 0.3 s) asks `Recover` once and, when none arrived within a round trip and 30 ms, asks for a key frame (waiting longer would only lengthen the freeze); a gap of more than 30 pictures is a key frame at once; decoder errors and drivers without long-term
+given up after 1.5 s, or, with a hardware encoder, after 120 pictures when no viewer reported it at all). A viewer that gave up a frame (after 1.8 round trips, at most 0.3 s) asks `Recover` once and, when none arrived within a round trip and 30 ms, asks for a key frame (waiting longer would only lengthen the freeze); a gap of more than 30 pictures is a key frame at once; decoder errors and drivers without long-term
 references (a hardware encoder that refuses the control, or
 `OVERLAN_PLAY_HW_LTR=0`) still use key frames. `OVERLAN_PLAY_SHARE_KEYS_ONLY=1` turns the
 whole thing off (for A/B tests).
