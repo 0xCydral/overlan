@@ -149,8 +149,8 @@ Installed apps update themselves; members do nothing.
 - It is installed when the member presses **Update now**, or by itself when the
   service starts with a downloaded update waiting (typically after a reboot),
   or when the virtual adapter has carried no real traffic for 30 minutes and
-  no other member is online (nobody is playing). A join in progress is never
-  interrupted.
+  no game is open on this PC. Other members being online does not hold it back.
+  A join in progress is never interrupted.
 - Installing closes the app, replaces the service (the connection drops for a
   few seconds) and opens the app again. Membership and settings are kept.
 - The log shows every step: `%ProgramData%\Overlan\logs\service.log` (lines
