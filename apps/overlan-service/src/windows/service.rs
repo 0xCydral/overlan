@@ -149,6 +149,9 @@ pub fn install() -> Result<()> {
         command: None,
         actions: Some(vec![restart.clone(), restart.clone(), restart]),
     })?;
+    // `run_service` reports a failed start as a stop with an error code,
+    // which Windows does not count as a failure unless told to.
+    service.set_failure_actions_on_non_crash_failures(true)?;
     service.start::<&str>(&[]).context("starting the service")?;
     Ok(())
 }
