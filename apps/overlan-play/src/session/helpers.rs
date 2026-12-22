@@ -8,6 +8,7 @@
 
 use std::fs::OpenOptions;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 use overlan_lobby::{Guest, Room, ScreenGuest};
@@ -20,6 +21,10 @@ const NOT_INHERITED: [&str; 2] = [overlan_diag::ENV_DIR, overlan_diag::ENV_LOG];
 
 /// How many ports above the host's are tried for a helper's UDP ports.
 const PORT_SEARCH: u16 = 64;
+
+/// The most a helpers' log may hold when a host starts; a longer one is
+/// emptied.
+const LOG_LIMIT: u64 = 1024 * 1024;
 
 /// The helpers the host started, one per friend who watches its screen.
 #[derive(Debug)]
@@ -48,6 +53,12 @@ impl Helpers {
     /// For the host that runs `args`, whose room listens on `room_port`.
     pub(crate) fn new(args: &Args, room_port: u16) -> Self {
         let address = args.address.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        if let Some(log) = log_path(args)
+            && std::fs::metadata(&log).is_ok_and(|m| m.len() > LOG_LIMIT)
+            && let Err(error) = std::fs::write(&log, [])
+        {
+            tracing::warn!(%error, "cannot empty the helpers' log");
+        }
         Self {
             args: args.clone(),
             room: SocketAddr::new(address, room_port),
@@ -143,22 +154,19 @@ impl Helpers {
         command.spawn()
     }
 
-    /// Where a helper's log goes: beside the settings, which Overlan keeps
-    /// with the player's log; nowhere without them.
+    /// The helpers' log, which they share.
     fn log(&self) -> Stdio {
-        self.args
-            .settings
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .and_then(|dir| {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(dir.join("overlan-play-helper.log"))
-                    .ok()
-            })
+        log_path(&self.args)
+            .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok())
             .map_or_else(Stdio::null, Stdio::from)
     }
+}
+
+/// Where the helpers' log goes: beside the settings, which Overlan keeps with
+/// the player's log; nowhere without them.
+fn log_path(args: &Args) -> Option<PathBuf> {
+    let dir = args.settings.as_deref()?.parent()?;
+    Some(dir.join("overlan-play-helper.log"))
 }
 
 /// Helpers end with the game they serve: the host leaving takes them along.
@@ -258,5 +266,23 @@ mod tests {
         let port = held.local_addr().unwrap_or_else(|e| panic!("{e}")).port();
         let found = free_udp_port(port - 1, &[]).unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(found, port);
+    }
+
+    #[test]
+    fn a_long_helper_log_starts_over_with_the_next_host() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("overlan-helper-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let log = dir.join("overlan-play-helper.log");
+        let mut args = Args::try_parse_from(["overlan-play", "--core", "c.dll", "--game", "g.sfc"])
+            .unwrap_or_else(|e| panic!("{e}"));
+        args.settings = Some(dir.join("play-settings.json"));
+        for (before, after) in [(1024, 1024), (2 * 1024 * 1024, 0)] {
+            std::fs::write(&log, vec![b'x'; before]).unwrap_or_else(|e| panic!("{e}"));
+            drop(Helpers::new(&args, 7312));
+            let len = std::fs::metadata(&log).map_or(0, |m| m.len());
+            assert_eq!(len, after);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
