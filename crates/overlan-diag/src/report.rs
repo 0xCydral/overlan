@@ -169,8 +169,8 @@ pub struct PeerStats {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
-    /// How it was played: `solo`, `rollback`, `lockstep`, `link`, `share`
-    /// or `view`.
+    /// How it was played: `solo`, `rollback`, `lockstep`, `link`, `share`,
+    /// `view`, or `switch` (a Switch game in Ryubing, kept by the app).
     pub mode: String,
     /// Seconds it lasted.
     pub secs: u32,
@@ -194,6 +194,10 @@ pub struct Session {
     pub decoder: Option<String>,
     /// Times a hardware encoder or decoder gave way to another.
     pub fallbacks: Vec<String>,
+    /// Times the game stalled because the computer could not keep up: the
+    /// Switch emulator waiting on the graphics card (`GPU processing thread is
+    /// too slow`, a syncpoint wait over a second).
+    pub stalls: u64,
 }
 
 /// How the player stopped.
