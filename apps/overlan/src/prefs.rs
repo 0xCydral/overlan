@@ -138,8 +138,13 @@ mod tests {
         let dir = temp_dir("lenient");
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         let path = dir.join(FILE_NAME);
-        std::fs::write(&path, br#"{"theme":"light","advanced":true}"#).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(Prefs::load_from(&path), Prefs::default());
+        std::fs::write(&path, br#"{"theme":"light","advanced":true,"language":"es"}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let expected = Prefs {
+            language: Some(Lang::Es),
+            ..Prefs::default()
+        };
+        assert_eq!(Prefs::load_from(&path), expected);
         let _ = std::fs::remove_dir_all(dir);
     }
 

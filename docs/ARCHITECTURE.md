@@ -251,7 +251,7 @@ numbers yet; afterwards it has to win like any other path. The app shows,
 per member, every measured path, the reason for the current one (fastest,
 only path, confirming a faster one, holding) and the state of the direct
 connection, with loss, jitter, scores, router types and switch counts under
-the technical details, and *Settings → Diagnostics* copies all of it as a
+*Technical details* in the member's page, and *Settings → Diagnostics* copies all of it as a
 text report.
 
 When the second-best path is within 30 ms of the best (or within 150 ms while

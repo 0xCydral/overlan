@@ -8,6 +8,7 @@ on:
 # Every action is pinned to a commit, with its tag beside it: a tag can be
 # moved to other code. For dtolnay/rust-toolchain take a commit of its master
 # branch; the ones on `stable` are deleted over time.
+
 permissions:
   contents: read
 
