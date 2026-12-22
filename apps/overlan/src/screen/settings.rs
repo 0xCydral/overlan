@@ -214,7 +214,7 @@ impl State {
                 .pending_name(own_name(snapshot))
                 .map(|name| Action::Send(RequestKind::SetName { name }, Purpose::SetName)),
             Msg::Network(name) => {
-                self.network = name.chars().take(validate::MAX_NETWORK_NAME_BYTES).collect();
+                self.network = validate::limit_network_name(&name);
                 None
             }
             Msg::SaveNetwork => self.pending_network(network_name(snapshot)).map(|name| {
@@ -1338,5 +1338,20 @@ mod tests {
             state.update(Msg::Leave, None, &mut game),
             Some(Action::Ask(Dialog::LeaveNetwork))
         );
+    }
+
+    #[test]
+    fn a_network_name_that_can_be_typed_can_be_saved() {
+        let mut state = State::default();
+        let mut game = PlaySettings::default();
+        for (typed, kept) in [
+            ("\u{1F3AE}".repeat(9), "\u{1F3AE}".repeat(8)),
+            ("x".repeat(40), "x".repeat(32)),
+            // The last letter would end at byte 33.
+            (format!("{}\u{f1}", "x".repeat(31)), "x".repeat(31)),
+        ] {
+            state.update(Msg::Network(typed), None, &mut game);
+            assert_eq!(validate::network_name(&state.network), Ok(kept));
+        }
     }
 }

@@ -535,8 +535,8 @@ catalog! {
         "Lo ven todos los miembros y aparece en las invitaciones nuevas."
     ),
     NetworkNameRule => (
-        "Between 1 and 32 characters.",
-        "Entre 1 y 32 caracteres."
+        "Up to 32 letters. Accents and emoji take more room.",
+        "Hasta 32 letras. Los acentos y los emoji ocupan m\u{e1}s."
     ),
     NetworkRenamed => ("Network renamed", "Red renombrada"),
     SettingsGeneral => ("General", "General"),
