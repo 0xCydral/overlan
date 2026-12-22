@@ -3,6 +3,7 @@
 //! ```text
 //! overlan-sign manifest --version 0.2.0 --installer Overlan-Setup.exe --out latest.json
 //! overlan-sign verify latest.json --installer Overlan-Setup.exe
+//! overlan-sign --legacy manifest ...   (for apps of 0.21 and earlier, see below)
 //! overlan-sign public-key
 //! ```
 //!
@@ -12,6 +13,11 @@
 //! sign when its public half is not the key compiled into the clients: a
 //! manifest signed with the wrong key would simply be rejected by every
 //! installed app.
+//!
+//! `--legacy` signs a manifest that names the installer in
+//! `Jchnc/overlan-releases`, where apps of 0.21 and earlier look for updates:
+//! the release that moves them to `Jchnc/overlan` is published there too
+//! (`scripts/publish-bridge.ps1`).
 
 use std::fs;
 use std::io::Write as _;
@@ -21,7 +27,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey as _;
-use overlan_update::{INSTALLER_NAME, PUBLIC_KEY, SignedManifest, UpdateChannel, Version, encode_hex};
+use overlan_update::{
+    INSTALLER_NAME, PUBLIC_KEY, Repository, SignedManifest, UpdateChannel, Version, encode_hex,
+};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Parser)]
@@ -30,6 +38,10 @@ struct Cli {
     /// Sign or verify the Nightly domain and release tag instead of Stable.
     #[arg(long, global = true)]
     nightly: bool,
+    /// Name the installer in the old releases repository, for apps of 0.21
+    /// and earlier.
+    #[arg(long, global = true)]
+    legacy: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -73,6 +85,11 @@ fn main() -> Result<()> {
     } else {
         UpdateChannel::Stable
     };
+    let repository = if cli.legacy {
+        Repository::Legacy
+    } else {
+        Repository::Overlan
+    };
     match cli.command {
         Command::Manifest {
             version,
@@ -80,8 +97,17 @@ fn main() -> Result<()> {
             notes_file,
             out,
             key,
-        } => manifest(&version, &installer, notes_file.as_deref(), &out, key, channel),
-        Command::Verify { manifest, installer } => verify(&manifest, installer.as_deref(), channel),
+        } => manifest(
+            &version,
+            &installer,
+            notes_file.as_deref(),
+            &out,
+            key,
+            (channel, repository),
+        ),
+        Command::Verify { manifest, installer } => {
+            verify(&manifest, installer.as_deref(), (channel, repository))
+        }
         Command::PublicKey => say(&encode_hex(&PUBLIC_KEY)),
     }
 }
@@ -96,7 +122,7 @@ fn manifest(
     notes_file: Option<&Path>,
     out: &Path,
     key: Option<PathBuf>,
-    channel: UpdateChannel,
+    (channel, repository): (UpdateChannel, Repository),
 ) -> Result<()> {
     let version = Version::parse(version)?;
     let bytes = fs::read(installer).with_context(|| format!("reading {}", installer.display()))?;
@@ -108,10 +134,10 @@ fn manifest(
     if key.verifying_key().to_bytes() != PUBLIC_KEY {
         bail!("the signing key does not match the public key embedded in the clients; refusing to sign");
     }
-    let signed = build(version, &bytes, notes.trim(), &key, channel);
+    let signed = build(version, &bytes, notes.trim(), &key, (channel, repository));
     // What the clients will do: this must pass before anything is published.
     signed
-        .verify_for(&PUBLIC_KEY, channel)
+        .verify_in(&PUBLIC_KEY, channel, repository)
         .context("the signed manifest does not verify")?;
     fs::write(out, signed.to_json()?).with_context(|| format!("writing {}", out.display()))?;
     say(&format!(
@@ -126,11 +152,11 @@ fn build(
     installer: &[u8],
     notes: &str,
     key: &SigningKey,
-    channel: UpdateChannel,
+    (channel, repository): (UpdateChannel, Repository),
 ) -> SignedManifest {
     let mut manifest = SignedManifest {
         version: version.to_string(),
-        url: channel.installer_url(version, INSTALLER_NAME),
+        url: channel.installer_url_in(repository, version, INSTALLER_NAME),
         sha256: encode_hex(&Sha256::digest(installer)),
         size: installer.len() as u64,
         notes: notes.to_owned(),
@@ -140,9 +166,13 @@ fn build(
     manifest
 }
 
-fn verify(path: &Path, installer: Option<&Path>, channel: UpdateChannel) -> Result<()> {
+fn verify(
+    path: &Path,
+    installer: Option<&Path>,
+    (channel, repository): (UpdateChannel, Repository),
+) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let verified = SignedManifest::from_json(&bytes)?.verify_for(&PUBLIC_KEY, channel)?;
+    let verified = SignedManifest::from_json(&bytes)?.verify_in(&PUBLIC_KEY, channel, repository)?;
     if let Some(installer) = installer {
         let data = fs::read(installer).with_context(|| format!("reading {}", installer.display()))?;
         if data.len() as u64 != verified.size() || Sha256::digest(&data).as_slice() != verified.sha256() {
@@ -185,7 +215,7 @@ mod tests {
             b"installer bytes",
             "notes",
             &key,
-            UpdateChannel::Stable,
+            (UpdateChannel::Stable, Repository::Overlan),
         );
         assert_eq!(manifest.size, 15);
         assert!(manifest.url.ends_with("/v1.2.3/Overlan-Setup.exe"));
@@ -202,10 +232,34 @@ mod tests {
             b"installer",
             "",
             &key,
-            UpdateChannel::Nightly,
+            (UpdateChannel::Nightly, Repository::Overlan),
         );
         assert!(m.url.ends_with("/v1.2.3-nightly/Overlan-Setup.exe"));
         assert!(m.verify(&public).is_err());
         assert!(m.verify_for(&public, UpdateChannel::Nightly).is_ok());
+    }
+
+    #[test]
+    fn a_legacy_manifest_names_the_old_repository_and_verifies_only_there() {
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let public = key.verifying_key().to_bytes();
+        for channel in [UpdateChannel::Stable, UpdateChannel::Nightly] {
+            let m = build(
+                Version::new(0, 22, 0),
+                b"installer",
+                "",
+                &key,
+                (channel, Repository::Legacy),
+            );
+            assert!(
+                m.url
+                    .starts_with("https://github.com/Jchnc/overlan-releases/releases/download/v0.22.0")
+            );
+            assert!(m.verify_in(&public, channel, Repository::Legacy).is_ok());
+            assert!(
+                m.verify_for(&public, channel).is_err(),
+                "new apps read their own repository"
+            );
+        }
     }
 }

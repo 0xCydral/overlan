@@ -50,6 +50,8 @@ pub(crate) struct Running {
     querying: bool,
     /// Room queries in a row without an answer.
     misses: u8,
+    /// A Switch game in Ryubing alone: the app keeps its session summary.
+    pub(super) switch: Option<switch::session::Recorder>,
 }
 
 /// Unanswered room queries after which the list of players is dropped.
@@ -91,7 +93,14 @@ impl Running {
             players: Vec::new(),
             querying: false,
             misses: 0,
+            switch: None,
         }
+    }
+
+    /// A Switch game in Ryubing alone, whose summary the app keeps.
+    pub(super) fn with_switch(mut self, recorder: switch::session::Recorder) -> Self {
+        self.switch = Some(recorder);
+        self
     }
 
     /// Closes the game politely, so that it saves; it is ended only when it
@@ -765,6 +774,9 @@ impl App {
                 if running.stopping.is_some() {
                     running.close(Instant::now());
                 }
+                if let (Some(recorder), Some(snapshot)) = (running.switch.as_mut(), self.snapshot.as_ref()) {
+                    recorder.sample(&snapshot.members);
+                }
                 // While a room is open, ask it who has taken a seat.
                 if running.hosting && !running.querying {
                     running.querying = true;
@@ -804,6 +816,9 @@ impl App {
                 },
                 Purpose::SetHosting,
             ));
+        }
+        if let Some(recorder) = running.switch {
+            tasks.push(self.keep_switch_session(recorder));
         }
         let log = self.play_data.as_deref().and_then(log_tail);
         let retry = self.last_start.take();

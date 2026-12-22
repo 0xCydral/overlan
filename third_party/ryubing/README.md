@@ -1,7 +1,7 @@
 # Ryubing for Overlan
 
 Overlan ships [Ryubing](https://git.ryujinx.app/ryubing/ryujinx) (MIT), the
-Switch emulator, with two small additions. When a Switch game's screen is
+Switch emulator, with three small additions. When a Switch game's screen is
 shared, Overlan Play streams Ryubing's picture to the friends and hands
 their controls to Ryubing as players 2 and up, while the host keeps playing
 with their own controller as player 1:
@@ -9,7 +9,9 @@ with their own controller as player 1:
 - **remote controllers**: the friends' buttons and sticks;
 - **frames**: every finished game picture is handed to Overlan Play directly,
   so it does not capture the emulator's window (which costs about a frame in
-  the compositor and needs the window to be on screen).
+  the compositor and needs the window to be on screen);
+- **stats**: a performance line in Ryubing's log every 10 seconds, so a
+  diagnostic report can tell whether the game ran at full speed.
 
 `overlan.patch` is that addition, against Ryubing's `1.4.0` tag (the version
 in `apps/overlan/src/play/catalog.rs`). It only adds code paths that are
@@ -27,6 +29,9 @@ exactly like upstream, data folder (`--root-data-dir`) included.
 | `src/Ryujinx.Common/Overlan/OverlanFrames.cs` | New: the frames' shared-memory block, event and message outbox. |
 | `src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs` | New: blits each presented picture into Overlan Play's slot. |
 | `src/Ryujinx.Graphics.Vulkan/Window.cs` | 14 lines in `Present`: hand the game's picture to the exporter. |
+| `src/Ryujinx.Common/Overlan/OverlanStats.cs` | New: the switch and window length of the stats line. |
+| `src/Ryujinx.HLE/PerformanceStatistics.cs` | Per presented frame, only with the option: a compare and a few additions inside the lock the status bar's counter already takes. The line is written from the timer thread that already runs every 750 ms. |
+| `src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs` | Tells the statistics which frame rate the game asks for (when its swap interval changes). |
 | `src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs`, `VulkanRenderer.cs` | The Win32 external-memory device extensions, only when frames are asked for. |
 
 Options (all given by Overlan Play, never by a person):
@@ -37,6 +42,7 @@ Options (all given by Overlan Play, never by a person):
 - `--overlan-frames <name>`: hand finished pictures to Overlan Play under this
   secret name (see below). Only the Vulkan backend does it; with OpenGL
   Overlan Play keeps capturing the window.
+- `--overlan-stats`: write the performance line described below. No value.
 
 The emulator connects to `127.0.0.1:<port>` (it never listens itself, so no
 other program can drive its controllers), sends `"OLRP"`, version 1, the
@@ -104,6 +110,35 @@ emulator sends *stopped* or something it cannot read. `OVERLAN_PLAY_FRAMES=off`
 `=compare` asks for them but also captures the window to log how much later it
 would have been.
 
+### Stats
+
+With `--overlan-stats` Ryubing writes one Info line to its log (`Logs\` beside
+the executable) every 10 seconds while it runs, so Overlan can read it after
+the game ends:
+
+```
+00:00:53.570 |I| .NET TP Worker Application : Overlan stats: fps=60.0 low=60.0 speed=100% frame_ms=16.7 worst_ms=18.1 fifo=5%
+```
+
+Look for the text `Overlan stats: ` and read the `key=value` pairs after it,
+separated by single spaces; the keys come in this order and new ones, if any,
+are appended. Each line covers the 10 seconds since the previous one (the first
+covers the time since the emulator started counting, about 10 seconds):
+
+| key | meaning |
+|-----|---------|
+| `fps` | game frames presented per second over the window, as the status bar counts them. 0.0 while nothing is presented (start-up, loading, paused). |
+| `low` | the lowest frame rate of any one-second slice in the window; a stall longer than a second shows up here as a value below 1. |
+| `speed` | `fps` against the rate the game asks for (the display rate divided by its swap interval: 60 for most games, 30 for a game limited to 30), as a whole percent. `na` when the game is unlimited. Below 100 % the emulator is too slow. |
+| `frame_ms` | average frame time, `1000 / fps`. |
+| `worst_ms` | the longest gap between two presented frames in the window, a stall that has lasted to the end of the window included. |
+| `fifo` | the GPU FIFO busy percentage of the status bar, whole percent. |
+
+Numbers use `.` as the decimal separator whatever the system language. The
+frame gaps reuse the clock reading `PerformanceStatistics` already takes for
+each presented frame; nothing is allocated and nothing outside the lock the
+status bar's frame counter takes is added to the render path.
+
 ## Building the component
 
 Needs the .NET 10 SDK (see Ryubing's `global.json`).
@@ -127,8 +162,8 @@ with the `publish` folder at the top (Overlan runs `publish/Ryujinx.exe` or
 ```sh
 cd out
 rm publish/libarmeilleure-jitsupport.dylib   # macOS only
-7z a ryujinx-1.4.0-overlan3-win_x64.zip publish          # Windows
-tar -czf ryujinx-1.4.0-overlan3-linux_x64.tar.gz publish # Linux
+7z a ryujinx-1.4.0-overlan4-win_x64.zip publish          # Windows
+tar -czf ryujinx-1.4.0-overlan4-linux_x64.tar.gz publish # Linux
 ```
 
 The Windows archive holds 12 files (about 100 MB unpacked, 37 MB zipped).

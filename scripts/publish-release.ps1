@@ -11,11 +11,13 @@
        (Overlan-Setup.exe and the Linux server and app tarballs).
     4. Signs latest.json with the update signing key (tools/overlan-sign),
        which refuses a key that is not the one compiled into the clients.
-    5. Creates the release in Jchnc/overlan-releases as a draft, uploads
+    5. Creates the release in Jchnc/overlan (this repository) as a draft, uploads
        Overlan-Setup.exe, latest.json, the Linux tarballs and their checksums,
        publishes it, and checks the public latest.json verifies.
 
-    Installed apps pick the release up from latest.json within hours.
+    Installed apps pick the release up from latest.json within hours. Apps of
+    0.21 and earlier read Jchnc/overlan-releases instead: the release that
+    moves them over is published there as well (scripts\publish-bridge.ps1).
 
     -DryRun does everything locally except what is visible outside this PC:
     it bumps the version and puts it back, makes no commit, tag, push or
@@ -71,7 +73,7 @@ param(
     [string]$KeyPath = (Join-Path $env:USERPROFILE '.overlan\update-signing.pem'),
     [string]$ArtifactsDir = '',
     [string]$OutDir = '',
-    [string]$ReleasesRepo = 'Jchnc/overlan-releases',
+    [string]$ReleasesRepo = 'Jchnc/overlan',
     [switch]$Nightly,
     [switch]$Resume,
     [switch]$DryRun
@@ -107,7 +109,7 @@ function Invoke-Git { Run git -C $Root @args }
 if ($Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
     throw "Version must be MAJOR.MINOR.PATCH (for example 0.2.0), not '$Version'."
 }
-if ($ReleasesRepo -cne 'Jchnc/overlan-releases') { throw 'The release repository must match the compiled update feed.' }
+if ($ReleasesRepo -cne 'Jchnc/overlan') { throw 'The release repository must match the compiled update feed.' }
 if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
     throw "The signing key was not found at $KeyPath (pass -KeyPath)."
 }

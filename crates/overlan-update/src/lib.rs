@@ -29,7 +29,7 @@ pub use http::{Client, Rules};
 pub use manifest::{
     MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, MAX_NOTES_BYTES, SignedManifest, VerifiedManifest,
 };
-pub use url::{allowed_host, installer_url, origin};
+pub use url::{Repository, allowed_host, installer_url, origin};
 pub use version::Version;
 
 /// The public half of the update signing key (Ed25519, raw).
@@ -39,8 +39,7 @@ pub const PUBLIC_KEY: [u8; 32] = [
 ];
 
 /// Where the latest signed manifest is published.
-pub const MANIFEST_URL: &str =
-    "https://github.com/Jchnc/overlan-releases/releases/latest/download/latest.json";
+pub const MANIFEST_URL: &str = "https://github.com/Jchnc/overlan/releases/latest/download/latest.json";
 
 /// The file name of the installer in a release.
 pub const INSTALLER_NAME: &str = "Overlan-Setup.exe";
@@ -63,9 +62,7 @@ impl UpdateChannel {
     pub const fn manifest_url(self) -> &'static str {
         match self {
             Self::Stable => MANIFEST_URL,
-            Self::Nightly => {
-                "https://github.com/Jchnc/overlan-releases/releases/download/nightly/latest.json"
-            }
+            Self::Nightly => "https://github.com/Jchnc/overlan/releases/download/nightly/latest.json",
         }
     }
 }

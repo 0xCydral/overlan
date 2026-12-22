@@ -39,7 +39,7 @@ pub const DEFAULT_MEMBER_QUOTA: u64 = 20 * 1024 * 1024;
 /// with everything else, and a network may have 250 members.
 pub const DEFAULT_TOTAL_QUOTA: u64 = 1024 * 1024 * 1024;
 /// How long a report is kept.
-pub const DEFAULT_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
+pub const DEFAULT_RETENTION: Duration = Duration::from_hours(30 * 24);
 /// Uploads being assembled at once, across all members.
 const MAX_ACTIVE: usize = 16;
 /// An upload that got nothing for this long is forgotten.

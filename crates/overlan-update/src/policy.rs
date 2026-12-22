@@ -11,7 +11,7 @@ use crate::Version;
 
 /// How long the virtual adapter must stay quiet before an update is applied
 /// without being asked.
-pub const IDLE_BEFORE_APPLY: Duration = Duration::from_secs(30 * 60);
+pub const IDLE_BEFORE_APPLY: Duration = Duration::from_mins(30);
 
 /// Traffic per minute (both directions) that counts as somebody using the
 /// network. The adapter is never completely silent: Windows announces

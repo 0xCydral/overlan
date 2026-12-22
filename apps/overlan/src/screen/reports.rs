@@ -376,18 +376,24 @@ fn session_lines(out: &mut Gather, session: &overlan_diag::Session) {
     let lang = out.lang;
     out.add(Key::RdMode, session.mode.clone());
     out.add(Key::RdLength, format::span(u64::from(session.secs)));
-    let (median, low, target) = (
-        format!("{:.1}", session.fps_median),
-        format!("{:.1}", session.fps_low1),
-        format!("{:.1}", session.target_fps),
-    );
-    out.add(
-        Key::RdFps,
-        lang.tf(
-            Key::RdFpsValue,
-            &[("median", &median), ("low", &low), ("target", &target)],
-        ),
-    );
+    // A Switch game played on an older Ryubing has no figures.
+    if session.fps_median > 0.0 {
+        let (median, low, target) = (
+            format!("{:.1}", session.fps_median),
+            format!("{:.1}", session.fps_low1),
+            format!("{:.1}", session.target_fps),
+        );
+        out.add(
+            Key::RdFps,
+            lang.tf(
+                Key::RdFpsValue,
+                &[("median", &median), ("low", &low), ("target", &target)],
+            ),
+        );
+    }
+    if session.stalls > 0 {
+        out.add(Key::RdStalls, session.stalls.to_string());
+    }
     for peer in &session.peers {
         out.add(Key::RdPlayer, format!("{}: {}", peer.name, peer_line(lang, peer)));
     }
@@ -407,17 +413,20 @@ fn session_lines(out: &mut Gather, session: &overlan_diag::Session) {
             ),
         );
     }
-    let (underruns, breaks) = (
-        session.audio.underruns.to_string(),
-        session.audio.breaks.to_string(),
-    );
-    out.add(
-        Key::RdAudio,
-        lang.tf(
-            Key::RdAudioValue,
-            &[("underruns", &underruns), ("breaks", &breaks)],
-        ),
-    );
+    // Ryubing plays its own sound: the app has no figures for it.
+    if session.mode != crate::play::switch::session::MODE {
+        let (underruns, breaks) = (
+            session.audio.underruns.to_string(),
+            session.audio.breaks.to_string(),
+        );
+        out.add(
+            Key::RdAudio,
+            lang.tf(
+                Key::RdAudioValue,
+                &[("underruns", &underruns), ("breaks", &breaks)],
+            ),
+        );
+    }
     out.add(Key::RdEncoder, session.encoder.clone().unwrap_or_default());
     out.add(Key::RdDecoder, session.decoder.clone().unwrap_or_default());
     out.add(Key::RdFallbacks, session.fallbacks.join("; "));

@@ -103,10 +103,10 @@ prerelease, verify the signed manifest and upload that same file by hand:
 
 ```powershell
 cargo run --locked -p overlan-sign -- --nightly verify dist\release-0.16.1-nightly\latest.json --installer dist\release-0.16.1-nightly\Overlan-Setup.exe
-gh release upload nightly --repo Jchnc/overlan-releases dist\release-0.16.1-nightly\latest.json --clobber
+gh release upload nightly --repo Jchnc/overlan dist\release-0.16.1-nightly\latest.json --clobber
 ```
 
-The fixed Nightly manifest path in `Jchnc/overlan-releases` is
+The fixed Nightly manifest path in `Jchnc/overlan` is
 `releases/download/nightly/latest.json`. The signed installer path is
 `releases/download/v0.16.1-nightly/Overlan-Setup.exe`. The verifier chooses
 the Ed25519 domain locally: `overlan/update/nightly/1\0` for Nightly,

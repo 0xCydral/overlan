@@ -95,6 +95,8 @@ impl Default for Config {
 
 const TICK: Duration = Duration::from_millis(100);
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(2);
+/// How often the connection to each member is logged while a game is open.
+const CONNECTION_LOG_EVERY: Duration = Duration::from_secs(60);
 const LOCALS_EVERY: Duration = Duration::from_secs(30);
 /// The port of Overlan Play's game rooms (`overlan_lobby::ROOM_PORT`).
 const ROOM_PORT: u16 = 7312;
@@ -278,6 +280,8 @@ pub(crate) struct Service<P: Platform> {
     problem: Option<FailureCode>,
     dirty: bool,
     last_snapshot: Instant,
+    /// When the connection is next written to the log during a game.
+    next_connection_log: Instant,
     generation: u64,
     net_tx: mpsc::Sender<Tagged>,
     /// The lane of events that must not wait behind bulk traffic.
@@ -381,6 +385,7 @@ impl<P: Platform> Service<P> {
             problem: None,
             dirty: true,
             last_snapshot: Instant::now(),
+            next_connection_log: Instant::now() + CONNECTION_LOG_EVERY,
             generation: 0,
             net_tx,
             net_fast_tx,
@@ -870,6 +875,7 @@ impl<P: Platform> Service<P> {
         self.pump();
         self.expire(now);
         self.give_up_on_installer(now);
+        self.log_connection(now);
         self.apply_update_when_idle(now);
         if self.dirty || (self.link.is_some() && now.duration_since(self.last_snapshot) >= SNAPSHOT_EVERY) {
             self.dirty = false;
@@ -877,6 +883,46 @@ impl<P: Platform> Service<P> {
             let snapshot = self.snapshot();
             self.broadcast(&ServiceMessage::Event(ipc::Event::State(Box::new(snapshot))));
         }
+    }
+
+    /// While a game is open, one line a minute with the connection to every
+    /// member online: a report of lag then shows what the connection was
+    /// during the game, not only the moments a path changed.
+    fn log_connection(&mut self, now: Instant) {
+        if now < self.next_connection_log {
+            return;
+        }
+        self.next_connection_log = now + CONNECTION_LOG_EVERY;
+        let Some(link) = self.link.as_ref() else {
+            return;
+        };
+        let peers: Vec<String> = link
+            .engine
+            .peers()
+            .iter()
+            .filter(|peer| peer.info.online)
+            .filter_map(|peer| {
+                let path = match peer.path? {
+                    overlan_core::Path::Direct(_) => "direct",
+                    overlan_core::Path::Relay => "relay",
+                    overlan_core::Path::Shortcut(_) => "shortcut",
+                };
+                let quality = peer.quality;
+                Some(format!(
+                    "node#{} {path} {}ms jitter {}ms loss {}%",
+                    peer.info.node_id.0,
+                    quality.rtt_ms?,
+                    quality.jitter_ms.unwrap_or(0),
+                    quality.loss_pct.unwrap_or(0),
+                ))
+            })
+            .collect();
+        // Listing the programs costs more than the list above: last.
+        if peers.is_empty() || !(self.config.game_open)() {
+            return;
+        }
+        let server_ms = link.engine.server().quality.rtt_ms;
+        info!(?server_ms, peers = %peers.join(", "), "connection during a game");
     }
 
     fn expire(&mut self, now: Instant) {

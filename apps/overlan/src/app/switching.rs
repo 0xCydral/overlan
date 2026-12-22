@@ -21,7 +21,7 @@ use crate::play::library::Game;
 use crate::play::switch::content::{self, UpdateError};
 use crate::play::switch::firmware::FirmwareError;
 use crate::play::switch::keys::KeysError;
-use crate::play::switch::{self, GameError, Missing, Setup, SetupError, ryubing};
+use crate::play::switch::{self, GameError, Missing, Setup, SetupError, ryubing, session};
 use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event};
 
@@ -239,9 +239,12 @@ impl App {
             return self.share_switch(&game, &program, &data);
         }
         tracing::info!(game = %game.title, "starting Ryubing");
-        match ryubing::start(&program, &switch::root(&data), &game.path) {
+        // An earlier build may still serve while the current one downloads.
+        let stats = components::is_installed(&data, Console::Switch);
+        match ryubing::start(&program, &switch::root(&data), &game.path, stats) {
             Ok(child) => {
-                self.running = Some(Running::new(child, game.title));
+                let recorder = session::Recorder::new(game.title.clone(), &program);
+                self.running = Some(Running::new(child, game.title).with_switch(recorder));
                 Task::none()
             }
             Err(error) => {

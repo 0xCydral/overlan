@@ -181,7 +181,7 @@ fn crash_context() -> Report {
 /// The computer: Windows build and graphics cards.
 fn machine() -> Machine {
     Machine {
-        os: os_version(),
+        os: overlan_diag::os_version(),
         gpus: crate::share::encoder::graphics_cards()
             .into_iter()
             .map(|(name, driver)| Gpu {
@@ -191,44 +191,6 @@ fn machine() -> Machine {
             .collect(),
         ..Machine::default()
     }
-}
-
-/// `Windows 10.0.26300`, or the system's name elsewhere.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn os_version() -> String {
-    #[repr(C)]
-    struct VersionInfo {
-        size: u32,
-        major: u32,
-        minor: u32,
-        build: u32,
-        platform: u32,
-        text: [u16; 128],
-    }
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn RtlGetVersion(info: *mut VersionInfo) -> i32;
-    }
-    let mut info = VersionInfo {
-        size: u32::try_from(std::mem::size_of::<VersionInfo>()).unwrap_or(0),
-        major: 0,
-        minor: 0,
-        build: 0,
-        platform: 0,
-        text: [0; 128],
-    };
-    // SAFETY: fills the structure it is given, whose size it is told.
-    if unsafe { RtlGetVersion(&raw mut info) } == 0 {
-        format!("Windows {}.{}.{}", info.major, info.minor, info.build)
-    } else {
-        "Windows".to_owned()
-    }
-}
-
-#[cfg(not(windows))]
-fn os_version() -> String {
-    std::env::consts::OS.to_owned()
 }
 
 /// A test hook: `OVERLAN_PLAY_TEST_CRASH=<seconds>:<access|panic>` makes the
@@ -451,6 +413,7 @@ impl Recorder {
             encoder: insight.hosting.as_ref().and_then(|h| h.encoder.clone()),
             decoder: insight.watching.as_ref().and_then(|w| w.decoder.clone()),
             fallbacks,
+            stalls: 0,
         });
         report
     }

@@ -293,7 +293,7 @@ cmd_set_address() {
 }
 
 # The latest server release, published with every Overlan release.
-RELEASES=https://github.com/Jchnc/overlan-releases/releases/latest/download
+RELEASES=https://github.com/Jchnc/overlan/releases/latest/download
 
 # The release built for this machine: installing another architecture's
 # binary would leave the server unable to start.

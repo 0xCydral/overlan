@@ -61,7 +61,8 @@ from.
    signature made for anything else can never validate as a manifest.
 3. Even a correctly signed manifest is refused unless: the version is a strict
    `MAJOR.MINOR.PATCH`; the URL is exactly
-   `https://github.com/Jchnc/overlan-releases/releases/download/v<version>/<file>.exe`
+   `https://github.com/Jchnc/overlan/releases/download/v<version>/<file>.exe`
+   (0.21 and earlier: `Jchnc/overlan-releases`)
    for the same version; the hash is 64 lowercase hex digits; the size is at most
    64 MiB; the notes are at most 4 KiB.
 4. The release must be strictly newer than the installed version: an old signed

@@ -172,6 +172,9 @@ pub(crate) enum Message {
     RequestTimedOut(u64),
     /// A queued report was read from disk, ready to hand to the service.
     ReportRead(overlan_diag::Entry, Result<overlan_ipc::ReportUpload, String>),
+    /// A report put together off the UI thread, for the queue; `true` when
+    /// the member asked for it (they are told it is queued).
+    QueueReport(Box<overlan_diag::Report>, bool),
     /// The folder for a saved report was picked (or the dialog closed).
     ReportFolder(Option<PathBuf>, String, String, Vec<u8>),
     /// The one-time notice about diagnostics was read; `true` turns them off.
@@ -457,6 +460,7 @@ impl App {
                 | Message::PlayTick
                 | Message::RoomMembers(..)
                 | Message::ReportTick
+                | Message::QueueReport(..)
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
@@ -528,6 +532,7 @@ impl App {
             Message::RoomChecked(open) => self.room_checked(open),
             Message::ReportTick => self.report_tick(),
             Message::ReportRead(entry, read) => self.report_read(&entry, read),
+            Message::QueueReport(report, asked) => self.queue_report(&report, asked),
             Message::ReportFolder(folder, id, json, dump) => self.write_report(folder, &id, &json, &dump),
             Message::DiagnosticsNotice(off) => {
                 self.prefs.diagnostics_noticed = true;
