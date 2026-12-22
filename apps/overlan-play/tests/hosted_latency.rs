@@ -647,6 +647,21 @@ fn a_viewer_back_from_a_drop_never_shares_a_controller() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_program_faster_than_the_screen_is_thinned_out() -> Result<()> {
+    let mut d = Desk::new()?;
+    let start = Instant::now();
+    for i in 0..=130 {
+        d.host.saw_picture(start + Duration::from_micros(8_333) * i);
+    }
+    for _ in 0..120 {
+        d.host.send_media(Some((&picture(1), 1.0)), 48000.0, &[])?;
+    }
+    let sent = d.host.insight().hosting.map_or(0, |h| h.pictures);
+    assert!((55..=65).contains(&sent), "{sent} of 120 pictures sent");
+    Ok(())
+}
+
 /// A picture of a full-size Switch share that takes `delay` to encode.
 fn hd(delay: Duration) -> Frame {
     Frame {

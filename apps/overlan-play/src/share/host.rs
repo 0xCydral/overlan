@@ -169,6 +169,9 @@ pub(crate) struct ShareHost {
     /// The speed of the game the pictures come from (pictures a second; 0:
     /// not known), to send no more than a screen can show.
     source_fps: f64,
+    /// Pictures a shared program showed, and since when (see
+    /// [`ShareHost::saw_picture`]).
+    source_seen: Option<(u32, Instant)>,
     audio: adpcm::Encoder,
     audio_seq: u32,
     /// Opus sound, for the viewers that can play it (none: it was not
@@ -376,6 +379,7 @@ impl ShareHost {
             frame: 0,
             shown: 0,
             source_fps: 0.0,
+            source_seen: None,
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
             opus: new_opus(),
@@ -629,6 +633,20 @@ impl ShareHost {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn wants_key(&self) -> bool {
         self.streams.iter().any(|s| s.key) && !self.viewers.is_empty()
+    }
+
+    /// The shared program showed a new picture: how many come a second tells how
+    /// many of them to send (see [`thin_by`]). A core says its speed itself.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn saw_picture(&mut self, now: Instant) {
+        let (seen, since) = self.source_seen.get_or_insert((0, now));
+        let elapsed = now.duration_since(*since);
+        if elapsed >= Duration::from_secs(1) {
+            self.source_fps = f64::from(*seen) / elapsed.as_secs_f64();
+            self.source_seen = Some((1, now));
+        } else {
+            *seen += 1;
+        }
     }
 
     /// Every viewer's controls by player number, about to be played.

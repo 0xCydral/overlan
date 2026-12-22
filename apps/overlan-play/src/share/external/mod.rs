@@ -196,6 +196,7 @@ mod host {
             )) = captured
             {
                 speed.captured(copy, via, age, fork);
+                share.saw_picture(arrived);
                 new = Some(arrived);
                 last = Some((frame, Instant::now()));
             } else if share.wants_key()
