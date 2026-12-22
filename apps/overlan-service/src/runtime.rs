@@ -176,7 +176,15 @@ struct AdapterState {
     failures: u32,
     /// When to try again after a failure.
     retry_at: Option<Instant>,
+    /// Failed network configurations of the open adapter in a row.
+    configure_failures: u32,
+    /// When to configure it again after a failure.
+    configure_at: Option<Instant>,
 }
+
+/// How often a failing network configuration is tried before it is left to
+/// the user (a firewall that is turned off fails every time).
+const CONFIGURE_ATTEMPTS: u32 = 5;
 
 /// Wait before retrying the adapter after `failures` failed attempts:
 /// 5 s, doubling, at most a minute.
@@ -682,6 +690,19 @@ impl<P: Platform> Service<P> {
         });
     }
 
+    /// Repeats a network configuration that failed, when it is time.
+    fn configure_again(&mut self, now: Instant) {
+        if let Some(link) = self.link.as_mut()
+            && link.adapter.configure_at.is_some_and(|at| now >= at)
+        {
+            link.adapter.configure_at = None;
+            let generation = link.generation;
+            if let Some(interface) = link.tun.as_ref().map(|t| t.interface.clone()) {
+                self.configure(generation, interface);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ inputs
 
     fn on_net(&mut self, tagged: Tagged) {
@@ -724,6 +745,8 @@ impl<P: Platform> Service<P> {
                 if link.adapter.target == Some((tun.address, tun.prefix_len)) {
                     info!(name = %tun.interface.name, address = %tun.address, "virtual adapter ready");
                     link.adapter.failures = 0;
+                    link.adapter.configure_failures = 0;
+                    link.adapter.configure_at = None;
                     let generation = link.generation;
                     let interface = tun.interface.clone();
                     link.tun = Some(*tun);
@@ -753,9 +776,18 @@ impl<P: Platform> Service<P> {
                     warn!("network configuration: {warning}");
                 }
                 info!("network configuration applied");
+                link.adapter.configure_failures = 0;
+                link.adapter.configure_at = None;
+                if link.tun.is_some() && self.problem == Some(FailureCode::AdapterFailed) {
+                    self.problem = None;
+                    self.dirty = true;
+                }
             }
             NetEvent::Configured(Err(e)) => {
                 warn!("network configuration failed: {e}");
+                link.adapter.configure_failures += 1;
+                link.adapter.configure_at = (link.adapter.configure_failures < CONFIGURE_ATTEMPTS)
+                    .then(|| now + adapter_retry_delay(link.adapter.configure_failures));
                 self.problem = Some(FailureCode::AdapterFailed);
                 self.dirty = true;
             }
@@ -787,6 +819,7 @@ impl<P: Platform> Service<P> {
         }) {
             self.open_adapter();
         }
+        self.configure_again(now);
         self.tick_reports(now);
         self.pump();
         self.expire(now);
