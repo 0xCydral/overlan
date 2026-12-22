@@ -32,7 +32,9 @@ game's number of players (`--players`, see "Players per game" below), every gues
 connection open, and the host's game shows who is in. The host presses
 Start (Enter) to begin, or the game begins by itself once the room is full.
 Nobody has run a frame until then, so every PC starts the same. A guest who
-leaves frees the seat; a host who leaves closes the room (guests are told).
+leaves frees the seat; a host who leaves closes the room (guests are told, with
+`End`). In a game that can go on from a state, a guest whose connection only
+drops takes a seat again by itself, as during the game, and sends its save again.
 
 Seat connections carry `overlan_lobby::Notice`s as JSON lines: `alive`
 (both ways, every 2 s; 10 s of silence means gone), `roster`, `save` (a
