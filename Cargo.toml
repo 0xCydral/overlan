@@ -7,7 +7,7 @@ exclude = ["crates/overlan-compat/v0.13.0", "crates/overlan-compat/v0.14.0", "th
 [workspace.package]
 version = "0.21.0"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.90"
 authors = ["Jean Christopher"]
 license = "LicenseRef-Proprietary"
 publish = false
