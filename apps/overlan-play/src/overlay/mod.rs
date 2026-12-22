@@ -1196,12 +1196,12 @@ impl Painter<'_> {
         } else {
             0
         };
-        let row = self.px(40.0).min(fit(note_h)).max(self.px(22.0));
+        let row = self.px(40.0).min(fit(note_h)).max(self.px(15.0));
         let width = self.px(420.0).min(w - self.px(24.0));
         let height = self.px(84.0) + row * items + note_h + self.px(36.0);
         let rect = Rect {
             x: (w - width) / 2,
-            y: (h - height) / 2,
+            y: ((h - height) / 2).max(0),
             w: width,
             h: height,
         };

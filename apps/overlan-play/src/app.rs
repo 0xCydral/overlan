@@ -535,8 +535,9 @@ impl App {
             .min(MAX_INITIAL_WIDTH / width)
             .min(MAX_INITIAL_HEIGHT / height)
             .max(1.0);
-        // Never smaller than the overlay's panels need.
-        let min = LogicalSize::new(width.max(480.0), height.max(360.0));
+        // Never smaller than the overlay's panels need (the smallest size its
+        // snapshots draw).
+        let min = LogicalSize::new(width.max(480.0), height.max(432.0));
         let attributes = OsWindow::default_attributes()
             .with_title(title(&self.game, &self.session.status()))
             .with_visible(!self.hidden)
