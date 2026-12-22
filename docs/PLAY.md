@@ -234,7 +234,11 @@ viewer's reported loss). A piece still missing is asked for again (NACK,
 up to 4 times, from the host's last 120 frames) until roughly two and a half
 round trips have passed; only then does the viewer skip to a key frame
 (at once after more than 30 frames missing in a row, a dropped connection,
-whose old pictures are not worth showing).
+whose old pictures are not worth showing). A key or recovery frame that the
+viewer waits for is asked for piece by piece too, and another key frame only if
+the copies do not come within a round trip. The last frame before the screen
+stands still has nothing after it to show a loss: its pieces are asked for once
+none came for 40 ms.
 Pictures are decoded on a receiving thread and handed to the window as they
 come, and the sound goes straight from that thread into the sound queue; a lost
 Opus datagram is made up by the next one, longer bursts by Opus itself, and a lost ADPCM block by repeating

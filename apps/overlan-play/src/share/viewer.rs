@@ -39,7 +39,9 @@ const TRY_AGAIN_EVERY: Duration = Duration::from_millis(500);
 /// Announce ourselves this often (keeps the host's seat and NAT mapping).
 const HELLO_EVERY: Duration = Duration::from_secs(1);
 /// Ask for a key frame at most this often.
-const KEY_REQUEST_EVERY: Duration = Duration::from_millis(300);
+/// Hosts drop a request that comes within 300 ms of the last key frame: a
+/// little over that, or every second request goes unanswered.
+const KEY_REQUEST_EVERY: Duration = Duration::from_millis(350);
 /// Repeat an offer this often while the host has not confirmed the seat.
 const OFFER_RETRY: Duration = Duration::from_millis(100);
 /// No picture for this long: the connection is shaky.
@@ -1390,8 +1392,15 @@ impl Receiver {
         if let Some(newest) = requests.recover {
             self.ask_to_recover(newest, now);
         }
-        self.keep_recovering(now);
-        if requests.key || ((self.repair.needs_key() || self.broken) && self.key_request_due(now)) {
+        // The pieces a picture to start from still needs were just asked for:
+        // another one is asked for only if they do not come.
+        let copies_due = self.repair.copies_due(now, retry);
+        if !copies_due {
+            self.keep_recovering(now);
+        }
+        if requests.key
+            || (((self.repair.needs_key() && !copies_due) || self.broken) && self.key_request_due(now))
+        {
             self.request_key(now);
         }
         self.repeat_mark(now);
@@ -1968,5 +1977,60 @@ mod tests {
         delays.add(wall.wrapping_sub(60), now);
         let queued = delays.queued();
         assert!((45..=60).contains(&queued), "{queued}");
+    }
+
+    /// The receiving side alone, and its host's socket.
+    fn receiver() -> Result<(Receiver, UdpSocket)> {
+        let host = UdpSocket::bind(("127.0.0.1", 0))?;
+        host.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let socket = Udp::new(UdpSocket::bind(("127.0.0.1", 0))?);
+        let receiver = Receiver::new(
+            socket,
+            host.local_addr()?,
+            ViewerDecoder::new()?,
+            Some(opus::Receiver::new()?),
+            Arc::default(),
+            0,
+        );
+        Ok((receiver, host))
+    }
+
+    /// The next packet the host gets that `pick` takes.
+    fn heard<T>(host: &UdpSocket, pick: impl Fn(Packet<'_>) -> Option<T>) -> Option<T> {
+        let mut bytes = [0; 2048];
+        while let Ok(n) = host.recv(&mut bytes) {
+            if let Some(found) = Packet::decode(&bytes[..n]).and_then(&pick) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_rest_of_a_key_picture_is_asked_for_before_another_one() -> Result<()> {
+        let (mut receiver, host) = receiver()?;
+        let picture = wire::Picture {
+            width: 64,
+            height: 64,
+            aspect_milli: 1000,
+        };
+        let key = wire::fragments(1, wire::Kind::key(true), picture, 0, &[1; 4000], 1);
+        let next = wire::fragments(2, wire::Kind::key(false), picture, 0, &[1; 100], 0);
+        for datagram in key.iter().skip(2).chain(&next) {
+            receiver.handle(datagram);
+        }
+        let now = Instant::now() + Duration::from_millis(10);
+        receiver.last_key_request = now.checked_sub(Duration::from_secs(1));
+        receiver.housekeeping(now);
+        let asked = heard(&host, |packet| match packet {
+            Packet::Nack { frame, missing } => Some((frame, missing)),
+            Packet::KeyRequest => Some((0, Vec::new())),
+            _ => None,
+        });
+        assert_eq!(asked, Some((1, vec![0, 1])));
+        // No copy within a round trip: another key picture after all.
+        receiver.housekeeping(now + Duration::from_millis(200));
+        assert!(heard(&host, |p| (p == Packet::KeyRequest).then_some(())).is_some());
+        Ok(())
     }
 }

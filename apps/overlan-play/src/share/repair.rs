@@ -11,6 +11,12 @@ use super::wire::{self, Fragment, Picture};
 /// A frame kept around this long after newer frames started arriving is
 /// asked for again; at most this many times.
 const MAX_NACKS: u32 = 4;
+/// The newest frame's missing pieces are lost, not on their way, when none
+/// came for this long: well over the pauses inside one picture.
+const STALLED: Duration = Duration::from_millis(40);
+/// The newest frame is asked for again no sooner than this: a link that
+/// broke off for a moment must not use up every request meanwhile.
+const STALLED_RETRY: Duration = Duration::from_millis(250);
 /// Frames held at most while waiting for a repair.
 const MAX_HELD: usize = 90;
 /// Frames older than this behind the newest are forgotten.
@@ -48,13 +54,15 @@ struct Partial {
     pieces: Vec<Option<Vec<u8>>>,
     /// Data fragments that arrived the first time (not sent again).
     arrived: usize,
+    /// When the last new piece came.
+    heard: Instant,
     /// When the last request for it went out, and how many did.
     nacked: Option<Instant>,
     nacks: u32,
 }
 
 impl Partial {
-    fn new(fragment: &Fragment) -> Self {
+    fn new(fragment: &Fragment, now: Instant) -> Self {
         let count = usize::from(fragment.count);
         let parity = usize::from(fragment.parity);
         Self {
@@ -69,6 +77,7 @@ impl Partial {
             size: fragment.size as usize,
             pieces: vec![None; count + parity],
             arrived: 0,
+            heard: now,
             nacked: None,
             nacks: 0,
         }
@@ -76,6 +85,16 @@ impl Partial {
 
     fn complete(&self) -> bool {
         self.count > 0 && self.pieces[..self.count].iter().all(Option::is_some)
+    }
+
+    /// The request for its missing pieces, when one is due.
+    fn ask(&mut self, frame: u32, now: Instant, retry: Duration) -> Option<(u32, Vec<u16>)> {
+        if self.nacks >= MAX_NACKS || self.nacked.is_some_and(|t| now.duration_since(t) < retry) {
+            return None;
+        }
+        self.nacked = Some(now);
+        self.nacks += 1;
+        Some((frame, self.missing()))
     }
 
     fn missing(&self) -> Vec<u16> {
@@ -170,11 +189,14 @@ impl Repair {
             }
             self.newest = Some((frame, now));
         }
-        let partial = self.frames.entry(frame).or_insert_with(|| Partial::new(fragment));
+        let partial = self
+            .frames
+            .entry(frame)
+            .or_insert_with(|| Partial::new(fragment, now));
         if partial.count == 0 {
             // Asked for before any piece arrived: now its shape is known.
             let (nacked, nacks) = (partial.nacked, partial.nacks);
-            *partial = Partial::new(fragment);
+            *partial = Partial::new(fragment, now);
             partial.nacked = nacked;
             partial.nacks = nacks;
         }
@@ -193,6 +215,7 @@ impl Repair {
             return;
         }
         partial.pieces[index] = Some(data.to_vec());
+        partial.heard = now;
         if !fragment.resent && index < partial.count {
             partial.arrived += 1;
             self.counts.received += 1;
@@ -329,8 +352,23 @@ impl Repair {
     /// before asking again (about a round trip), `patience` how long a frame
     /// may be overdue before giving up on it.
     pub(crate) fn requests(&mut self, now: Instant, retry: Duration, patience: Duration) -> Requests {
+        // Frames before the newest are missing pieces only if nothing
+        // newer is on its way for them (fragments travel in order; a little
+        // grace for the network shuffling them).
+        let grace = Duration::from_millis(3);
         let mut requests = Requests::default();
-        let (Some(next), Some((newest, newest_at))) = (self.next, self.newest) else {
+        let Some((newest, newest_at)) = self.newest else {
+            return requests;
+        };
+        let Some(next) = self.next else {
+            // The picture to start from is here in part: its missing pieces
+            // are a round trip away, another one is a whole picture more.
+            if let Some((frame, partial)) = self.awaited()
+                && (partial.heard + STALLED <= now || (frame < newest && newest_at + grace <= now))
+                && let Some(partial) = self.frames.get_mut(&frame)
+            {
+                requests.nacks.extend(partial.ask(frame, now, retry));
+            }
             return requests;
         };
         let span = newest.wrapping_sub(next);
@@ -360,23 +398,12 @@ impl Repair {
             }
             return requests;
         }
-        // Frames before the newest are missing pieces only if nothing
-        // newer is on its way for them (fragments travel in order; a little
-        // grace for the network shuffling them).
-        let grace = Duration::from_millis(3);
         for frame in (next..newest).step_by(self.stride() as usize) {
-            let partial = self.frames.get_mut(&frame);
-            let due = |nacked: Option<Instant>| nacked.is_none_or(|t| now.duration_since(t) >= retry);
-            match partial {
+            match self.frames.get_mut(&frame) {
                 Some(partial) if partial.complete() => {}
                 Some(partial) => {
-                    if partial.nacks < MAX_NACKS
-                        && due(partial.nacked)
-                        && now.duration_since(newest_at) >= grace
-                    {
-                        partial.nacked = Some(now);
-                        partial.nacks += 1;
-                        requests.nacks.push((frame, partial.missing()));
+                    if now.duration_since(newest_at) >= grace {
+                        requests.nacks.extend(partial.ask(frame, now, retry));
                     }
                 }
                 None => {
@@ -398,14 +425,11 @@ impl Repair {
                             size: 0,
                             pieces: Vec::new(),
                             arrived: 0,
+                            heard: now,
                             nacked: None,
                             nacks: 0,
                         });
-                        if partial.nacks < MAX_NACKS && due(partial.nacked) {
-                            partial.nacked = Some(now);
-                            partial.nacks += 1;
-                            requests.nacks.push((frame, Vec::new()));
-                        }
+                        requests.nacks.extend(partial.ask(frame, now, retry));
                     }
                 }
             }
@@ -413,7 +437,43 @@ impl Repair {
                 break;
             }
         }
+        // A screen that stands still sends nothing after its last picture:
+        // that one's pieces are missed when they stop coming.
+        if let Some(partial) = self.frames.get_mut(&newest)
+            && newest >= next
+            && partial.count > 0
+            && !partial.complete()
+            && partial.heard + STALLED <= now
+        {
+            let retry = retry.max(STALLED_RETRY);
+            requests.nacks.extend(partial.ask(newest, now, retry));
+            if partial.nacks >= MAX_NACKS && partial.nacked.is_some_and(|t| t + retry <= now) {
+                self.overdue.get_or_insert(now);
+            }
+        }
         requests
+    }
+
+    /// While a picture to start from is awaited: the newest one that is here
+    /// in part.
+    fn awaited(&self) -> Option<(u32, &Partial)> {
+        if self.next.is_some() {
+            return None;
+        }
+        let recovery = self.resume == Resume::Recovery;
+        self.frames
+            .iter()
+            .rev()
+            .find(|(_, p)| p.count > 0 && !p.complete() && (p.key || (recovery && p.recovery)))
+            .map(|(&frame, p)| (frame, p))
+    }
+
+    /// Whether the picture to start from was just asked for piece by piece
+    /// and its copies may still come (`retry`: about a round trip). A host
+    /// may refuse to send copies, so only the first request is waited for.
+    pub(crate) fn copies_due(&self, now: Instant, retry: Duration) -> bool {
+        self.awaited()
+            .is_some_and(|(_, p)| p.nacks == 1 && p.nacked.is_some_and(|t| now.duration_since(t) < retry))
     }
 
     /// Drops everything until the next key frame, or (`recoverable`) the next
@@ -719,5 +779,101 @@ mod tests {
         assert!(asked.key);
         assert_eq!(asked.nacks, Vec::<(u32, Vec<u16>)>::new());
         assert!(repair.needs_key());
+    }
+
+    /// `pieces` without the first `lost` data fragments, and those.
+    fn without(mut pieces: Vec<(Fragment, Vec<u8>)>, lost: usize) -> [Vec<(Fragment, Vec<u8>)>; 2] {
+        let arrived = pieces.split_off(lost);
+        for (f, _) in &mut pieces {
+            f.resent = true;
+        }
+        [arrived, pieces]
+    }
+
+    #[test]
+    fn a_key_picture_being_waited_for_is_asked_for_piece_by_piece() {
+        let start = Instant::now();
+        let (retry, patience) = (Duration::from_millis(200), Duration::from_millis(300));
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut repair = Repair::default();
+        let (key, pieces) = frame(1, true, 4000, 1);
+        let [arrived, lost] = without(pieces, 2);
+        feed(&mut repair, &arrived, start);
+        assert!(repair.pop(start).is_none());
+        // The rest of it may still be on its way.
+        assert_eq!(repair.requests(at(10), retry, patience), Requests::default());
+        // A piece of the next picture: what is missing now is lost.
+        feed(&mut repair, &frame_of(2, Kind::key(false)), at(16));
+        let asked = repair.requests(at(20), retry, patience);
+        assert_eq!(asked.nacks, vec![(1, vec![0, 1])]);
+        assert_eq!(repair.requests(at(60), retry, patience), Requests::default());
+        feed(&mut repair, &lost, at(200));
+        assert_eq!(repair.pop(at(200)).map(|a| a.bitstream), Some(key));
+        assert_eq!(repair.pop(at(200)).map(|a| a.frame), Some(2));
+    }
+
+    #[test]
+    fn a_recovery_being_waited_for_is_asked_for_piece_by_piece() {
+        let start = Instant::now();
+        let (retry, patience) = (Duration::from_millis(40), Duration::from_millis(100));
+        let mut repair = Repair::default();
+        repair.set_recoverable(true);
+        feed(&mut repair, &frame_of(1, Kind::key(true)), start);
+        assert!(repair.pop(start).is_some());
+        feed(&mut repair, &frame_of(3, Kind::key(false)), start);
+        assert!(repair.pop(start).is_none());
+        let late = start + patience + Duration::from_millis(1);
+        assert_eq!(repair.requests(late, retry, patience).recover, Some(3));
+        let recovery = Kind {
+            recovery: true,
+            ..Kind::key(false)
+        };
+        let pieces = split(&fragments(4, recovery, PICTURE, 1, &[7; 4000], 1));
+        let [arrived, lost] = without(pieces, 2);
+        feed(&mut repair, &arrived, late);
+        feed(&mut repair, &frame_of(5, Kind::key(false)), late);
+        let asked = repair.requests(late + Duration::from_millis(4), retry, patience);
+        assert_eq!(asked.nacks, vec![(4, vec![0, 1])]);
+        feed(&mut repair, &lost, late);
+        assert_eq!(repair.pop(late).map(|a| a.frame), Some(4));
+    }
+
+    #[test]
+    fn the_last_picture_before_a_still_screen_is_repaired() {
+        let start = Instant::now();
+        let (retry, patience) = (Duration::from_millis(15), Duration::from_millis(100));
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut repair = Repair::default();
+        feed(&mut repair, &frame_of(1, Kind::key(true)), start);
+        assert!(repair.pop(start).is_some());
+        let (picture, pieces) = frame(2, false, 4000, 1);
+        let [arrived, lost] = without(pieces, 2);
+        feed(&mut repair, &arrived, start);
+        assert!(repair.pop(start).is_none());
+        assert_eq!(repair.requests(at(20), retry, patience), Requests::default());
+        // Nothing comes after it.
+        let asked = repair.requests(at(50), retry, patience);
+        assert_eq!(asked.nacks, vec![(2, vec![0, 1])]);
+        // A short break of the link must not use up every request at once.
+        assert_eq!(repair.requests(at(100), retry, patience), Requests::default());
+        feed(&mut repair, &lost, at(120));
+        assert_eq!(repair.pop(at(120)).map(|a| a.bitstream), Some(picture));
+
+        // When no copy ever comes, a key picture is asked for in the end.
+        let (_, pieces) = frame(3, false, 4000, 1);
+        let [arrived, _] = without(pieces, 2);
+        feed(&mut repair, &arrived, at(200));
+        let mut nacks = 0;
+        let mut key = None;
+        for ms in (200..3000).step_by(4) {
+            assert!(repair.pop(at(ms)).is_none());
+            let asked = repair.requests(at(ms), retry, patience);
+            nacks += asked.nacks.len();
+            if asked.key {
+                key.get_or_insert(ms);
+            }
+        }
+        assert_eq!(nacks, MAX_NACKS as usize);
+        assert!(key.is_some_and(|ms| ms < 2000), "{key:?}");
     }
 }
