@@ -190,7 +190,7 @@ impl Drop for Helpers {
 
 #[cfg(windows)]
 #[allow(unsafe_code)] // Windows APIs
-mod job {
+pub(super) mod job {
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
 
@@ -204,14 +204,14 @@ mod job {
     /// A job object whose processes Windows ends once its last handle closes:
     /// only the host holds it, so they end with the host however it ends.
     #[derive(Debug)]
-    pub(super) struct Job(HANDLE);
+    pub(crate) struct Job(HANDLE);
 
     // SAFETY: the handle is owned by this value alone and job object handles
     // may be used from any thread.
     unsafe impl Send for Job {}
 
     impl Job {
-        pub(super) fn new() -> Option<Self> {
+        pub(crate) fn new() -> Option<Self> {
             // SAFETY: plain Win32 calls on a handle this function owns; the
             // information block outlives the call that reads it.
             unsafe {
@@ -231,11 +231,11 @@ mod job {
         }
 
         /// Puts `child` in the job.
-        pub(super) fn adopt(&self, child: &Child) {
+        pub(crate) fn adopt(&self, child: &Child) {
             // SAFETY: both handles are valid for the duration of the call.
             let result = unsafe { AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle())) };
             if let Err(error) = result {
-                tracing::warn!(%error, "a screen helper may outlive a crash of the host");
+                tracing::warn!(%error, "a program started here may outlive a crash of the host");
             }
         }
     }

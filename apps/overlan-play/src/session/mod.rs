@@ -21,6 +21,8 @@ use crate::share::{ShareHost, ShareViewer};
 
 pub(crate) use self::helper::Helper;
 pub(crate) use self::helpers::Helpers;
+#[cfg(windows)]
+pub(crate) use self::helpers::job::Job;
 pub(crate) use self::lan::Lan;
 pub(crate) use self::link::Link;
 pub(crate) use self::lobby::Lobby;

@@ -224,7 +224,7 @@ impl App {
             let problem = switch_problem(self.lang, &error, &game);
             return self.show_problem(problem);
         }
-        if self.running.is_some() {
+        if self.game_open() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
         let (Some(data), Some(program)) = (

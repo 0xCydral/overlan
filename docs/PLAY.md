@@ -440,11 +440,23 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   fingerprinted.
 - **Create game** starts the player with `--host` and announces the room as
   this member "hosting" the game on port 7312 (the existing presence; no
-  protocol change). The announcement is withdrawn when the player closes (or,
-  after a crash of the app, at its next start).
+  protocol change). The announcement is withdrawn when the player closes. A
+  room announced while the app runs no game (the app was closed and opened
+  again, or the service was away when the game ended) is asked every second
+  whether it still answers: while it does, it stays announced and no second
+  game starts; after three silences it is withdrawn. With no app open, the
+  service looks at port 7312 every 30 s and withdraws after three misses.
+- **Close game** asks first, because the player saves as it closes: `WM_CLOSE`
+  to its windows on Windows, `SIGTERM` elsewhere. The process is ended only
+  if it is still there after 5 s. A player that shares Ryubing's screen has no
+  window: the app writes `close` to its input, and it closes Ryubing's window,
+  waits up to 4 s and ends with it. Whatever else ends that player takes
+  Ryubing along (a job object), so Ryubing is never left running alone.
 - **Join** (Play tab, or the member's details) looks into the room, finds the
   local copy by size and fingerprint, installs the console if needed and
-  starts the player with `--join`. Problems become plain messages: no copy of
+  starts the player with `--join`. A room that does not answer is asked again
+  for 8 s while the member still announces it: the announcement comes a little
+  before the room opens. Problems become plain messages: no copy of
   that game, room full, game already started, game gone, different version.
   The player's exit code says why it stopped (10 full, 11 different game,
   12 different core, 13 different version, 14 started, 15 unreachable).

@@ -25,7 +25,7 @@ use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::tooltip::{Position, tip};
 
 use super::{
-    Msg, Setup, Sort, State, View, badge, drop_zone, has_room, import_card, megabytes, mode_mark,
+    Msg, Setup, Sort, State, View, badge, busy_note, drop_zone, has_room, import_card, megabytes, mode_mark,
     players_long, readiness,
 };
 use crate::i18n::{Key, Lang};
@@ -303,11 +303,14 @@ fn rooms<'a>(
         .align_y(Alignment::Center);
         list = list.push(list_row(line).height(54.0).divider(position + 1 < count).view());
     }
-    Some(
-        column![section_title(lang.t(Key::PlayRooms)), table_frame(list)]
-            .spacing(12)
-            .into(),
-    )
+    let mut block = column![section_title(lang.t(Key::PlayRooms)), table_frame(list)].spacing(12);
+    // Why the buttons are off.
+    if setup.running.is_some()
+        && let Some(note) = busy_note(lang, setup)
+    {
+        block = block.push(note);
+    }
+    Some(block.into())
 }
 
 /// A friend's initial in a small circle. Not `overlan_ui::widget::avatar`: its
