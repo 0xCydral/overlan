@@ -144,7 +144,8 @@ Installed apps update themselves; members do nothing.
   looks right away.
 - A newer release is downloaded and checked in the background (signature of
   the release list, then the installer's size and SHA-256; see
-  [SECURITY.md](SECURITY.md)). The app then shows *"Overlan X is ready — Update
+  [SECURITY.md](SECURITY.md)); while a game is open the download waits, unless
+  the member asked for the check. The app then shows *"Overlan X is ready — Update
   now"*.
 - It is installed when the member presses **Update now**, or by itself when the
   service starts with a downloaded update waiting (typically after a reboot),
@@ -152,7 +153,9 @@ Installed apps update themselves; members do nothing.
   no game is open on this PC. Other members being online does not hold it back.
   A join in progress is never interrupted.
 - Installing closes the app, replaces the service (the connection drops for a
-  few seconds) and opens the app again. Membership and settings are kept.
+  few seconds) and opens the app again. Membership and settings are kept. If
+  the installer fails before that, the app opens again within five minutes and
+  the reason is in `setup.log`.
 - The log shows every step: `%ProgramData%\Overlan\logs\service.log` (lines
   about "update" and "installer") and, for the installer itself,
   `setup.log` next to it. Downloads wait in `%ProgramData%\Overlan\updates`

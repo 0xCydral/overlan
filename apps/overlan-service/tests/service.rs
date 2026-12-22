@@ -42,6 +42,8 @@ struct MemoryPlatform {
     /// Creating the adapter fails this many more times (like Windows right
     /// after an update, while the previous adapter is still being removed).
     failures_left: Arc<Mutex<u32>>,
+    /// Configuring the network fails this many more times.
+    configure_failures_left: Arc<Mutex<u32>>,
     /// How long each creation takes.
     delay: Duration,
 }
@@ -82,6 +84,11 @@ impl Platform for MemoryPlatform {
     }
 
     fn configure(&self, _interface: Interface) -> Result<Vec<String>, String> {
+        let mut left = self.configure_failures_left.lock().map_err(|e| e.to_string())?;
+        if *left > 0 {
+            *left -= 1;
+            return Err("the firewall service is not ready".to_owned());
+        }
         Ok(Vec::new())
     }
 }
@@ -370,6 +377,7 @@ fn update_setup(channel: overlan_ipc::UpdateChannel) -> (UpdateSetup, Arc<Instal
         check_every: Duration::from_secs(3600),
         retry_after: Duration::from_secs(3600),
         reopen_delay: Duration::from_secs(1),
+        installer_limit: Duration::from_secs(3600),
     };
     (setup, installers)
 }
@@ -457,6 +465,73 @@ async fn an_update_is_found_downloaded_and_installed_on_request() {
     let again = device.request(RequestKind::ApplyUpdate).await;
     assert!(matches!(again, Response::Error(ref f) if f.code == FailureCode::Busy));
     device.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installer_that_never_stops_the_service_does_not_block_updates() {
+    let (mut setup, installers) = update_setup(overlan_ipc::UpdateChannel::Stable);
+    setup.installer_limit = Duration::from_secs(1);
+    let mut device = start_device_with(Some(setup)).await;
+    device.request(RequestKind::CheckForUpdates).await;
+    device
+        .wait_for("the update to be ready", |s| {
+            s.update.as_ref().is_some_and(|u| u.ready)
+        })
+        .await;
+    assert_eq!(device.request(RequestKind::ApplyUpdate).await, Response::Ok);
+    let again = device.request(RequestKind::ApplyUpdate).await;
+    assert!(matches!(again, Response::Error(ref f) if f.code == FailureCode::Busy));
+
+    // The installer gave up and this service is still here.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let checked = device.request(RequestKind::CheckForUpdates).await;
+    assert!(matches!(checked, Response::Update { .. }), "{checked:?}");
+    assert_eq!(device.request(RequestKind::ApplyUpdate).await, Response::Ok);
+    assert_eq!(installers.0.lock().unwrap_or_else(|e| panic!("{e}")).len(), 2);
+    device.stop().await;
+}
+
+/// A joined device whose first network configuration failed.
+async fn misconfigured_device(server: &Server) -> Device {
+    let platform = MemoryPlatform {
+        configure_failures_left: Arc::new(Mutex::new(1)),
+        ..MemoryPlatform::default()
+    };
+    let mut owner = start_device_on(None, platform).await;
+    let joined = owner
+        .request(RequestKind::Join {
+            code: server.bootstrap_code.clone(),
+            name: "Ana".into(),
+            as_owner: true,
+        })
+        .await;
+    assert_eq!(joined, Response::Ok);
+    owner
+        .wait_for("the failure", |s| s.problem == Some(FailureCode::AdapterFailed))
+        .await;
+    owner
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repair_that_works_clears_the_adapter_problem() {
+    let server = start_server().await;
+    let mut owner = misconfigured_device(&server).await;
+    let started = Instant::now();
+    assert_eq!(owner.request(RequestKind::RepairNetwork).await, Response::Ok);
+    owner.wait_for("the repair", |s| s.problem.is_none()).await;
+    // Before the service's own retry (5 s).
+    assert!(started.elapsed() < Duration::from_secs(4));
+    owner.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_network_configuration_is_tried_again() {
+    let server = start_server().await;
+    let mut owner = misconfigured_device(&server).await;
+    owner.wait_for("the retry", |s| s.problem.is_none()).await;
+    owner.stop().await;
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

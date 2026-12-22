@@ -80,9 +80,13 @@ fn remove_service(layout: &Layout, payload: Option<&Payload>, log: &Log) -> Resu
     result
 }
 
+/// Whether this process is the installed copy of the installer.
+fn runs_from_install_dir(layout: &Layout) -> bool {
+    env::current_exe().is_ok_and(|exe| layout.is_installed_setup(&exe))
+}
+
 /// Deletes the program files. The installed copy of the installer cannot
-/// delete itself while it runs: a helper process removes the folder after
-/// this one exits.
+/// delete itself while it runs: see [`remove_own_folder`].
 fn remove_files(layout: &Layout, log: &Log) -> Result<()> {
     let dir = layout.install_dir();
     for name in [GUI_EXE, SERVICE_EXE, PLAY_EXE, WINTUN_DLL] {
@@ -92,11 +96,23 @@ fn remove_files(layout: &Layout, log: &Log) -> Result<()> {
     }
     log.info("program files deleted");
 
-    let running_from_install_dir = env::current_exe().is_ok_and(|exe| layout.is_installed_setup(&exe));
-    if running_from_install_dir {
-        schedule_removal(dir, log)
+    if runs_from_install_dir(layout) {
+        Ok(())
     } else {
         remove_dir_if_present(dir).with_context(|| format!("cannot delete {}", dir.display()))
+    }
+}
+
+/// Leaves the install folder, with this program in it, to a helper process.
+/// Only for the very end, after the last dialog: the helper tries once, two
+/// seconds from now, and cannot delete a program that still runs. Does
+/// nothing unless Overlan was uninstalled.
+pub(crate) fn remove_own_folder(layout: &Layout, log: &Log) {
+    if !runs_from_install_dir(layout) || registry::is_registered() {
+        return;
+    }
+    if let Err(error) = schedule_removal(layout.install_dir(), log) {
+        log.warn(&format!("{error:#}"));
     }
 }
 

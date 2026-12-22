@@ -176,7 +176,15 @@ struct AdapterState {
     failures: u32,
     /// When to try again after a failure.
     retry_at: Option<Instant>,
+    /// Failed network configurations of the open adapter in a row.
+    configure_failures: u32,
+    /// When to configure it again after a failure.
+    configure_at: Option<Instant>,
 }
+
+/// How often a failing network configuration is tried before it is left to
+/// the user (a firewall that is turned off fails every time).
+const CONFIGURE_ATTEMPTS: u32 = 5;
 
 /// Wait before retrying the adapter after `failures` failed attempts:
 /// 5 s, doubling, at most a minute.
@@ -247,6 +255,9 @@ pub(crate) struct Service<P: Platform> {
     update: Option<ipc::UpdateInfo>,
     update_status: Option<updater::Status>,
     update_activity: UpdateActivity,
+    /// When the installer that was started counts as failed: it should have
+    /// ended this process by then.
+    installer_deadline: Option<Instant>,
     // Legacy clients consent without naming an offer. Only honor that on
     // uninterrupted Stable sessions.
     channel_changed: bool,
@@ -314,7 +325,7 @@ impl<P: Platform> Service<P> {
         let updater = config
             .updates
             .clone()
-            .map(|setup| updater::spawn(setup, store.dir().join("updates"), update_tx));
+            .map(|setup| updater::spawn(setup, store.dir().join("updates"), config.game_open, update_tx));
         Ok(Self {
             platform: Arc::new(platform),
             config,
@@ -339,6 +350,7 @@ impl<P: Platform> Service<P> {
             update: None,
             update_status: None,
             update_activity: UpdateActivity::Idle,
+            installer_deadline: None,
             channel_changed: false,
             meter: ActivityMeter::new(Instant::now()),
             sleep: SleepDetector::new(Instant::now(), SystemTime::now()),
@@ -421,6 +433,7 @@ impl<P: Platform> Service<P> {
             info!("offline");
         }
         self.chat.clear();
+        self.reports.connection_lost();
         self.dirty = true;
     }
 
@@ -554,6 +567,7 @@ impl<P: Platform> Service<P> {
             Event::Removed => {
                 info!("this device was removed from the network");
                 self.stop_link();
+                self.drop_reports();
                 if let Err(e) = self.store.forget_network() {
                     warn!("could not forget the network: {e:#}");
                 }
@@ -676,6 +690,19 @@ impl<P: Platform> Service<P> {
         });
     }
 
+    /// Repeats a network configuration that failed, when it is time.
+    fn configure_again(&mut self, now: Instant) {
+        if let Some(link) = self.link.as_mut()
+            && link.adapter.configure_at.is_some_and(|at| now >= at)
+        {
+            link.adapter.configure_at = None;
+            let generation = link.generation;
+            if let Some(interface) = link.tun.as_ref().map(|t| t.interface.clone()) {
+                self.configure(generation, interface);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ inputs
 
     fn on_net(&mut self, tagged: Tagged) {
@@ -718,6 +745,8 @@ impl<P: Platform> Service<P> {
                 if link.adapter.target == Some((tun.address, tun.prefix_len)) {
                     info!(name = %tun.interface.name, address = %tun.address, "virtual adapter ready");
                     link.adapter.failures = 0;
+                    link.adapter.configure_failures = 0;
+                    link.adapter.configure_at = None;
                     let generation = link.generation;
                     let interface = tun.interface.clone();
                     link.tun = Some(*tun);
@@ -747,9 +776,18 @@ impl<P: Platform> Service<P> {
                     warn!("network configuration: {warning}");
                 }
                 info!("network configuration applied");
+                link.adapter.configure_failures = 0;
+                link.adapter.configure_at = None;
+                if link.tun.is_some() && self.problem == Some(FailureCode::AdapterFailed) {
+                    self.problem = None;
+                    self.dirty = true;
+                }
             }
             NetEvent::Configured(Err(e)) => {
                 warn!("network configuration failed: {e}");
+                link.adapter.configure_failures += 1;
+                link.adapter.configure_at = (link.adapter.configure_failures < CONFIGURE_ATTEMPTS)
+                    .then(|| now + adapter_retry_delay(link.adapter.configure_failures));
                 self.problem = Some(FailureCode::AdapterFailed);
                 self.dirty = true;
             }
@@ -781,9 +819,11 @@ impl<P: Platform> Service<P> {
         }) {
             self.open_adapter();
         }
+        self.configure_again(now);
         self.tick_reports(now);
         self.pump();
         self.expire(now);
+        self.give_up_on_installer(now);
         self.apply_update_when_idle(now);
         if self.dirty || (self.link.is_some() && now.duration_since(self.last_snapshot) >= SNAPSHOT_EVERY) {
             self.dirty = false;
@@ -993,6 +1033,7 @@ impl<P: Platform> Service<P> {
             );
         }
         self.stop_link();
+        self.drop_reports();
         let result = self
             .store
             .forget_network()
@@ -1189,6 +1230,12 @@ impl<P: Platform> Service<P> {
                 } => self.respond(client, request, response),
             }
         }
+    }
+
+    /// Nothing that waits for this network's server may reach the next one.
+    fn drop_reports(&mut self) {
+        let out = self.reports.reset();
+        self.run_reports(out);
     }
 
     fn tick_reports(&mut self, now: Instant) {
@@ -1404,10 +1451,16 @@ impl<P: Platform> Service<P> {
                         // The installer is replacing this service; nothing
                         // more to do but let the GUI know it started.
                         info!("the installer was started");
+                        self.installer_deadline = self
+                            .config
+                            .updates
+                            .as_ref()
+                            .map(|setup| Instant::now() + setup.installer_limit);
                         Response::Ok
                     }
                     Err(e) => {
                         self.update_activity = UpdateActivity::Idle;
+                        self.meter = ActivityMeter::new(Instant::now());
                         warn!("the update was not started: {e:?}");
                         match e {
                             updater::ApplyFailure::NothingReady => {
@@ -1424,6 +1477,26 @@ impl<P: Platform> Service<P> {
                 }
             }
         }
+    }
+
+    /// The installer ends this process. When that did not happen in time, it
+    /// failed (full disk, a program that does not close): updates work again,
+    /// and the next automatic attempt waits for a new quiet moment.
+    fn give_up_on_installer(&mut self, now: Instant) {
+        if self.installer_deadline.is_none_or(|at| now < at) {
+            return;
+        }
+        warn!("the installer did not replace the service; see setup.log");
+        self.installer_deadline = None;
+        self.update_activity = UpdateActivity::Idle;
+        self.meter = ActivityMeter::new(now);
+        if let Some(status) = &mut self.update_status {
+            status.found_at_startup = false;
+        }
+        if let Some(updater) = &self.updater {
+            updater.installer_failed(self.clients.is_empty());
+        }
+        self.dirty = true;
     }
 
     /// Starts a downloaded update by itself when it is safe to

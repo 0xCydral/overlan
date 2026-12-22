@@ -387,7 +387,9 @@ All writes are atomic (write to temporary file, fsync, rename).
   verifies the Ed25519 signature against the key compiled into the app
   (`overlan-update`); and for a newer release downloads the installer into
   `%ProgramData%\Overlan\updates` (SYSTEM and administrators only), checking
-  the signed size and SHA-256. Hosts are limited to GitHub's.
+  the signed size and SHA-256. Hosts are limited to GitHub's. While a game is
+  open, a release found by the timer is offered but not downloaded; the service
+  looks again every 15 minutes. A check the member asked for downloads at once.
 - The service actor decides *when* to install, with a pure rule
   (`overlan_update::policy`): when the GUI sends `ApplyUpdate`; at once when
   the service starts with a verified installer already on disk; or after the
@@ -396,7 +398,9 @@ All writes are atomic (write to temporary file, fsync, rename).
 - Installing = re-hash the file, then start `Overlan-Setup.exe --quiet`
   detached. The installer closes the app and replaces the service (which ends
   the old process); if an app was open, a marker file asks the new service to
-  reopen it in the console user's session.
+  reopen it in the console user's session. A service that still runs five
+  minutes later takes the installer for failed: it opens the app again, accepts
+  update requests, and tries by itself only after another 30 quiet minutes.
 - The server binary is versioned with the app; the release also carries a
   tarball of the server files, so the VPS is updated from a public URL (see
   the operations guide).

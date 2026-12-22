@@ -117,6 +117,27 @@ impl Reports {
         self.enabled = false;
     }
 
+    /// The network was left: nothing that waits may reach the next one's
+    /// server (a report carries the service's log).
+    pub(crate) fn reset(&mut self) -> Vec<Out> {
+        self.enabled = false;
+        [
+            self.upload.take().map(|s| (s.client, s.request)),
+            self.download.take().map(|d| (d.client, d.request)),
+            self.list.take().map(|l| (l.client, l.request)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(client, request)| {
+            respond(
+                client,
+                request,
+                failure(FailureCode::Offline, "the network was left"),
+            )
+        })
+        .collect()
+    }
+
     /// Starts sending a report.
     pub(crate) fn submit(
         &mut self,
@@ -562,6 +583,35 @@ mod tests {
         let out = reports.tick(now + Duration::from_secs(5), false, || false);
         assert_eq!(out.len(), 0);
         assert!(reports.sending());
+    }
+
+    #[test]
+    fn nothing_waiting_survives_leaving_the_network() {
+        let now = Instant::now();
+        let mut reports = Reports::new(now);
+        reports.on_reply(ReportReply::Enabled { max_bytes: 1 << 20 }, now);
+        reports.submit(1, 10, (9, ReportKind::Crash, "G".into()), (b"abc", &[]), now);
+        reports.get(2, 11, "3/20261218T101500Z_crash".into(), now);
+        reports.list(2, 12, 0, now);
+        let answered: Vec<_> = reports
+            .reset()
+            .into_iter()
+            .map(|out| match out {
+                Out::Respond {
+                    request,
+                    response: Response::Error(f),
+                    ..
+                } => (request, f.code),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            answered,
+            [10, 11, 12].map(|request| (request, FailureCode::Offline))
+        );
+        assert!(!reports.enabled() && !reports.busy());
+        // The next network's server gets nothing of it.
+        assert_eq!(reports.tick(now + Duration::from_secs(5), true, || false), []);
     }
 
     #[test]

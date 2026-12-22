@@ -36,15 +36,9 @@ pub(crate) fn run(layout: &Layout, payload: &Payload, log: &Log) -> Result<()> {
     let dir = layout.install_dir();
     log.info(&format!("installing Overlan {VERSION} into {}", dir.display()));
 
-    // The GUI is the user's; the service is replaced further down.
-    let closed = process::close_all(&layout.gui_exe(), process::GRACE).context("closing Overlan")?;
-    log.info(&format!("closed {closed} running instance(s) of the app"));
-    // A game in progress is closed too: its file is replaced.
-    let closed = process::close_all(&layout.play_exe(), process::GRACE).context("closing Overlan Play")?;
-    log.info(&format!("closed {closed} running game(s)"));
-
     // Everything is written under temporary names first: the old files stay
-    // usable until the moment they are replaced.
+    // usable until the moment they are replaced, and a full disk fails here,
+    // before anything the user sees is closed.
     let mut staged = files::stage(dir, &payload.files()).context("copying the program files")?;
     let own_exe = env::current_exe().context("locating the installer")?;
     let own_size = fs::metadata(&own_exe).map_or(0, |m| m.len());
@@ -56,6 +50,11 @@ pub(crate) fn run(layout: &Layout, payload: &Payload, log: &Log) -> Result<()> {
                 return Err(error.context("copying the uninstaller"));
             }
         }
+    }
+
+    if let Err(error) = close_programs(layout, log) {
+        files::discard(&staged);
+        return Err(error);
     }
 
     let had_service = service::exists().unwrap_or(false);
@@ -89,6 +88,15 @@ pub(crate) fn run(layout: &Layout, payload: &Payload, log: &Log) -> Result<()> {
     let values = uninstall_values(layout, VERSION, payload.total_bytes() + own_size);
     registry::register(&values)?;
     log.info("registered in Apps & features");
+    Ok(())
+}
+
+/// Closes the app and a game in progress: their files are replaced.
+fn close_programs(layout: &Layout, log: &Log) -> Result<()> {
+    let closed = process::close_all(&layout.gui_exe(), process::GRACE).context("closing Overlan")?;
+    log.info(&format!("closed {closed} running instance(s) of the app"));
+    let closed = process::close_all(&layout.play_exe(), process::GRACE).context("closing Overlan Play")?;
+    log.info(&format!("closed {closed} running game(s)"));
     Ok(())
 }
 
