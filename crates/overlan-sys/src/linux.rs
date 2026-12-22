@@ -45,12 +45,14 @@ fn configure(
 ) -> Result<AppliedReport, SysError> {
     let mut report = AppliedReport::default();
 
-    // Rules first, for the same reason as on Windows.
-    let outcome = apply_firewall(settings, ufw, run)?;
-    report.push(Step::Firewall, outcome);
+    let mut failed = None;
 
-    let outcome = apply_routes(interface, ip, run)?;
-    report.push(Step::Routes, outcome);
+    // Rules first, for the same reason as on Windows.
+    report.record(&mut failed, Step::Firewall, apply_firewall(settings, ufw, run));
+    report.record(&mut failed, Step::Routes, apply_routes(interface, ip, run));
+    if let Some(error) = failed {
+        return Err(error);
+    }
 
     tracing::info!(
         interface,
@@ -431,6 +433,24 @@ mod tests {
         system.rules.borrow_mut().push("allow 22/tcp".to_owned());
         assert!(system.apply().unwrap().changed());
         assert_eq!(system.rules(), [DENY_UDP, DENY_TCP, "allow 22/tcp", ALLOW]);
+    }
+
+    #[test]
+    fn a_failed_firewall_step_is_reported_and_leaves_the_routes_applied() {
+        let system = FakeSystem {
+            broken_ufw: Some("proto udp"),
+            ..FakeSystem::default()
+        };
+        system.rules.borrow_mut().push("allow 22/tcp".to_owned());
+        let error = system.apply().unwrap_err();
+        assert!(
+            matches!(error, SysError::System { context: "ufw", .. }),
+            "{error}"
+        );
+        assert_eq!(system.devices(BROADCAST_ROUTE), ["Overlan"]);
+        assert_eq!(system.devices(MULTICAST_ROUTE), ["Overlan"]);
+        // Peers are never let in without every deny rule.
+        assert_eq!(system.rules(), [DENY_TCP, "allow 22/tcp"]);
     }
 
     /// Changes real routes and `ufw` rules: needs root and an existing

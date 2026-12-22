@@ -196,6 +196,11 @@ pub use settings::{
 /// Configures the operating system for the overlay interface described by
 /// `settings`. Idempotent: repeating the call changes nothing more.
 ///
+/// A step that fails is logged and does not stop the others, so an error can
+/// mean that part of the configuration is in place. The first error is
+/// returned. On Windows the network category stays as it is when the firewall
+/// rules could not be installed.
+///
 /// Blocking, and needs administrator/root rights: call it from the privileged
 /// service, on a blocking thread when inside an async runtime.
 ///
