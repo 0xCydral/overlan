@@ -396,3 +396,44 @@ fn view(number: usize, name: &str, me: bool) -> PlayerView {
         },
     }
 }
+
+/// A room with one seat, its viewer gone by `leave`: whether another friend
+/// gets the seat.
+fn seat_is_free_after(leave: impl FnOnce(ShareViewer, TcpStream)) -> Result<bool> {
+    let room = room(1)?;
+    let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
+    let (host_port, viewer_port) = (free_port()?, free_port()?);
+    let seat = sit(room_addr, viewer_port)?;
+    let mut host = ShareHost::start(room, host_port, Quality::Auto, "P1")?;
+    let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
+    let (_notices, notice_seat) = notices()?;
+    let mut guest = ShareViewer::start(host_addr, viewer_port, notice_seat, again(room_addr, viewer_port))?;
+    until_played(
+        &mut guest,
+        &mut host,
+        pad(1, 0),
+        &[(2, pad(1, 0))],
+        "the viewer never played",
+    );
+    leave(guest, seat);
+    until_gone(&mut host);
+    Ok(sit_as(room_addr, free_port()?, "Cy", 9).is_ok())
+}
+
+#[test]
+fn only_a_viewer_who_says_goodbye_gives_up_the_seat() -> Result<()> {
+    // Closing the window says goodbye; the seat's connection goes later.
+    assert!(seat_is_free_after(|guest, seat| {
+        drop(guest);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            drop(seat);
+        });
+    })?);
+    // A connection that drops is not a goodbye.
+    assert!(!seat_is_free_after(|guest, seat| {
+        drop(seat);
+        std::mem::forget(guest);
+    })?);
+    Ok(())
+}
