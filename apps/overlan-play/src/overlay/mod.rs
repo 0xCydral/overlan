@@ -688,6 +688,25 @@ impl Painter<'_> {
         self.fonts.width(text, px, weight)
     }
 
+    /// `text` in lines of regular type no wider than `max`, broken at spaces.
+    fn wrap(&mut self, text: &str, size: f64, max: i32) -> Vec<String> {
+        let mut lines = vec![String::new()];
+        for word in text.split(' ') {
+            let line = lines.last().map_or("", String::as_str);
+            let longer = format!("{line} {word}");
+            if line.is_empty() {
+                lines.pop();
+                lines.push(word.to_owned());
+            } else if self.width(&longer, size, Weight::Regular) > max {
+                lines.push(word.to_owned());
+            } else {
+                lines.pop();
+                lines.push(longer);
+            }
+        }
+        lines
+    }
+
     /// A filled dot of `colour` centred on (`cx`, `cy`).
     fn dot(&mut self, cx: i32, cy: i32, radius: i32, colour: u32) {
         let stride = i32::try_from(self.layer.width).unwrap_or(0);
@@ -848,11 +867,23 @@ impl Painter<'_> {
     /// player has something to decide.
     fn banner(&mut self, title: &str, lines: &[String], tone: u32, action: Option<(&str, Target)>) {
         let (w, h) = self.window();
-        let mut text_w = self.width(title, 17.0, Weight::Bold);
-        for line in lines {
+        let room = w - self.px(72.0);
+        // A narrow window cuts a title with long names and wraps the lines.
+        let mut chars = title.chars().count();
+        let mut title = title.to_owned();
+        while chars > 1 && self.width(&title, 17.0, Weight::Bold) > room {
+            chars -= 1;
+            title = elide(&title, chars);
+        }
+        let lines: Vec<String> = lines
+            .iter()
+            .flat_map(|line| self.wrap(line, 14.0, room))
+            .collect();
+        let mut text_w = self.width(&title, 17.0, Weight::Bold);
+        for line in &lines {
             text_w = text_w.max(self.width(line, 14.0, Weight::Regular));
         }
-        let text_w = text_w.min(w - self.px(72.0));
+        let text_w = text_w.min(room);
         let rows = i32::try_from(lines.len()).unwrap_or(1).max(1);
         let button_room = if action.is_some() { self.px(44.0) } else { 0 };
         let height = self.px(60.0) + self.px(28.0) * rows + button_room;
@@ -875,7 +906,7 @@ impl Painter<'_> {
         self.text(
             rect.x + self.px(24.0),
             rect.y + self.px(36.0),
-            title,
+            &title,
             17.0,
             Weight::Bold,
             color::TEXT,
@@ -1933,6 +1964,55 @@ mod tests {
             assert!(overlay.update(&scene, (800, 600), 1.0, Instant::now()));
             assert_eq!(overlay.rect_of(Target::Back).is_some(), back, "{page:?}");
             assert_eq!(overlay.rect_of(Target::Close).is_some(), close, "{page:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_never_runs_out_of_its_panel_in_a_narrow_window() {
+        use crate::i18n::{Lang, with_lang};
+        let pause = |name: &str, decides| Status::Paused {
+            waiting: vec![name.into()],
+            secs: 90,
+            decides,
+        };
+        for lang in [Lang::En, Lang::Es] {
+            with_lang(lang, || {
+                for status in [
+                    Status::Connecting,
+                    Status::Waiting,
+                    Status::Left,
+                    Status::Closed,
+                    Status::HostLeft,
+                    Status::Dropped,
+                    Status::Desynced,
+                    Status::Resuming,
+                    Status::Reconnecting { secs: 120 },
+                    Status::Stalled {
+                        name: "Ana".into(),
+                        seconds: Some(12),
+                    },
+                    pause("Ana", true),
+                    pause("Ana", false),
+                    pause("Maximiliano Alejandro, Wanda Montgomery", false),
+                ] {
+                    let mut overlay = Overlay::new();
+                    let mut scene = facts(status.clone());
+                    scene.players.clear();
+                    assert!(overlay.update(&scene, (480, 432), 1.0, Instant::now()));
+                    let layer = overlay.layer();
+                    let panel = layer.rects[0];
+                    // The last pixels before the border are the panel's own.
+                    let edge = panel.x + panel.w - 6;
+                    for y in panel.y + 2..panel.y + panel.h - 2 {
+                        let at = usize::try_from(y * 480 + edge).expect("inside the window");
+                        assert_eq!(
+                            layer.pixels[at],
+                            color::PANEL,
+                            "{lang:?} {status:?}: text reaches the edge at y {y}"
+                        );
+                    }
+                }
+            });
         }
     }
 
