@@ -2,6 +2,7 @@
 # Overlan server management for a Linux VPS (systemd).
 #
 #   overlan-server.sh install --name NAME [--port 443] [--ip PUBLIC_IP] [--restore state.json]
+#                                         [--announced]
 #                                         (run it again without --name to update the binary)
 #   overlan-server.sh status                # also tells how many diagnostic reports are kept
 #   overlan-server.sh owner-code            # new owner code (only before the owner joined)
@@ -24,6 +25,9 @@ BIN=/usr/local/bin/overlan-server
 USER_NAME=overlan-server
 DATA=/var/lib/overlan-server
 STATE="$DATA/state.json"
+# Not in DATA: root prepares it, and must not follow what the server's user
+# could have put there.
+RESTORING=/var/lib/overlan-server.restore
 DEFAULTS=/etc/default/overlan-server
 UNIT=/etc/systemd/system/overlan-server.service
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -113,10 +117,13 @@ finish_install() {
         done
         [ "$STATE_REPLACED" -eq 0 ] || mv -f "$STATE.old" "$STATE"
         systemctl daemon-reload
-        [ "$WAS_ACTIVE" -eq 0 ] || systemctl start overlan-server
-        echo "the previous server was put back" >&2
+        if [ "$WAS_ACTIVE" -eq 0 ] || systemctl start overlan-server; then
+            echo "the previous server was put back" >&2
+        else
+            echo "the previous server's files were put back, but it did not start; see: journalctl -u overlan-server" >&2
+        fi
     fi
-    rm -rf "$BIN.new" "$BIN.old" "$DEFAULTS.old" "$UNIT.old" "$DATA/restore.new"
+    rm -rf "$BIN.new" "$BIN.old" "$DEFAULTS.old" "$UNIT.old" "$RESTORING"
     exit "$rc"
 }
 
@@ -173,9 +180,9 @@ cmd_install() {
     id "$USER_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USER_NAME"
     install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA"
     if [ -n "$RESTORE" ]; then
-        install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA/restore.new"
-        install -o "$USER_NAME" -g "$USER_NAME" -m 0600 "$RESTORE" "$DATA/restore.new/state.json"
-        as_user "$BIN.new" set-endpoints --data-dir "$DATA/restore.new" --endpoint "$IP:$PORT" >/dev/null ||
+        install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$RESTORING"
+        install -o "$USER_NAME" -g "$USER_NAME" -m 0600 "$RESTORE" "$RESTORING/state.json"
+        as_user "$BIN.new" set-endpoints --data-dir "$RESTORING" --endpoint "$IP:$PORT" >/dev/null ||
             die "cannot restore $RESTORE"
     fi
     for file in "$BIN" "$DEFAULTS" "$UNIT"; do
@@ -197,7 +204,7 @@ cmd_install() {
             STATE_REPLACED=1
             echo "the network it replaces is kept in $STATE.old"
         fi
-        mv -f "$DATA/restore.new/state.json" "$STATE"
+        mv -f "$RESTORING/state.json" "$STATE"
         echo "restored the network; new invites point to $IP:$PORT"
     elif [ -f "$STATE" ]; then
         echo "a network already exists; keeping it (binary and service updated)"
