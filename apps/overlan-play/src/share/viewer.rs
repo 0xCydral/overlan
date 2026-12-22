@@ -72,6 +72,10 @@ const PREFER_EVERY: (Duration, Duration) = (Duration::from_millis(80), Duration:
 /// Pictures a second and bit rate are measured over this long.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
+/// Sound rates a host can mean. Resampling from a far lower one makes
+/// thousands of samples out of each.
+const SOUND_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+
 /// Wakes the window when a picture is ready.
 pub(crate) type Waker = Box<dyn Fn() + Send>;
 
@@ -606,7 +610,7 @@ impl ShareViewer {
             let mut inbox = lock(&self.inbox);
             (inbox.picture.take(), std::mem::take(&mut inbox.sound), inbox.rate)
         };
-        if rate != self.rate && (8_000..=192_000).contains(&rate) {
+        if rate != self.rate && SOUND_RATES.contains(&rate) {
             tracing::info!(rate, "sound from the host");
             self.rate = rate;
             let mut info = Self::initial_av();
@@ -1163,7 +1167,7 @@ impl Receiver {
             }
             Some(Packet::Audio { seq, rate, data }) => {
                 let mut block = Vec::new();
-                if !adpcm::decode(data, &mut block) {
+                if !SOUND_RATES.contains(&rate) || !adpcm::decode(data, &mut block) {
                     tracing::debug!("sound block lost");
                     return;
                 }
@@ -2099,6 +2103,23 @@ mod tests {
             silence(&receiver, Duration::from_secs(3));
             receiver.handle(&packet(1));
             assert_eq!(lock(&receiver.inbox).sound.len(), before * 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sound_at_an_impossible_rate_is_dropped() -> Result<()> {
+        let (mut receiver, _host) = receiver()?;
+        let block = adpcm::Encoder::default().encode(&[1000; 200]);
+        let mut hear = |seq, rate| {
+            let data = &block;
+            receiver.handle(&Packet::Audio { seq, rate, data }.encode());
+            let inbox = lock(&receiver.inbox);
+            (inbox.rate, inbox.sound.len())
+        };
+        assert_eq!(hear(1, 32_040), (32_040, 200));
+        for rate in [0, 1, 7_999, 192_001, u32::MAX] {
+            assert_eq!(hear(2, rate), (32_040, 200), "{rate} Hz");
         }
         Ok(())
     }
