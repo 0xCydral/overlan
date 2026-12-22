@@ -438,6 +438,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A real log: `OVERLAN_TEST_RYUBING_LOGS` names the `Logs` folder of a
+    /// Ryubing that ran a game with `--overlan-stats`.
+    #[test]
+    #[ignore = "needs a real Ryubing log"]
+    fn a_real_ryubing_log_reads() {
+        let Some(logs) = std::env::var_os("OVERLAN_TEST_RYUBING_LOGS") else {
+            return;
+        };
+        let path = newest_log(Path::new(&logs), SystemTime::UNIX_EPOCH).unwrap_or_else(|| panic!("no log"));
+        let facts = read_log(&path, MAX_LOG_READ).unwrap_or_else(|| panic!("unreadable"));
+        eprintln!("{facts:#?}");
+        assert!(facts.renderer.is_some(), "the card is named");
+        assert!(!facts.fps.is_empty(), "figures were read");
+    }
+
     #[test]
     fn without_figures_the_speed_is_left_out() {
         assert_eq!(fps_figures(&[], None), (0.0, 0.0));
