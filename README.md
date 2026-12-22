@@ -36,9 +36,16 @@ A self-hosted virtual LAN for playing games with friends over the internet.
 
 ## Development
 
-Requirements: the Rust stable toolchain (pinned by `rust-toolchain.toml`).
+Requirements:
+
+- The Rust stable toolchain (selected by `rust-toolchain.toml`).
+- CMake and a C/C++ compiler, for the emulator and video encoder that Overlan
+  Play builds in. `nasm` is optional; without it the encoder is slower.
+- On Linux, the development packages. On Debian and Ubuntu:
+  `sudo apt-get install cmake build-essential pkg-config libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev`
 
 ```sh
+git submodule update --init   # third_party/mgba, needed to build Overlan Play
 cargo check --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings

@@ -44,8 +44,10 @@
 .PARAMETER ArtifactsDir
     A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz,
     overlan-server-linux-aarch64.tar.gz and overlan-linux-x86_64.tar.gz to use instead of waiting for CI (dry
-    runs, and recovery after a CI failure: the tag is still made and
-    pushed, and the installer must report the released version).
+    runs, or a release when CI cannot build: the tag is still made and
+    pushed, and the installer must report the released version). It cannot
+    finish a release whose tag is already pushed; that needs -Resume, or
+    the next version number.
 
 .PARAMETER Resume
     Finish a release whose tag is already pushed, after its Build workflow
@@ -187,11 +189,13 @@ if ($NotesFile) {
     $text = $Notes
 } else {
     $pattern = if ($Nightly) { '^v[0-9]+\.[0-9]+\.[0-9]+-nightly$' } else { '^v[0-9]+\.[0-9]+\.[0-9]+$' }
-    $merged = Invoke-Git tag --merged HEAD --list 'v*' --sort=-v:refname
+    # A resumed release is already tagged: its notes end at that tag.
+    $end = if ($Resume) { $Tag } else { 'HEAD' }
+    $merged = Invoke-Git tag --merged $end --list 'v*' --sort=-v:refname | Where-Object { $_ -cne $Tag }
     $previous = $merged | Where-Object { $_ -cmatch $pattern } | Select-Object -First 1
     # The first Nightly lists what changed since the newest Stable.
     if (-not $previous) { $previous = $merged | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1 }
-    $range = if ($previous) { "$previous..HEAD" } else { 'HEAD' }
+    $range = if ($previous) { "$previous..$end" } else { $end }
     $subjects = (Invoke-Git log $range --no-merges '--pretty=format:%s') | Where-Object { $_ -match '^(feat|fix)(\([^)]*\))?!?: ' }
     $text = ($subjects | ForEach-Object { '- ' + ($_ -replace '^[a-z]+(\([^)]*\))?!?: ', '') }) -join "`n"
 }
@@ -292,7 +296,7 @@ if ($ArtifactsDir) {
     try {
         Run gh run watch $runId --exit-status | Out-Host
     } catch {
-        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). If it failed for a reason outside the code (a network timeout), run it again (gh run rerun $runId --failed) and finish with -Resume. Only if the build failed, fix the problem on $ReleaseBranch and remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
+        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). If it failed for a reason outside the code (a network timeout), run it again (gh run rerun $runId --failed) and finish with -Resume. Only if the build failed, remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag, then fix the problem on $ReleaseBranch and release the next version number ($Version is already used there)`n$_"
     }
     Say 'Downloading the build artifacts'
     $download = Join-Path $OutDir 'artifacts'
