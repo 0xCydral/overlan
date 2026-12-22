@@ -888,6 +888,7 @@ impl App {
             return Task::none();
         }
         let Some(handle) = &self.handle else {
+            self.request_lost(&purpose);
             return self.show_toast(toast::Kind::Err, Key::ServiceLost);
         };
         let timeout = purpose.timeout();
@@ -899,8 +900,24 @@ impl App {
             })
         } else {
             self.handle = None;
-            self.pending.drain();
+            self.requests_lost();
             self.show_toast(toast::Kind::Err, Key::ServiceLost)
+        }
+    }
+
+    /// The connection that would have answered the requests in flight is gone.
+    fn requests_lost(&mut self) {
+        for purpose in self.pending.drain() {
+            self.request_lost(&purpose);
+        }
+    }
+
+    /// A request got no answer and never will: what waited for it is kept.
+    fn request_lost(&mut self, purpose: &Purpose) {
+        match purpose {
+            Purpose::SubmitReport => self.report_answered(reporting::Outcome::Later),
+            Purpose::Chat => self.chat.not_sent(),
+            _ => {}
         }
     }
 
@@ -911,8 +928,8 @@ impl App {
             return Task::none();
         };
         tracing::warn!(?purpose, "request timed out");
+        self.request_lost(&purpose);
         if purpose == Purpose::SubmitReport {
-            self.report_answered(reporting::Outcome::Later);
             return Task::none();
         }
         if purpose == Purpose::Join {
@@ -931,7 +948,7 @@ impl App {
             }
             ipc::Event::Disconnected(issue) => {
                 self.handle = None;
-                self.pending.drain();
+                self.requests_lost();
                 self.dialog = None;
                 self.menu = None;
                 self.palette = None;
@@ -1012,6 +1029,10 @@ impl App {
                 self.report_answered(reporting::Outcome::Sent);
                 Task::none()
             }
+            Some(Purpose::Chat) => {
+                self.chat.sent();
+                Task::none()
+            }
             Some(Purpose::ApplyUpdate) => self.show_toast(toast::Kind::Ok, Key::UpdateStarting),
             Some(Purpose::SetName) => self.show_toast(toast::Kind::Ok, Key::SettingsNameSaved),
             Some(Purpose::RenameNetwork) => self.show_toast(toast::Kind::Ok, Key::NetworkRenamed),
@@ -1048,6 +1069,9 @@ impl App {
         if purpose == Some(&Purpose::Join) {
             self.onboarding.join_failed(failure.code);
             return Task::none();
+        }
+        if purpose == Some(&Purpose::Chat) {
+            self.chat.not_sent();
         }
         let text = self.lang.failure(failure.code).to_owned();
         self.show_text_toast(toast::Kind::Err, text)
@@ -1447,5 +1471,54 @@ mod tests {
         for status in [Status::Connected, Status::Connecting, Status::Disconnected] {
             assert_eq!(up(status), Route::Main);
         }
+    }
+
+    fn draft(text: &str) -> chat::State {
+        let mut state = chat::State::default();
+        state.update(chat::Msg::Draft(text.into()));
+        state
+    }
+
+    #[tokio::test]
+    async fn a_chat_message_that_could_not_go_returns_to_the_empty_field() {
+        let refused = |id| {
+            Message::Ipc(ipc::Event::Message(ServiceMessage::Response {
+                id,
+                response: Response::Error(Failure {
+                    code: FailureCode::Offline,
+                    detail: String::new(),
+                }),
+            }))
+        };
+        let mut app = snapshots::app_with(Lang::En, Some(snapshots::snapshot(Status::Connected)));
+        let (handle, mut service) = Handle::detached();
+        app.handle = Some(handle);
+        let mut say = |app: &mut App, text: &str| {
+            drop(app.update(Message::Chat(chat::Msg::Draft(text.into()))));
+            drop(app.update(Message::Chat(chat::Msg::Send)));
+            service.try_recv().unwrap_or_else(|e| panic!("{e}")).id
+        };
+
+        // Accepted: gone for good, whatever fails afterwards.
+        let id = say(&mut app, "first");
+        drop(app.on_response(id, Response::Ok));
+        assert_eq!(app.chat, draft(""));
+
+        let id = say(&mut app, "second");
+        drop(app.update(refused(id)));
+        assert_eq!(app.chat, draft("second"));
+
+        // What was typed meanwhile is never overwritten.
+        let id = say(&mut app, "third");
+        drop(app.update(Message::Chat(chat::Msg::Draft("typing".into()))));
+        drop(app.update(refused(id)));
+        assert_eq!(app.chat, draft("typing"));
+
+        // The service stops before it answers, or is already gone.
+        say(&mut app, "fourth");
+        drop(app.update(Message::Ipc(ipc::Event::Disconnected(LinkIssue::NotRunning))));
+        assert_eq!(app.chat, draft("fourth"));
+        drop(app.update(Message::Chat(chat::Msg::Send)));
+        assert_eq!(app.chat, draft("fourth"));
     }
 }
