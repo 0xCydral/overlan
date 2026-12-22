@@ -49,7 +49,7 @@ Other commands:
 |---|---|
 | `overlan-server.sh status` | Service state and a JSON summary of the network |
 | `overlan-server.sh owner-code` | A new owner code, while no owner has joined yet |
-| `overlan-server.sh set-address [--ip IP] [--port P]` | Change the address written into new invites |
+| `overlan-server.sh set-address [--ip IP] [--port P]` | Change the address written into new invites. `--port` also moves the port the server listens on: everyone who already joined, the owner included, keeps the old port and cannot connect until it is moved back |
 | `overlan-server.sh backup FILE` | Copy of the network state (contains the server's private key) |
 | `overlan-server.sh update` | Install the latest public release (checksum verified; keeps the network) |
 | `overlan-server.sh uninstall [--purge]` | Remove the server (`--purge` also deletes the network) |
