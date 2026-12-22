@@ -174,7 +174,10 @@ Connection establishment, in order of preference:
    learns its local endpoints. When peer A wants to reach peer B, the server
    sends each side the other's candidate endpoints. Both sides send Noise
    handshake initiations to every candidate at the same time; the first path
-   that completes a handshake wins. NAT mappings are kept alive with
+   that answers is used, and the fastest of those that answer within the next
+   second is kept. When a peer answers at several addresses (another VPN
+   both run, a LAN next to a public address), the others stay measured and a
+   faster one takes over by the rules of *Fastest path* below. NAT mappings are kept alive with
    keepalives every 20 s.
 2. **Relayed UDP through the server.** Used immediately while hole punching is
    in progress and permanently when it fails (symmetric NAT on both sides,

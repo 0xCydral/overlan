@@ -120,6 +120,10 @@ impl SimEngine for AnyEngine {
         each!(self, AnyEngine, e => e.sim_create_invite(now));
     }
 
+    fn sim_locals(&mut self, list: Vec<std::net::SocketAddr>, now: Instant) {
+        each!(self, AnyEngine, e => e.sim_locals(list, now));
+    }
+
     fn sim_node(&self) -> Option<u32> {
         each!(self, AnyEngine, e => e.sim_node())
     }
@@ -860,6 +864,62 @@ fn a_dead_direct_path_fails_over_and_comes_back() {
             assert_eq!(o.drops, [0, 0], "{scenario}, {c}: session lost");
             assert!(o.direct(), "{scenario}, {c}: stayed off the direct path");
             assert_no_storm(scenario, c, o, GAME_PPS);
+        },
+    );
+}
+
+/// Both members also run the same slow VPN: a member on this build keeps the
+/// faster address, and v0.13.0, which follows the packets it gets, ends up
+/// there too. Neither keeps swapping.
+#[test]
+fn a_second_slower_address_does_not_take_over() {
+    let scenario = "a second, slower address";
+    let combos: Vec<Combo> = [
+        (Version::Current, Version::Current),
+        (Version::V013, Version::Current),
+        (Version::Current, Version::V013),
+    ]
+    .into_iter()
+    .flat_map(|(low, high)| {
+        [Version::V013, Version::Current].map(|server| Combo {
+            low,
+            high,
+            server,
+            third: None,
+        })
+    })
+    .collect();
+    matrix(
+        scenario,
+        &combos,
+        Bar::None,
+        |c| {
+            let mut net = pair(c, 210);
+            net.set_alt(0, [26, 0, 0, 10]);
+            net.set_alt(1, [26, 0, 0, 20]);
+            net.link(Site::Alt(0), Site::Alt(1), Impairment::delay_ms(80));
+            // Far from the server, so the relay does not compete.
+            for host in 0..2 {
+                net.link(Site::Host(host), Site::Server, Impairment::delay_ms(120));
+            }
+            net.restart_host(1);
+            net.set_alt(1, [26, 0, 0, 20]);
+            net.run(secs(60));
+            play(&mut net, secs(120), Duration::ZERO, |_| {})
+        },
+        |c, o| {
+            assert_no_duplicates(scenario, c, o);
+            for (dir, ip) in [[203, 0, 113, 20], [198, 51, 100, 10]].into_iter().enumerate() {
+                assert!(
+                    matches!(o.paths[dir], Some(Path::Direct(a)) if a.ip() == std::net::IpAddr::from(ip)),
+                    "{scenario}, {c}: {:?}",
+                    o.paths
+                );
+                let r = &o.reports[dir];
+                assert_eq!(r.received, r.sent, "{scenario}, {c}");
+                assert!(r.p99 < ms(40), "{scenario}, {c}: p99 {:?}", r.p99);
+            }
+            assert_eq!(o.changes, [0, 0], "{scenario}, {c}: path changes");
         },
     );
 }

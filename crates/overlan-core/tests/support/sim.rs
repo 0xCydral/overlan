@@ -116,6 +116,8 @@ pub(crate) trait SimEngine: Sized {
     /// Owner only: asks the server for an invite (answered by
     /// [`SimEvent::Invite`]).
     fn sim_create_invite(&mut self, now: Instant);
+    /// The host's local addresses changed (another adapter, another network).
+    fn sim_locals(&mut self, list: Vec<SocketAddr>, now: Instant);
     fn sim_node(&self) -> Option<u32>;
     fn sim_address(&self) -> Option<Ipv4Addr>;
     fn sim_connected(&self) -> bool;
@@ -165,6 +167,8 @@ pub(crate) const PROBE_PORT: u16 = 444;
 const MAIN_LOCAL_PORT: u16 = 5000;
 /// How often the service ticks the engine.
 pub(crate) const HOST_TICK: Duration = Duration::from_millis(100);
+/// How long the service waits for a TCP connection.
+const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the server binary ticks its core.
 pub(crate) const SERVER_TICK: Duration = Duration::from_secs(1);
 
@@ -277,6 +281,8 @@ impl Impairment {
 pub(crate) enum Site {
     Server,
     Host(usize),
+    /// A host on its second network (see [`Net::set_alt`]).
+    Alt(usize),
 }
 
 /// The live state of one direction of a link.
@@ -523,6 +529,13 @@ pub(crate) struct Host<E> {
     tcp: Option<u64>,
     /// TCP connections to the server fail.
     pub(crate) tcp_blocked: bool,
+    /// TCP connections to the server get no answer and time out after
+    /// [`TCP_TIMEOUT`].
+    pub(crate) tcp_silent: bool,
+    /// The connection attempt that is timing out.
+    tcp_pending: Option<u64>,
+    /// The host's address on a second network, if any.
+    alt: Option<Ipv4Addr>,
     /// UDP from this host to the server's ports is dropped (firewall).
     pub(crate) udp_to_server_blocked: bool,
 }
@@ -676,6 +689,7 @@ enum Ev {
     HostTick(usize),
     ServerTick,
     FlowSend(usize),
+    TcpTimeout { host: usize, id: u64 },
 }
 
 struct Scheduled {
@@ -812,6 +826,9 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
             sent_total: 0,
             tcp: None,
             tcp_blocked: false,
+            tcp_silent: false,
+            tcp_pending: None,
+            alt: None,
             udp_to_server_blocked: false,
         });
         // Spread the ticks so hosts do not run in lock step.
@@ -954,6 +971,28 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
     pub(crate) fn change_ip(&mut self, i: usize, ip: [u8; 4]) {
         self.hosts[i].nat.ip = Ipv4Addr::from(ip);
         self.hosts[i].nat.rebind();
+    }
+
+    /// Host `i` is also on a second network (a VPN both ends run, a shared
+    /// LAN) at `ip`: no NAT there, reachable only from hosts on it too, over
+    /// the link between their [`Site::Alt`]s.
+    pub(crate) fn set_alt(&mut self, i: usize, ip: [u8; 4]) {
+        let ip = Ipv4Addr::from(ip);
+        self.hosts[i].alt = Some(ip);
+        self.set_locals(i, vec![SocketAddr::new(IpAddr::V4(ip), MAIN_LOCAL_PORT)]);
+    }
+
+    /// Host `i` reports these local addresses.
+    pub(crate) fn set_locals(&mut self, i: usize, list: Vec<SocketAddr>) {
+        let clock = self.hosts[i].clock(self.now);
+        self.hosts[i].engine.sim_locals(list, clock);
+        self.pump(i);
+    }
+
+    fn host_by_alt(&self, ip: IpAddr) -> Option<usize> {
+        self.hosts
+            .iter()
+            .position(|h| h.alt.is_some_and(|a| IpAddr::V4(a) == ip))
     }
 
     // ------------------------------------------------------------ traffic
@@ -1125,6 +1164,14 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
                 self.log_paths(i);
             }
             Ev::FlowSend(id) => self.flow_send(id),
+            Ev::TcpTimeout { host, id } => {
+                if self.hosts[host].tcp_pending == Some(id) {
+                    self.hosts[host].tcp_pending = None;
+                    let clock = self.hosts[host].clock(self.now);
+                    self.hosts[host].engine.sim_tcp_closed(clock);
+                    self.pump(host);
+                }
+            }
             Ev::Deliver { dest, datagram } => self.deliver(dest, &datagram),
         }
     }
@@ -1275,14 +1322,19 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
                 self.pump(host);
             }
             Dest::Host { public, from } => {
-                let Some(i) = self.host_by_ip(public.ip()) else {
+                let alt = self.host_by_alt(public.ip());
+                let Some(i) = alt.or_else(|| self.host_by_ip(public.ip())) else {
                     return;
                 };
                 if self.hosts[i].asleep(now) {
                     return;
                 }
                 let host = &mut self.hosts[i];
-                let Some(local) = host.nat.inbound(public.port(), from, now) else {
+                let local = if alt.is_some() {
+                    public.port()
+                } else if let Some(local) = host.nat.inbound(public.port(), from, now) {
+                    local
+                } else {
                     return;
                 };
                 let Some((&socket, _)) = host.sockets.iter().find(|(_, p)| **p == local) else {
@@ -1362,6 +1414,18 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
                 let Some(&local) = self.hosts[i].sockets.get(&socket) else {
                     return;
                 };
+                if let Some(j) = self.host_by_alt(to.ip()) {
+                    if let Some(ip) = self.hosts[i].alt {
+                        let from = SocketAddr::new(IpAddr::V4(ip), local);
+                        self.send(
+                            Site::Alt(i),
+                            Site::Alt(j),
+                            Dest::Host { public: to, from },
+                            datagram,
+                        );
+                    }
+                    return;
+                }
                 let from = self.hosts[i].nat.outbound(local, to, now);
                 if to.ip() == IpAddr::V4(SERVER_IP) {
                     if self.hosts[i].udp_to_server_blocked {
@@ -1399,10 +1463,16 @@ impl<E: SimEngine, S: SimServer> Net<E, S> {
                 }
                 let id = self.next_tcp;
                 self.next_tcp += 1;
+                if self.hosts[i].tcp_silent {
+                    self.hosts[i].tcp_pending = Some(id);
+                    self.schedule(TCP_TIMEOUT, Ev::TcpTimeout { host: i, id });
+                    return;
+                }
                 self.hosts[i].tcp = Some(id);
                 self.hosts[i].engine.sim_tcp_connected(now);
             }
             SimOutput::UseUdp => {
+                self.hosts[i].tcp_pending = None;
                 if let Some(id) = self.hosts[i].tcp.take() {
                     let peer = SocketAddr::new(IpAddr::V4(self.hosts[i].nat.ip), 50_000);
                     let mut out = Vec::new();
@@ -1555,6 +1625,10 @@ macro_rules! sim_engine_impl {
                     ttl_secs: 3600,
                 };
                 $core::Engine::command(self, $core::Command::Admin { id: 4242, request }, now);
+            }
+
+            fn sim_locals(&mut self, list: Vec<std::net::SocketAddr>, now: std::time::Instant) {
+                $core::Engine::command(self, $core::Command::SetLocalEndpoints(list), now);
             }
 
             fn sim_node(&self) -> Option<u32> {

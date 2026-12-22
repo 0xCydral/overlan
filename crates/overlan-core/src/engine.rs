@@ -12,8 +12,8 @@ use overlan_crypto::session::random_index;
 use overlan_crypto::sign::verify_move;
 use overlan_crypto::{Initiator, PublicKey, Responder, Session};
 use overlan_proto::control::{
-    ClientMessage, FEATURE_PMTU, FEATURE_SHORTCUTS, PeerInfo, PeerMessage, RouteReport, ServerMessage,
-    SignedMoveNotice,
+    ClientMessage, FEATURE_ADDRESSES, FEATURE_PMTU, FEATURE_SHORTCUTS, PeerInfo, PeerMessage, RouteReport,
+    ServerMessage, SignedMoveNotice,
 };
 use overlan_proto::datagram::{
     NAT_PROBE_TOKEN_LEN, PUNCH_NONCE_LEN, nat_probe, write_handshake_init, write_handshake_response,
@@ -120,12 +120,31 @@ const OFFLINE_KEEP: Duration = Duration::from_secs(20);
 const STALE_AFTER: Duration = Duration::from_secs(3);
 const PROBE_WINDOW: Duration = Duration::from_secs(10);
 const PROBE_EVERY: Duration = Duration::from_millis(250);
+/// For this long after a direct path opens, every candidate is still probed
+/// and the one with the shortest round trip wins: the first to answer may
+/// just have needed fewer punches.
+const DIRECT_SETTLE: Duration = Duration::from_secs(1);
+/// Candidates are probed this often after that: they may be faster.
+const PROBE_OTHERS_EVERY: Duration = Duration::from_secs(1);
+/// Other working addresses of a peer that are measured, at most.
+const MAX_RIVALS: usize = 4;
+/// An address that stopped answering is tried this much longer: it may have
+/// been the fastest one.
+const RIVAL_KEEP: Duration = Duration::from_secs(300);
+/// With a probe lost and nothing heard on the direct address for this long,
+/// an address without numbers the peer sends from replaces it (the peer
+/// changed networks).
+const DIRECT_QUIET: Duration = Duration::from_millis(500);
 const CONNECT_RETRY: Duration = Duration::from_secs(30);
 /// The member with the higher node id waits this long without a session
 /// before it starts a handshake itself (normally the lower id initiates).
 /// This recovers when the other side kept a stale session, for example
 /// after this device restarted.
 const FALLBACK_INITIATE_AFTER: Duration = Duration::from_millis(2500);
+/// The member with the lower node id accepts the other side's handshake
+/// although its own is pending once it went this long without a session:
+/// the other side may refuse its stamps (its clock was set back).
+const YIELD_AFTER: Duration = Duration::from_secs(5);
 const PEER_QUEUE: usize = 16;
 
 // Path choice (see `routing`).
@@ -158,7 +177,7 @@ const INSURANCE_MAX_PACKET: usize = 512;
 const FORWARD_RATE: f64 = 2.0 * 1024.0 * 1024.0;
 const FORWARD_BURST: f64 = 4.0 * 1024.0 * 1024.0;
 /// What this version supports, announced to peers.
-const FEATURES: u32 = FEATURE_SHORTCUTS | FEATURE_PMTU;
+const FEATURES: u32 = FEATURE_SHORTCUTS | FEATURE_PMTU | FEATURE_ADDRESSES;
 
 // NAT check.
 const NAT_PROBE_TRIES: u32 = 3;
@@ -211,6 +230,15 @@ struct Shortcut {
     since: Instant,
     /// Measured faster than the other paths at the end of its trial.
     proven: bool,
+}
+
+/// Another address the peer answers at, measured but not used.
+struct Rival {
+    addr: SocketAddr,
+    socket: SocketId,
+    stats: LinkStats,
+    mtu: PathMtu,
+    last_rx: Instant,
 }
 
 /// One "many doors" attempt.
@@ -284,7 +312,8 @@ struct Link {
     /// TCP connection fails, the link simply stays on UDP.
     tcp_trial: bool,
     next_tcp_retry: Instant,
-    /// A fresh session waits for the server's welcome until then.
+    /// The server's welcome is asked for again at this time, unless it
+    /// arrived by then.
     welcome_due: Option<Instant>,
     /// The handshake in progress asked for the welcome.
     handshake_fresh: bool,
@@ -315,10 +344,21 @@ struct Peer {
     /// The verified direct path: the peer's address and our socket.
     direct: Option<(SocketAddr, SocketId)>,
     direct_rx: Instant,
+    /// The direct path opened just now: until then the candidate with the
+    /// shortest round trip is taken.
+    settle_until: Instant,
+    /// The shortest round trip of the direct address while settling.
+    settle_rtt: Option<Duration>,
+    /// The peer's other working addresses, one per IP, for a peer that
+    /// supports `FEATURE_ADDRESSES`.
+    rivals: Vec<Rival>,
+    /// Keeps the direct address from flapping between them.
+    address_stability: Stability<IpAddr>,
     candidates: Vec<SocketAddr>,
     probe_until: Instant,
     next_probe: Instant,
-    probes: Vec<u32>,
+    /// Candidate probes sent lately, to time their answers.
+    probes: Vec<(u32, Instant)>,
     direct_stats: LinkStats,
     relay_stats: LinkStats,
     shortcut: Option<Shortcut>,
@@ -377,6 +417,10 @@ impl Peer {
             next_watch: now,
             direct: None,
             direct_rx: now,
+            settle_until: now,
+            settle_rtt: None,
+            rivals: Vec::new(),
+            address_stability: Stability::default(),
             candidates: Vec::new(),
             probe_until: now,
             next_probe: now,
@@ -419,6 +463,7 @@ impl Peer {
         self.next = None;
         self.handshake = None;
         self.direct = None;
+        self.rivals.clear();
         self.queue.clear();
         self.direct_stats.reset();
         self.relay_stats.reset();
@@ -435,10 +480,110 @@ impl Peer {
     /// Records the answer to a probe, whichever path it was sent on.
     fn answered(&mut self, id: u32, now: Instant) {
         self.direct_stats.answered(id, now);
+        for rival in &mut self.rivals {
+            rival.stats.answered(id, now);
+        }
         self.relay_stats.answered(id, now);
         if let Some(shortcut) = &mut self.shortcut {
             shortcut.stats.answered(id, now);
         }
+    }
+
+    /// Makes `addr` the direct address. The one used before stays measured
+    /// next to it, unless it is the same machine address with another port:
+    /// that is one path whose NAT mapping changed.
+    fn switch_direct(&mut self, addr: SocketAddr, socket: SocketId, now: Instant) {
+        let known = self.rivals.iter().position(|r| r.addr.ip() == addr.ip());
+        let (stats, mtu) = known
+            .map(|i| self.rivals.swap_remove(i))
+            .filter(|r| (r.addr, r.socket) == (addr, socket))
+            .map_or_else(|| (LinkStats::default(), PathMtu::new()), |r| (r.stats, r.mtu));
+        if self.direct.is_none() {
+            self.settle_until = now + DIRECT_SETTLE;
+            self.settle_rtt = None;
+        }
+        let stats = std::mem::replace(&mut self.direct_stats, stats);
+        let mtu = std::mem::replace(&mut self.mtu_direct, mtu);
+        if let Some((old, old_socket)) = self.direct.replace((addr, socket))
+            && old.ip() != addr.ip()
+            && self.supports(FEATURE_ADDRESSES)
+        {
+            if self.rivals.len() >= MAX_RIVALS {
+                self.rivals.remove(0);
+            }
+            self.rivals.push(Rival {
+                addr: old,
+                socket: old_socket,
+                stats,
+                mtu,
+                last_rx: self.direct_rx,
+            });
+        }
+        self.direct_rx = now;
+    }
+
+    /// An authenticated packet came straight from `addr`. The address in use
+    /// is kept while it works, so a slower one never replaces it just by
+    /// answering later. Returns whether the direct address changed.
+    fn heard_direct(&mut self, addr: SocketAddr, socket: SocketId, now: Instant) -> bool {
+        match self.direct {
+            Some(current) if current == (addr, socket) => {
+                self.direct_rx = now;
+                return false;
+            }
+            Some((current, _)) if current.ip() != addr.ip() => {
+                let rival = self.rivals.iter_mut().find(|r| r.addr.ip() == addr.ip());
+                let measured = rival.as_ref().is_some_and(|r| routing::score(&r.stats).is_some());
+                let failing = routing::score(&self.direct_stats) == Some(routing::UNREACHABLE)
+                    || (!measured
+                        && self.direct_stats.lost_in_a_row() > 0
+                        && now.saturating_duration_since(self.direct_rx) >= DIRECT_QUIET);
+                if !failing {
+                    if let Some(rival) = rival {
+                        if (rival.addr, rival.socket) != (addr, socket) {
+                            (rival.addr, rival.socket) = (addr, socket);
+                            rival.stats.reset();
+                            rival.mtu = PathMtu::new();
+                        }
+                        rival.last_rx = now;
+                    } else if self.supports(FEATURE_ADDRESSES) && self.rivals.len() < MAX_RIVALS {
+                        self.rivals.push(Rival {
+                            addr,
+                            socket,
+                            stats: LinkStats::default(),
+                            mtu: PathMtu::new(),
+                            last_rx: now,
+                        });
+                    }
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        self.switch_direct(addr, socket, now);
+        true
+    }
+
+    /// The peer answered candidate probe `id` from `addr`. While the direct
+    /// path settles, a clearly shorter round trip takes it over. Returns
+    /// whether the direct address changed.
+    fn settle(&mut self, id: u32, addr: SocketAddr, socket: SocketId, now: Instant) -> bool {
+        let sent = self.probes.iter().find(|(p, _)| *p == id).map(|(_, at)| *at);
+        let Some(sent) = sent.filter(|_| now < self.settle_until) else {
+            return false;
+        };
+        let rtt = now.saturating_duration_since(sent);
+        if self.direct == Some((addr, socket)) {
+            self.settle_rtt = Some(self.settle_rtt.map_or(rtt, |best| best.min(rtt)));
+            return false;
+        }
+        let margin = Duration::from_millis(u64::from(SWITCH_MARGIN_MS));
+        if self.settle_rtt.is_some_and(|best| rtt + margin > best) {
+            return false;
+        }
+        self.switch_direct(addr, socket, now);
+        self.settle_rtt = Some(rtt);
+        true
     }
 
     fn stats_for(&self, via: Via) -> Option<&LinkStats> {
@@ -868,8 +1013,9 @@ impl Engine {
     }
 
     /// Moves a live UDP session to TCP without dropping it: the host opens
-    /// the TCP connection, datagrams queue meanwhile, and the server
-    /// follows the session to the connection it arrives on.
+    /// the TCP connection, datagrams keep going over UDP meanwhile (see
+    /// `transmit_server`), and the server follows the session to the
+    /// connection it arrives on.
     fn try_tcp(&mut self, now: Instant) {
         let addr = self.config.server_endpoints.get(self.link.endpoint).copied();
         let Some(addr) = addr.or_else(|| self.config.server_endpoints.first().copied()) else {
@@ -944,6 +1090,12 @@ impl Engine {
                 self.locals = list;
                 self.send_server(&ClientMessage::Endpoints(self.locals.clone()), now);
                 if changed {
+                    if self.link.confirmed {
+                        // Another network, maybe with another kind of NAT:
+                        // the welcome brings the public address and the NAT
+                        // check again (the next tick asks for it).
+                        self.link.welcome_due = Some(now);
+                    }
                     self.network_changed(now);
                 }
             }
@@ -1154,7 +1306,7 @@ impl Engine {
                     debug!("no answer from the server, handshaking again");
                 }
                 if welcome_lost {
-                    info!("the server's welcome was lost, asking again");
+                    info!("asking the server for its welcome again");
                 }
                 self.start_server_handshake(welcome_lost, now);
             }
@@ -1969,6 +2121,7 @@ impl Engine {
                 p.direct
                     .map(|(_, s)| s)
                     .into_iter()
+                    .chain(p.rivals.iter().map(|r| r.socket))
                     .chain(p.doors_sockets().iter().copied())
             })
             .collect();
@@ -2005,6 +2158,11 @@ impl Engine {
     #[allow(clippy::too_many_lines)] // a linear checklist reads best in one place
     fn tick_peer(&mut self, node: NodeId, my_node: NodeId, now: Instant) {
         let link_up = self.link.confirmed;
+        let has_shortcut = self.peers.get(&node).is_some_and(|p| {
+            p.shortcut
+                .as_ref()
+                .is_some_and(|s| self.shortcut_usable(p, s.via))
+        });
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
@@ -2077,7 +2235,7 @@ impl Engine {
                 .session
                 .as_ref()
                 .is_some_and(|s| peer.renew || s.timers(now).needs_rekey || s.age(now) >= REKEY_FALLBACK);
-        let can_reach = link_up || peer.direct.is_some();
+        let can_reach = link_up || peer.direct.is_some() || has_shortcut;
         if (needs_rekey || (online && needs_session && (preferred || fallback)))
             && can_reach
             && now >= peer.next_handshake
@@ -2104,9 +2262,19 @@ impl Engine {
             return;
         };
         // Hole punching: authenticated probes (plus raw punches) to candidates.
-        if now < peer.probe_until && now >= peer.next_probe && !direct_alive {
-            peer.next_probe = now + PROBE_EVERY;
-            let candidates = peer.candidates.clone();
+        // Once a direct path settled, only to those not heard from yet, for a
+        // peer that stays on its address meanwhile.
+        let found = direct_alive && now >= peer.settle_until;
+        if now < peer.probe_until && now >= peer.next_probe && (!found || peer.supports(FEATURE_ADDRESSES)) {
+            peer.next_probe = now + if found { PROBE_OTHERS_EVERY } else { PROBE_EVERY };
+            let direct = peer.direct;
+            let mut candidates = peer.candidates.clone();
+            if found {
+                candidates.retain(|c| {
+                    peer.direct.is_none_or(|(d, _)| d.ip() != c.ip())
+                        && peer.rivals.iter().all(|r| r.addr.ip() != c.ip())
+                });
+            }
             let has_session = peer.session.is_some();
             for addr in candidates {
                 let mut nonce = [0u8; PUNCH_NONCE_LEN];
@@ -2121,12 +2289,16 @@ impl Engine {
                 if has_session {
                     let id = self.next_probe_id();
                     if let Some(p) = self.peers.get_mut(&node) {
-                        p.probes.push(id);
+                        p.probes.push((id, now));
                         if p.probes.len() > 64 {
                             p.probes.remove(0);
                         }
                     }
-                    self.send_peer_to(node, &PeerMessage::Ping(id), Via::Direct(addr, MAIN_SOCKET), now);
+                    // The address in use is timed on the socket in use.
+                    let to = direct
+                        .filter(|(d, _)| d.ip() == addr.ip())
+                        .unwrap_or((addr, MAIN_SOCKET));
+                    self.send_peer_to(node, &PeerMessage::Ping(id), Via::direct(to), now);
                 }
             }
         }
@@ -2139,6 +2311,9 @@ impl Engine {
             return;
         }
         peer.direct_stats.expire(now);
+        for rival in &mut peer.rivals {
+            rival.stats.expire(now);
+        }
         peer.relay_stats.expire(now);
         if let Some(shortcut) = &mut peer.shortcut {
             shortcut.stats.expire(now);
@@ -2239,10 +2414,59 @@ impl Engine {
             }
             self.send_peer_to(node, &PeerMessage::Ping(id), via, now);
         }
+        let mut seq = self.probe_seq;
+        let mut rivals = Vec::new();
+        if let Some(peer) = self.peers.get_mut(&node) {
+            peer.rivals
+                .retain(|r| now.saturating_duration_since(r.last_rx) < RIVAL_KEEP);
+            for rival in &mut peer.rivals {
+                seq = seq.wrapping_add(1);
+                rival.stats.sent(seq, now);
+                rivals.push((seq, Via::Direct(rival.addr, rival.socket)));
+            }
+        }
+        self.probe_seq = seq;
+        for (id, via) in rivals {
+            self.send_peer_to(node, &PeerMessage::Ping(id), via, now);
+        }
     }
 
-    /// Reviews the shortcut, then picks the route and the race path.
+    /// Picks the peer's address for the direct path, by the same rules as the
+    /// route: a clearly and steadily faster one takes over, a dead one is
+    /// left at once.
+    fn evaluate_addresses(&mut self, node: NodeId, now: Instant) {
+        let Some(peer) = self.peers.get_mut(&node) else {
+            return;
+        };
+        let Some((current, _)) = peer.direct else {
+            return;
+        };
+        let measure = |addr: SocketAddr, stats: &LinkStats| Candidate {
+            route: addr.ip(),
+            score: routing::address_score(stats),
+            loss_pct: loss(stats),
+        };
+        let mut usable = vec![measure(current, &peer.direct_stats)];
+        usable.extend(peer.rivals.iter().map(|r| measure(r.addr, &r.stats)));
+        let choice = routing::choose(current.ip(), &usable, &mut peer.address_stability, now);
+        // Three probes in a row get lost by chance too: the way back has to
+        // be confirmed like any other switch.
+        peer.address_stability.no_quick_return();
+        let Some((addr, socket)) = choice
+            .and_then(|c| peer.rivals.iter().find(|r| r.addr.ip() == c.best))
+            .map(|r| (r.addr, r.socket))
+        else {
+            return;
+        };
+        info!(%node, from = %current, to = %addr, scores = ?usable, "direct address changed");
+        peer.switch_direct(addr, socket, now);
+        self.out.push_back(Output::Event(Event::PeersChanged));
+    }
+
+    /// Picks the direct address, reviews the shortcut, then picks the route
+    /// and the race path.
     fn evaluate_paths(&mut self, node: NodeId, now: Instant) {
+        self.evaluate_addresses(node, now);
         self.review_shortcut(node, now);
         let link_up = self.link.confirmed;
         let Some(peer) = self.peers.get(&node) else {
@@ -2589,6 +2813,15 @@ impl Engine {
             .is_some_and(|last| hello.stamp <= *last)
         {
             debug!(%node, "ignoring a replayed peer handshake");
+            // Or the peer restarted after its clock was set back. When
+            // nothing arrives on the session it is gone on that side: a
+            // handshake from here, whose stamp the peer accepts, renews it.
+            if let Some(peer) = self.peers.get_mut(&node)
+                && peer.session.is_some()
+                && now.saturating_duration_since(peer.last_rx.max(peer.session_since)) >= STALE_AFTER
+            {
+                peer.renew = true;
+            }
             return;
         }
         // Tie-break when both sides initiate: the lower id's handshake wins.
@@ -2597,7 +2830,13 @@ impl Engine {
         // two different sessions.
         let my_node = self.me.as_ref().map(|m| m.node_id);
         let preferred = my_node.is_some_and(|me| me < node);
+        let yields = preferred
+            && peer.session.is_none()
+            && peer
+                .waiting_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= YIELD_AFTER);
         if preferred
+            && !yields
             && (peer.handshake.is_some()
                 || (peer.session.is_some()
                     && now.saturating_duration_since(peer.session_since) < FALLBACK_INITIATE_AFTER))
@@ -2609,8 +2848,10 @@ impl Engine {
             return;
         };
         self.peer_stamps.insert(node, hello.stamp);
-        // Our own pending handshake lost the tie-break.
-        if let Some(peer) = self.peers.get_mut(&node)
+        // Our own pending handshake lost the tie-break (a yielding side
+        // keeps it).
+        if !yields
+            && let Some(peer) = self.peers.get_mut(&node)
             && let Some((_, index, _)) = peer.handshake.take()
         {
             self.indices.remove(&index);
@@ -2620,18 +2861,23 @@ impl Engine {
         write_handshake_response(&mut datagram, local, sender, &noise_out);
         let session = Session::new(keys, local, sender, now);
         if let Some(peer) = self.peers.get_mut(&node)
-            && peer.session.is_some()
-            && now.saturating_duration_since(peer.last_rx) < STALE_AFTER
+            && (yields
+                || (peer.session.is_some() && now.saturating_duration_since(peer.last_rx) < STALE_AFTER))
         {
             // A rekey (or the peer starting over): keep sending on the
             // current session until the peer uses the new one, which it does
             // right after reading this answer. If the answer is lost, the
             // current session keeps working and the peer simply retries.
+            // A yielding side waits for the same proof: this device may have
+            // restarted and forgotten the peer's stamps, so the handshake
+            // may be a replay, and nobody can use a session set up by one.
             self.indices.insert(local, IndexOwner::Peer(node));
             if let Some(old) = peer.next.replace(session) {
                 self.indices.remove(&old.local_index());
             }
-            peer.waiting_since = None;
+            if !yields {
+                peer.waiting_since = None;
+            }
             self.route_peer_datagram(node, datagram, via, now);
             return;
         }
@@ -2649,6 +2895,11 @@ impl Engine {
         let Some(next) = peer.next.take() else {
             return;
         };
+        if peer.session.is_none() {
+            // The first session, set up by yielding.
+            peer.next_ping = now;
+            self.out.push_back(Output::Event(Event::PeersChanged));
+        }
         if let Some(old) = peer.session.replace(next)
             && let Some((older, _)) = peer.previous.replace((old, now + SESSION_GRACE))
         {
@@ -2694,6 +2945,13 @@ impl Engine {
         };
         // Renewing a live session (not replacing a stale one).
         let renewing = peer.session.is_some() && now.saturating_duration_since(peer.last_rx) < STALE_AFTER;
+        // Our own handshake was answered after all: the one accepted by
+        // yielding must not replace this session later.
+        if peer.session.is_none()
+            && let Some(unproven) = peer.next.take()
+        {
+            self.indices.remove(&unproven.local_index());
+        }
         if let Some(old) = peer.session.replace(session)
             && let Some((older, _)) = peer.previous.replace((old, now + SESSION_GRACE))
         {
@@ -2707,8 +2965,11 @@ impl Engine {
                 {
                     peer.route = Route::Direct;
                 }
-                peer.direct = Some((addr, socket));
-                peer.direct_rx = now;
+                if renewing || peer.direct == Some((addr, socket)) {
+                    peer.heard_direct(addr, socket, now);
+                } else {
+                    peer.switch_direct(addr, socket, now);
+                }
             }
             // A new session set up through the relay says nothing about the
             // old direct address (the peer may have restarted on another
@@ -2780,14 +3041,12 @@ impl Engine {
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
-        // Roaming / path upgrade: any authenticated direct packet proves the path.
+        // Roaming / path upgrade: any authenticated direct packet proves the
+        // path, and is followed when the one in use does not work.
         if let Via::Direct(addr, socket) = via {
-            let previous = peer.direct.replace((addr, socket));
-            peer.direct_rx = now;
-            if previous != Some((addr, socket)) {
+            let previous = peer.direct;
+            if peer.heard_direct(addr, socket, now) {
                 info!(%node, %addr, socket, "direct path established");
-                peer.direct_stats.reset();
-                peer.mtu_direct = PathMtu::new();
                 // Straight to the new path only while the relay has no
                 // numbers yet; otherwise it must prove itself first.
                 if previous.is_none()
@@ -2831,13 +3090,19 @@ impl Engine {
     }
 
     /// `from` asks this device to pass `datagram` on to `to` (a shortcut).
-    /// Only peer transport datagrams are passed on, only over a direct path,
-    /// and within a rate budget per member.
+    /// Only peer transport and handshake datagrams are passed on (a session
+    /// is renewed over the shortcut while the server is down), only over a
+    /// direct path, and within a rate budget per member.
     fn forward(&mut self, from: NodeId, to: NodeId, datagram: &[u8], now: Instant) {
         if to == from || self.me.as_ref().is_some_and(|m| m.node_id == to) {
             return;
         }
-        if !matches!(Datagram::parse(datagram), Ok(Datagram::Transport { .. })) {
+        if !matches!(
+            Datagram::parse(datagram),
+            Ok(Datagram::Transport { .. }
+                | Datagram::HandshakeInit { .. }
+                | Datagram::HandshakeResponse { .. })
+        ) {
             return;
         }
         let Some(direct) = self
@@ -2864,16 +3129,26 @@ impl Engine {
         if from == via {
             return;
         }
-        let Ok(Datagram::Transport {
-            receiver,
-            counter,
-            ciphertext,
-        }) = Datagram::parse(datagram)
-        else {
-            return;
-        };
-        if self.indices.get(&receiver) == Some(&IndexOwner::Peer(from)) {
-            self.on_peer_transport(from, Via::Through(via), receiver, counter, ciphertext, now);
+        let path = Via::Through(via);
+        match Datagram::parse(datagram) {
+            Ok(Datagram::Transport {
+                receiver,
+                counter,
+                ciphertext,
+            }) if self.indices.get(&receiver) == Some(&IndexOwner::Peer(from)) => {
+                self.on_peer_transport(from, path, receiver, counter, ciphertext, now);
+            }
+            Ok(Datagram::HandshakeInit { sender, noise }) => {
+                self.on_peer_init_from(from, path, sender, noise, now);
+            }
+            Ok(Datagram::HandshakeResponse {
+                sender,
+                receiver,
+                noise,
+            }) if self.indices.get(&receiver) == Some(&IndexOwner::Peer(from)) => {
+                self.on_peer_response(path, sender, receiver, noise, now);
+            }
+            _ => {}
         }
     }
 
@@ -2904,8 +3179,14 @@ impl Engine {
             PeerMessage::Ping(id) => self.send_peer_to(node, &PeerMessage::Pong(id), via, now),
             PeerMessage::Pong(id) => {
                 if let Some(peer) = self.peers.get_mut(&node) {
+                    if let Via::Direct(addr, socket) = via
+                        && peer.settle(id, addr, socket, now)
+                    {
+                        info!(%node, %addr, "direct path is faster here");
+                        self.out.push_back(Output::Event(Event::PeersChanged));
+                    }
                     peer.answered(id, now);
-                    peer.probes.retain(|p| *p != id);
+                    peer.probes.retain(|(p, _)| *p != id);
                 }
             }
             PeerMessage::Move(notice) => self.accept_move(notice, now),
@@ -2964,6 +3245,7 @@ impl Engine {
             return usize::from(MTU);
         }
         let limit = match via {
+            // (A rival carries copies of small packets only.)
             Via::Direct(..) => peer.mtu_direct.limit(),
             Via::Relay => peer.mtu_relay.limit(),
             Via::Through(node) => peer
@@ -3142,6 +3424,12 @@ impl Engine {
         if let Some(direct) = peer.direct {
             options.push((Via::direct(direct), &peer.direct_stats));
         }
+        // Their size limits are unknown: small packets, and copies that may
+        // get lost.
+        if len <= INSURANCE_MAX_PACKET {
+            let rivals = peer.rivals.iter().filter(|r| r.stats.samples() > 0);
+            options.extend(rivals.map(|r| (Via::Direct(r.addr, r.socket), &r.stats)));
+        }
         if self.link.confirmed {
             options.push((Via::Relay, &peer.relay_stats));
         }
@@ -3241,13 +3529,19 @@ impl Engine {
 
     fn transmit_server(&mut self, datagram: Vec<u8>, now: Instant) {
         self.link.last_tx = now;
-        let transmit = match self.link.transport {
-            ServerTransport::Udp(to) => Transmit::Udp {
+        // While a TCP connection is on trial the UDP session still works: a
+        // port that never answers must not hold up relayed traffic.
+        let udp = match self.link.transport {
+            ServerTransport::Udp(to) => Some(to),
+            ServerTransport::Tcp(to) => self.link.tcp_trial.then_some(to),
+        };
+        let transmit = match udp {
+            Some(to) => Transmit::Udp {
                 socket: MAIN_SOCKET,
                 to,
                 datagram,
             },
-            ServerTransport::Tcp(_) => Transmit::ServerTcp(datagram),
+            None => Transmit::ServerTcp(datagram),
         };
         self.out.push_back(Output::Transmit(transmit));
     }
