@@ -284,7 +284,8 @@ struct Link {
     /// TCP connection fails, the link simply stays on UDP.
     tcp_trial: bool,
     next_tcp_retry: Instant,
-    /// A fresh session waits for the server's welcome until then.
+    /// The server's welcome is asked for again at this time, unless it
+    /// arrived by then.
     welcome_due: Option<Instant>,
     /// The handshake in progress asked for the welcome.
     handshake_fresh: bool,
@@ -945,6 +946,12 @@ impl Engine {
                 self.locals = list;
                 self.send_server(&ClientMessage::Endpoints(self.locals.clone()), now);
                 if changed {
+                    if self.link.confirmed {
+                        // Another network, maybe with another kind of NAT:
+                        // the welcome brings the public address and the NAT
+                        // check again (the next tick asks for it).
+                        self.link.welcome_due = Some(now);
+                    }
                     self.network_changed(now);
                 }
             }
@@ -1155,7 +1162,7 @@ impl Engine {
                     debug!("no answer from the server, handshaking again");
                 }
                 if welcome_lost {
-                    info!("the server's welcome was lost, asking again");
+                    info!("asking the server for its welcome again");
                 }
                 self.start_server_handshake(welcome_lost, now);
             }

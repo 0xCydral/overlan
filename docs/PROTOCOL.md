@@ -169,7 +169,9 @@ struct ServerHello {
 `ClientHello` also carries `fresh: bool`: `true` when the client holds no
 state from an earlier session (it just started, or lost the server). The
 server then sends the full initial state (`Peers`, `ChatHistory`, the latest
-`Move`) again once the session is confirmed; a rekey sends `false`.
+`Move`) again once the session is confirmed; a rekey sends `false`. A client
+whose local addresses changed on a live link also sends `true`: the welcome
+brings its public address and the NAT check for the new network.
 
 Peer → peer (`PeerHello`): `{ node_id: NodeId, stamp: u64 }`. The responder
 accepts the handshake only if the initiator's static key matches the key the

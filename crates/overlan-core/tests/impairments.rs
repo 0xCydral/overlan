@@ -560,3 +560,21 @@ fn a_tcp_connection_that_never_answers_does_not_stop_relayed_traffic() {
     }
     assert_eq!(net.disconnects(0), 0);
 }
+
+#[test]
+fn a_new_network_under_a_live_link_checks_the_nat_again() {
+    let mut net = two_members(31);
+    net.set_locals(0, vec![([192, 168, 1, 20], 5000).into()]);
+    net.run(secs(5));
+    assert_eq!(net.hosts[0].engine.nat_hard(), Some(false));
+    // From the cable to a phone hotspot: a strict NAT, another public
+    // address, and the server keeps answering.
+    net.hosts[0].nat.kind = NatKind::Hard;
+    net.change_ip(0, [198, 51, 100, 77]);
+    net.set_locals(0, vec![([172, 20, 10, 2], 5000).into()]);
+    net.run(secs(8));
+    assert_eq!(net.hosts[0].engine.nat_hard(), Some(true));
+    let seen = net.hosts[0].engine.server().reflexive.map(|a| a.ip());
+    assert_eq!(seen, Some([198, 51, 100, 77].into()), "old public address");
+    assert_eq!(net.disconnects(0), 0);
+}
