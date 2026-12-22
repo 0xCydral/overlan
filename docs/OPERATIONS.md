@@ -100,7 +100,7 @@ network membership lives in `/var/lib/overlan`.
 - **Update:** `sudo overlan-linux update` (checks the published SHA-256 and
   keeps the membership). Linux installs do not update themselves.
 - **Uninstall:** `sudo overlan-linux uninstall`, or `--purge` to also delete
-  the membership.
+  the membership. It also deletes the `ufw` rules the service added.
 - **Status and log:** `overlan-linux status`, `journalctl -u overlan`.
 
 There is no AppImage or Flatpak on purpose: both run as the user, and
