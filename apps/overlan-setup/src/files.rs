@@ -102,7 +102,7 @@ const ASIDE_SUFFIX: &str = ".old";
 ///
 /// A target that is in use (a program that just closed can hold its file
 /// for a moment, and antivirus scans hold files too) is retried until
-/// `patience` runs out, calling `before_retry` first (to close what holds
+/// its `patience` runs out, calling `before_retry` first (to close what holds
 /// it). Then, since Windows lets a file in use be renamed but not replaced,
 /// it is moved aside and the new file takes its name.
 ///
@@ -112,8 +112,8 @@ const ASIDE_SUFFIX: &str = ".old";
 /// cause is a file that is in use, that Overlan must be closed. The staged
 /// files that were not renamed are removed.
 pub fn commit(staged: &[Staged], patience: Duration, mut before_retry: impl FnMut()) -> Result<()> {
-    let deadline = Instant::now() + patience;
     for (index, file) in staged.iter().enumerate() {
+        let deadline = Instant::now() + patience;
         let aside = aside_path(&file.target);
         let _ = fs::remove_file(&aside);
         loop {
@@ -124,9 +124,7 @@ pub fn commit(staged: &[Staged], patience: Duration, mut before_retry: impl FnMu
                     before_retry();
                 }
                 Err(error) if is_in_use(&error) && file.target.is_file() => {
-                    let moved =
-                        fs::rename(&file.target, &aside).and_then(|()| fs::rename(&file.temp, &file.target));
-                    if moved.is_ok() {
+                    if replace_in_use(file, &aside).is_ok() {
                         let _ = fs::remove_file(&aside);
                         break;
                     }
@@ -141,6 +139,16 @@ pub fn commit(staged: &[Staged], patience: Duration, mut before_retry: impl FnMu
         }
     }
     Ok(())
+}
+
+/// Moves a target in use to `aside` and gives its name to the new file.
+fn replace_in_use(file: &Staged, aside: &Path) -> io::Result<()> {
+    fs::rename(&file.target, aside)?;
+    // The new file can be the one that is held: then the old one comes back,
+    // or the program would be gone.
+    fs::rename(&file.temp, &file.target).inspect_err(|_| {
+        let _ = fs::rename(aside, &file.target);
+    })
 }
 
 /// Pause between attempts to replace a file in use.
@@ -321,6 +329,21 @@ mod tests {
         assert!(error.to_string().contains("b.dll"), "{error}");
         // The first file was already replaced; nothing temporary remains.
         assert_eq!(names(&root.0), ["a.exe", "b.dll"]);
+    }
+
+    #[test]
+    fn a_target_moved_aside_comes_back_when_the_new_file_cannot_take_its_place() {
+        let root = TempDir::new();
+        fs::write(root.0.join("a.exe"), b"old").unwrap();
+        // The new file cannot be renamed (an antivirus scan holds it; here
+        // it is gone, which fails the same way on every platform).
+        let file = Staged {
+            temp: root.0.join("a.exe.new"),
+            target: root.0.join("a.exe"),
+        };
+        assert!(replace_in_use(&file, &aside_path(&file.target)).is_err());
+        assert_eq!(names(&root.0), ["a.exe"]);
+        assert_eq!(fs::read(root.0.join("a.exe")).unwrap(), b"old");
     }
 
     #[test]

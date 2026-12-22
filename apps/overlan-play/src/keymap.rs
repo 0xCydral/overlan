@@ -6,9 +6,10 @@
 //! as plain key names, so the file stays readable and survives a new Overlan
 //! Play that knows more keys.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use winit::keyboard::KeyCode;
+use winit::keyboard::{Key as Printed, KeyCode};
 
 use crate::i18n::{Key, t};
 use crate::libretro::button;
@@ -168,6 +169,7 @@ const KEYS: &[(KeyCode, &str, Label)] = &[
     (KeyCode::CapsLock, "CapsLock", Label::Named(Key::KbCapsLock)),
     (KeyCode::Comma, "Comma", Label::Plain(",")), (KeyCode::Period, "Period", Label::Plain(".")),
     (KeyCode::Slash, "Slash", Label::Plain("/")), (KeyCode::Backslash, "Backslash", Label::Plain("\\")),
+    (KeyCode::IntlBackslash, "IntlBackslash", Label::Plain("<")),
     (KeyCode::Semicolon, "Semicolon", Label::Plain(";")), (KeyCode::Quote, "Quote", Label::Plain("'")),
     (KeyCode::BracketLeft, "BracketLeft", Label::Plain("[")),
     (KeyCode::BracketRight, "BracketRight", Label::Plain("]")),
@@ -203,13 +205,64 @@ pub(crate) fn bindable(code: KeyCode) -> bool {
     KEYS.iter().any(|(key, _, _)| *key == code)
 }
 
+thread_local! {
+    /// What the player's own layout prints on the keys pressed so far, where
+    /// it is not what [`KEYS`] says (a US keyboard).
+    static PRINTED: RefCell<Vec<(KeyCode, &'static str)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// How `code` is called on screen.
 pub(crate) fn label(code: KeyCode) -> &'static str {
+    let printed =
+        PRINTED.with_borrow(|keys| keys.iter().find(|(key, _)| *key == code).map(|(_, name)| *name));
+    if let Some(name) = printed {
+        return name;
+    }
     match KEYS.iter().find(|(key, _, _)| *key == code) {
         Some((_, _, Label::Plain(text))) => text,
         Some((_, _, Label::Named(key))) => t(*key),
         None => "?",
     }
+}
+
+/// Remembers what this keyboard's layout prints on `code` (`printed` is the
+/// key without Shift and the like), so [`label`] says that. Only for the keys
+/// named by one character, and never a name another key goes by.
+pub(crate) fn learn(code: KeyCode, printed: &Printed) {
+    let mut typed = match printed {
+        Printed::Character(text) => text.chars(),
+        Printed::Dead(Some(accent)) => return remember(code, *accent),
+        _ => return,
+    };
+    if let (Some(character), None) = (typed.next(), typed.next()) {
+        remember(code, character);
+    }
+}
+
+fn remember(code: KeyCode, character: char) {
+    let mut upper = character.to_uppercase();
+    let name = match (upper.next(), upper.next()) {
+        (Some(upper), None) => upper,
+        _ => character,
+    };
+    let is = |text: &str| text.chars().eq([name]);
+    let one_character = |key: KeyCode| {
+        KEYS.iter().any(|(known, _, label)| {
+            *known == key && matches!(label, Label::Plain(text) if text.chars().count() == 1)
+        })
+    };
+    let taken = KEYS
+        .iter()
+        .any(|(key, _, fixed)| *key != code && matches!(fixed, Label::Plain(text) if is(text)));
+    if name.is_whitespace() || name.is_control() || !one_character(code) || taken || is(label(code)) {
+        return;
+    }
+    // Kept for as long as the program runs: a name or two per key at most.
+    let name: &'static str = Box::leak(name.to_string().into_boxed_str());
+    PRINTED.with_borrow_mut(|keys| {
+        keys.retain(|(key, _)| *key != code);
+        keys.push((code, name));
+    });
 }
 
 fn key_name(code: KeyCode) -> Option<&'static str> {
@@ -500,6 +553,30 @@ mod tests {
     fn keys_are_named_for_the_screen() {
         assert_eq!(label(KeyCode::KeyZ), "Z");
         assert_eq!(label(KeyCode::ArrowUp), "\u{2191}");
+        assert_eq!(label(KeyCode::Escape), "?");
+    }
+
+    #[test]
+    fn the_key_beside_the_left_shift_can_be_bound() {
+        assert!(bindable(KeyCode::IntlBackslash));
+        let mut map = KeyMap::default();
+        map.assign(Action::South, KeyCode::IntlBackslash);
+        assert_eq!(KeyMap::from_saved(&map.to_saved()), map);
+    }
+
+    #[test]
+    fn keys_are_called_what_the_layout_prints_on_them() {
+        // A Spanish keyboard.
+        learn(KeyCode::Semicolon, &Printed::Character("\u{f1}".into()));
+        assert_eq!(label(KeyCode::Semicolon), "\u{d1}");
+        learn(KeyCode::Quote, &Printed::Dead(Some('\u{b4}')));
+        assert_eq!(label(KeyCode::Quote), "\u{b4}");
+        // Never the name another key goes by, nor a longer name's place.
+        learn(KeyCode::KeyQ, &Printed::Character("a".into()));
+        assert_eq!(label(KeyCode::KeyQ), "Q");
+        learn(KeyCode::NumpadAdd, &Printed::Character("+".into()));
+        assert_eq!(label(KeyCode::NumpadAdd), "Num +");
+        learn(KeyCode::Escape, &Printed::Character("x".into()));
         assert_eq!(label(KeyCode::Escape), "?");
     }
 }

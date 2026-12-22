@@ -53,6 +53,9 @@ const GRACE: Duration = Duration::from_secs(3);
 /// The least margin of a stream over a network (milliseconds) beside the
 /// jitter it measures; more is learnt from the glitches it has.
 const LIVE_FLOOR_MS: f64 = 2.0;
+/// The sample rates taken for real, in Hz. The rate of a shared game's sound
+/// comes from another PC, and one near zero would stretch a packet into minutes.
+const RATES: std::ops::RangeInclusive<f64> = 8_000.0..=192_000.0;
 /// How long to wait before opening a device that failed again.
 const REOPEN_AFTER: Duration = Duration::from_secs(2);
 
@@ -146,10 +149,19 @@ impl Audio {
     pub(crate) fn new(in_rate: f64, _fps: f64) -> Self {
         let ring = Arc::new(Ring::new());
         tap::start(); // (a test knob: see the module)
-        let (backend, out_rate) = match open(&ring) {
+        let opened = open(&ring);
+        Self::started(in_rate, ring, opened)
+    }
+
+    /// The sound with what opening the device gave.
+    fn started(in_rate: f64, ring: Arc<Ring>, opened: anyhow::Result<(Backend, f64)>) -> Self {
+        let (backend, out_rate) = match opened {
             Ok((backend, rate)) => (Some(backend), rate),
             Err(error) => {
                 tracing::warn!(%error, "no sound output");
+                // A device may come later (a headset still connecting): the
+                // pushes look for one now and then.
+                ring.set_broken();
                 (None, 48_000.0)
             }
         };
@@ -163,6 +175,11 @@ impl Audio {
     }
 
     fn with_output(in_rate: f64, ring: Arc<Ring>, backend: Option<Backend>, out_rate: f64) -> Self {
+        let in_rate = if RATES.contains(&in_rate) {
+            in_rate
+        } else {
+            48_000.0
+        };
         let feed = Arc::new(Mutex::new(Feed {
             ready: backend.is_some(),
             ring,
@@ -265,8 +282,8 @@ impl Audio {
         locked(&self.feed).push(samples, false);
     }
 
-    /// The device failed (unplugged, or the default changed): tries again
-    /// now and then.
+    /// The device failed (unplugged, or the default changed), or there was none
+    /// at the start: tries again now and then.
     fn reopen(&mut self) {
         if self.last_open.elapsed() < REOPEN_AFTER {
             return;
@@ -288,7 +305,11 @@ impl Audio {
                 feed.last_push = None;
             }
             Err(error) => {
-                tracing::warn!(%error, "no sound output");
+                if feed.ready {
+                    tracing::warn!(%error, "no sound output");
+                } else {
+                    tracing::debug!(%error, "still no sound output");
+                }
                 // Stay broken: the next try comes after the pause.
                 feed.ready = false;
                 feed.ring = ring;
@@ -299,8 +320,9 @@ impl Audio {
 }
 
 impl Feed {
+    /// An absurd rate is ignored: the sound goes on at the one in use.
     fn set_input_rate(&mut self, in_rate: f64) {
-        if (in_rate - self.in_rate).abs() >= 0.5 {
+        if RATES.contains(&in_rate) && (in_rate - self.in_rate).abs() >= 0.5 {
             self.in_rate = in_rate;
             self.resampler = Resampler::new(in_rate, self.out_rate);
         }
@@ -452,6 +474,29 @@ fn legacy() -> bool {
     *LEGACY.get_or_init(|| std::env::var_os("OVERLAN_PLAY_AUDIO_LEGACY").is_some())
 }
 
+/// Whether the sound must follow the system to another device: `opened` is the
+/// one playing, `current` the default now (`None`: there is none to move to).
+#[cfg(any(windows, test))]
+fn should_move(opened: &str, current: Option<&str>) -> bool {
+    current.is_some_and(|current| current != opened)
+}
+
+/// Whether the stream still plays after an error of this kind: a gap it
+/// recovers from by itself, or a notice.
+fn keeps_playing(error: cpal::ErrorKind) -> bool {
+    use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+    matches!(error, Xrun | DeviceChanged | RealtimeDenied)
+}
+
+/// What output channel `index` of `channels` plays of a stereo frame: a single
+/// speaker gets both sides, and channels past the second stay silent.
+fn channel_sound(sound: [f32; 2], index: usize, channels: usize) -> f32 {
+    if channels == 1 {
+        return f32::midpoint(sound[0], sound[1]);
+    }
+    sound.get(index).copied().unwrap_or(0.0)
+}
+
 /// Opens the best output there is: the low-latency one on Windows, else (or
 /// when it fails) cpal's default device.
 fn open(ring: &Arc<Ring>) -> anyhow::Result<(Backend, f64)> {
@@ -477,7 +522,16 @@ fn open(ring: &Arc<Ring>) -> anyhow::Result<(Backend, f64)> {
                 );
                 return Ok((Backend::Wasapi(stream), opened.rate));
             }
-            Err(error) => tracing::info!(%error, "no low-latency sound output, using the standard one"),
+            Err(error) => {
+                let standard = open_cpal(ring);
+                // (Without any device this comes back every two seconds.)
+                if standard.is_ok() {
+                    tracing::info!(%error, "no low-latency sound output, using the standard one");
+                } else {
+                    tracing::debug!(%error, "no low-latency sound output");
+                }
+                return standard;
+            }
         }
     }
     open_cpal(ring)
@@ -553,11 +607,7 @@ where
             ring.set_callback_frames(frames);
             for (frame, sound) in data.chunks_exact_mut(channels).zip(scratch.as_chunks::<2>().0) {
                 for (i, sample) in frame.iter_mut().enumerate() {
-                    *sample = T::from_sample(match i {
-                        0 => sound[0],
-                        1 => sound[1],
-                        _ => 0.0,
-                    });
+                    *sample = T::from_sample(channel_sound(*sound, i, channels));
                 }
             }
             let time = info.timestamp();
@@ -566,6 +616,10 @@ where
             ring.set_device_micros(ahead.as_micros().min(u128::from(u32::MAX)) as u32);
         },
         move |error| {
+            if keeps_playing(error.kind()) {
+                tracing::debug!(%error, "sound output notice");
+                return;
+            }
             tracing::warn!(%error, "sound output error");
             broken.set_broken();
         },
@@ -579,5 +633,75 @@ impl Drop for Audio {
         if let Some(Backend::Cpal(stream)) = &self.backend {
             let _ = stream.pause();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_without_a_device_keeps_looking_for_one() {
+        let ring = Arc::new(Ring::new());
+        let audio = Audio::started(48_000.0, ring, Err(anyhow::anyhow!("no output device")));
+        assert!(locked(&audio.feed).ring.is_broken(), "the next push tries again");
+        // A hidden helper never plays: its sound would be heard twice.
+        let silent = Audio::silent(48_000.0);
+        assert!(!locked(&silent.feed).ring.is_broken());
+    }
+
+    #[test]
+    fn an_absurd_sample_rate_is_refused() {
+        let block = vec![0i16; 2 * 2_000];
+        for rate in [0.0, 1.0, 7_000.0, 1e9, f64::NAN, f64::INFINITY] {
+            let audio = Audio::silent(rate);
+            let mut feed = locked(&audio.feed);
+            feed.push(&block, true);
+            assert!(feed.scratch.len() < 3 * block.len(), "started at {rate}");
+            assert!(feed.scratch.len() > block.len() / 3, "started at {rate}");
+            feed.set_input_rate(32_000.0);
+            feed.set_input_rate(rate);
+            assert!((feed.in_rate - 32_000.0).abs() < 1e-9, "{rate} was taken");
+            feed.push(&block, true);
+            assert!(feed.scratch.len() < 3 * block.len(), "changed to {rate}");
+        }
+    }
+
+    #[test]
+    fn the_sound_follows_the_default_device() {
+        assert!(should_move("speakers", Some("headset")));
+        assert!(!should_move("speakers", Some("speakers")));
+        assert!(!should_move("speakers", None), "nowhere to go: stay");
+    }
+
+    #[test]
+    fn a_gap_the_stream_recovers_from_does_not_reopen_the_device() {
+        use cpal::ErrorKind;
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceChanged,
+            ErrorKind::RealtimeDenied,
+        ] {
+            assert!(keeps_playing(kind), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::BackendError,
+        ] {
+            assert!(!keeps_playing(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_single_speaker_plays_both_sides() {
+        let heard = |channels: usize| -> Vec<f32> {
+            (0..channels)
+                .map(|i| channel_sound([0.5, 0.25], i, channels))
+                .collect()
+        };
+        assert_eq!(heard(1), [0.375]);
+        assert_eq!(heard(2), [0.5, 0.25]);
+        assert_eq!(heard(4), [0.5, 0.25, 0.0, 0.0]);
     }
 }

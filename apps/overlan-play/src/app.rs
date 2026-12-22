@@ -5,7 +5,7 @@
 //! refresh rate. The picture is redrawn after every frame that produced one
 //! and whenever the overlay changes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
 use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 
 use crate::audio::Audio;
@@ -25,18 +26,19 @@ use crate::filter::{self, Filter};
 use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
 use crate::i18n::{Key, t, tf, tn};
-use crate::input::Input;
-use crate::keymap::KeyMap;
+use crate::input::{Input, stick_is_dpad};
+use crate::keymap::{self, KeyMap};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::nerd::{self, Nerd};
 use crate::overlay::{self, Facts, Item, Menu, Overlay, Page, QualityNote, Rect};
 use crate::pad::Pad;
 use crate::pointer::{Aim, Buttons, Mouse, Touch};
+use crate::quit;
 use crate::remap;
 use crate::route::Watcher;
 use crate::runahead::{Ran, RunAhead};
-use crate::save;
+use crate::save::SaveFile;
 use crate::session::speed::Meter;
 use crate::session::{News, Session, Status};
 use crate::settings::Settings;
@@ -76,6 +78,8 @@ const ICON: &[u8] = include_bytes!("../../../assets/icon/overlan-64.rgba");
 /// Falling this many frames behind (a stall, a dragged window) resets the
 /// clock instead of fast-forwarding to catch up.
 const MAX_BEHIND: u32 = 5;
+/// While watching, the controls are looked at this often between frames.
+const PRESS_EVERY: Duration = Duration::from_millis(4);
 /// The most characters of a report of a problem.
 const MAX_REPORT_CHARS: usize = 200;
 /// Initial window scale of the game's native resolution.
@@ -98,6 +102,66 @@ enum Nav {
     Right,
     Accept,
     Back,
+}
+
+/// What the gamepads' buttons do to the menu, and what the game gets of them.
+#[derive(Debug, Default)]
+struct PadMenu {
+    /// Buttons on the previous frame (menu presses are edges).
+    held: u16,
+    guide_held: bool,
+    /// Buttons that acted on the menu and are still down: the game gets them
+    /// once they are let go and pressed again.
+    spent: u16,
+}
+
+impl PadMenu {
+    /// Menu commands of a frame: Guide, or Select and Start together, opens
+    /// and closes it; inside it (`open`), the d-pad moves, the bottom face
+    /// button accepts and the right one goes back.
+    fn commands(&mut self, buttons: u16, guide_down: bool, open: bool) -> Vec<Nav> {
+        let pressed = buttons & !self.held;
+        self.held = buttons;
+        let guide = guide_down && !self.guide_held;
+        self.guide_held = guide_down;
+        let bit = |id: u16| 1u16 << id;
+        let both = bit(button::SELECT) | bit(button::START);
+        let together = buttons & both == both && pressed & both != 0;
+        self.spent &= buttons;
+        if open {
+            self.spent |= pressed;
+        }
+        if together {
+            self.spent |= both;
+        }
+        if guide || together {
+            return vec![Nav::Toggle];
+        }
+        if !open {
+            return Vec::new();
+        }
+        [
+            (button::UP, Nav::Up),
+            (button::DOWN, Nav::Down),
+            (button::LEFT, Nav::Left),
+            (button::RIGHT, Nav::Right),
+            (button::B, Nav::Accept),
+            (button::START, Nav::Accept),
+            (button::A, Nav::Back),
+        ]
+        .into_iter()
+        .filter(|(id, _)| pressed & bit(*id) != 0)
+        .map(|(_, nav)| nav)
+        .collect()
+    }
+
+    /// `pad` as the game gets it: without what the menu used.
+    fn for_game(&self, pad: Pad) -> Pad {
+        Pad {
+            buttons: pad.buttons & !self.spent,
+            ..pad
+        }
+    }
 }
 
 /// The running player. Fields drop in order: the session (which may still
@@ -128,14 +192,12 @@ pub(crate) struct App {
     cursor_hidden: bool,
     audio: Audio,
     game: String,
-    save: Option<PathBuf>,
+    save: Option<SaveFile>,
     settings: Settings,
     settings_path: Option<PathBuf>,
     overlay: Overlay,
     menu: Option<Menu>,
-    /// Gamepad buttons on the previous frame (menu presses are edges).
-    held: u16,
-    guide_held: bool,
+    pad_menu: PadMenu,
     /// Drops before the window: an OpenGL context needs its window.
     screen: Option<Screen>,
     window: Option<Arc<OsWindow>>,
@@ -278,13 +340,12 @@ impl App {
         mut core: Option<Core>,
         av: SystemAvInfo,
         window: Window,
-        save: Option<PathBuf>,
+        mut save: Option<SaveFile>,
     ) -> Self {
-        if let Some(path) = &save
+        if let Some(save) = &mut save
             && let Some(core) = &mut core
-            && let Err(error) = save::load(core, path)
         {
-            tracing::warn!(%error, "playing without the save");
+            save.load(core);
         }
         let mut window = window;
         if let Some(view) = std::env::var("OVERLAN_PLAY_NERD")
@@ -313,10 +374,9 @@ impl App {
         }
         if let Some(viewer) = session.share_viewer() {
             viewer.set_preference(window.settings.watch_quality);
-            // Asked of the host once it says it plays Wii remotes.
-            if window.settings.wiimote_style != Style::default() {
-                viewer.set_remote(window.settings.wiimote_style.byte());
-            }
+            // Asked of the host once it says it plays Wii remotes; the default
+            // too, since the port may still be held as its last player chose.
+            viewer.set_remote(window.settings.wiimote_style.byte());
         }
         if window.console.as_deref() == Some("wii")
             && let Some(share) = session.share_host()
@@ -358,8 +418,7 @@ impl App {
             settings_path: window.settings_path,
             overlay: Overlay::new(),
             menu: None,
-            held: 0,
-            guide_held: false,
+            pad_menu: PadMenu::default(),
             screen: None,
             window: None,
             frame_time: frame_time(fps),
@@ -427,34 +486,35 @@ impl App {
         }
     }
 
+    /// Writes the save during play when it changed (see `save.rs`).
+    fn keep_save(&mut self, now: Instant) {
+        let (Some(save), Some(core)) = (&mut self.save, &mut self.core) else {
+            return;
+        };
+        let failing = save.look(now, core, self.session.local_player());
+        if let Some(file) = save.take_notice() {
+            self.overlay.toast(tf(Key::ToastSaveAside, &[("file", &file)]));
+        }
+        if failing {
+            self.overlay.toast(t(Key::ToastSaveFails).to_owned());
+        }
+    }
+
     fn finish(&mut self) {
+        // First of all: what follows runs the core's and the driver's code.
+        if let (Some(mut save), Some(core)) = (self.save.take(), &mut self.core) {
+            let rescue = self.settings_path.as_deref().and_then(Path::parent);
+            if let Err(error) = save.finish(core, self.session.local_player(), rescue) {
+                match &self.error {
+                    // Only one error is told; this one stays in the log.
+                    Some(_) => tracing::error!("{error:#}"),
+                    None => self.error = Some(error),
+                }
+            }
+        }
         self.write_report();
         if matches!(self.screen, Some(Screen::Gl(_))) {
             hw::context_destroy();
-        }
-        let Some(path) = self.save.take() else {
-            return;
-        };
-        let Some(core) = &mut self.core else {
-            return;
-        };
-        let written = if core.runs_every_console() {
-            // Every player's console ran here (linked GBAs, the DS link):
-            // only this player's own, and only once the game started (it
-            // began from this player's save).
-            match self
-                .session
-                .local_player()
-                .and_then(|player| core.link_save(player))
-            {
-                Some(data) => save::write(&path, &data),
-                None => Ok(()),
-            }
-        } else {
-            save::store(core, &path)
-        };
-        if let Err(error) = written {
-            tracing::error!(%error, "the save could not be written");
         }
     }
 
@@ -478,8 +538,9 @@ impl App {
             .min(MAX_INITIAL_WIDTH / width)
             .min(MAX_INITIAL_HEIGHT / height)
             .max(1.0);
-        // Never smaller than the overlay's panels need.
-        let min = LogicalSize::new(width.max(480.0), height.max(360.0));
+        // Never smaller than the overlay's panels need (the smallest size its
+        // snapshots draw).
+        let min = LogicalSize::new(width.max(480.0), height.max(432.0));
         let attributes = OsWindow::default_attributes()
             .with_title(title(&self.game, &self.session.status()))
             .with_visible(!self.hidden)
@@ -555,9 +616,13 @@ impl App {
             if frames == 0 {
                 self.speed.late.add(late);
             }
+            self.input.stick_is_dpad = stick_is_dpad(self.console.as_deref(), self.my_remote());
             let pad = self.input.poll();
             let mut polled = Instant::now();
-            for nav in self.pad_navigation(pad) {
+            let open = self.menu.is_some();
+            // The left stick moves around the menu whatever it does in the game.
+            let menu_buttons = pad.buttons | self.input.stick;
+            for nav in self.pad_menu.commands(menu_buttons, self.input.guide, open) {
                 self.navigate(nav, event_loop);
             }
             self.sync_cursor();
@@ -576,6 +641,7 @@ impl App {
                 } else {
                     pad
                 };
+                let pad = self.pad_menu.for_game(pad);
                 let pad = match &mut self.bot {
                     Some(bot) => {
                         let auto = bot.next();
@@ -631,8 +697,11 @@ impl App {
                 if let Err(error) = self.share_frame(&sound) {
                     tracing::warn!(%error, "sharing the picture failed");
                 }
+                // A viewer runs no game: its frames are the pictures it shows.
+                counted = Some(frames_run + std::mem::take(&mut self.presented));
                 if self.settings.nerd {
                     self.nerd.frame(
+                        counted.unwrap_or(0),
                         started,
                         late,
                         started - polled,
@@ -640,8 +709,6 @@ impl App {
                         self.frame_time,
                     );
                 }
-                // A viewer runs no game: its frames are the pictures it shows.
-                counted = Some(frames_run + std::mem::take(&mut self.presented));
                 ran = true;
             }
             if paused {
@@ -661,6 +728,10 @@ impl App {
             self.next_frame += slot;
             frames += 1;
         }
+        if !ran {
+            self.press_between_frames();
+        }
+        self.keep_save(now);
         self.look_for_report(now);
         if let Some(fps) = self.speed.meter.sample(now) {
             let nominal = 1.0 / self.frame_time.as_secs_f64();
@@ -698,7 +769,28 @@ impl App {
         } else {
             self.next_frame
         };
+        let wake = if matches!(self.session, Session::View(_)) {
+            wake.min(now + PRESS_EVERY)
+        } else {
+            wake
+        };
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+
+    /// Someone who watches runs no game, so a button need not wait for the
+    /// next frame to leave.
+    fn press_between_frames(&mut self) {
+        const MENU: u16 = (1 << button::SELECT) | (1 << button::START);
+        if self.menu.is_some() || self.bot.is_some() {
+            return;
+        }
+        if let Session::View(viewer) = &mut self.session {
+            let pad = self.input.poll();
+            // Both together open the menu at the next frame.
+            if pad.buttons & MENU != MENU {
+                viewer.press(self.pad_menu.for_game(pad));
+            }
+        }
     }
 
     /// Runs the extra frames of run-ahead after a real frame; true when the
@@ -864,45 +956,12 @@ impl App {
                 },
             ),
             hover: self.hovered(),
-            menu_button: self.menu.is_none() && self.pointer_awake(now),
+            menu_button: self.menu.is_none()
+                && self.pointer_awake(now)
+                && self.menu_button_fits(size.width, size.height),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
-    }
-
-    /// Menu commands from a gamepad: Guide, or Select and Start together,
-    /// opens and closes it; inside it, the d-pad moves, the bottom face
-    /// button accepts and the right one goes back.
-    fn pad_navigation(&mut self, pad: Pad) -> Vec<Nav> {
-        let buttons = pad.buttons;
-        let pressed = buttons & !self.held;
-        self.held = buttons;
-        let guide = self.input.guide && !self.guide_held;
-        self.guide_held = self.input.guide;
-        let bit = |id: u16| 1u16 << id;
-        let both = bit(button::SELECT) | bit(button::START);
-        let mut navs = Vec::new();
-        if guide || (buttons & both == both && pressed & both != 0) {
-            navs.push(Nav::Toggle);
-            return navs;
-        }
-        if self.menu.is_none() {
-            return navs;
-        }
-        for (id, nav) in [
-            (button::UP, Nav::Up),
-            (button::DOWN, Nav::Down),
-            (button::LEFT, Nav::Left),
-            (button::RIGHT, Nav::Right),
-            (button::B, Nav::Accept),
-            (button::START, Nav::Accept),
-            (button::A, Nav::Back),
-        ] {
-            if pressed & bit(id) != 0 {
-                navs.push(nav);
-            }
-        }
-        navs
     }
 
     /// What the settings key of the picture filter is: the console, or the
@@ -945,24 +1004,28 @@ impl App {
         })
     }
 
-    /// Queues what the player wrote on the report page and leaves it.
+    /// Queues what the player wrote on the report page and leaves it; when
+    /// that fails the page stays, with the text, to try again.
     fn send_report(&mut self) {
-        let text = std::mem::take(&mut self.report_text);
-        if let Some(menu) = &mut self.menu {
-            menu.page = Page::Entries;
-        }
-        if text.trim().is_empty() {
-            return;
-        }
         let look = self.report_look();
         let stats = self.audio.stats();
         let insight = self.session.insight();
-        let Some(diag) = &mut self.diag else {
-            return;
-        };
-        match diag.problem(&text, &look, &insight, (stats.underruns, stats.breaks)) {
-            Ok(()) => self.overlay.toast(t(Key::ToastReportSent).to_owned()),
-            Err(error) => tracing::warn!(%error, "the report of a problem could not be queued"),
+        let text = &self.report_text;
+        if !text.trim().is_empty()
+            && let Some(diag) = &mut self.diag
+        {
+            match diag.problem(text, &look, &insight, (stats.underruns, stats.breaks)) {
+                Ok(()) => self.overlay.toast(t(Key::ToastReportSent).to_owned()),
+                Err(error) => {
+                    tracing::warn!(%error, "the report of a problem could not be queued");
+                    self.overlay.toast(t(Key::ToastReportFailed).to_owned());
+                    return;
+                }
+            }
+        }
+        self.report_text.clear();
+        if let Some(menu) = &mut self.menu {
+            menu.page = Page::Entries;
         }
     }
 
@@ -1209,6 +1272,15 @@ impl App {
         let viewer = self.session.share_viewer()?;
         let port = viewer.port()?;
         Some((port, Style::from_byte(viewer.remote()?)))
+    }
+
+    /// How this PC's player holds its Wii remote, when it is known.
+    fn my_remote(&self) -> Option<Style> {
+        if self.core.is_some() {
+            Some(self.wiimotes[0])
+        } else {
+            self.viewer_remote().map(|(_, style)| style)
+        }
     }
 
     /// Holds the Wii remote of `port` another way: the host's own, a
@@ -1464,7 +1536,7 @@ impl App {
             return Ok(());
         }
         if let Some(Screen::Gl(presenter)) = &mut self.screen {
-            host::with(|h| presenter.read_back(&mut h.frame));
+            host::with(|h| presenter.read_back(&mut h.frame, h.serial));
         }
         self.session.send_shared(self.core.as_ref(), sound)
     }
@@ -1493,7 +1565,7 @@ impl App {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
                 Screen::Gl(presenter) => {
                     presenter.set_filter(filter);
-                    presenter.present(window, &h.frame, h.surface.as_ref(), aspect, layer)
+                    presenter.present(window, &h.frame, h.serial, h.surface.as_ref(), aspect, layer)
                 }
             }
         });
@@ -1514,6 +1586,7 @@ impl App {
         };
         let pressed = event.state == ElementState::Pressed;
         if pressed && !event.repeat {
+            keymap::learn(code, &event.key_without_modifiers());
             match code {
                 KeyCode::F11 => {
                     self.toggle_fullscreen();
@@ -1574,7 +1647,11 @@ impl App {
             }
             return;
         }
-        self.input.key(code, pressed);
+        // A key still down from the menu only repeats: the game waits for a
+        // new press.
+        if !event.repeat {
+            self.input.key(code, pressed);
+        }
     }
 }
 
@@ -1641,7 +1718,9 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if quit::asked() {
+            event_loop.exit();
+        } else if self.window.is_some() {
             self.tick(event_loop);
         }
     }
@@ -1805,6 +1884,67 @@ mod tests {
             verdict = watch.look(2, 800, 119.88, 48_000.0);
         }
         assert_eq!(verdict, RateVerdict::Fine);
+    }
+
+    /// What the game gets of `buttons` in a frame that began with the menu
+    /// `open`, and the commands of that frame.
+    fn frame(menu: &mut PadMenu, buttons: u16, open: bool) -> (u16, Vec<Nav>) {
+        let commands = menu.commands(buttons, false, open);
+        let pad = Pad {
+            buttons,
+            ..Pad::default()
+        };
+        (menu.for_game(pad).buttons, commands)
+    }
+
+    #[test]
+    fn a_button_that_closed_the_menu_reaches_the_game_only_when_pressed_again() {
+        const RIGHT: u16 = 1 << button::RIGHT;
+        for (id, nav) in [
+            (button::START, Nav::Accept),
+            (button::B, Nav::Accept),
+            (button::A, Nav::Back),
+        ] {
+            let (mut menu, press) = (PadMenu::default(), 1 << id);
+            frame(&mut menu, 0, true);
+            // The press closes the menu within its own frame.
+            assert_eq!(frame(&mut menu, press, true), (0, vec![nav]));
+            assert_eq!(frame(&mut menu, press, false).0, 0, "still held");
+            assert_eq!(
+                frame(&mut menu, press | RIGHT, false).0,
+                RIGHT,
+                "the others work at once"
+            );
+            assert_eq!(frame(&mut menu, 0, false).0, 0);
+            assert_eq!(frame(&mut menu, press, false).0, press, "a new press");
+        }
+    }
+
+    #[test]
+    fn select_and_start_stay_with_the_menu_until_each_is_let_go() {
+        const SELECT: u16 = 1 << button::SELECT;
+        const START: u16 = 1 << button::START;
+        let mut menu = PadMenu::default();
+        // Select alone is the game's; with Start it opens the menu.
+        assert_eq!(frame(&mut menu, SELECT, false), (SELECT, vec![]));
+        assert_eq!(frame(&mut menu, SELECT | START, false).1, [Nav::Toggle]);
+        frame(&mut menu, SELECT, true);
+        // Start again, Select never let go: it closes.
+        assert_eq!(frame(&mut menu, SELECT | START, true), (0, vec![Nav::Toggle]));
+        assert_eq!(frame(&mut menu, SELECT | START, false).0, 0);
+        assert_eq!(frame(&mut menu, SELECT, false).0, 0);
+        assert_eq!(frame(&mut menu, 0, false).0, 0);
+        assert_eq!(frame(&mut menu, START, false).0, START);
+    }
+
+    #[test]
+    fn what_the_game_held_before_the_menu_goes_on_after_it() {
+        // The accelerator, held while the menu opens and closes by Guide.
+        const GAS: u16 = 1 << button::R2;
+        let mut menu = PadMenu::default();
+        assert_eq!(frame(&mut menu, GAS, false).0, GAS);
+        frame(&mut menu, GAS, true);
+        assert_eq!(frame(&mut menu, GAS, false).0, GAS);
     }
 
     #[test]

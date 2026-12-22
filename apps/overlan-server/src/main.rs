@@ -51,7 +51,7 @@ enum Command {
         /// Public endpoint advertised in invites (repeatable).
         #[arg(long = "endpoint", required = true)]
         endpoints: Vec<SocketAddr>,
-        /// Overlay subnet.
+        /// Overlay subnet, inside a private range.
         #[arg(long, default_value = "10.88.0.0/16")]
         subnet: String,
     },

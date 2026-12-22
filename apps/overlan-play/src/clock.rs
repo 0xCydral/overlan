@@ -310,16 +310,17 @@ mod tests {
     #[test]
     fn the_waiter_is_never_early_and_close_to_the_target() {
         let waiter = Waiter::new();
-        let mut worst = Duration::ZERO;
+        let mut late = Vec::new();
         for _ in 0..20 {
             let target = Instant::now() + Duration::from_millis(4);
             waiter.wait_until(target);
-            let late = Instant::now().saturating_duration_since(target);
-            assert!(Instant::now() >= target);
-            worst = worst.max(late);
+            let now = Instant::now();
+            assert!(now >= target);
+            late.push(now.saturating_duration_since(target));
         }
+        late.sort_unstable();
         // A loaded CI PC may be slow once in a while; the median matters.
-        assert!(worst < Duration::from_millis(15), "worst lateness {worst:?}");
+        assert!(late[10] < Duration::from_millis(5), "lateness {late:?}");
     }
 
     #[test]

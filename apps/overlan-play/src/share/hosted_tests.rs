@@ -11,6 +11,7 @@ use anyhow::Result;
 use overlan_lobby::{CAP_REJOIN, Joiner, Mode, NO_GAME, Room, Table};
 
 use super::quality::Quality;
+use super::wire::{self, Packet};
 use super::{ShareHost, ShareViewer};
 use crate::libretro::host::{self, Frame};
 use crate::pad::Pad;
@@ -58,6 +59,7 @@ fn again(room: SocketAddr, port: u16) -> Rejoiner {
         udp_port: port,
         token: 7,
         way: overlan_lobby::JoinWay::Play,
+        watched: None,
     }
 }
 
@@ -327,6 +329,61 @@ fn a_screen_played_elsewhere_takes_its_buttons_from_its_one_viewer() -> Result<(
     Ok(())
 }
 
+/// The automatic scale after one viewer reported (loss, queue) `bad` for a
+/// while and another nothing, on a picture too big for a lighter stream.
+fn scale_with_one_full_link(bad: (u16, u16)) -> Result<f64> {
+    let room = room(2)?;
+    let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
+    let host_port = free_port()?;
+    let mut host = ShareHost::start(room, host_port, Quality::Auto, "P1")?;
+    let mut guests = Vec::new();
+    for token in [7, 8] {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.connect((Ipv4Addr::LOCALHOST, host_port))?;
+        let seat = sit_as(room_addr, socket.local_addr()?.port(), "P", token)?;
+        guests.push((socket, seat));
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while host.viewer_count() < 2 {
+        host.poll();
+        assert!(Instant::now() < deadline, "the viewers never sat down");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let frame = Frame {
+        width: 1920,
+        height: 1080,
+        pixels: vec![0; 1920 * 1080],
+    };
+    host.send_media(Some((&frame, 0.0)), 48000.0, &[])?;
+    let caps = wire::CAP_PROFILES;
+    for (socket, _) in &guests {
+        socket.send(&Packet::Hello { caps }.encode())?;
+    }
+    for _ in 0..6 {
+        for ((socket, _), (loss_permille, queued_ms)) in guests.iter().zip([bad, (0, 0)]) {
+            let report = Packet::Report {
+                loss_permille,
+                queued_ms,
+            };
+            socket.send(&report.encode())?;
+        }
+        host.poll();
+        std::thread::sleep(Duration::from_millis(450));
+    }
+    Ok(host.insight().hosting.map_or(0.0, |hosting| hosting.scale))
+}
+
+#[test]
+fn the_stream_follows_a_full_link_that_has_no_lighter_one_to_go_to() -> Result<()> {
+    // The first report always counts; the ones after it must too.
+    let dropping = scale_with_one_full_link((150, 60))?;
+    assert!(dropping < 0.6, "loss and a queue: {dropping}");
+    // Only a queue: the other viewer's clean reports must not hide it.
+    let queuing = scale_with_one_full_link((0, 60))?;
+    assert!(queuing < 1.0, "a queue alone: {queuing}");
+    Ok(())
+}
+
 fn view(number: usize, name: &str, me: bool) -> PlayerView {
     PlayerView {
         number,
@@ -338,4 +395,45 @@ fn view(number: usize, name: &str, me: bool) -> PlayerView {
             Signal::Good { ping_ms: None }
         },
     }
+}
+
+/// A room with one seat, its viewer gone by `leave`: whether another friend
+/// gets the seat.
+fn seat_is_free_after(leave: impl FnOnce(ShareViewer, TcpStream)) -> Result<bool> {
+    let room = room(1)?;
+    let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
+    let (host_port, viewer_port) = (free_port()?, free_port()?);
+    let seat = sit(room_addr, viewer_port)?;
+    let mut host = ShareHost::start(room, host_port, Quality::Auto, "P1")?;
+    let host_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host_port));
+    let (_notices, notice_seat) = notices()?;
+    let mut guest = ShareViewer::start(host_addr, viewer_port, notice_seat, again(room_addr, viewer_port))?;
+    until_played(
+        &mut guest,
+        &mut host,
+        pad(1, 0),
+        &[(2, pad(1, 0))],
+        "the viewer never played",
+    );
+    leave(guest, seat);
+    until_gone(&mut host);
+    Ok(sit_as(room_addr, free_port()?, "Cy", 9).is_ok())
+}
+
+#[test]
+fn only_a_viewer_who_says_goodbye_gives_up_the_seat() -> Result<()> {
+    // Closing the window says goodbye; the seat's connection goes later.
+    assert!(seat_is_free_after(|guest, seat| {
+        drop(guest);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            drop(seat);
+        });
+    })?);
+    // A connection that drops is not a goodbye.
+    assert!(!seat_is_free_after(|guest, seat| {
+        drop(seat);
+        std::mem::forget(guest);
+    })?);
+    Ok(())
 }

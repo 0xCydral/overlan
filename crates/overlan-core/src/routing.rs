@@ -57,6 +57,8 @@ pub(crate) const RACE_LOSSY_MARGIN_MS: u32 = 150;
 pub(crate) const RACE_LOSSY_PCT: u8 = 1;
 /// Each percent of loss counts as this many ms of latency.
 const LOSS_WEIGHT_MS: u32 = 4;
+/// Loss (percent) that does not count between two addresses of a peer.
+const ADDRESS_LOSS_PCT: u8 = 25;
 /// Jitter counts at 1/this of its value: a steady path beats a jumpy one
 /// with the same median.
 const JITTER_DIVISOR: u32 = 2;
@@ -100,6 +102,19 @@ pub(crate) fn score(stats: &LinkStats) -> Option<u32> {
         .map(|rtt| rtt.saturating_add(loss * LOSS_WEIGHT_MS).saturating_add(jitter))
 }
 
+/// The cost of one of a peer's addresses, to compare it with the others: as
+/// [`score`], with loss counting only above [`ADDRESS_LOSS_PCT`]. During a
+/// game the numbers of the address in use cover the last 9 s, so a short
+/// burst of loss would otherwise move it (copies on a second path cover
+/// those, and a dead address is still left at once).
+pub(crate) fn address_score(stats: &LinkStats) -> Option<u32> {
+    let loss = u32::from(stats.quality().loss_pct.unwrap_or(0).min(ADDRESS_LOSS_PCT));
+    score(stats).map(|s| match s {
+        UNREACHABLE => UNREACHABLE,
+        s => s.saturating_sub(loss * LOSS_WEIGHT_MS),
+    })
+}
+
 /// How much faster than `current` (ms) a path must be to take over.
 pub(crate) fn switch_margin(current: u32) -> u32 {
     SWITCH_MARGIN_MS.max(current.saturating_mul(SWITCH_MARGIN_PCT) / 100)
@@ -107,15 +122,15 @@ pub(crate) fn switch_margin(current: u32) -> u32 {
 
 /// A usable path and how it measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Candidate {
-    pub route: Route,
+pub(crate) struct Candidate<R = Route> {
+    pub route: R,
     pub score: Option<u32>,
     pub loss_pct: u8,
 }
 
 /// Why traffic travels the way it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reason {
+pub(crate) enum Reason<R = Route> {
     /// Not enough probes answered yet to compare paths.
     Measuring,
     /// The only path that works.
@@ -128,17 +143,18 @@ pub(crate) enum Reason {
     Replaced,
     /// Another path is faster and is proving it (`count` of
     /// [`SWITCH_CONFIRM`] evaluations so far).
-    Confirming { to: Route, count: u8 },
+    Confirming { to: R, count: u8 },
     /// Another path proved faster but the hold after the last switch is
     /// not over.
-    Holding { to: Route },
+    Holding { to: R },
 }
 
-/// Switch history of one peer: what keeps its route from flapping.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Stability {
+/// Switch history of one peer: what keeps its route (or, with `R` an
+/// address, the address its direct path uses) from flapping.
+#[derive(Debug, Clone)]
+pub(crate) struct Stability<R = Route> {
     /// A faster route and how many evaluations in a row it won.
-    pending: Option<(Route, u8)>,
+    pending: Option<(R, u8)>,
     /// When the route last changed.
     switched_at: Option<Instant>,
     /// When the latest voluntary switch happened: the hold counts from it.
@@ -146,16 +162,30 @@ pub(crate) struct Stability {
     /// from can win again as soon as it proves itself.
     held_since: Option<Instant>,
     /// The path left because it stopped working: it may come back quickly.
-    fled: Option<Route>,
+    fled: Option<R>,
     /// Recent switches (within [`FLAP_WINDOW`]).
     recent: VecDeque<Instant>,
     /// The previous route, carrying copies until then.
-    handover: Option<(Route, Instant)>,
+    handover: Option<(R, Instant)>,
     /// Why the route is what it is.
-    reason: Option<Reason>,
+    reason: Option<Reason<R>>,
 }
 
-impl Stability {
+impl<R> Default for Stability<R> {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            switched_at: None,
+            held_since: None,
+            fled: None,
+            recent: VecDeque::new(),
+            handover: None,
+            reason: None,
+        }
+    }
+}
+
+impl<R: Copy + PartialEq> Stability<R> {
     /// Hold after the latest switch: doubles with each recent switch.
     fn hold(&self) -> Duration {
         let Some(extra) = self.recent.len().checked_sub(1) else {
@@ -183,8 +213,13 @@ impl Stability {
     }
 
     /// The reason of the last evaluation.
-    pub(crate) fn reason(&self) -> Option<Reason> {
+    pub(crate) fn reason(&self) -> Option<Reason<R>> {
         self.reason
+    }
+
+    /// A path left because it stopped working gets no quick return.
+    pub(crate) fn no_quick_return(&mut self) {
+        self.fled = None;
     }
 
     /// Records a route change made outside [`choose`] (for example a new
@@ -196,7 +231,7 @@ impl Stability {
         self.recent.push_back(now);
     }
 
-    fn switch(&mut self, from: Route, smooth: bool, reason: Reason, now: Instant) {
+    fn switch(&mut self, from: R, smooth: bool, reason: Reason<R>, now: Instant) {
         self.moved(now);
         if reason == Reason::Switched {
             self.held_since = Some(now);
@@ -209,22 +244,22 @@ impl Stability {
 
 /// Result of an evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Choice {
+pub(crate) struct Choice<R = Route> {
     /// Where traffic goes.
-    pub best: Route,
+    pub best: R,
     /// Where a copy of each game packet also goes.
-    pub race: Option<Route>,
+    pub race: Option<R>,
 }
 
 /// Picks the route for the next period. `usable` lists the paths that work
 /// right now, in order of preference when nothing is measured yet (direct,
 /// relay, shortcut). `stability` carries the switch history between calls.
-pub(crate) fn choose(
-    current: Route,
-    usable: &[Candidate],
-    stability: &mut Stability,
+pub(crate) fn choose<R: Copy + PartialEq>(
+    current: R,
+    usable: &[Candidate<R>],
+    stability: &mut Stability<R>,
     now: Instant,
-) -> Option<Choice> {
+) -> Option<Choice<R>> {
     let first = usable.first()?;
     while stability
         .recent
@@ -236,7 +271,7 @@ pub(crate) fn choose(
     if stability.handover.is_some_and(|(_, until)| now >= until) {
         stability.handover = None;
     }
-    let alive = |c: &&Candidate| c.score.is_some_and(|s| s < UNREACHABLE);
+    let alive = |c: &&Candidate<R>| c.score.is_some_and(|s| s < UNREACHABLE);
     let fastest = usable
         .iter()
         .filter(alive)
@@ -314,8 +349,8 @@ pub(crate) fn choose(
 /// The path that carries copies next to `best`: the old one right after a
 /// smooth switch, otherwise the second-fastest when it is close enough (or
 /// the best one loses packets).
-fn race_for(best: Route, usable: &[Candidate], stability: &Stability) -> Option<Route> {
-    let alive = |c: &&Candidate| c.score.is_some_and(|s| s < UNREACHABLE);
+fn race_for<R: Copy + PartialEq>(best: R, usable: &[Candidate<R>], stability: &Stability<R>) -> Option<R> {
+    let alive = |c: &&Candidate<R>| c.score.is_some_and(|s| s < UNREACHABLE);
     if let Some((old, _)) = stability.handover
         && old != best
         && usable.iter().any(|c| c.route == old && alive(&c))

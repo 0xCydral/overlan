@@ -17,8 +17,8 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioClient3, IAudioRenderClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioClient3, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -29,6 +29,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{GUID, w};
 
 use super::ring::{Player, Ring};
+use super::{channel_sound, should_move};
 
 /// `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_EXTENSIBLE`.
 const FORMAT_FLOAT: u16 = 3;
@@ -134,8 +135,113 @@ fn fill_for(period: u32, buffer: u32) -> u32 {
     (period * tenths / 10).clamp(period.min(buffer), buffer)
 }
 
+/// Notes that the system has another default device.
+mod listener {
+    // The `implement` macro's own code.
+    #![allow(clippy::ref_as_ptr, clippy::inline_always)]
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::{
+        DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl, eConsole, eRender,
+    };
+    use windows::core::{PCWSTR, Result, implement};
+
+    #[implement(IMMNotificationClient)]
+    pub(super) struct Listener(pub(super) Arc<AtomicBool>);
+
+    impl IMMNotificationClient_Impl for Listener_Impl {
+        fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> Result<()> {
+            Ok(())
+        }
+
+        fn OnDeviceAdded(&self, _id: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(&self, _id: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> Result<()> {
+            if flow == eRender && role == eConsole {
+                self.0.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> Result<()> {
+            Ok(())
+        }
+    }
+}
+
+/// Tells when the default output becomes another device: Windows leaves a
+/// stream on the one it was opened on. The system calls back, so the output's
+/// loop only looks at a flag (asking for the default takes a call to another
+/// process, too slow to repeat between two periods).
+struct Follow {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+    changed: Arc<AtomicBool>,
+}
+
+impl Follow {
+    fn new() -> Result<Self> {
+        let changed = Arc::new(AtomicBool::new(false));
+        let client: IMMNotificationClient = listener::Listener(changed.clone()).into();
+        // SAFETY: plain COM calls; the registration is undone on drop.
+        let enumerator = unsafe {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            enumerator.RegisterEndpointNotificationCallback(&client)?;
+            enumerator
+        };
+        Ok(Self {
+            enumerator,
+            client,
+            changed,
+        })
+    }
+
+    /// The default output now, and its id.
+    fn default_output(&self) -> Result<(IMMDevice, String)> {
+        // SAFETY: plain COM calls; the id is ours to free, once.
+        unsafe {
+            let device = self
+                .enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .context("no output device")?;
+            let raw = device.GetId()?;
+            let id = raw.to_string();
+            CoTaskMemFree(Some(raw.0.cast()));
+            Ok((device, id?))
+        }
+    }
+
+    /// Whether the default is another device than `opened` since the last call.
+    fn moved(&self, opened: &str) -> bool {
+        self.changed.swap(false, Ordering::Relaxed)
+            && should_move(opened, self.default_output().ok().map(|(_, id)| id).as_deref())
+    }
+}
+
+impl Drop for Follow {
+    fn drop(&mut self) {
+        // SAFETY: undoes the registration made in `new`.
+        let _ = unsafe {
+            self.enumerator
+                .UnregisterEndpointNotificationCallback(&self.client)
+        };
+    }
+}
+
 /// An opened shared stream.
 struct Output {
+    follow: Follow,
+    /// The id of the device it plays on.
+    device: String,
     client: IAudioClient3,
     render: IAudioRenderClient,
     event: HANDLE,
@@ -151,12 +257,11 @@ struct Output {
 
 impl Output {
     fn open(wanted_period: u32) -> Result<Self> {
+        // Listening before asking: no change falls in between.
+        let follow = Follow::new()?;
+        let (device, id) = follow.default_output()?;
         // SAFETY: plain COM calls; every pointer is ours and checked.
         unsafe {
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .context("no output device")?;
             let client: IAudioClient3 = device
                 .Activate(CLSCTX_ALL, None)
                 .context("no low-latency audio client")?;
@@ -194,6 +299,8 @@ impl Output {
             let render: IAudioRenderClient = client.GetService()?;
             let buffer = client.GetBufferSize()?;
             Ok(Self {
+                follow,
+                device: id,
                 client,
                 render,
                 event,
@@ -237,7 +344,12 @@ impl Output {
                 self.render.ReleaseBuffer(self.buffer, SILENT)?;
                 self.client.Start()?;
                 while !stop.load(Ordering::Relaxed) {
+                    if self.follow.moved(&self.device) {
+                        bail!("the default device changed");
+                    }
                     if WaitForSingleObject(self.event, 200) != WAIT_OBJECT_0 {
+                        // The sound service may be gone, which only a call tells.
+                        self.client.GetCurrentPadding()?;
                         continue;
                     }
                     let padding = self.client.GetCurrentPadding()?;
@@ -270,10 +382,8 @@ impl Output {
                         .chunks_exact_mut(self.channels)
                         .zip(scratch.as_chunks::<2>().0)
                     {
-                        frame.fill(0.0);
-                        frame[0] = sound[0];
-                        if self.channels > 1 {
-                            frame[1] = sound[1];
+                        for (i, sample) in frame.iter_mut().enumerate() {
+                            *sample = channel_sound(*sound, i, self.channels);
                         }
                     }
                     self.render.ReleaseBuffer(frames, 0)?;

@@ -286,6 +286,32 @@ index 0000000..1424c0e
 +        }
 +    }
 +}
+diff --git a/src/Ryujinx.Common/Overlan/OverlanStats.cs b/src/Ryujinx.Common/Overlan/OverlanStats.cs
+new file mode 100644
+index 0000000..6562d64
+--- /dev/null
++++ b/src/Ryujinx.Common/Overlan/OverlanStats.cs
+@@ -0,0 +1,20 @@
++namespace Ryujinx.Common.Overlan
++{
++    /// <summary>
++    /// Switch for the periodic performance line Overlan reads from the log after a game
++    /// (<c>--overlan-stats</c>). Off unless Overlan Play passes the option; the numbers are the
++    /// ones <c>PerformanceStatistics</c> already keeps for the status bar, plus the longest gap
++    /// between two presented frames and the lowest one-second frame rate.
++    /// </summary>
++    /// <remarks>
++    /// Line format, every <see cref="WindowSeconds"/> seconds while a game runs:
++    /// <c>Overlan stats: fps=59.9 low=52.1 speed=100% frame_ms=16.7 worst_ms=41.2 fifo=34%</c>.
++    /// <c>speed</c> is the frame rate against the one the game asks for (<c>na</c> when it is unlimited).
++    /// </remarks>
++    public static class OverlanStats
++    {
++        public const double WindowSeconds = 10;
++
++        public static bool Enabled { get; set; }
++    }
++}
 diff --git a/src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs b/src/Ryujinx.Graphics.Vulkan/OverlanFrameExporter.cs
 new file mode 100644
 index 0000000..0e82441
@@ -1233,6 +1259,170 @@ index eb8d433..59998f9 100644
              }
          }
  
+diff --git a/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs b/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs
+index 9717781..797be1a 100644
+--- a/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs
++++ b/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs
+@@ -86,11 +86,13 @@ namespace Ryujinx.HLE.HOS.Services.SurfaceFlinger
+             {
+                 _nextFrameEvent.Set();
+                 _ticksPerFrame = 1;
++                _device.Statistics?.SetTargetFrameRate(0);
+             }
+             else
+             {
+                 _ticksPerFrame = ((Stopwatch.Frequency / _device.TargetVSyncInterval) * 100) / _device.TickScalar;
+                 _targetVSyncInterval = _device.TargetVSyncInterval;
++                _device.Statistics?.SetTargetFrameRate((int)(_device.TargetVSyncInterval / _swapInterval));
+             }
+         }
+ 
+diff --git a/src/Ryujinx.HLE/PerformanceStatistics.cs b/src/Ryujinx.HLE/PerformanceStatistics.cs
+index 84b9eb0..9617eeb 100644
+--- a/src/Ryujinx.HLE/PerformanceStatistics.cs
++++ b/src/Ryujinx.HLE/PerformanceStatistics.cs
+@@ -1,4 +1,7 @@
+ using Ryujinx.Common;
++using Ryujinx.Common.Logging;
++using Ryujinx.Common.Overlan;
++using System.Globalization;
+ using System.Threading;
+ using System.Timers;
+ 
+@@ -30,6 +33,16 @@ namespace Ryujinx.HLE
+ 
+         private readonly System.Timers.Timer _resetTimer;
+ 
++        // Overlan: the window of the periodic "Overlan stats" line (see OverlanStats). Guarded by _frameLock.
++        private double _overlanWindowStart;
++        private double _overlanSecondStart;
++        private double _overlanLastFrame;
++        private double _overlanWorstGap;
++        private double _overlanLow = double.MaxValue;
++        private long _overlanWindowFrames;
++        private long _overlanSecondFrames;
++        private volatile int _targetFrameRate = 60;
++
+         public PerformanceStatistics(Switch device)
+         {
+             _device = device;
+@@ -60,6 +73,104 @@ namespace Ryujinx.HLE
+         {
+             CalculateFrameRate(FrameTypeGame);
+             CalculateAveragePercent(PercentTypeFifo);
++
++            if (OverlanStats.Enabled)
++            {
++                LogOverlanStats();
++            }
++        }
++
++        /// <summary>
++        /// Sets the frame rate the game asks for (the display rate divided by its swap interval), or 0 when it
++        /// is not limited. Only used to tell how fast the game runs against that.
++        /// </summary>
++        public void SetTargetFrameRate(int frameRate)
++        {
++            _targetFrameRate = frameRate;
++        }
++
++        private void LogOverlanStats()
++        {
++            double now = PerformanceCounter.ElapsedTicks * _ticksToSeconds;
++            double window;
++            long frames;
++            double worstGap;
++            double low;
++
++            lock (_frameLock[FrameTypeGame])
++            {
++                if (_overlanWindowStart == 0)
++                {
++                    _overlanWindowStart = now;
++                    _overlanSecondStart = now;
++
++                    return;
++                }
++
++                window = now - _overlanWindowStart;
++
++                if (window < OverlanStats.WindowSeconds)
++                {
++                    return;
++                }
++
++                frames = _overlanWindowFrames;
++                worstGap = _overlanWorstGap;
++                low = frames == 0 || _overlanLow == double.MaxValue ? 0 : _overlanLow;
++
++                // A stall that reaches the end of the window counts too: no frame has closed it yet.
++                if (frames != 0 && now - _overlanLastFrame > worstGap)
++                {
++                    worstGap = now - _overlanLastFrame;
++                }
++
++                _overlanWindowStart = now;
++                _overlanSecondStart = now;
++                _overlanSecondFrames = 0;
++                _overlanWindowFrames = 0;
++                _overlanWorstGap = 0;
++                _overlanLow = double.MaxValue;
++            }
++
++            double fps = frames / window;
++            int target = _targetFrameRate;
++            string speed = target > 0 ? ((int)(fps / target * 100 + 0.5)).ToString(CultureInfo.InvariantCulture) + "%" : "na";
++
++            Logger.Info?.PrintMsg(LogClass.Application, string.Create(CultureInfo.InvariantCulture,
++                $"Overlan stats: fps={fps:0.0} low={low:0.0} speed={speed} frame_ms={(fps > 0 ? 1000 / fps : 0):0.0} worst_ms={worstGap * 1000:0.0} fifo={(int)(GetFifoPercent() + 0.5)}%"));
++        }
++
++        // A compare and a few additions per presented frame, inside the lock RecordFrameTime already holds.
++        private void RecordOverlanFrame(double now)
++        {
++            if (_overlanWindowStart == 0)
++            {
++                return;
++            }
++
++            if (_overlanLastFrame != 0 && now - _overlanLastFrame > _overlanWorstGap)
++            {
++                _overlanWorstGap = now - _overlanLastFrame;
++            }
++
++            _overlanLastFrame = now;
++            _overlanWindowFrames++;
++            _overlanSecondFrames++;
++
++            double second = now - _overlanSecondStart;
++
++            if (second >= 1)
++            {
++                double fps = _overlanSecondFrames / second;
++
++                if (fps < _overlanLow)
++                {
++                    _overlanLow = fps;
++                }
++
++                _overlanSecondStart = now;
++                _overlanSecondFrames = 0;
++            }
+         }
+ 
+         private void CalculateFrameRate(int frameType)
+@@ -148,6 +259,11 @@ namespace Ryujinx.HLE
+                 _accumulatedFrameTime[frameType] += elapsedFrameTime;
+ 
+                 _framesRendered[frameType]++;
++
++                if (OverlanStats.Enabled)
++                {
++                    RecordOverlanFrame(currentFrameTime);
++                }
+             }
+         }
+ 
 diff --git a/src/Ryujinx.Input/HLE/NpadManager.cs b/src/Ryujinx.Input/HLE/NpadManager.cs
 index fcc527c..38816df 100644
 --- a/src/Ryujinx.Input/HLE/NpadManager.cs
@@ -1940,7 +2130,7 @@ index db490f3..a2f08b2 100644
                  _ = this.GetObservable(IsActiveProperty).Subscribe(it => ViewModel.IsActive = it);
                  this.ScalingChanged += OnScalingChanged;
 diff --git a/src/Ryujinx/Utilities/CommandLineState.cs b/src/Ryujinx/Utilities/CommandLineState.cs
-index a4e6cd8..774cf4d 100644
+index a4e6cd8..f345781 100644
 --- a/src/Ryujinx/Utilities/CommandLineState.cs
 +++ b/src/Ryujinx/Utilities/CommandLineState.cs
 @@ -29,6 +29,10 @@ namespace Ryujinx.Ava.Utilities
@@ -1954,10 +2144,13 @@ index a4e6cd8..774cf4d 100644
  
          public static void ParseArguments(string[] args)
          {
-@@ -208,6 +212,41 @@ namespace Ryujinx.Ava.Utilities
+@@ -208,6 +212,44 @@ namespace Ryujinx.Ava.Utilities
                          break;
                      case "--software-gui":
                          OverrideHardwareAcceleration = false;
++                        break;
++                    case "--overlan-stats":
++                        Ryujinx.Common.Overlan.OverlanStats.Enabled = true;
 +                        break;
 +                    case "--overlan-pads":
 +                    case "--overlan-token":

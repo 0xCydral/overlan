@@ -15,11 +15,13 @@
 #[cfg(windows)]
 pub mod crash;
 pub mod log;
+mod os;
 mod outbox;
 pub mod pack;
 mod report;
 pub mod scrub;
 
+pub use os::os_version;
 pub use outbox::{Entry, Loaded, MAX_JSON, Outbox};
 pub use report::{
     Audio, Crash, Desync, FORMAT, Gpu, Machine, PeerStats, Report, Rollback, ServiceFacts, Session, Versions,

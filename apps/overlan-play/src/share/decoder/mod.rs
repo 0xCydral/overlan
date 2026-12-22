@@ -235,6 +235,16 @@ impl ViewerDecoder {
         surface: &mut Option<Surface>,
     ) -> Result<bool> {
         *surface = None;
+        // Every picture, those of the trial and those the card holds back
+        // too: the parameter sets that later ones are read with come with the
+        // key picture alone.
+        #[cfg(windows)]
+        if matches!(self.stage, Stage::Trial(_) | Stage::Hardware) {
+            self.marking = self.parser.marking(bitstream).unwrap_or(Marking {
+                idr: self.marking.idr,
+                ..Marking::default()
+            });
+        }
         match self.stage {
             Stage::Cpu => self.cpu.decode(bitstream, frame),
             #[cfg(windows)]
@@ -283,15 +293,7 @@ impl ViewerDecoder {
             }
         });
         match outcome {
-            Ok(shown) => {
-                if shown {
-                    self.marking = self.parser.marking(bitstream).unwrap_or(Marking {
-                        idr: self.marking.idr,
-                        ..Marking::default()
-                    });
-                }
-                Ok(shown)
-            }
+            Ok(shown) => Ok(shown),
             Err(error) => {
                 self.fall_back(&format!("{error:#}"));
                 Err(error)
@@ -609,6 +611,32 @@ mod hardware_tests {
         }
         assert!(sizes.len() >= 8, "{} pictures", sizes.len());
         assert_eq!(sizes.last(), Some(&(320, 240)));
+        Ok(())
+    }
+
+    /// The marks are read on after the trial, with no new key picture.
+    #[test]
+    fn marks_are_read_after_the_card_takes_over() -> Result<()> {
+        let mut decoder = ViewerDecoder::new()?;
+        decoder.choice = Choice::Auto;
+        decoder.start();
+        if decoder.hardware.is_none() {
+            return Ok(());
+        }
+        let mut cpu = VideoDecoder::new()?;
+        let (mut frame, mut surface, mut read) = (Frame::default(), None, 0);
+        for (i, bitstream) in stream((640, 480), 30)?.iter().enumerate() {
+            if i == 10 && decoder.hardware.is_some() {
+                decoder.stage = Stage::Hardware; // whichever is quicker here
+            }
+            cpu.decode(bitstream, &mut frame)?;
+            let expected = cpu.marking();
+            if decoder.decode(bitstream, &mut frame, &mut surface)? {
+                assert_eq!(decoder.marking(), expected, "picture {i}");
+                read += 1;
+            }
+        }
+        assert!(read >= 25, "{read} pictures");
         Ok(())
     }
 

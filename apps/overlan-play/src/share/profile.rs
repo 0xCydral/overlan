@@ -24,6 +24,9 @@ const SIGN_OF_QUEUE_MS: u16 = 30;
 /// Loss (per thousand) and queueing that together mean a full connection.
 const FULL_LOSS: u16 = 20;
 const FULL_QUEUE_MS: u16 = 20;
+/// Queueing (ms) in two reports in a row that is not a calm connection (once
+/// is jitter).
+const UNSETTLED_QUEUE_MS: u16 = 15;
 /// Pictures given up on within [`TROUBLE_WINDOW`] that mean the same.
 const TROUBLES: usize = 4;
 const TROUBLE_WINDOW: Duration = Duration::from_secs(10);
@@ -45,6 +48,8 @@ pub(crate) struct Health {
     /// Loss per thousand, smoothed.
     loss_average: f64,
     queued_reports: u32,
+    /// The last report showed [`UNSETTLED_QUEUE_MS`].
+    late: bool,
     /// The last time a report showed a full connection.
     last_full: Option<Instant>,
     /// The last time a report showed pictures queuing up on the way (a link
@@ -61,6 +66,7 @@ impl Health {
         Self {
             loss_average: 0.0,
             queued_reports: 0,
+            late: false,
             last_full: None,
             last_queued: None,
             last_unsettled: now,
@@ -83,7 +89,10 @@ impl Health {
         if queued_ms >= SIGN_OF_QUEUE_MS {
             self.last_queued = Some(now);
         }
-        if self.loss_average >= 10.0 || queued_ms >= 15 {
+        let late = queued_ms >= UNSETTLED_QUEUE_MS;
+        let stays_late = late && self.late;
+        self.late = late;
+        if self.loss_average >= f64::from(FULL_LOSS) || stays_late {
             self.last_unsettled = now;
         }
     }
@@ -205,6 +214,14 @@ pub(crate) fn affordable(main_ms: f64, low_ms: f64, frame_ms: f64) -> bool {
     main_ms + low_ms <= frame_ms * BUDGET
 }
 
+/// Whether the lighter stream may be tried before it was ever measured:
+/// `guess_ms` is only a guess, so it only rules out
+/// a main encoder that leaves no room, or two that do not even fit in a frame.
+/// A try that turns out too slow is undone.
+pub(crate) fn worth_trying(main_ms: f64, guess_ms: f64, frame_ms: f64) -> bool {
+    affordable(main_ms, 0.0, frame_ms) && main_ms + guess_ms <= frame_ms
+}
+
 /// A guess of what encoding a picture of `pixels` takes the CPU (ms), until
 /// the lighter encoder has run: `OpenH264` at low bitrates.
 pub(crate) fn guess_encode_ms(pixels: u32) -> f64 {
@@ -256,6 +273,30 @@ mod tests {
         assert!(queued.struggling(start + Duration::from_millis(500)));
         queued.report(0, 0, start + Duration::from_secs(1));
         assert!(!queued.struggling(start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_jittery_report_now_and_then_is_still_a_calm_connection() {
+        let start = Instant::now();
+        let mut health = Health::new(start);
+        let at = |half: u64| start + Duration::from_millis(500 * half);
+        for i in 0..120 {
+            health.report(12, if i % 18 == 0 { 16 } else { 5 }, at(i));
+        }
+        assert!(health.calm_for(at(120)) >= CALM_BEFORE_RETURN);
+        // A queue that stays is not.
+        health.report(0, 16, at(120));
+        health.report(0, 16, at(121));
+        assert_eq!(health.calm_for(at(121)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_720p_picture_is_tried_and_what_cannot_fit_is_not() {
+        let frame = 1000.0 / 60.0;
+        assert!(worth_trying(3.0, guess_encode_ms(1280 * 720), frame));
+        // The main encoder alone takes the budget, or the guess is far out.
+        assert!(!worth_trying(10.0, guess_encode_ms(256 * 240), frame));
+        assert!(!worth_trying(3.0, guess_encode_ms(1920 * 1080), frame));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::keymap::{Effect, KeyMap};
 use crate::libretro::button;
 use crate::pad::{Pad, quantize};
 use crate::remap::{Nav, Outcome, Part, Remap, View};
+use crate::wiimote::Style;
 
 /// Stick deflection that counts as a direction press.
 const STICK_THRESHOLD: f32 = 0.5;
@@ -60,6 +61,12 @@ pub(crate) struct Input {
     right_keys: u8,
     /// A gamepad's Guide (Home) button is held.
     pub(crate) guide: bool,
+    /// The directions the gamepads' left sticks point to, as d-pad buttons:
+    /// they move around the menus on every console.
+    pub(crate) stick: u16,
+    /// Whether those directions press the game's d-pad too (see
+    /// [`stick_is_dpad`]).
+    pub(crate) stick_is_dpad: bool,
     /// Test knob (a fake controller is on): changes of the local buttons
     /// are logged, and the last ones logged.
     trace: Option<u16>,
@@ -103,6 +110,8 @@ impl Input {
             keys: 0,
             right_keys: 0,
             guide: false,
+            stick: 0,
+            stick_is_dpad: true,
             trace,
         }
     }
@@ -284,8 +293,10 @@ impl Input {
             sticks: self.key_sticks(),
         };
         self.guide = false;
+        self.stick = 0;
         for reading in &self.readings {
-            self.guide |= apply(reading, &mut pad);
+            self.stick |= stick(reading.left.0, -reading.left.1);
+            self.guide |= apply(reading, self.stick_is_dpad, &mut pad);
         }
         if let Some(last) = &mut self.trace
             && *last != pad.buttons
@@ -327,7 +338,7 @@ where
     }
 }
 
-fn apply(reading: &Reading, pad: &mut Pad) -> bool {
+fn apply(reading: &Reading, stick_is_dpad: bool, pad: &mut Pad) -> bool {
     for &(pad_button, id) in &PAD {
         if reading.pressed(pad_button) {
             pad.buttons |= 1 << id;
@@ -342,14 +353,31 @@ fn apply(reading: &Reading, pad: &mut Pad) -> bool {
     }
     let ((lx, ly), (rx, ry)) = (reading.left, reading.right);
     // SDL's Y grows downwards, like libretro's; `stick` wants it upwards.
-    pad.buttons |= stick(lx, -ly);
+    if stick_is_dpad {
+        pad.buttons |= stick(lx, -ly);
+    }
     for (slot, value) in [lx, ly, rx, ry].into_iter().enumerate() {
         let value = quantize(value);
-        if value != 0 {
+        // The one pushed furthest wins, so an idle pad that drifts does not
+        // hold back the one being played.
+        if value.unsigned_abs() > pad.sticks[slot].unsigned_abs() {
             pad.sticks[slot] = value;
         }
     }
     reading.pressed(Button::Guide)
+}
+
+/// Whether a gamepad's left stick also presses the d-pad: it does unless the
+/// console is known to have a stick of its own, where the two are different
+/// controls. `remote` is how this player holds the Wii remote, when known.
+pub(crate) fn stick_is_dpad(console: Option<&str>, remote: Option<Style>) -> bool {
+    match console {
+        Some("n64" | "gc" | "ps2" | "psp" | "switch") => false,
+        Some("wii") => !matches!(remote, Some(Style::Nunchuk | Style::Classic)),
+        // The PS1 too: its core is given the controller without sticks (see
+        // `libretro/core.rs`).
+        _ => true,
+    }
 }
 
 /// The left stick as d-pad directions (positive Y is up).
@@ -453,13 +481,85 @@ mod tests {
         reading.right = (-1.0, 0.0);
         reading.triggers = (0.2, 0.8);
         let mut pad = Pad::default();
-        assert!(!apply(&reading, &mut pad));
+        assert!(!apply(&reading, true, &mut pad));
         assert_eq!(
             pad.buttons,
             (1 << button::B) | (1 << button::SELECT) | (1 << button::R2) | (1 << button::DOWN)
         );
         assert_eq!(pad.sticks, [0, 114, -127, 0]);
-        assert!(apply(&Reading::default().with(Button::Guide), &mut pad));
+        assert!(apply(&Reading::default().with(Button::Guide), true, &mut pad));
+    }
+
+    /// A pad with its left stick there.
+    fn pushed(x: f32, y: f32) -> Reading {
+        let mut reading = Reading::default();
+        reading.left = (x, y);
+        reading
+    }
+
+    /// A pad with its left stick pushed up.
+    fn walking() -> Input {
+        let mut input = Input::none();
+        input.readings = vec![pushed(0.0, -0.9)];
+        input
+    }
+
+    #[test]
+    fn a_stick_presses_the_dpad_only_where_the_console_has_no_stick() {
+        let mut input = walking();
+        input.stick_is_dpad = false;
+        let pad = input.poll();
+        assert_eq!(pad.buttons, 0, "the game's d-pad is left alone");
+        assert_eq!(pad.sticks, [0, -114, 0, 0]);
+        assert_eq!(input.stick, 1 << button::UP, "it still moves around the menus");
+        // The arrow keys keep doing both.
+        input.key(KeyCode::ArrowRight, true);
+        let pad = input.poll();
+        assert_eq!(pad.buttons, 1 << button::RIGHT);
+        assert_eq!(pad.sticks, [127, -114, 0, 0]);
+        // A d-pad button is a d-pad button everywhere.
+        input.readings = vec![Reading::default().with(Button::DpadLeft)];
+        input.release_keys();
+        assert_eq!(input.poll().buttons, 1 << button::LEFT);
+
+        let mut input = walking();
+        assert_eq!(input.poll().buttons, 1 << button::UP);
+        input.readings.clear();
+        input.poll();
+        assert_eq!(input.stick, 0);
+    }
+
+    #[test]
+    fn the_consoles_with_a_stick_of_their_own_are_known() {
+        for console in ["n64", "gc", "ps2", "psp", "switch"] {
+            assert!(!stick_is_dpad(Some(console), None), "{console}");
+        }
+        // The PS1 is played with its first controller, which has no sticks.
+        for console in ["nes", "snes", "genesis", "gb", "gba", "nds", "ps1", "unknown"] {
+            assert!(stick_is_dpad(Some(console), None), "{console}");
+        }
+        assert!(stick_is_dpad(None, None));
+        // A Wii remote has a stick only with something plugged into it.
+        for (style, dpad) in [
+            (Style::Pointer, true),
+            (Style::Sideways, true),
+            (Style::Nunchuk, false),
+            (Style::Classic, false),
+        ] {
+            assert_eq!(stick_is_dpad(Some("wii"), Some(style)), dpad, "{style:?}");
+        }
+        assert!(stick_is_dpad(Some("wii"), None), "how it is held is not known");
+    }
+
+    #[test]
+    fn an_idle_pad_that_drifts_does_not_take_the_stick_of_the_one_in_use() {
+        let mut input = Input::none();
+        input.readings = vec![pushed(1.0, 0.0), pushed(0.2, -0.2)];
+        assert_eq!(input.poll().sticks, [127, -25, 0, 0]);
+        // Nor does it take it from the arrows.
+        input.readings.remove(0);
+        input.key(KeyCode::ArrowLeft, true);
+        assert_eq!(input.poll().sticks, [-127, -25, 0, 0]);
     }
 }
 

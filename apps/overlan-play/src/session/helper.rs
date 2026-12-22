@@ -21,7 +21,7 @@ use crate::share::ShareHost;
 /// A friend away for this long has gone: the helper leaves with them. One
 /// that comes back sooner finds the game going on (until then its buttons
 /// are neutral).
-pub(crate) const ABSENT_FOR: Duration = Duration::from_secs(3 * 60);
+pub(crate) const ABSENT_FOR: Duration = Duration::from_mins(3);
 
 /// Frames between two looks at who plays: a friend learns of changes within
 /// a fraction of a second, and no list is built every frame.

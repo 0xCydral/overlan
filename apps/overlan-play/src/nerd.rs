@@ -4,8 +4,8 @@
 //! frame adds four numbers to small fixed rings and, four times a second,
 //! [`Nerd::refresh`] turns the rings and the session's counters into the
 //! formatted [`View`] the overlay draws. Everything on the panel is a
-//! measured value: what is not known (or does not apply to the way of
-//! playing) shows as "—".
+//! measured value (a viewer's latency, marked "~", is an estimate): what is
+//! not known (or does not apply to the way of playing) shows as "—".
 //!
 //! Sessions describe themselves with an [`Insight`]: plain, cumulative
 //! counters (so this module derives rates itself, over windows of at least
@@ -49,7 +49,7 @@ pub(crate) struct AudioStats {
     pub(crate) queue_ms: f32,
     /// The queue length the sound aims for.
     pub(crate) target_ms: f32,
-    /// Device callbacks that found the queue short, since the start.
+    /// Device callbacks in which the queue ran dry, since the start.
     pub(crate) underruns: u64,
     /// Times the sound went silent to refill, since the start.
     pub(crate) breaks: u64,
@@ -148,7 +148,8 @@ pub(crate) struct Watching {
     /// What decodes the pictures ("GPU (`D3D11VA`)" or "CPU (`OpenH264`)").
     pub(crate) decoder: Option<String>,
     /// Display latency (host makes a picture, window gets it): average and
-    /// worst of the last few seconds. Meaningful when both clocks agree.
+    /// worst of the last few seconds, estimated without comparing the two
+    /// PCs' clocks (see `Spread::estimate`).
     pub(crate) latency_ms: Option<(f64, f64)>,
     /// The picture quality chosen and the stream followed.
     pub(crate) quality: Option<String>,
@@ -274,10 +275,12 @@ impl Nerd {
 
     /// Notes a frame: it started at `start` (`late` after it was due), its
     /// buttons were `age` old, and it (with the sharing and the picture)
-    /// took `work`.
+    /// took `work`. `count` frames of the game really ran (none while it waits
+    /// for another player), or pictures were shown (a viewer).
     #[inline]
     pub(crate) fn frame(
         &mut self,
+        count: u32,
         start: Instant,
         late: Duration,
         age: Duration,
@@ -297,7 +300,7 @@ impl Nerd {
         self.age[at] = micros(age);
         self.head = (at + 1) % HISTORY;
         self.len = (self.len + 1).min(HISTORY);
-        self.frames += 1;
+        self.frames += u64::from(count);
     }
 
     /// Whether the text is due for a refresh.
@@ -1114,6 +1117,7 @@ mod tests {
         let start = Instant::now();
         for i in 0..(HISTORY_U32 + 10) {
             nerd.frame(
+                1,
                 start + Duration::from_micros(u64::from(i) * 16_000),
                 Duration::from_micros(u64::from(i)),
                 Duration::ZERO,
@@ -1133,6 +1137,7 @@ mod tests {
         let start = Instant::now();
         for i in 0..120u64 {
             nerd.frame(
+                1,
                 start + Duration::from_micros(i * 16_639),
                 Duration::from_micros(80),
                 Duration::from_micros(900),
@@ -1200,6 +1205,30 @@ mod tests {
         assert!(nerd.rates.fps.is_none(), "too short a window");
         nerd.derive_rates(start + Duration::from_secs(2), &make(20));
         assert!((nerd.rates.rewinds - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_game_that_waits_shows_no_frames() {
+        let fps = |count: u32| {
+            let mut nerd = Nerd::new();
+            let start = Instant::now();
+            nerd.derive_rates(start, &Insight::default());
+            for i in 0..60 {
+                let at = start + Duration::from_micros(i * 16_667);
+                nerd.frame(
+                    count,
+                    at,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    nerd.budget,
+                );
+            }
+            nerd.derive_rates(start + Duration::from_secs(1), &Insight::default());
+            nerd.rates.fps.unwrap_or_else(|| panic!("a rate"))
+        };
+        assert!((fps(1) - 60.0).abs() < 1e-9);
+        assert!(fps(0).abs() < 1e-9, "the loop turned, the game did not");
     }
 
     #[test]

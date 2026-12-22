@@ -74,6 +74,7 @@ pub enum Protection {
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
+    protection: Protection,
 }
 
 impl Store {
@@ -87,7 +88,25 @@ impl Store {
         if protection == Protection::Restricted {
             secure_dir(dir).with_context(|| format!("restricting access to {}", dir.display()))?;
         }
-        Ok(Self { dir: dir.to_owned() })
+        Ok(Self {
+            dir: dir.to_owned(),
+            protection,
+        })
+    }
+
+    /// The folder for downloaded installers, which the service starts as the
+    /// system: on Windows one that somebody else made is replaced first.
+    ///
+    /// # Errors
+    ///
+    /// The folder is not the system's and cannot be replaced: nothing may be
+    /// installed from it.
+    pub fn updates_dir(&self) -> Result<PathBuf> {
+        let dir = self.dir.join("updates");
+        if self.protection == Protection::Restricted {
+            claim_folder(&dir).with_context(|| format!("claiming {}", dir.display()))?;
+        }
+        Ok(dir)
     }
 
     /// The directory.
@@ -256,6 +275,17 @@ fn secure_dir(dir: &Path) -> io::Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn secure_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn claim_folder(dir: &Path) -> io::Result<()> {
+    crate::windows::acl::claim_folder(dir)
+}
+
+/// Elsewhere nobody but root could have made a folder there.
+#[cfg(not(windows))]
+fn claim_folder(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
 }
 
 #[cfg(test)]

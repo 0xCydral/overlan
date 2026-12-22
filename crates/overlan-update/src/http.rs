@@ -28,7 +28,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time allowed to fetch the manifest.
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time allowed to download the installer (64 MiB at a slow 1 Mbit/s).
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(15);
 
 /// Which addresses the client may contact.
 pub struct Rules {

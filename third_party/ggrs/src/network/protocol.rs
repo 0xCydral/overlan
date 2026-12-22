@@ -606,6 +606,18 @@ impl<T: Config> UdpProtocol<T> {
             return;
         }
 
+        // Overlan: until the peer is known, anything but the handshake may come from its
+        // earlier session on the same address. A peer that is ahead resends its inputs.
+        if self.state == ProtocolState::Synchronizing
+            && !matches!(
+                msg.body,
+                MessageBody::SyncRequest(_) | MessageBody::SyncReply(_)
+            )
+        {
+            trace!("Received message before the handshake ended; ignoring");
+            return;
+        }
+
         // update time when we last received packages
         self.last_recv_time = Instant::now();
 
@@ -943,6 +955,35 @@ mod protocol_tests {
 
         assert_eq!(protocol.last_recv_frame(), 2);
         assert!(!protocol.event_queue.is_empty());
+    }
+
+    #[test]
+    fn input_of_an_earlier_session_is_ignored_while_synchronizing() {
+        // Overlan: a session that starts again on the same socket still gets
+        // what its peer's earlier session sends. Taking frame 3000 as the
+        // first input overflowed the input queue and panicked.
+        let mut protocol = running_protocol(vec![0], 2);
+        protocol.state = ProtocolState::Synchronizing;
+        let input_bytes = bincode::serialize(&TestInput { inp: 42 }).unwrap();
+        let encoded = encode(&[0], [input_bytes].iter());
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus::default(); 2],
+            disconnect_requested: false,
+            start_frame: 3000,
+            ack_frame: NULL_FRAME,
+            bytes: encoded,
+        });
+
+        protocol.handle_message(&msg);
+
+        assert_eq!(protocol.last_recv_frame(), NULL_FRAME);
+        assert!(protocol.event_queue.is_empty());
+        assert!(protocol.send_queue.is_empty());
+
+        // Once synchronized it is taken as before.
+        protocol.state = ProtocolState::Running;
+        protocol.handle_message(&msg);
+        assert_eq!(protocol.last_recv_frame(), 3000);
     }
 
     #[test]

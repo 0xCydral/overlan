@@ -39,6 +39,7 @@ mod overlay;
 mod pad;
 mod pairtest;
 mod pointer;
+mod quit;
 mod remap;
 mod route;
 mod runahead;
@@ -49,7 +50,7 @@ mod share;
 mod video;
 mod wiimote;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -66,6 +67,7 @@ use overlan_lobby::{
 
 use crate::cli::Args;
 use crate::libretro::{Core, SystemAvInfo, host, netpacket, pair};
+use crate::save::SaveFile;
 use crate::session::{Helper, Helpers, Lan, Link, Lobby, Rejoiner, Rollback, Session, SyncTest};
 use crate::settings::Settings;
 use crate::share::{ShareHost, ShareViewer};
@@ -267,16 +269,13 @@ fn run(args: &Args) -> Result<()> {
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         return lagtest::run(&mut core, script, &label);
     }
-    let save_path = args
-        .save
-        .clone()
-        .unwrap_or_else(|| save::default_path(&save_dir, game));
-    // Linked consoles start with every player's own save: this one travels.
-    let own_save = if core.links_consoles() && !args.hidden {
-        save::read(&save_path)
-    } else {
-        None
+    let open_save = || match &args.save {
+        Some(path) => SaveFile::open(path.clone()),
+        None => SaveFile::open_default(&save_dir, game),
     };
+    // Linked consoles start with every player's own save: this one travels.
+    let mut save = (core.links_consoles() && !args.hidden).then(open_save);
+    let own_save = save.as_ref().and_then(|save| save.data().map(<[u8]>::to_vec));
 
     let session = if args.synctest {
         let players = usize::from(args.players);
@@ -301,7 +300,9 @@ fn run(args: &Args) -> Result<()> {
     };
 
     // A helper plays for a friend: whatever it saves is nobody's.
-    let save = (!args.hidden && (session.keeps_saves() || core.links_consoles())).then_some(save_path);
+    if save.is_none() && !args.hidden && session.keeps_saves() {
+        save = Some(open_save());
+    }
     let av = core.av;
     play(session, Some(core), av, window, save)
 }
@@ -312,9 +313,18 @@ fn watch_shared(
     room: SocketAddr,
     seat: &Seat,
     stream: TcpStream,
-    again: Rejoiner,
-    window: app::Window,
+    mut again: Rejoiner,
+    mut window: app::Window,
 ) -> Result<()> {
+    // The app does not say which console and game this is; the room does. (A
+    // room that does not answer costs only what depends on it.)
+    match overlan_lobby::query(again.room) {
+        Ok(offer) => {
+            window.console = window.console.or(offer.console);
+            again.watched = Some(offer.game);
+        }
+        Err(error) => tracing::warn!(%error, "the room does not say its game"),
+    }
     let host = SocketAddr::new(room.ip(), seat.udp_port);
     let viewer = ShareViewer::start(host, args.udp_port, stream, again)?.with_players(
         &seat.host_name,
@@ -336,7 +346,7 @@ fn play(
     core: Option<Core>,
     av: SystemAvInfo,
     window: app::Window,
-    save: Option<PathBuf>,
+    save: Option<SaveFile>,
 ) -> Result<()> {
     // Steady frames: 1 ms timer ticks, no power throttling, MMCSS (see `clock`).
     let _timing = clock::init();
@@ -348,11 +358,15 @@ fn play(
             let _ = proxy.send_event(());
         }));
     }
+    quit::listen();
     let mut app = app::App::new(session, core, av, window, save);
-    event_loop
+    let ended = event_loop
         .run_app(&mut app)
-        .context("the window closed unexpectedly")?;
-    match app.into_error() {
+        .context("the window closed unexpectedly");
+    // Writes the save, however the window ended.
+    let error = app.into_error();
+    ended?;
+    match error {
         Some(error) => Err(error),
         None => Ok(()),
     }
@@ -419,6 +433,7 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
         udp_port: args.udp_port,
         token,
         way,
+        watched: None,
     };
     Ok((seat, stream, again))
 }
@@ -453,6 +468,7 @@ fn watch_helper(
         udp_port: args.udp_port,
         token,
         way: JoinWay::Play,
+        watched: None,
     };
     Ok((seat, stream, again))
 }
@@ -516,6 +532,20 @@ fn join_identities(core: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// How the room names `game` when it is played in `mode`: by its fingerprint,
+/// to match the friends' copies, or by its file name and size for a shared
+/// screen, which nobody needs a copy to watch (hashing a disc image would keep
+/// the room closed for as long as it takes to read).
+fn room_game(game: &Path, mode: Mode, size: u64) -> std::io::Result<String> {
+    if mode == Mode::Share {
+        let name = game
+            .file_name()
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        return Ok(format!("{name}:{size}"));
+    }
+    overlan_lobby::fingerprint(game)
+}
+
 fn host_session(
     args: &Args,
     core: &Path,
@@ -543,11 +573,12 @@ fn host_session(
         Mode::Link => 1,
         Mode::Rollback | Mode::Share | Mode::Lan => args.players.saturating_sub(1).max(1),
     };
+    let size = std::fs::metadata(game).context("cannot read the game")?.len();
     let table = Table {
         title,
         console: args.console.clone(),
-        game: overlan_lobby::fingerprint(game).context("cannot read the game")?,
-        size: std::fs::metadata(game).context("cannot read the game")?.len(),
+        game: room_game(game, mode, size).context("cannot read the game")?,
+        size,
         core: core_identity(core, usize::from(args.players))?,
         mode,
         udp_port: args.udp_port,
@@ -653,5 +684,22 @@ fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
     match ip {
         IpAddr::V4(ip) => Some(ip),
         IpAddr::V6(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_screen_names_its_game_without_reading_it() {
+        // Nothing to read at this path: only the fingerprint needs the file.
+        let game = Path::new("no such folder").join("Big Disc.iso");
+        let named = room_game(&game, Mode::Share, 4_000_000_000);
+        assert!(
+            matches!(named.as_deref(), Ok("Big Disc.iso:4000000000")),
+            "{named:?}"
+        );
+        assert!(room_game(&game, Mode::Rollback, 4_000_000_000).is_err());
     }
 }

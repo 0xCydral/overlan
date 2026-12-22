@@ -300,21 +300,24 @@ pub(crate) fn share_program(
     me: Player<'_>,
 ) -> io::Result<Child> {
     tracing::info!(game = %game.title, program = %program.display(), "sharing a program's screen");
-    spawn(
-        player,
-        data,
-        share_program_arguments(data, game, content, program, program_args, me),
-        me,
-    )
+    // This player has no window of its own to close: it is asked over its
+    // input instead (see `close`).
+    let args = share_program_arguments(data, game, content, program, program_args, me);
+    logged(command(player, data, args, me.lang, me.diagnostics), data)?
+        .stdin(Stdio::piped())
+        .spawn()
 }
 
 fn spawn(program: &Path, data: &Path, args: Vec<OsString>, me: Player<'_>) -> io::Result<Child> {
+    logged(command(program, data, args, me.lang, me.diagnostics), data)?.spawn()
+}
+
+/// `command` with its log in the data folder, started afresh.
+fn logged(mut command: Command, data: &Path) -> io::Result<Command> {
     let logs = data.join("logs");
     fs::create_dir_all(&logs)?;
-    let log = File::create(logs.join("overlan-play.log"))?;
-    command(program, data, args, me.lang, me.diagnostics)
-        .stderr(log)
-        .spawn()
+    command.stderr(File::create(logs.join("overlan-play.log"))?);
+    Ok(command)
 }
 
 /// The player's command line and environment.

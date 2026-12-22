@@ -11,11 +11,13 @@
        (Overlan-Setup.exe and the Linux server and app tarballs).
     4. Signs latest.json with the update signing key (tools/overlan-sign),
        which refuses a key that is not the one compiled into the clients.
-    5. Creates the release in Jchnc/overlan-releases as a draft, uploads
+    5. Creates the release in Jchnc/overlan (this repository) as a draft, uploads
        Overlan-Setup.exe, latest.json, the Linux tarballs and their checksums,
        publishes it, and checks the public latest.json verifies.
 
-    Installed apps pick the release up from latest.json within hours.
+    Installed apps pick the release up from latest.json within hours. Apps of
+    0.21 and earlier read Jchnc/overlan-releases instead: the release that
+    moves them over is published there as well (scripts\publish-bridge.ps1).
 
     -DryRun does everything locally except what is visible outside this PC:
     it bumps the version and puts it back, makes no commit, tag, push or
@@ -42,10 +44,12 @@
     The key is only ever read by overlan-sign; this script never prints it.
 
 .PARAMETER ArtifactsDir
-    A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz
-    and overlan-linux-x86_64.tar.gz to use instead of waiting for CI (dry
-    runs, and recovery after a CI failure: the tag is still made and
-    pushed, and the installer must report the released version).
+    A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz,
+    overlan-server-linux-aarch64.tar.gz and overlan-linux-x86_64.tar.gz to use instead of waiting for CI (dry
+    runs, or a release when CI cannot build: the tag is still made and
+    pushed, and the installer must report the released version). It cannot
+    finish a release whose tag is already pushed; that needs -Resume, or
+    the next version number.
 
 .PARAMETER Resume
     Finish a release whose tag is already pushed, after its Build workflow
@@ -69,7 +73,7 @@ param(
     [string]$KeyPath = (Join-Path $env:USERPROFILE '.overlan\update-signing.pem'),
     [string]$ArtifactsDir = '',
     [string]$OutDir = '',
-    [string]$ReleasesRepo = 'Jchnc/overlan-releases',
+    [string]$ReleasesRepo = 'Jchnc/overlan',
     [switch]$Nightly,
     [switch]$Resume,
     [switch]$DryRun
@@ -83,6 +87,7 @@ $ReleaseBranch = if ($Nightly) { 'nightly' } else { 'main' }
 $Tag = if ($Nightly) { "v$Version-nightly" } else { "v$Version" }
 $SetupName = 'Overlan-Setup.exe'
 $ServerName = 'overlan-server-linux-x86_64.tar.gz'
+$ServerArmName = 'overlan-server-linux-aarch64.tar.gz'
 $LinuxName = 'overlan-linux-x86_64.tar.gz'
 $MaxNotesBytes = 4096
 
@@ -104,7 +109,7 @@ function Invoke-Git { Run git -C $Root @args }
 if ($Version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
     throw "Version must be MAJOR.MINOR.PATCH (for example 0.2.0), not '$Version'."
 }
-if ($ReleasesRepo -cne 'Jchnc/overlan-releases') { throw 'The release repository must match the compiled update feed.' }
+if ($ReleasesRepo -cne 'Jchnc/overlan') { throw 'The release repository must match the compiled update feed.' }
 if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
     throw "The signing key was not found at $KeyPath (pass -KeyPath)."
 }
@@ -186,11 +191,13 @@ if ($NotesFile) {
     $text = $Notes
 } else {
     $pattern = if ($Nightly) { '^v[0-9]+\.[0-9]+\.[0-9]+-nightly$' } else { '^v[0-9]+\.[0-9]+\.[0-9]+$' }
-    $merged = Invoke-Git tag --merged HEAD --list 'v*' --sort=-v:refname
+    # A resumed release is already tagged: its notes end at that tag.
+    $end = if ($Resume) { $Tag } else { 'HEAD' }
+    $merged = Invoke-Git tag --merged $end --list 'v*' --sort=-v:refname | Where-Object { $_ -cne $Tag }
     $previous = $merged | Where-Object { $_ -cmatch $pattern } | Select-Object -First 1
     # The first Nightly lists what changed since the newest Stable.
     if (-not $previous) { $previous = $merged | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1 }
-    $range = if ($previous) { "$previous..HEAD" } else { 'HEAD' }
+    $range = if ($previous) { "$previous..$end" } else { $end }
     $subjects = (Invoke-Git log $range --no-merges '--pretty=format:%s') | Where-Object { $_ -match '^(feat|fix)(\([^)]*\))?!?: ' }
     $text = ($subjects | ForEach-Object { '- ' + ($_ -replace '^[a-z]+(\([^)]*\))?!?: ', '') }) -join "`n"
 }
@@ -246,11 +253,12 @@ if ($Resume) {
 
 $SetupPath = Join-Path $OutDir $SetupName
 $ServerPath = Join-Path $OutDir $ServerName
+$ServerArmPath = Join-Path $OutDir $ServerArmName
 $LinuxPath = Join-Path $OutDir $LinuxName
 
 if ($ArtifactsDir) {
     Say "Using the artifacts in $ArtifactsDir"
-    foreach ($name in @($SetupName, $ServerName, $LinuxName)) {
+    foreach ($name in @($SetupName, $ServerName, $ServerArmName, $LinuxName)) {
         $source = Join-Path $ArtifactsDir $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "$source is missing." }
         Copy-Item -LiteralPath $source -Destination (Join-Path $OutDir $name) -Force
@@ -268,6 +276,7 @@ if ($ArtifactsDir) {
     $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
     if (-not (Test-Path -LiteralPath $tar)) { $tar = 'tar' }
     Run $tar -czf $ServerPath -C $stage .
+    Copy-Item -LiteralPath $ServerPath -Destination $ServerArmPath -Force
     Remove-Item -Recurse -Force $stage
     $stage = Join-Path $OutDir 'linux-placeholder'
     $files = Join-Path $stage 'overlan'
@@ -289,16 +298,18 @@ if ($ArtifactsDir) {
     try {
         Run gh run watch $runId --exit-status | Out-Host
     } catch {
-        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). If it failed for a reason outside the code (a network timeout), run it again (gh run rerun $runId --failed) and finish with -Resume. Only if the build failed, fix the problem on $ReleaseBranch and remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
+        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). If it failed for a reason outside the code (a network timeout), run it again (gh run rerun $runId --failed) and finish with -Resume. Only if the build failed, remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag, then fix the problem on $ReleaseBranch and release the next version number ($Version is already used there)`n$_"
     }
     Say 'Downloading the build artifacts'
     $download = Join-Path $OutDir 'artifacts'
     if (Test-Path $download) { Remove-Item -Recurse -Force $download }
     Run gh run download $runId --name Overlan-Setup --dir (Join-Path $download 'setup')
     Run gh run download $runId --name overlan-server-tarball --dir (Join-Path $download 'server')
+    Run gh run download $runId --name overlan-server-tarball-aarch64 --dir (Join-Path $download 'server-arm')
     Run gh run download $runId --name overlan-linux-tarball --dir (Join-Path $download 'linux')
     Copy-Item (Join-Path $download "setup\$SetupName") $SetupPath -Force
     Copy-Item (Join-Path $download "server\$ServerName") $ServerPath -Force
+    Copy-Item (Join-Path $download "server-arm\$ServerArmName") $ServerArmPath -Force
     Copy-Item (Join-Path $download "linux\$LinuxName") $LinuxPath -Force
     # The symbols stay on this PC only: they turn members' crash reports
     # into files and lines.
@@ -335,9 +346,10 @@ function Write-Checksum([string]$Path) {
     "$Path.sha256"
 }
 $ServerChecksum = Write-Checksum $ServerPath
+$ServerArmChecksum = Write-Checksum $ServerArmPath
 $LinuxChecksum = Write-Checksum $LinuxPath
 
-$assets = @($SetupPath, $ManifestPath, $ServerPath, $ServerChecksum, $LinuxPath, $LinuxChecksum)
+$assets = @($SetupPath, $ManifestPath, $ServerPath, $ServerChecksum, $ServerArmPath, $ServerArmChecksum, $LinuxPath, $LinuxChecksum)
 Say 'Release files:'
 $assets | ForEach-Object { '    {0}  ({1:N0} bytes)' -f $_, (Get-Item -LiteralPath $_).Length } | Out-Host
 
@@ -398,5 +410,5 @@ if ($Nightly) {
 } else {
     Test-PublishedManifest "$base/latest/download/latest.json"
     Say "Overlan $Version is published. Installed apps update themselves within hours."
-    Say "To update the VPS: curl -fsSL $base/latest/download/$ServerName | tar xz  (then ./overlan-server.sh install)"
+    Say "To update the VPS: ./overlan-server.sh update  (it fetches $ServerName or $ServerArmName to match the machine)"
 }

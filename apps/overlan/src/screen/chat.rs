@@ -3,6 +3,8 @@
 //! Messages from the same person within a few minutes are grouped under
 //! one name, as in any chat. A right click on a message copies it.
 
+use std::collections::VecDeque;
+
 use iced::widget::text::Wrapping;
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length};
@@ -36,6 +38,9 @@ pub(crate) const INPUT: &str = "chat-input";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct State {
     draft: String,
+    /// Messages the service has not accepted yet, oldest first (it answers
+    /// them in order).
+    sending: VecDeque<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +63,7 @@ impl State {
             Msg::Send => {
                 let text = validate::chat_text(&self.draft)?;
                 self.draft.clear();
+                self.sending.push_back(text.clone());
                 Some(Action::Send(RequestKind::Chat { text }, Purpose::Chat))
             }
             Msg::Mention(name) => {
@@ -69,6 +75,21 @@ impl State {
                 Some(Action::Navigate(Tab::Chat))
             }
             Msg::Copy(text) => Some(Action::Copy(text)),
+        }
+    }
+
+    /// The service accepted the oldest message on its way.
+    pub(crate) fn sent(&mut self) {
+        self.sending.pop_front();
+    }
+
+    /// The oldest message on its way could not go: it returns to the field,
+    /// unless something else was typed there meanwhile.
+    pub(crate) fn not_sent(&mut self) {
+        if let Some(text) = self.sending.pop_front()
+            && self.draft.is_empty()
+        {
+            self.draft = text;
         }
     }
 }

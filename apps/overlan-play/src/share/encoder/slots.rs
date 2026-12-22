@@ -9,6 +9,11 @@ const MARK_EVERY: u32 = 30;
 /// A mark soon after a key picture, so a repair is possible early.
 const FIRST_MARK_AFTER: u32 = 8;
 
+/// A mark unconfirmed for this many pictures (2 s) is given up: when no
+/// viewer reports it, nobody says that it failed. Longer than the host waits
+/// for the last viewer once one reported it (see `ltr`).
+const GIVE_UP_AFTER: u32 = 120;
+
 /// What a picture does with the references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
@@ -43,7 +48,7 @@ impl Slots {
         self.since = self.since.saturating_add(1);
         match self.confirmed {
             Some(slot) if repair => Step::Refer(slot),
-            _ if self.marked.is_none() && self.since >= MARK_EVERY => {
+            _ if self.since >= GIVE_UP_AFTER || (self.marked.is_none() && self.since >= MARK_EVERY) => {
                 let slot = self.confirmed.map_or(0, |held| 1 - held);
                 self.marked = Some((slot, number));
                 self.since = 0;
@@ -136,5 +141,22 @@ mod tests {
         assert_eq!(slots.plan(true, true, 50), Step::Nothing);
         assert!(!slots.can_repair());
         assert_eq!(slots.plan(false, true, 51), Step::Nothing);
+    }
+
+    #[test]
+    fn a_mark_nobody_reports_is_given_up_and_its_slot_marked_again() {
+        let mut slots = Slots::default();
+        slots.plan(true, false, 0);
+        run(&mut slots, 1, 9);
+        slots.confirm(8);
+        assert_eq!(
+            run(&mut slots, 9, 200),
+            vec![(38, Step::Mark(1)), (158, Step::Mark(1))]
+        );
+        // The late news of the first one says nothing about the second.
+        slots.confirm(38);
+        assert_eq!(slots.plan(false, true, 200), Step::Refer(0));
+        slots.confirm(158);
+        assert_eq!(slots.plan(false, true, 201), Step::Refer(1));
     }
 }

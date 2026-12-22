@@ -627,13 +627,18 @@ fn extras_card<'a>(lang: Lang, state: &'a State, game: &'a Game) -> Element<'a, 
                 .version_name
                 .clone()
                 .unwrap_or_else(|| format!("v{}", update.version));
+            let needs_keys = keys.is_some_and(|keys| update.generation > keys);
             let mark: Element<'a, Msg> = if in_use == Some(&update.path) {
                 pill(Tone::Accent, lang.t(Key::ExtrasInUse), false)
-            } else if in_use.is_none() {
-                text(lang.t(Key::ExtrasUpdateUnused))
-                    .size(TEXT_SMALL)
-                    .color(color::MUTED)
-                    .into()
+            } else if in_use.is_none() || needs_keys {
+                text(lang.t(if needs_keys {
+                    Key::ExtrasDlcNeedsKeys
+                } else {
+                    Key::ExtrasUpdateUnused
+                }))
+                .size(TEXT_SMALL)
+                .color(color::MUTED)
+                .into()
             } else {
                 space().into()
             };

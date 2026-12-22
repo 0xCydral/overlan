@@ -169,7 +169,9 @@ struct ServerHello {
 `ClientHello` also carries `fresh: bool`: `true` when the client holds no
 state from an earlier session (it just started, or lost the server). The
 server then sends the full initial state (`Peers`, `ChatHistory`, the latest
-`Move`) again once the session is confirmed; a rekey sends `false`.
+`Move`) again once the session is confirmed; a rekey sends `false`. A client
+whose local addresses changed on a live link also sends `true`: the welcome
+brings its public address and the NAT check for the new network.
 
 Peer → peer (`PeerHello`): `{ node_id: NodeId, stamp: u64 }`. The responder
 accepts the handshake only if the initiator's static key matches the key the
@@ -178,6 +180,14 @@ last one it accepted from that peer. Stamps are seeded from the initiator's
 wall clock (ms) and incremented per handshake, so they keep increasing across
 restarts and a captured handshake cannot be replayed to replace a live
 session.
+
+A member whose clock was set back before a restart sends stamps the others
+refuse. Two rules connect it again within seconds. A member that refuses a
+stamp while its session with that peer has been silent for 3 s starts a
+handshake itself. A lower `node_id` without a session for 5 s answers the
+other side's handshake although its own is pending; it uses that session only
+once a packet authenticated with its keys arrives, which a replayed handshake
+can never produce.
 
 Who initiates between peers:
 
@@ -251,7 +261,7 @@ Peer ↔ peer:
 |---|---|
 | `Ping { id: u32 }` / `Pong { id: u32 }` | path latency, answered on the path it came from |
 | `Move(SignedMoveNotice)` | gossip of the latest move notice |
-| `Hello { features: u32 }` | supported features (bit 0: shortcuts, bit 1: path MTU probes), sent on every new session |
+| `Hello { features: u32 }` | supported features (bit 0: shortcuts, bit 1: path MTU probes, bit 2: keeps its direct address when packets arrive from another one), sent on every new session |
 | `Routes(Vec<RouteReport>)` | the sender's direct round trips to other members (max 100) |
 | `OpenDoors` | the sender starts a "many doors" attempt now |
 | `MtuAck(u32)` | answer to a kind `0x04` probe with this id |
@@ -311,7 +321,9 @@ The server does not interpret the JSON: it is for people.
 - A client that hears nothing from the server for 4.5 s handshakes again
   while keeping its session (a restarted server answers at once; one that
   was only quiet just rekeys). After 10 s it considers the session lost.
-- Peer sessions are end to end: they survive server restarts and outages,
+- Peer sessions are end to end: they survive server restarts and outages
+  (a session that only has a shortcut is renewed over it; versions up to
+  0.21 do not pass handshakes on, so there it ends after 180 s),
   and a peer the server reports offline keeps its session while it still
   answers (20 s).
 - A member that loses the server may drop its relayed peer sessions
@@ -337,9 +349,23 @@ The server does not interpret the JSON: it is for people.
 3. The peer with the lower `node_id` is the initiator. It sends
    `HandshakeInit` to every candidate every 250 ms for up to 10 s. The other
    peer sends `Punch` to every candidate on the same schedule.
-4. The first candidate that yields a valid `HandshakeResponse` becomes the
-   direct path. Until then, and if punching fails, the peer session is
-   established through `Relay`.
+4. The first candidate that answers becomes the direct path; within the next
+   second one with a round trip shorter by 10 ms replaces it. Until then, and
+   if punching fails, the peer session is established through `Relay`.
+5. Between two members that announce `Hello` bit 2, the other candidates are
+   still probed, once a second, for the rest of the 10 s. Every other address
+   that answers (at most 4, one per IP) gets a `Ping` every 2 s like the path
+   in use, until it has been silent for 5 minutes. Each side sends to the
+   address that measures fastest from its end, by the rules in
+   ARCHITECTURE.md (with loss counting only above 25 %, and no
+   quick return to an address that was left); the two sides need not agree.
+
+A packet from another address does not move the direct path while the current
+address works. A new port at the same IP is followed at once (the NAT mapping
+changed), and a new IP as soon as a probe to the current one is lost and
+nothing arrived from it for 500 ms. Versions up to 0.21 always send to the
+address the latest packet came from, so their other addresses are not
+measured.
 
 ## Invites
 
@@ -384,8 +410,8 @@ is 1380, which fits common PPPoE and IPv6 paths without fragmentation.
 Members that announce `Hello` bit 1 probe each path (direct, relay,
 shortcut) with padded kind `0x04` payloads whose size equals an inner packet
 of 1380, 1300, 1232, 1180, 1100, 1000, 900, 750 and 576 bytes, three tries
-per size, 400 ms apart, largest first; the first size answered with `MtuAck`
-is the path's limit. A full path is re-checked every minute, a limited one
+per size, 400 ms apart, largest first; the largest size answered with
+`MtuAck`, however late, is the path's limit. A full path is re-checked every minute, a limited one
 every 30 s, and all are probed again after a network change.
 
 An inner packet over the limit of its path goes on another path that carries

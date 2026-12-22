@@ -532,7 +532,7 @@ impl RunAhead {
     /// Whether the buttons were the same for the frames from the one that
     /// was predicted from up to `due`, with nothing replayed in between.
     fn fair(&self, due: u64) -> bool {
-        let from = due.saturating_sub(u64::from(self.wanted));
+        let from = due.saturating_sub(u64::from(self.frames));
         let Some(&(_, base)) = self.history.iter().find(|(step, _)| *step == from) else {
             return false;
         };
@@ -678,6 +678,7 @@ mod tests {
     fn running(wanted: u32) -> RunAhead {
         let mut ahead = RunAhead::new(Some("snes"), true, true);
         ahead.wanted = wanted;
+        ahead.frames = wanted;
         ahead.state = State::On(wanted);
         ahead
     }
@@ -713,6 +714,22 @@ mod tests {
         ahead.history = VecDeque::from([(1, held), (2, held), (3, held)]);
         assert!(ahead.fair(3));
         ahead.history = VecDeque::from([(1, held), (2, held), (3, pressed)]);
+        assert!(!ahead.fair(3));
+    }
+
+    #[test]
+    fn a_game_that_lags_more_than_its_console_is_judged_over_its_own_frames() {
+        let mut ahead = running(1);
+        ahead.frames = 2;
+        let held = [Pad::default(); MAX_PORTS];
+        let mut pressed = held;
+        pressed[0].buttons = 4;
+        // Predicted at 1 for 3; the buttons changed at 2.
+        ahead.history = VecDeque::from([(1, held), (2, pressed), (3, pressed)]);
+        assert!(!ahead.fair(3));
+        ahead.history = VecDeque::from([(1, held), (2, held), (3, held)]);
+        assert!(ahead.fair(3));
+        ahead.rewound_at = 2;
         assert!(!ahead.fair(3));
     }
 }

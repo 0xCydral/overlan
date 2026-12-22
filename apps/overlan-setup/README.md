@@ -39,13 +39,18 @@ Installing and updating are the same sequence, safe to repeat after any
 failure:
 
 1. Check that the bundled `wintun.dll` has the pinned SHA-256 (see below).
-2. Close the running app (`overlan.exe` from the install folder): first by
-   asking its windows to close, then by ending it after five seconds.
-3. Write the new files next to the old ones under a `.new` name.
+2. Write the new files next to the old ones under a `.new` name. A full disk
+   fails here, before anything is closed.
+3. Close the running app (`overlan.exe` from the install folder) and a game in
+   progress: first by asking their windows to close, then by ending them after
+   five seconds.
 4. If the service exists, run `overlan-service.exe uninstall` (stops and
-   deletes the service; keeps its data).
+   deletes the service; keeps its data). A service that does not stop in time
+   (up to 0.21.0, one that is downloading an update) is ended with
+   `taskkill`; if it still cannot be removed, it is left running.
 5. Rename the new files over the old ones. A file that is in use produces an
-   error that names the file; fix it and run the installer again.
+   error that names the file; fix it and run the installer again. The old file
+   stays in place when the new one cannot replace it.
 6. Run `overlan-service.exe install` (registers the service for the installed
    executable and starts it).
 7. Create the Start menu shortcut (`IShellLinkW`), write the "Apps & features"
@@ -55,8 +60,8 @@ Uninstalling: close the app, `overlan-service.exe uninstall`, remove the
 firewall rule group `Overlan` (`overlan_sys::remove_firewall_rules`, which
 deletes exactly that group), delete the shortcut and the program files, and
 remove the registry entry. The installed copy of the installer cannot delete
-itself while it runs: it starts a hidden `cmd.exe` that waits about two seconds
-and then removes the folder.
+itself while it runs: after its last dialog it starts a hidden `cmd.exe` that
+waits about two seconds and then removes the folder.
 
 The app is opened through `explorer.exe <path>`, so it runs at the integrity
 level of the user's desktop and not elevated like the installer.
@@ -92,8 +97,8 @@ cancel also exits 0. `--purge` (only with `--uninstall`) deletes
 - **Unsafe code** is confined to `src/win32/`, one small function per Win32
   call, each with a `SAFETY:` comment. The registry is written with the safe
   `windows-registry` crate and the service is queried with `windows-service`.
-- **No `PATH` lookups.** `cmd.exe`, `ping.exe` and `explorer.exe` are started by
-  absolute path from the Windows folders, and the process restricts DLL loading
+- **No `PATH` lookups.** `cmd.exe`, `ping.exe`, `taskkill.exe` and `explorer.exe` are
+  started by absolute path from the Windows folders, and the process restricts DLL loading
   to `System32` (`SetDefaultDllDirectories`) because it runs elevated from a
   folder (Downloads) that other programs can write to.
 - **Only its own processes.** The installer closes `overlan.exe` only when its
@@ -106,11 +111,12 @@ cancel also exits 0. `--purge` (only with `--uninstall`) deletes
 
 ## Build
 
-The installer embeds the three files, so they must exist first and the
-installer must be built in a **separate** `cargo` invocation after them.
+The installer embeds four files (the three programs and `wintun.dll`), so they
+must exist first and the installer must be built in a **separate** `cargo`
+invocation after them.
 
 ```powershell
-cargo build --release -p overlan -p overlan-service
+cargo build --release -p overlan -p overlan-service -p overlan-play
 
 # The official Wintun DLL (see crates/overlan-tun/README.md): take
 # wintun/bin/amd64/wintun.dll from https://www.wintun.net/builds/wintun-0.14.1.zip
@@ -122,8 +128,8 @@ cargo build --release -p overlan-setup --features payload
 ```
 
 `OVERLAN_SETUP_PAYLOAD_DIR` points the build at another directory that holds
-`overlan.exe`, `overlan-service.exe` and `wintun.dll` (relative paths are
-relative to the workspace root; the default is `target/release`).
+`overlan.exe`, `overlan-service.exe`, `overlan-play.exe` and `wintun.dll`
+(relative paths are relative to the workspace root; the default is `target/release`).
 
 With the `payload` feature on, the build **fails** with a message listing
 the missing files, or the hash mismatch. Without the feature (the default),
@@ -131,7 +137,7 @@ nothing is embedded: `cargo check`, `clippy` and `test --workspace` work
 anywhere (including Linux, where the crate is a stub that prints "Windows
 only"), and a binary built that way refuses to install.
 
-The installer is about the size of the three files together (the release
+The installer is about the size of the four files together (the release
 profile uses fat LTO and stripping). The build script uses `embed-resource`
 (build-time only) to compile the manifest (`requireAdministrator`,
 per-monitor DPI so dialogs are crisp) and the version information into the

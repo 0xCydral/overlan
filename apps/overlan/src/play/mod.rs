@@ -8,6 +8,7 @@
 pub(crate) mod archive;
 pub(crate) mod bios;
 pub(crate) mod catalog;
+pub(crate) mod close;
 pub(crate) mod components;
 pub(crate) mod covers;
 pub(crate) mod disc;

@@ -36,9 +36,10 @@ use crate::share::stream::Which;
 use crate::share::{QualityView, ViewerQuality};
 use winit::keyboard::KeyCode;
 
-/// Window sizes (and scale factors): a small window, the default ones and
-/// full HD at 150 %.
-const SIZES: [(u32, u32, f64); 4] = [
+/// Window sizes (and scale factors): the smallest window, a small one, the
+/// default ones and full HD at 150 %.
+const SIZES: [(u32, u32, f64); 5] = [
+    (480, 432, 1.0),
     (512, 448, 1.0),
     (800, 600, 1.0),
     (1280, 720, 1.0),
@@ -180,6 +181,25 @@ fn scenes() -> Vec<Scene> {
     let mut many_pads = controls.clone();
     many_pads.controllers = Some((1..=6).map(|n| format!("Generic gamepad number {n}")).collect());
     let page = |page, selected| Menu { selected, page };
+    // The longest menus: a rollback game's host, and a Wii game's host who
+    // shares the screen with three friends.
+    let mut long_menu = menu(facts(Status::Playing { ping_ms: Some(38) }), 3);
+    long_menu.items = items(Offers {
+        seats: true,
+        filters: true,
+        reporting: true,
+        ..Offers::default()
+    });
+    let mut longest_menu = share_menu.clone();
+    longest_menu.items = items(Offers {
+        screen: Screen::Sharing,
+        seats: true,
+        filters: true,
+        reporting: true,
+        wiimotes: 4,
+        my_remote: None,
+    });
+    longest_menu.styles = vec![crate::wiimote::Style::Classic; 4];
     let mut report = facts(Status::Solo);
     report.paused = true;
     report.menu = Some(page(Page::Report, 0));
@@ -308,6 +328,13 @@ fn scenes() -> Vec<Scene> {
             "toast-quality",
             facts(Status::Watching { ping_ms: Some(60) }),
             vec![tf(Key::ToastQuality, &[("quality", Preference::Max.label())])],
+        ),
+        ("menu-long", long_menu, vec![]),
+        ("menu-longest", longest_menu, vec![]),
+        (
+            "menu-report-failed",
+            report.clone(),
+            vec![t(Key::ToastReportFailed).to_owned()],
         ),
         ("menu-volume-muted", menu_volume, vec![]),
         ("menu-hover-arrow", hover_arrow, vec![]),
@@ -688,6 +715,7 @@ fn nerd_facts_routed(base: Facts, insight: Insight, compact: bool, routes: Optio
             };
             at += gap;
             nerd.frame(
+                1,
                 at,
                 Duration::from_micros(40 + (i % 11) * 9),
                 Duration::from_micros(700 + (i % 5) * 60),

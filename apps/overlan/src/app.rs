@@ -43,7 +43,7 @@ use crate::prefs::{self, Prefs};
 use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, settings};
 
 use self::importing::ImportUpdate;
-use self::playing::{JoinError, PlayFound, Running};
+use self::playing::{JoinError, PlayFound, RoomWatch, Running};
 pub(crate) use self::reporting::MAX_PROBLEM_CHARS;
 use self::switching::{SwitchFile, SwitchStartError};
 
@@ -118,8 +118,8 @@ pub(crate) enum Message {
     SwitchFilePicked(SwitchFile, Option<PathBuf>),
     /// A Switch game was checked and Ryubing prepared (or not).
     SwitchPrepared(Box<Game>, Way, Result<(), SwitchStartError>),
-    /// The games folder was scanned.
-    LibraryScanned(Vec<Game>),
+    /// The games folder was scanned (by which scan).
+    LibraryScanned(u64, Vec<Game>),
     /// A game's cover was fetched (or it has none).
     CoverFetched(PathBuf, Option<Cover>),
     /// Files are dragged over the window (`true`) or left it.
@@ -139,6 +139,8 @@ pub(crate) enum Message {
     /// The room of the game with this process id answered who is in it (or
     /// could not be reached).
     RoomMembers(u32, Option<Vec<overlan_lobby::Member>>),
+    /// The room announced while no game of this app runs answered (or not).
+    RoomChecked(bool),
     /// Time to look for a diagnostic report to hand to the service.
     ReportTick,
     Navigate(Tab),
@@ -170,6 +172,9 @@ pub(crate) enum Message {
     RequestTimedOut(u64),
     /// A queued report was read from disk, ready to hand to the service.
     ReportRead(overlan_diag::Entry, Result<overlan_ipc::ReportUpload, String>),
+    /// A report put together off the UI thread, for the queue; `true` when
+    /// the member asked for it (they are told it is queued).
+    QueueReport(Box<overlan_diag::Report>, bool),
     /// The folder for a saved report was picked (or the dialog closed).
     ReportFolder(Option<PathBuf>, String, String, Vec<u8>),
     /// The one-time notice about diagnostics was read; `true` turns them off.
@@ -245,6 +250,12 @@ pub(crate) struct App {
     /// Overlan Play's own settings (sound, shared picture).
     play_settings: PlaySettings,
     running: Option<Running>,
+    /// The room announced while no game of this app runs.
+    room: RoomWatch,
+    /// The latest scan of the games folder: an earlier one is ignored.
+    scan: u64,
+    /// A friend's room that does not answer is asked again until then.
+    join_until: Option<Instant>,
     /// A game to start once its console is installed.
     pending_start: Option<(Game, Way)>,
     /// How the last game was started (to start it again after a failure).
@@ -323,6 +334,9 @@ impl App {
             play_data,
             play_settings,
             running: None,
+            room: RoomWatch::default(),
+            scan: 0,
+            join_until: None,
             pending_start: None,
             last_start: None,
             problem: None,
@@ -369,7 +383,7 @@ impl App {
         // Reports wait for the end of a game, so their clock runs when none
         // does as well: a slow one, which costs nothing.
         subscriptions.push(iced::time::every(reporting::LOOK_EVERY).map(|_| Message::ReportTick));
-        if self.running.is_some() {
+        if self.running.is_some() || self.lone_room() {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PlayTick));
         }
         Subscription::batch(subscriptions)
@@ -446,10 +460,12 @@ impl App {
                 | Message::PlayTick
                 | Message::RoomMembers(..)
                 | Message::ReportTick
+                | Message::QueueReport(..)
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
-                | Message::LibraryScanned(_)
+                | Message::RoomChecked(_)
+                | Message::LibraryScanned(..)
                 | Message::FilesHovered(_)
                 | Message::Import(ImportUpdate::Progress(_))
                 | Message::OpenMenu(..)
@@ -505,7 +521,7 @@ impl App {
             Message::SwitchSetUp(status, result) => self.switch_set_up(*status, result),
             Message::SwitchFilePicked(file, path) => self.switch_file_picked(file, path),
             Message::SwitchPrepared(game, way, result) => self.switch_prepared(*game, way, result),
-            Message::LibraryScanned(games) => self.library_scanned(games),
+            Message::LibraryScanned(scan, games) => self.library_scanned(scan, games),
             Message::CoverFetched(path, cover) => {
                 self.play
                     .update(play::Msg::Event(play::Event::Cover(path, cover)));
@@ -513,8 +529,10 @@ impl App {
             }
             Message::PlayTick => self.play_tick(),
             Message::RoomMembers(game, members) => self.room_members(game, members),
+            Message::RoomChecked(open) => self.room_checked(open),
             Message::ReportTick => self.report_tick(),
             Message::ReportRead(entry, read) => self.report_read(&entry, read),
+            Message::QueueReport(report, asked) => self.queue_report(&report, asked),
             Message::ReportFolder(folder, id, json, dump) => self.write_report(folder, &id, &json, &dump),
             Message::DiagnosticsNotice(off) => {
                 self.prefs.diagnostics_noticed = true;
@@ -791,11 +809,6 @@ impl App {
                 self.set_language(lang);
                 Task::none()
             }
-            Action::SetAdvanced(on) => {
-                self.prefs.advanced = on;
-                self.save_prefs();
-                Task::none()
-            }
             Action::Play(requests) => {
                 let tasks: Vec<_> = requests.into_iter().map(|r| self.play_request(r)).collect();
                 Task::batch(tasks)
@@ -888,6 +901,7 @@ impl App {
             return Task::none();
         }
         let Some(handle) = &self.handle else {
+            self.request_lost(&purpose);
             return self.show_toast(toast::Kind::Err, Key::ServiceLost);
         };
         let timeout = purpose.timeout();
@@ -899,8 +913,24 @@ impl App {
             })
         } else {
             self.handle = None;
-            self.pending.drain();
+            self.requests_lost();
             self.show_toast(toast::Kind::Err, Key::ServiceLost)
+        }
+    }
+
+    /// The connection that would have answered the requests in flight is gone.
+    fn requests_lost(&mut self) {
+        for purpose in self.pending.drain() {
+            self.request_lost(&purpose);
+        }
+    }
+
+    /// A request got no answer and never will: what waited for it is kept.
+    fn request_lost(&mut self, purpose: &Purpose) {
+        match purpose {
+            Purpose::SubmitReport => self.report_answered(reporting::Outcome::Later),
+            Purpose::Chat => self.chat.not_sent(),
+            _ => {}
         }
     }
 
@@ -911,8 +941,8 @@ impl App {
             return Task::none();
         };
         tracing::warn!(?purpose, "request timed out");
+        self.request_lost(&purpose);
         if purpose == Purpose::SubmitReport {
-            self.report_answered(reporting::Outcome::Later);
             return Task::none();
         }
         if purpose == Purpose::Join {
@@ -931,7 +961,7 @@ impl App {
             }
             ipc::Event::Disconnected(issue) => {
                 self.handle = None;
-                self.pending.drain();
+                self.requests_lost();
                 self.dialog = None;
                 self.menu = None;
                 self.palette = None;
@@ -1012,6 +1042,10 @@ impl App {
                 self.report_answered(reporting::Outcome::Sent);
                 Task::none()
             }
+            Some(Purpose::Chat) => {
+                self.chat.sent();
+                Task::none()
+            }
             Some(Purpose::ApplyUpdate) => self.show_toast(toast::Kind::Ok, Key::UpdateStarting),
             Some(Purpose::SetName) => self.show_toast(toast::Kind::Ok, Key::SettingsNameSaved),
             Some(Purpose::RenameNetwork) => self.show_toast(toast::Kind::Ok, Key::NetworkRenamed),
@@ -1048,6 +1082,9 @@ impl App {
         if purpose == Some(&Purpose::Join) {
             self.onboarding.join_failed(failure.code);
             return Task::none();
+        }
+        if purpose == Some(&Purpose::Chat) {
+            self.chat.not_sent();
         }
         let text = self.lang.failure(failure.code).to_owned();
         self.show_text_toast(toast::Kind::Err, text)
@@ -1086,11 +1123,7 @@ impl App {
         if self.tab != Tab::Settings {
             self.settings.sync(self.snapshot.as_ref());
         }
-        if first {
-            self.clear_stale_room()
-        } else {
-            Task::none()
-        }
+        if first { self.watch_room() } else { Task::none() }
     }
 
     /// Resets everything that belongs to a network the device just left.
@@ -1139,7 +1172,6 @@ impl App {
         Ctx {
             lang: self.lang,
             seconds: self.clock.seconds(),
-            advanced: self.prefs.advanced,
             pending: &self.pending,
             window: self.window,
         }
@@ -1447,5 +1479,54 @@ mod tests {
         for status in [Status::Connected, Status::Connecting, Status::Disconnected] {
             assert_eq!(up(status), Route::Main);
         }
+    }
+
+    fn draft(text: &str) -> chat::State {
+        let mut state = chat::State::default();
+        state.update(chat::Msg::Draft(text.into()));
+        state
+    }
+
+    #[tokio::test]
+    async fn a_chat_message_that_could_not_go_returns_to_the_empty_field() {
+        let refused = |id| {
+            Message::Ipc(ipc::Event::Message(ServiceMessage::Response {
+                id,
+                response: Response::Error(Failure {
+                    code: FailureCode::Offline,
+                    detail: String::new(),
+                }),
+            }))
+        };
+        let mut app = snapshots::app_with(Lang::En, Some(snapshots::snapshot(Status::Connected)));
+        let (handle, mut service) = Handle::detached();
+        app.handle = Some(handle);
+        let mut say = |app: &mut App, text: &str| {
+            drop(app.update(Message::Chat(chat::Msg::Draft(text.into()))));
+            drop(app.update(Message::Chat(chat::Msg::Send)));
+            service.try_recv().unwrap_or_else(|e| panic!("{e}")).id
+        };
+
+        // Accepted: gone for good, whatever fails afterwards.
+        let id = say(&mut app, "first");
+        drop(app.on_response(id, Response::Ok));
+        assert_eq!(app.chat, draft(""));
+
+        let id = say(&mut app, "second");
+        drop(app.update(refused(id)));
+        assert_eq!(app.chat, draft("second"));
+
+        // What was typed meanwhile is never overwritten.
+        let id = say(&mut app, "third");
+        drop(app.update(Message::Chat(chat::Msg::Draft("typing".into()))));
+        drop(app.update(refused(id)));
+        assert_eq!(app.chat, draft("typing"));
+
+        // The service stops before it answers, or is already gone.
+        say(&mut app, "fourth");
+        drop(app.update(Message::Ipc(ipc::Event::Disconnected(LinkIssue::NotRunning))));
+        assert_eq!(app.chat, draft("fourth"));
+        drop(app.update(Message::Chat(chat::Msg::Send)));
+        assert_eq!(app.chat, draft("fourth"));
     }
 }

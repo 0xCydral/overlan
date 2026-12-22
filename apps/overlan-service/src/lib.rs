@@ -16,6 +16,7 @@ pub mod updater;
 pub mod windows;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use overlan_ipc::{Endpoint, Listener};
@@ -77,6 +78,21 @@ impl Options {
     }
 }
 
+/// How long the tasks still running may take once the service has ended.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// Runs `service` on `runtime`, then ends the runtime.
+///
+/// A blocking task (a download, the system creating the adapter) cannot be
+/// cancelled, and dropping the runtime would wait for it for minutes. The
+/// installer gives a stopping service 15 seconds, so what is left ends with
+/// the process instead.
+pub fn run_to_end<T>(runtime: tokio::runtime::Runtime, service: impl Future<Output = T>) -> T {
+    let result = runtime.block_on(service);
+    runtime.shutdown_timeout(STOP_GRACE);
+    result
+}
+
 /// Runs the service until `shutdown` resolves.
 ///
 /// # Errors
@@ -101,4 +117,32 @@ pub async fn run<P: Platform>(
     let result = runtime::run(platform, store, options.config, rx, shutdown).await;
     server.abort();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn a_blocking_task_does_not_hold_up_the_stop() {
+        let started = Instant::now();
+        let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"));
+        let result = run_to_end(runtime, async {
+            let (running, is_running) = tokio::sync::oneshot::channel();
+            // A download, or the system creating the adapter.
+            tokio::task::spawn_blocking(move || {
+                let _ = running.send(());
+                std::thread::sleep(Duration::from_secs(20));
+            });
+            is_running.await
+        });
+        assert_eq!(result, Ok(()));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 }

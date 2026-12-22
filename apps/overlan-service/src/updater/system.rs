@@ -23,10 +23,11 @@ pub(super) fn production() -> Option<UpdateSetup> {
         public_key: PUBLIC_KEY,
         source: Arc::new(Client::default()),
         launcher: Arc::new(windows::Windows { app }),
-        first_check: Duration::from_secs(2 * 60),
-        check_every: Duration::from_secs(6 * 3600),
-        retry_after: Duration::from_secs(15 * 60),
+        first_check: Duration::from_mins(2),
+        check_every: Duration::from_hours(6),
+        retry_after: Duration::from_mins(15),
         reopen_delay: Duration::from_secs(3),
+        installer_limit: Duration::from_mins(5),
     })
 }
 
