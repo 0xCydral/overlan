@@ -353,9 +353,29 @@ gpSP's `gpsp_serial` option picks the cable protocol: `mul_poke` (Pokémon
 generation 3 cable), `rfu` (wireless adapter), `mul_aw1`/`mul_aw2` (Advance
 Wars), or `auto`.
 
-The first time a save file is used, a copy is kept next to it
-(`<save>.overlan-backup`), and saves are written through a temporary file, so
-a session can never cost anyone their save.
+### Cartridge saves
+
+A session can never cost anyone their save (`save.rs`):
+
+- The first time a save file is used, a copy is kept next to it
+  (`<save>.overlan-backup`). Files are written under a temporary name, down to
+  the disk, then renamed.
+- While playing, the save memory is looked at every 5 s. Once it changed and
+  two looks agree (the game finished saving; or 30 s after the change, for a
+  memory that never holds still) it is written, on a thread of its own. A
+  crash loses seconds, not the session.
+- It is written once more when the game ends, before anything else is taken
+  down.
+- A save that is there but could not be loaded is never written over: the
+  session saves to `<save>.overlan-<n>` next to it, and a notice says so.
+- A save that cannot be written shows a notice and is tried again. At the end
+  it goes to `rescued-saves` beside the player's settings, and the player ends
+  with exit code 1.
+- The file is `<game name>.srm`. Versions up to 0.21 cut that name at its last
+  dot (`Game v2.0.gba` used `Game v2.srm`): such a save is read when the full
+  name has none yet, and left as it is.
+- A cartridge clock the core keeps apart from the save (Game Boy, Pokémon
+  Gold) goes to `<save>.rtc`.
 
 ## In the app
 
@@ -630,8 +650,8 @@ Two to four GBAs are linked, one per player in the game. Each player's own
 save goes into their GBA: guests send it to the host when they take their
 seat (that also marks them ready), and the host hands every save out with
 the start, so every PC starts the same GBAs. When the game closes, each PC
-writes back only its own GBA's save (through the usual one-time backup and
-temporary file). Cartridge clocks (Pokémon's RTC) start at the host's time
+writes back only its own GBA's save (see "Cartridge saves"; the clock mGBA
+adds after a 128 KiB save is left out). Cartridge clocks (Pokémon's RTC) start at the host's time
 and then follow emulated time, so they match everywhere.
 
 ## Linked DSs
@@ -1004,7 +1024,7 @@ Overlan itself will start the player with full arguments.
 | `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings, guessed mappings for unknown pads (`mapping`), the compiled-in controller database (`database`), "Configurar mando": the capture of a pressed control (`capture`) |
 | `remap` | The logic of "Configurar mando" (testing, asking, swapping, saving), without SDL or a window |
 | `keymap` | The keyboard's layout (what each key does, the defaults, what is saved) |
-| `save` | Cartridge saves with a one-time backup |
+| `save` | Cartridge saves: loading, writing during play, the one-time backup |
 | `guide` | The guided console start for testers |
 
 ## License

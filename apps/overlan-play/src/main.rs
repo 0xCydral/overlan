@@ -49,7 +49,7 @@ mod share;
 mod video;
 mod wiimote;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -66,6 +66,7 @@ use overlan_lobby::{
 
 use crate::cli::Args;
 use crate::libretro::{Core, SystemAvInfo, host, netpacket, pair};
+use crate::save::SaveFile;
 use crate::session::{Helper, Helpers, Lan, Link, Lobby, Rejoiner, Rollback, Session, SyncTest};
 use crate::settings::Settings;
 use crate::share::{ShareHost, ShareViewer};
@@ -267,16 +268,13 @@ fn run(args: &Args) -> Result<()> {
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         return lagtest::run(&mut core, script, &label);
     }
-    let save_path = args
-        .save
-        .clone()
-        .unwrap_or_else(|| save::default_path(&save_dir, game));
-    // Linked consoles start with every player's own save: this one travels.
-    let own_save = if core.links_consoles() && !args.hidden {
-        save::read(&save_path)
-    } else {
-        None
+    let open_save = || match &args.save {
+        Some(path) => SaveFile::open(path.clone()),
+        None => SaveFile::open_default(&save_dir, game),
     };
+    // Linked consoles start with every player's own save: this one travels.
+    let mut save = (core.links_consoles() && !args.hidden).then(open_save);
+    let own_save = save.as_ref().and_then(|save| save.data().map(<[u8]>::to_vec));
 
     let session = if args.synctest {
         let players = usize::from(args.players);
@@ -301,7 +299,9 @@ fn run(args: &Args) -> Result<()> {
     };
 
     // A helper plays for a friend: whatever it saves is nobody's.
-    let save = (!args.hidden && (session.keeps_saves() || core.links_consoles())).then_some(save_path);
+    if save.is_none() && !args.hidden && session.keeps_saves() {
+        save = Some(open_save());
+    }
     let av = core.av;
     play(session, Some(core), av, window, save)
 }
@@ -336,7 +336,7 @@ fn play(
     core: Option<Core>,
     av: SystemAvInfo,
     window: app::Window,
-    save: Option<PathBuf>,
+    save: Option<SaveFile>,
 ) -> Result<()> {
     // Steady frames: 1 ms timer ticks, no power throttling, MMCSS (see `clock`).
     let _timing = clock::init();
@@ -349,10 +349,13 @@ fn play(
         }));
     }
     let mut app = app::App::new(session, core, av, window, save);
-    event_loop
+    let ended = event_loop
         .run_app(&mut app)
-        .context("the window closed unexpectedly")?;
-    match app.into_error() {
+        .context("the window closed unexpectedly");
+    // Writes the save, however the window ended.
+    let error = app.into_error();
+    ended?;
+    match error {
         Some(error) => Err(error),
         None => Ok(()),
     }

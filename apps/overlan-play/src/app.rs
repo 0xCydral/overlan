@@ -5,7 +5,7 @@
 //! refresh rate. The picture is redrawn after every frame that produced one
 //! and whenever the overlay changes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ use crate::pointer::{Aim, Buttons, Mouse, Touch};
 use crate::remap;
 use crate::route::Watcher;
 use crate::runahead::{Ran, RunAhead};
-use crate::save;
+use crate::save::SaveFile;
 use crate::session::speed::Meter;
 use crate::session::{News, Session, Status};
 use crate::settings::Settings;
@@ -128,7 +128,7 @@ pub(crate) struct App {
     cursor_hidden: bool,
     audio: Audio,
     game: String,
-    save: Option<PathBuf>,
+    save: Option<SaveFile>,
     settings: Settings,
     settings_path: Option<PathBuf>,
     overlay: Overlay,
@@ -278,13 +278,12 @@ impl App {
         mut core: Option<Core>,
         av: SystemAvInfo,
         window: Window,
-        save: Option<PathBuf>,
+        mut save: Option<SaveFile>,
     ) -> Self {
-        if let Some(path) = &save
+        if let Some(save) = &mut save
             && let Some(core) = &mut core
-            && let Err(error) = save::load(core, path)
         {
-            tracing::warn!(%error, "playing without the save");
+            save.load(core);
         }
         let mut window = window;
         if let Some(view) = std::env::var("OVERLAN_PLAY_NERD")
@@ -427,34 +426,35 @@ impl App {
         }
     }
 
+    /// Writes the save during play when it changed (see `save.rs`).
+    fn keep_save(&mut self, now: Instant) {
+        let (Some(save), Some(core)) = (&mut self.save, &mut self.core) else {
+            return;
+        };
+        let failing = save.look(now, core, self.session.local_player());
+        if let Some(file) = save.take_notice() {
+            self.overlay.toast(tf(Key::ToastSaveAside, &[("file", &file)]));
+        }
+        if failing {
+            self.overlay.toast(t(Key::ToastSaveFails).to_owned());
+        }
+    }
+
     fn finish(&mut self) {
+        // First of all: what follows runs the core's and the driver's code.
+        if let (Some(mut save), Some(core)) = (self.save.take(), &mut self.core) {
+            let rescue = self.settings_path.as_deref().and_then(Path::parent);
+            if let Err(error) = save.finish(core, self.session.local_player(), rescue) {
+                match &self.error {
+                    // Only one error is told; this one stays in the log.
+                    Some(_) => tracing::error!("{error:#}"),
+                    None => self.error = Some(error),
+                }
+            }
+        }
         self.write_report();
         if matches!(self.screen, Some(Screen::Gl(_))) {
             hw::context_destroy();
-        }
-        let Some(path) = self.save.take() else {
-            return;
-        };
-        let Some(core) = &mut self.core else {
-            return;
-        };
-        let written = if core.runs_every_console() {
-            // Every player's console ran here (linked GBAs, the DS link):
-            // only this player's own, and only once the game started (it
-            // began from this player's save).
-            match self
-                .session
-                .local_player()
-                .and_then(|player| core.link_save(player))
-            {
-                Some(data) => save::write(&path, &data),
-                None => Ok(()),
-            }
-        } else {
-            save::store(core, &path)
-        };
-        if let Err(error) = written {
-            tracing::error!(%error, "the save could not be written");
         }
     }
 
@@ -661,6 +661,7 @@ impl App {
             self.next_frame += slot;
             frames += 1;
         }
+        self.keep_save(now);
         self.look_for_report(now);
         if let Some(fps) = self.speed.meter.sample(now) {
             let nominal = 1.0 / self.frame_time.as_secs_f64();

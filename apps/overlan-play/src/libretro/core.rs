@@ -67,6 +67,8 @@ pub(crate) struct Core {
     library: std::path::PathBuf,
     /// The device on each port that is not a plain joypad.
     plugs: Vec<(usize, c_uint)>,
+    /// The players whose save their linked console did not take.
+    refused_saves: Vec<usize>,
 }
 
 enum Engine {
@@ -129,6 +131,7 @@ impl Core {
                 game: game.to_path_buf(),
                 library: std::path::PathBuf::new(),
                 plugs: Vec::new(),
+                refused_saves: Vec::new(),
             });
         }
         if LOADED.swap(true, Ordering::SeqCst) {
@@ -150,6 +153,7 @@ impl Core {
                     game: game.to_path_buf(),
                     library: std::path::PathBuf::new(),
                     plugs: Vec::new(),
+                    refused_saves: Vec::new(),
                 })
             }
             Err(error) => {
@@ -214,6 +218,7 @@ impl Core {
                         && !link.set_save(player, save)
                     {
                         tracing::warn!(player = player + 1, "this player's save does not fit: blank save");
+                        self.refused_saves.push(player);
                     }
                 }
             }
@@ -255,6 +260,14 @@ impl Core {
             Engine::DsPair(pair) => pair.save(player),
             Engine::Libretro(_) => None,
         }
+    }
+
+    /// Whether `player`'s linked console started without the save it was given
+    /// (true once).
+    pub(crate) fn take_refused_save(&mut self, player: usize) -> bool {
+        let refused = self.refused_saves.contains(&player);
+        self.refused_saves.retain(|p| *p != player);
+        refused
     }
 
     /// Whether every player's console runs here now (linked GBAs, or a DS
@@ -396,6 +409,15 @@ impl Core {
             Engine::Gba(link) => Some(link.fingerprint()),
             Engine::DsPair(pair) => Some(pair.fingerprint()),
             Engine::Libretro(core) => core.memory(ffi::MEMORY_SYSTEM_RAM).map(|m| &*m),
+        }
+    }
+
+    /// The cartridge's clock, when the core keeps it apart from the save
+    /// (a Game Boy's: when it started, in Unix time).
+    pub(crate) fn clock_ram(&mut self) -> Option<&mut [u8]> {
+        match &mut self.engine {
+            Engine::Libretro(core) => core.memory(ffi::MEMORY_RTC),
+            Engine::Gba(_) | Engine::DsPair(_) => None,
         }
     }
 
