@@ -7,6 +7,9 @@ use overlan_crypto::session::random_index;
 use overlan_crypto::sign::OwnerKey;
 use overlan_crypto::token::Token;
 use overlan_crypto::{Initiator, Session, StaticKey};
+use overlan_proto::Datagram;
+#[cfg(target_os = "linux")]
+use overlan_proto::NodeId;
 use overlan_proto::control::{ClientMessage, ServerMessage};
 use overlan_proto::datagram::write_handshake_init;
 #[cfg(target_os = "linux")]
@@ -16,7 +19,6 @@ use overlan_proto::ipv4::Ipv4Net;
 use overlan_proto::payload::{KIND_CONTROL, Payload};
 use overlan_proto::tcp::{FrameDecoder, encode_frame};
 use overlan_proto::types::Role;
-use overlan_proto::{Datagram, NodeId};
 use overlan_server::net::{self, ListenConfig};
 use overlan_server::{ServerCore, State, StateStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
