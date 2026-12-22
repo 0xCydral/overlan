@@ -440,7 +440,7 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   is used again, saves included. With several, the archive's own folder wins
   when it has saves, else the one saved last. Starting an archived game takes
   the game's files out of the other folders that hold it, to free the space:
-  only from a complete copy without a save, only files with the archive's
+  only from a copy without a save, only files with the archive's
   size and CRC-32, and never the folder or anything else in it (that archive
   uses the shared folder next time). A folder whose archive is gone and that
   is the only copy stays as it is. Files named to leave the folder (`..`, a drive) are not unpacked. A

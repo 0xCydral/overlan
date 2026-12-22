@@ -266,7 +266,7 @@ fn copy_save(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Takes the game's files out of the other folders that hold the game of
 /// `archive`, played from `file` (blocking: it reads them all). Only from a
-/// complete copy without a save, and only files the archive brings: anything
+/// copy without a save, and only files the archive brings: anything
 /// else in the folder stays, and so does the folder.
 pub(crate) fn free_copies(data: &Path, archive: &Path, file: &Path) -> io::Result<()> {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -286,27 +286,32 @@ pub(crate) fn free_copies(data: &Path, archive: &Path, file: &Path) -> io::Resul
         .collect();
     // First out: while it is missing, the game is not taken for unpacked.
     brought.sort_by_key(|(name, _)| name != entry);
-    let whole = |folder: &Path| brought.iter().all(|(name, l)| same_file(&folder.join(name), l));
     for found in fs::read_dir(&games)? {
         let found = found?;
         let folder = found.path();
         let spare = found.file_type()?.is_dir()
             && folder != home
             && folder.join(COMPLETE).is_file()
-            && folder.join(entry).is_file()
             && files_in(&folder).is_ok()
-            && last_save(&folder, &listing).is_none()
-            && whole(&folder);
-        if !spare {
+            && last_save(&folder, &listing).is_none();
+        // Some may be gone already: a removal cut short goes on.
+        let there: Vec<_> = brought
+            .iter()
+            .filter(|(name, _)| folder.join(name).exists())
+            .collect();
+        if !spare || there.is_empty() || !there.iter().all(|(name, l)| same_file(&folder.join(name), l)) {
             continue;
         }
         // The copy that stays is a good one.
-        if !whole(&home) {
+        if !brought.iter().all(|(name, l)| same_file(&home.join(name), l)) {
             break;
         }
         tracing::info!(folder = %folder.display(), "freeing the space of a second copy of a game");
-        for (name, _) in &brought {
-            fs::remove_file(folder.join(name))?;
+        for (name, _) in there {
+            if let Err(error) = fs::remove_file(folder.join(name)) {
+                tracing::warn!(%error, folder = %folder.display(), "cannot free the space of a second copy");
+                break;
+            }
         }
     }
     Ok(())
@@ -927,6 +932,11 @@ mod tests {
             assert!(dir.join("Zelda.sfc").exists(), "{}", dir.display());
             assert!(dir.join("tracks/1.pcm").exists(), "{}", dir.display());
         }
+
+        // A removal cut short (the PC was turned off) goes on the next time.
+        fs::write(spare.join("tracks/1.pcm"), b"music")?;
+        free_copies(&data, &archive, &game)?;
+        assert!(!spare.join("tracks/1.pcm").exists());
 
         // A save written there after all (its game was still open) is played:
         // the game comes back beside it.
