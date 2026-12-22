@@ -492,6 +492,11 @@ pub const FEATURE_SHORTCUTS: u32 = 1;
 /// ([`crate::payload::KIND_PROBE`] and [`PeerMessage::MtuAck`]).
 pub const FEATURE_PMTU: u32 = 2;
 
+/// [`PeerMessage::Hello`] feature: keeps its direct address when packets
+/// arrive from another one, so the other addresses can be measured (older
+/// versions send to the address the latest packet came from).
+pub const FEATURE_ADDRESSES: u32 = 4;
+
 /// One measured direct path in a [`PeerMessage::Routes`] report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteReport {

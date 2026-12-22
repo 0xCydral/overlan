@@ -261,7 +261,7 @@ Peer ↔ peer:
 |---|---|
 | `Ping { id: u32 }` / `Pong { id: u32 }` | path latency, answered on the path it came from |
 | `Move(SignedMoveNotice)` | gossip of the latest move notice |
-| `Hello { features: u32 }` | supported features (bit 0: shortcuts, bit 1: path MTU probes), sent on every new session |
+| `Hello { features: u32 }` | supported features (bit 0: shortcuts, bit 1: path MTU probes, bit 2: keeps its direct address when packets arrive from another one), sent on every new session |
 | `Routes(Vec<RouteReport>)` | the sender's direct round trips to other members (max 100) |
 | `OpenDoors` | the sender starts a "many doors" attempt now |
 | `MtuAck(u32)` | answer to a kind `0x04` probe with this id |
@@ -349,9 +349,23 @@ The server does not interpret the JSON: it is for people.
 3. The peer with the lower `node_id` is the initiator. It sends
    `HandshakeInit` to every candidate every 250 ms for up to 10 s. The other
    peer sends `Punch` to every candidate on the same schedule.
-4. The first candidate that yields a valid `HandshakeResponse` becomes the
-   direct path. Until then, and if punching fails, the peer session is
-   established through `Relay`.
+4. The first candidate that answers becomes the direct path; within the next
+   second one with a round trip shorter by 10 ms replaces it. Until then, and
+   if punching fails, the peer session is established through `Relay`.
+5. Between two members that announce `Hello` bit 2, the other candidates are
+   still probed, once a second, for the rest of the 10 s. Every other address
+   that answers (at most 4, one per IP) gets a `Ping` every 2 s like the path
+   in use, until it has been silent for 5 minutes. Each side sends to the
+   address that measures fastest from its end, by the rules in
+   ARCHITECTURE.md (with loss counting only above 25 %, and no
+   quick return to an address that was left); the two sides need not agree.
+
+A packet from another address does not move the direct path while the current
+address works. A new port at the same IP is followed at once (the NAT mapping
+changed), and a new IP as soon as a probe to the current one is lost and
+nothing arrived from it for 500 ms. Versions up to 0.21 always send to the
+address the latest packet came from, so their other addresses are not
+measured.
 
 ## Invites
 
