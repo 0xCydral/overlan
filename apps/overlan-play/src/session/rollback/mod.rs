@@ -870,6 +870,7 @@ impl Rollback {
             .collect();
         for &handle in &stuck {
             tracing::warn!(player = handle + 1, "never reached: playing without them");
+            self.note_unreached(handle);
         }
         self.go_on_without(core, &stuck)
     }

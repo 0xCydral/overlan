@@ -27,6 +27,21 @@ use crate::session::{News, SeatRow, Status};
 /// before it asks again.
 const STATE_PATIENCE: Duration = Duration::from_secs(20);
 
+/// A player let in this often without their game ever answering is turned
+/// away: every try stops the others for as long as the host waits.
+const MAX_MISSES: u8 = 2;
+
+/// Somebody the host let into the running game who has not played yet.
+#[derive(Debug)]
+struct Visitor {
+    /// The seat they were given last.
+    seat: u8,
+    /// Which running Overlan Play they are.
+    token: u64,
+    /// Times their game was never reached.
+    misses: u8,
+}
+
 /// What a game that can go on from a saved state keeps besides its session.
 #[derive(Debug)]
 pub(super) struct Rejoin {
@@ -40,6 +55,8 @@ pub(super) struct Rejoin {
     host: Option<SocketAddr>,
     /// The host: the port each player who left had, by room seat.
     memory: Vec<(u8, Option<u8>)>,
+    /// The host: newcomers whose game may turn out to be out of reach.
+    visitors: Vec<Visitor>,
     /// Since when somebody is away (see [`Rollback::away`]).
     away_since: Option<Instant>,
     /// Start was held on the previous frame (a press decides once).
@@ -69,6 +86,7 @@ impl Rejoin {
             epoch: 0,
             host,
             memory: Vec::new(),
+            visitors: Vec::new(),
             away_since: None,
             start_held: true,
             incoming: None,
@@ -198,6 +216,10 @@ impl Rollback {
         if let Some(rejoin) = &mut self.rejoin {
             if running {
                 rejoin.resuming = false;
+                // Everyone in the game was reached.
+                rejoin
+                    .visitors
+                    .retain(|v| !self.players.iter().any(|p| p.seat == v.seat));
             }
             rejoin.away_since = match (away, rejoin.away_since) {
                 (true, None) => Some(Instant::now()),
@@ -258,6 +280,16 @@ impl Rollback {
         }
         let members = self.members_but(&[]);
         self.go_on_with(core, &state, &members)
+    }
+
+    /// The host never reached player `handle` (see [`MAX_MISSES`]).
+    pub(super) fn note_unreached(&mut self, handle: usize) {
+        let seat = self.players[handle].seat;
+        if let Some(rejoin) = &mut self.rejoin
+            && let Some(visitor) = rejoin.visitors.iter_mut().find(|v| v.seat == seat)
+        {
+            visitor.misses += 1;
+        }
     }
 
     /// Keeps the seat of a player who dropped for them, and the controller
@@ -442,6 +474,17 @@ impl Rollback {
         };
         let mut newcomers = Vec::new();
         while let Some(guest) = room.guest() {
+            let misses = self
+                .rejoin
+                .iter()
+                .flat_map(|r| &r.visitors)
+                .find(|v| v.token == guest.token && v.token != 0)
+                .map_or(0, |v| v.misses);
+            if misses >= MAX_MISSES {
+                tracing::warn!(player = guest.player, "their game is out of reach: turned away");
+                room.release(guest.player);
+                continue;
+            }
             newcomers.push(guest);
         }
         if newcomers.is_empty() {
@@ -498,6 +541,19 @@ impl Rollback {
                 }
             }
             rejoin.memory.retain(|(seat, _)| *seat != guest.player);
+            let misses = rejoin
+                .visitors
+                .iter()
+                .find(|v| v.token == guest.token)
+                .map_or(0, |v| v.misses);
+            rejoin
+                .visitors
+                .retain(|v| v.token != guest.token && v.seat != guest.player);
+            rejoin.visitors.push(Visitor {
+                seat: guest.player,
+                token: guest.token,
+                misses,
+            });
             tracing::info!(player = guest.player, %name, ?port, late = guest.late, "a player joins the game");
             self.news.push(News::Joined(name.clone()));
             members.push(Admitted {

@@ -151,7 +151,9 @@ TCP gives the reliability and order; the other seats get the pieces in the
 same connection the game is paused on, so nothing stalls longer than the
 transfer. Every PC (host included) loads the same bytes and starts a fresh
 GGRS session at frame 0 on the same UDP socket, with the new roster. A
-newcomer fills a free seat, so this also lets a friend arrive late. Rollback
+newcomer fills a free seat, so this also lets a friend arrive late. A newcomer
+whose game never answered twice in a row (the room is reached over TCP, the game
+over UDP) is turned away, so the others are not stopped again. Rollback
 games only; not in lockstep or linked-GBA games.
 
 Old versions would read a notice they do not know as a broken connection, so
