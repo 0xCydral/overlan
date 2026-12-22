@@ -184,8 +184,10 @@ impl GbaLink {
     }
 
     /// Puts `save` into GBA `player`'s cartridge (before the first frame).
+    /// What follows the largest save is the clock other emulators add there.
     pub(crate) fn set_save(&mut self, player: usize, save: &[u8]) -> bool {
-        if player >= self.players || save.is_empty() || save.len() > MAX_SAVE {
+        let save = &save[..save.len().min(MAX_SAVE)];
+        if player >= self.players || save.is_empty() {
             return false;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // 0 to 3
@@ -261,6 +263,25 @@ mod tests {
             (1 << 3) | (1 << 9)
         );
         assert_eq!(gba_keys(1 << button::Y), 0);
+    }
+
+    #[test]
+    fn a_save_with_another_emulators_clock_is_taken() {
+        // The smallest cartridge mGBA starts: an endless loop and the two
+        // marks of a GBA header.
+        let mut rom = vec![0u8; 0x200];
+        rom[..4].copy_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+        rom[0x4..0x8].copy_from_slice(&[0x24, 0xFF, 0xAE, 0x51]);
+        rom[0xB2] = 0x96;
+        let path = std::env::temp_dir().join(format!("overlan-play-trailer-{}.gba", std::process::id()));
+        std::fs::write(&path, &rom).unwrap_or_else(|e| panic!("{e}"));
+        let link = GbaLink::new(&path, 2);
+        let _ = std::fs::remove_file(&path);
+        let mut link = link.unwrap_or_else(|e| panic!("{e:#}"));
+        // 128 KiB of flash and mGBA's 16-byte clock.
+        assert!(link.set_save(0, &vec![7; MAX_SAVE + 16]));
+        assert_eq!(link.save(0), Some(vec![7; MAX_SAVE]));
+        assert_eq!(link.save(1), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Parser, ValueEnum};
+use clap::{ArgGroup, CommandFactory, Parser, ValueEnum};
 use overlan_lobby::{Content, Mode, ROOM_PORT};
 
 use crate::i18n::Lang;
@@ -47,7 +47,7 @@ pub(crate) struct Args {
     pub(crate) options: Vec<(String, String)>,
 
     /// The game's name shown to people (default: the file name).
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_text)]
     pub(crate) title: Option<String>,
 
     /// The console's short id (such as `snes`), announced in the game room.
@@ -124,7 +124,7 @@ pub(crate) struct Args {
     pub(crate) address: Option<IpAddr>,
 
     /// This player's name, shown to the others.
-    #[arg(long, default_value = "", allow_hyphen_values = true)]
+    #[arg(long, default_value = "", allow_hyphen_values = true, value_parser = parse_text)]
     pub(crate) name: String,
 
     /// Where the player's settings (volume, shared picture quality) are
@@ -287,6 +287,18 @@ pub(crate) struct HelperLaunch<'a> {
     pub(crate) name: &'a str,
 }
 
+/// A title or a name: anything, dashes too, but one of this program's own
+/// options, which means the value itself was left out.
+fn parse_text(raw: &str) -> Result<String, String> {
+    let mut command = Args::command();
+    command.build();
+    let option = raw.strip_prefix("--");
+    if option.is_some() && command.get_arguments().any(|arg| arg.get_long() == option) {
+        return Err("a value is missing".to_owned());
+    }
+    Ok(raw.to_owned())
+}
+
 fn parse_option(raw: &str) -> Result<(String, String), String> {
     let (key, value) = raw
         .split_once('=')
@@ -420,6 +432,17 @@ mod tests {
         assert_eq!(args.title.as_deref(), Some("- - Mario Kart 8 Deluxe"));
         assert_eq!(args.name, "-Ana-");
         assert!(args.host);
+    }
+
+    #[test]
+    fn a_title_or_a_name_does_not_take_the_next_option() {
+        for bad in [
+            &["--title", "--host"][..],
+            &["--name", "--synctest"],
+            &["--title", "--help"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     fn launch() -> HelperLaunch<'static> {
