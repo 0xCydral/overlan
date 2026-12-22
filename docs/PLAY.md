@@ -32,7 +32,9 @@ game's number of players (`--players`, see "Players per game" below), every gues
 connection open, and the host's game shows who is in. The host presses
 Start (Enter) to begin, or the game begins by itself once the room is full.
 Nobody has run a frame until then, so every PC starts the same. A guest who
-leaves frees the seat; a host who leaves closes the room (guests are told).
+leaves frees the seat; a host who leaves closes the room (guests are told, with
+`End`). In a game that can go on from a state, a guest whose connection only
+drops takes a seat again by itself, as during the game, and sends its save again.
 
 Seat connections carry `overlan_lobby::Notice`s as JSON lines: `alive`
 (both ways, every 2 s; 10 s of silence means gone), `roster`, `save` (a
@@ -132,13 +134,19 @@ that pass play rollback without desyncs.
 When a peer stops answering, GGRS is given a long disconnect timeout (150 s)
 instead of dropping it, so every PC stalls inside its prediction window and
 the overlay says "Waiting for Akira..." with a countdown. The host decides:
-Start (or two minutes without them) goes on without the player, whose seat
-then gets neutral input (a `Left` notice, as before); otherwise the game keeps
-waiting. A room in a game that can go on from a state keeps the leaver's seat
+Start (or two minutes without them) goes on without the player; otherwise the
+game keeps waiting. With two or more players left the host sends its state and
+everyone goes on from it, as when somebody comes back: the last buttons of the
+player who left may have reached each PC up to a different frame. With one left
+the player's seat gets neutral input. The game does not wait for a helper that
+ended (see "Friends who watch the host's screen"). A room in a game that can go on from a state keeps the leaver's seat
 for five minutes for the same player (see "A viewer's connection drops" for how players are told apart) and accepts joiners while it runs.
 
 When somebody comes back (the app joins again, or their own window retries
-every 2 s for 150 s after losing the game) the host saves a state, zlib
+every 2 s for 150 s after losing the game, and then says the host left; it
+says so earlier when the host sent `End`, when the room refuses the connection
+three times in a row, or when another game's room or a waiting room answers in
+its place) the host saves a state, zlib
 (fastest level) packs it on a thread of its own, and it travels in the seats'
 TCP connections as hex `state` notices of at most 128 KB of packed data after
 a `resume` notice (epoch, roster, controller of each player, frame, sizes).
@@ -146,7 +154,9 @@ TCP gives the reliability and order; the other seats get the pieces in the
 same connection the game is paused on, so nothing stalls longer than the
 transfer. Every PC (host included) loads the same bytes and starts a fresh
 GGRS session at frame 0 on the same UDP socket, with the new roster. A
-newcomer fills a free seat, so this also lets a friend arrive late. Rollback
+newcomer fills a free seat, so this also lets a friend arrive late. A newcomer
+whose game never answered twice in a row (the room is reached over TCP, the game
+over UDP) is turned away, so the others are not stopped again. Rollback
 games only; not in lockstep or linked-GBA games.
 
 Old versions would read a notice they do not know as a broken connection, so
@@ -168,7 +178,8 @@ The host's menu has a page that moves each player to another controller or
 to watching. In rollback the change is a `seats` notice with the frame it
 takes effect at (twice the slowest ping, plus 30 frames, ahead); every PC
 keeps the history of controller assignments (`Ports`), maps the inputs through
-it, and rewinds it with the game on a rollback. In screen share the host maps
+it, and rewinds it with the game on a rollback. Nothing moves while a player is
+still taking in a state. In screen share the host maps
 each viewer's pad to the port it was given (a viewer is only told, with
 `seats` at frame 0, if it announced `CAP_REJOIN`). A viewer that leaves has
 its seat and controller kept for five minutes for that player.
@@ -319,18 +330,20 @@ after 2 s of silence. The seat is kept for the player, not for an address:
 starts (older versions send none), and the room gives a returning player the
 seat kept for their token, else the one kept for their address and name, so
 friends who reach the host from one address (a shared connection, two copies
-on one PC) never take each other's seats. A viewer whose old connection the
-host has not noticed losing yet is handed its own seat again by token. When
-the host gave the kept controller to somebody else meanwhile, the returning
-viewer gets the first free one; after the five minutes the seat's next player
-starts with the seat's own controller.
+on one PC) never take each other's seats. A viewer or a rollback player whose
+old connection the host has not noticed losing yet is handed their own seat again
+by token. When the host gave the kept controller to somebody else meanwhile, the
+returning viewer gets the first free one; after the five minutes the seat's next
+player starts with the seat's own controller. The seat of a helper that ended goes
+back to the friend it played for, with a new helper.
 
 A viewer shows "Unstable connection" after 2 s without a packet, or without a
 picture while it waits for one to start from; a shared screen that merely stands
 still is not unstable. A viewer that is not heard from for 10 s, or whose seat connection closes,
 shows "Reconnecting..." instead of "the host left" and tries to take its
 seat again every half second for 150 s (a room that refuses the connection
-three times in a row has no host any more, which ends it). When the host is
+three times in a row has no host any more, which ends it, and so does another
+game's room that refuses the viewer's game). When the host is
 heard again after 2 s or more of silence, the viewer drops what it was
 assembling and asks for a key picture at once, follows the sound's numbers
 afresh (a host started again counts from the beginning), and its sound queue

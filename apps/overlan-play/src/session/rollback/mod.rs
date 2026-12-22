@@ -56,6 +56,8 @@ const WAIT_LIMIT: Duration = Duration::from_secs(120);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(150);
 
 mod drops;
+#[cfg(test)]
+mod going_on_tests;
 mod resume;
 
 /// GGRS types: the input is a player's pad, the state the core's save
@@ -451,7 +453,7 @@ impl Rollback {
         self.session.poll_remote_clients();
         self.handle_events();
         self.follow_drops();
-        self.check_patience();
+        self.check_patience(core)?;
         self.measure();
         if self.over.is_some()
             || self.session.current_state() != SessionState::Running
@@ -639,6 +641,7 @@ impl Rollback {
         let mut told = Vec::new();
         let mut rejoin_notices = Vec::new();
         let mut drop_notices = Vec::new();
+        let mut ended = false;
         let me = speed::wire_number(self.local + 1);
         let now = Instant::now();
         for (seat_number, seat) in &self.seats {
@@ -659,9 +662,13 @@ impl Rollback {
                     Heard::Notice(
                         notice @ (Notice::Dropping { .. } | Notice::Frozen { .. } | Notice::DropAt { .. }),
                     ) => drop_notices.push((*seat_number, notice)),
+                    Heard::Notice(Notice::End) => ended = true,
                     Heard::Notice(_) => {}
                 }
             }
+        }
+        if ended && !self.hosting && self.rejoin.is_some() {
+            self.host_gone();
         }
         for notice in rejoin_notices {
             self.hear_rejoin(notice);
@@ -855,18 +862,19 @@ impl Rollback {
     }
 
     /// Nobody waits forever for a player who never shows up.
-    fn check_patience(&mut self) {
+    fn check_patience(&mut self, core: &mut Core) -> Result<()> {
         if self.session.current_state() == SessionState::Running || self.started.elapsed() < CONNECT_PATIENCE
         {
-            return;
+            return Ok(());
         }
         let stuck: Vec<usize> = (0..self.reach.len())
             .filter(|&h| self.reach[h] == Reach::Connecting)
             .collect();
-        for handle in stuck {
+        for &handle in &stuck {
             tracing::warn!(player = handle + 1, "never reached: playing without them");
-            self.finish_drop(handle);
+            self.note_unreached(handle);
         }
+        self.go_on_without(core, &stuck)
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -1093,6 +1101,18 @@ impl Rollback {
             .filter(|&h| h != self.local && self.reach[h] == Reach::Playing)
             .map(|h| self.ahead[h].pace())
             .fold(self.debt.pace(), f64::max)
+    }
+}
+
+/// A host that ends a game players can come back to says so: a connection
+/// that only closes is one to come back from.
+impl Drop for Rollback {
+    fn drop(&mut self) {
+        if self.hosting && self.rejoin.is_some() {
+            for (_, seat) in &mut self.seats {
+                let _ = seat.send(&Notice::End);
+            }
+        }
     }
 }
 
