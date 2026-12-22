@@ -208,7 +208,11 @@ pub(crate) fn find_copy<'a>(
         .find(|g| {
             let file = match &g.archive {
                 None => Some(g.path.clone()),
-                Some(inside) => archive::unpack(data, &g.path, inside).ok(),
+                Some(inside) => archive::unpack(data, &g.path, inside)
+                    .map_err(|error| {
+                        tracing::warn!(%error, archive = %g.path.display(), "cannot unpack to compare");
+                    })
+                    .ok(),
             };
             file.is_some_and(|file| overlan_lobby::fingerprint(&file).is_ok_and(|f| f == fingerprint))
         })

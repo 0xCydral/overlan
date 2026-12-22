@@ -355,6 +355,15 @@ fn named(path: &Path) -> Option<Kind> {
     })
 }
 
+/// Whether the file `name` is an update or a DLC, not a game, by the title id
+/// in it.
+pub(crate) fn named_extra(name: &str) -> bool {
+    matches!(
+        named(Path::new(name)),
+        Some(Kind::Update { .. } | Kind::Addons { .. })
+    )
+}
+
 /// The title id in a file name: 16 hex digits starting with `01`, on their
 /// own.
 fn id_in(name: &str) -> Option<u64> {
