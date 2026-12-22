@@ -254,17 +254,20 @@ succeeds
 printf '%s\n' "allow 443/udp comment Overlan" "allow 444/udp comment Overlan NAT check" > "$T/want"
 cmp -s "$T/want" "$T/ufw.log" || fail "added: $(cat "$T/ufw.log" 2>/dev/null)"
 
+# ---- uninstall
+
 vps "uninstall closes the ports it opened" 3
 cat > "$T/ufw" <<'RULES'
 Added user rules (see 'ufw status' for running firewall):
 ufw allow 22/tcp
 ufw allow 443/tcp comment 'my website'
-ufw allow 443/udp comment 'Overlan'
-ufw allow 444/udp comment 'Overlan NAT check'
+ufw allow 8443/udp comment 'Overlan'
+ufw allow 8443/tcp comment 'Overlan'
+ufw allow 8444/udp comment 'Overlan NAT check'
 RULES
 run uninstall
 succeeds
-printf '%s\n' "--force delete allow 443/udp" "--force delete allow 444/udp" > "$T/want"
+printf '%s\n' "--force delete allow 8443/udp" "--force delete allow 8443/tcp" "--force delete allow 8444/udp" > "$T/want"
 cmp -s "$T/want" "$T/ufw.log" || fail "deleted: $(cat "$T/ufw.log" 2>/dev/null)"
 [ -f "$T/data/state.json" ] || fail "the network is gone"
 
