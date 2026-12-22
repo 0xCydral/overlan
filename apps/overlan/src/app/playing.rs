@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::Task;
 use overlan_ipc::{Hosting, RequestKind};
-use overlan_lobby::Refusal;
+use overlan_lobby::{Offer, Refusal};
 use overlan_ui::widget::toast;
 
 use super::{App, Message};
@@ -56,6 +56,12 @@ pub(crate) struct Running {
 
 /// Unanswered room queries after which the list of players is dropped.
 const ROOM_MISSES: u8 = 3;
+
+/// How long a friend's room that does not answer is asked again: it is
+/// announced a little before it opens.
+const JOIN_PATIENCE: Duration = Duration::from_secs(8);
+/// The wait before it is asked again.
+const JOIN_AGAIN: Duration = Duration::from_secs(1);
 
 impl Running {
     /// A game played without a room of Overlan's.
@@ -489,11 +495,20 @@ impl App {
     fn join(&mut self, address: IpAddr) -> Task<Message> {
         self.play
             .update(screen::Msg::Event(Event::Joining(Some(address))));
+        self.join_until = Some(Instant::now() + JOIN_PATIENCE);
+        self.look_into(address, Duration::ZERO)
+    }
+
+    /// Asks the room at `address`, after `wait`.
+    fn look_into(&self, address: IpAddr, wait: Duration) -> Task<Message> {
         let games = self.play.games.clone();
         let data = self.play_data.clone().unwrap_or_default();
         let disabled = self.play_settings.disabled_dlc.clone();
         Task::perform(
-            blocking(move || find_game(address, &games, &data, &disabled)),
+            async move {
+                tokio::time::sleep(wait).await;
+                blocking(move || find_game(address, &games, &data, &disabled)).await
+            },
             move |result| Message::JoinResolved(address, result.unwrap_or(Err(JoinError::Gone))),
         )
     }
@@ -501,9 +516,17 @@ impl App {
     /// The friend's room answered: ask how to join it, or say why not.
     pub(super) fn join_resolved(
         &mut self,
-        _address: IpAddr,
+        address: IpAddr,
         result: Result<Box<Choice>, JoinError>,
     ) -> Task<Message> {
+        // A room that has just been announced may not be open yet.
+        if matches!(result, Err(JoinError::Gone))
+            && self.join_until.is_some_and(|until| Instant::now() < until)
+            && self.announces_room(address)
+        {
+            return self.look_into(address, JOIN_AGAIN);
+        }
+        self.join_until = None;
         self.play.update(screen::Msg::Event(Event::Joining(None)));
         match result {
             Ok(choice) => {
@@ -522,6 +545,15 @@ impl App {
                 self.show_toast(toast::Kind::Err, key)
             }
         }
+    }
+
+    /// Whether the member at `address` still announces a room.
+    fn announces_room(&self, address: IpAddr) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| {
+            s.members
+                .iter()
+                .any(|m| IpAddr::V4(m.address) == address && screen::has_room(m))
+        })
     }
 
     /// The user answered the box that asks how to join.
@@ -907,15 +939,21 @@ fn find_game(
             friend_newer: Some(offer.version > overlan_lobby::VERSION),
         });
     }
-    // A started game that goes on from a saved state takes players back.
-    if offer.started && !offer.rejoin {
-        return Err(JoinError::Started);
-    }
-    if !offer.open {
-        return Err(JoinError::Full);
+    if let Some(error) = no_seat(&offer) {
+        return Err(error);
     }
     let found = join::find_local_copy(&offer, games, data);
     Ok(Box::new(Choice::new(address, &offer, found, disabled)))
+}
+
+/// Why the room has no seat for this player, if it has none.
+fn no_seat(offer: &Offer) -> Option<JoinError> {
+    // A started game that goes on from a saved state takes players back, but
+    // only as many as it started with: with players missing, it is not full.
+    if offer.started && (!offer.rejoin || (!offer.open && offer.players < offer.max_players)) {
+        return Some(JoinError::Started);
+    }
+    (!offer.open).then_some(JoinError::Full)
 }
 
 /// A friend's room that refuses, when there is something to do about it.
@@ -1190,9 +1228,32 @@ mod tests {
 
     // ---- the announced room, closing and joining, through the app ----
 
-    use std::time::Duration;
+    use overlan_ipc::{Request as ServiceRequest, Status};
+    use tokio::sync::mpsc::UnboundedReceiver;
 
-    use crate::app::snapshots::app_with;
+    use crate::app::snapshots::{app_with, member, snapshot};
+    use crate::ipc::Handle;
+
+    fn play_room() -> Hosting {
+        Hosting {
+            game: "Kart".into(),
+            port: Some(overlan_lobby::ROOM_PORT),
+        }
+    }
+
+    /// An app whose device announces `hosting`, and what it asks the service.
+    fn announcing(hosting: Option<Hosting>) -> (App, UnboundedReceiver<ServiceRequest>) {
+        let mut state = snapshot(Status::Connected);
+        state.hosting = hosting;
+        let mut app = app_with(Lang::En, Some(state));
+        let (handle, service) = Handle::detached();
+        app.handle = Some(handle);
+        (app, service)
+    }
+
+    fn toast_text(app: &App) -> Option<&str> {
+        app.toast.as_ref().map(|t| t.text.as_str())
+    }
 
     #[test]
     fn an_earlier_scan_does_not_replace_the_latest_one() {
@@ -1210,6 +1271,57 @@ mod tests {
         drop(app.update(Message::LibraryScanned(first, vec![game()])));
         let titles: Vec<&str> = app.play.games.iter().map(|g| g.title.as_str()).collect();
         assert_eq!(titles, ["Latest"]);
+    }
+
+    #[tokio::test]
+    async fn a_friends_room_is_asked_again_while_it_is_still_announced() {
+        let address = Ipv4Addr::new(10, 77, 0, 9);
+        let (mut app, _service) = announcing(None);
+        if let Some(state) = &mut app.snapshot {
+            state.members = vec![overlan_ipc::Member {
+                address,
+                hosting: Some(play_room()),
+                ..member(0, "Lena", true)
+            }];
+        }
+        let address = IpAddr::V4(address);
+        drop(app.play_request(Request::Join { address }));
+        drop(app.update(Message::JoinResolved(address, Err(JoinError::Gone))));
+        assert_eq!(toast_text(&app), None, "still trying");
+        assert!(app.play.busy(), "the button still turns");
+        if let Some(state) = &mut app.snapshot {
+            state.members[0].hosting = None;
+        }
+        drop(app.update(Message::JoinResolved(address, Err(JoinError::Gone))));
+        assert_eq!(toast_text(&app), Some(Lang::En.t(Key::PlayJoinGone)));
+        assert!(!app.play.busy());
+    }
+
+    #[test]
+    fn a_game_that_started_with_players_missing_is_not_called_full() {
+        let offer = |players, started, rejoin, open| Offer {
+            title: "Kart".into(),
+            console: None,
+            game: String::new(),
+            size: 0,
+            core: String::new(),
+            mode: Mode::Rollback,
+            open,
+            version: overlan_lobby::VERSION,
+            players,
+            max_players: 5,
+            started,
+            members: Vec::new(),
+            rejoin,
+            screens: false,
+            content: None,
+        };
+        assert_eq!(no_seat(&offer(2, true, true, false)), Some(JoinError::Started));
+        assert_eq!(no_seat(&offer(5, true, true, false)), Some(JoinError::Full));
+        assert_eq!(no_seat(&offer(5, false, false, false)), Some(JoinError::Full));
+        assert_eq!(no_seat(&offer(2, true, false, false)), Some(JoinError::Started));
+        assert_eq!(no_seat(&offer(2, true, true, true)), None);
+        assert_eq!(no_seat(&offer(2, false, false, true)), None);
     }
 
     /// A game that runs `script`, once it says it is ready.

@@ -35,7 +35,7 @@ use overlan_ui::widget::toast;
 
 use super::{App, ImportUpdate, Link, Message, Toast};
 use crate::action::{Dialog, MenuTarget, Purpose, Tab};
-use crate::i18n::Lang;
+use crate::i18n::{Key, Lang};
 use crate::ipc::LinkIssue;
 use crate::play::catalog::Console;
 use crate::play::import::{Progress, Reason, Report};
@@ -107,7 +107,7 @@ fn path(kind: PathKind, role: PathRole, rtt: u32) -> PathInfo {
     }
 }
 
-fn member(index: u32, name: &str, online: bool) -> Member {
+pub(super) fn member(index: u32, name: &str, online: bool) -> Member {
     let direct = index % 3 != 2;
     let kind = if direct { PathKind::Direct } else { PathKind::Relay };
     let rtt = 12 + index * 7 % 90;
@@ -774,6 +774,18 @@ fn scenes() -> Vec<Scene> {
             }
             app
         }),
+        scene("library-friends-rooms-busy", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            hosting_game(&mut app, &[]);
+            if let Some(s) = &mut app.snapshot {
+                s.members[0].hosting = Some(Hosting {
+                    game: "Mario Kart 64".into(),
+                    port: Some(overlan_lobby::ROOM_PORT),
+                });
+            }
+            app
+        }),
         scene("library-not-installed", || {
             let mut app = main_app(Lang::Es, 7);
             with_library(&mut app);
@@ -1107,6 +1119,50 @@ fn scenes() -> Vec<Scene> {
         }),
     ]);
     list
+}
+
+/// The texts a view shows.
+#[derive(Default)]
+struct Texts(Vec<String>);
+
+impl iced::advanced::widget::Operation for Texts {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        operate(self);
+    }
+
+    fn text(&mut self, _id: Option<&iced::advanced::widget::Id>, _bounds: iced::Rectangle, text: &str) {
+        self.0.push(text.to_owned());
+    }
+}
+
+#[test]
+fn friends_rooms_say_why_they_cannot_be_joined() {
+    let shows_why = |running: bool| {
+        let mut app = main_app(Lang::En, 7);
+        with_library(&mut app);
+        if running {
+            hosting_game(&mut app, &[]);
+        }
+        if let Some(s) = &mut app.snapshot {
+            s.members[0].hosting = Some(Hosting {
+                game: "Mario Kart 64".into(),
+                port: Some(overlan_lobby::ROOM_PORT),
+            });
+        }
+        let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
+            theme::font::REGULAR,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("the software renderer is always available");
+        let size = Size::new(1296.0, 859.0);
+        let mut ui = UserInterface::build(app.view(), size, Cache::default(), &mut renderer);
+        let mut texts = Texts::default();
+        ui.operate(&renderer, &mut texts);
+        texts.0.iter().any(|t| t == Lang::En.t(Key::PlayBusy))
+    };
+    assert!(shows_why(true));
+    assert!(!shows_why(false), "nothing in the way: no note");
 }
 
 // ----- drawing -----------------------------------------------------------

@@ -390,7 +390,9 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   Ryubing along (a job object), so Ryubing is never left running alone.
 - **Join** (Play tab, or the member's details) looks into the room, finds the
   local copy by size and fingerprint, installs the console if needed and
-  starts the player with `--join`. Problems become plain messages: no copy of
+  starts the player with `--join`. A room that does not answer is asked again
+  for 8 s while the member still announces it: the announcement comes a little
+  before the room opens. Problems become plain messages: no copy of
   that game, room full, game already started, game gone, different version.
   The player's exit code says why it stopped (10 full, 11 different game,
   12 different core, 13 different version, 14 started, 15 unreachable).

@@ -247,6 +247,8 @@ pub(crate) struct App {
     running: Option<Running>,
     /// The latest scan of the games folder: an earlier one is ignored.
     scan: u64,
+    /// A friend's room that does not answer is asked again until then.
+    join_until: Option<Instant>,
     /// A game to start once its console is installed.
     pending_start: Option<(Game, Way)>,
     /// How the last game was started (to start it again after a failure).
@@ -326,6 +328,7 @@ impl App {
             play_settings,
             running: None,
             scan: 0,
+            join_until: None,
             pending_start: None,
             last_start: None,
             problem: None,
