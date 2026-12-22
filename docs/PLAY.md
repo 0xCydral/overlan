@@ -168,7 +168,8 @@ The host's menu has a page that moves each player to another controller or
 to watching. In rollback the change is a `seats` notice with the frame it
 takes effect at (twice the slowest ping, plus 30 frames, ahead); every PC
 keeps the history of controller assignments (`Ports`), maps the inputs through
-it, and rewinds it with the game on a rollback. In screen share the host maps
+it, and rewinds it with the game on a rollback. Nothing moves while a player is
+still taking in a state. In screen share the host maps
 each viewer's pad to the port it was given (a viewer is only told, with
 `seats` at frame 0, if it announced `CAP_REJOIN`). A viewer that leaves has
 its seat and controller kept for five minutes for that player.

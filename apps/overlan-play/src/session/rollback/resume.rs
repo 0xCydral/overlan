@@ -611,8 +611,13 @@ impl Rollback {
     /// The host moves the `row`th player of [`seat_rows`](Self::seat_rows)
     /// to the next (or previous) port, watching being the one after the
     /// last port. A player already there takes the port that was left.
+    /// Nothing moves while players are still taking in a state: they would
+    /// count the change in the game before it, or not hear it.
     pub(crate) fn move_seat(&mut self, row: usize, forward: bool) {
-        if !self.hosting || self.rejoin.is_none() {
+        if !self.hosting
+            || self.rejoin.is_none()
+            || self.session.current_state() != ggrs::SessionState::Running
+        {
             return;
         }
         let handles: Vec<usize> = (0..self.players.len())
