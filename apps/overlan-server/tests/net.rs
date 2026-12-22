@@ -344,3 +344,28 @@ async fn a_long_chat_does_not_disconnect_members_on_tcp() {
     assert!(history.last().is_some_and(|e| e.text.starts_with("4 ")));
     server.stop().await;
 }
+
+#[tokio::test]
+async fn one_address_cannot_take_every_tcp_connection() {
+    let server = start(true).await;
+    let mut held = Vec::new();
+    for _ in 0..40 {
+        held.push(connect(server.addr).await);
+    }
+    // The ones past the limit are closed, the others stay.
+    let mut closed = 0;
+    for stream in &mut held {
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+        closed += usize::from(matches!(read, Ok(Ok(0) | Err(_))));
+    }
+    assert_eq!(closed, 8, "connections closed out of 40");
+    // Closing them makes room again.
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut stream = connect(server.addr).await;
+    let (_, datagram, _) = owner_init(&server);
+    write_frame(&mut stream, &datagram).await;
+    assert!(read_frame(&mut stream, &mut FrameDecoder::new()).await.is_some());
+    server.stop().await;
+}

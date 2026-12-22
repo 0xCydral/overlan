@@ -14,9 +14,9 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use overlan_proto::limits::MAX_DATAGRAM_LEN;
@@ -32,7 +32,10 @@ use crate::state::StateStore;
 
 /// Maximum concurrent TCP fallback connections.
 const MAX_TCP_CONNECTIONS: usize = 512;
-/// A TCP connection with no traffic for this long is closed.
+/// Of those, how many one address may hold, so a single host cannot take them
+/// all. Leaves room for many members behind one router.
+const MAX_TCP_PER_ADDRESS: usize = 32;
+/// A TCP connection that brings no complete datagram for this long is closed.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Queue depth towards each TCP connection; excess datagrams are dropped,
 /// exactly like an overloaded UDP path.
@@ -243,6 +246,7 @@ fn is_transient(err: &io::Error) -> bool {
 async fn tcp_acceptor(listener: TcpListener, events: mpsc::Sender<Event>) {
     let next_id = Arc::new(AtomicU64::new(1));
     let active = Arc::new(AtomicU64::new(0));
+    let per_address = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
@@ -256,14 +260,31 @@ async fn tcp_acceptor(listener: TcpListener, events: mpsc::Sender<Event>) {
             debug!(%peer, "TCP connection limit reached");
             continue;
         }
+        {
+            let mut open = per_address.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = open.entry(peer.ip()).or_default();
+            if *count >= MAX_TCP_PER_ADDRESS {
+                debug!(%peer, "TCP connection limit of the address reached");
+                continue;
+            }
+            *count += 1;
+        }
         let _ = stream.set_nodelay(true);
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         active.fetch_add(1, Ordering::Relaxed);
         let events = events.clone();
         let active = Arc::clone(&active);
+        let per_address = Arc::clone(&per_address);
         tokio::spawn(async move {
             serve_tcp(stream, id, peer, events).await;
             active.fetch_sub(1, Ordering::Relaxed);
+            let mut open = per_address.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = open.get_mut(&peer.ip()) {
+                *count -= 1;
+                if *count == 0 {
+                    open.remove(&peer.ip());
+                }
+            }
         });
     }
 }
@@ -296,8 +317,9 @@ async fn serve_tcp(stream: TcpStream, id: u64, peer: SocketAddr, events: mpsc::S
 
     let mut decoder = FrameDecoder::new();
     let mut buf = vec![0u8; 8192];
+    let mut idle_at = tokio::time::Instant::now() + TCP_IDLE_TIMEOUT;
     loop {
-        let read = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read(&mut buf)).await;
+        let read = tokio::time::timeout_at(idle_at, reader.read(&mut buf)).await;
         let n = match read {
             Ok(Ok(0) | Err(_)) | Err(_) => break,
             Ok(Ok(n)) => n,
@@ -306,6 +328,7 @@ async fn serve_tcp(stream: TcpStream, id: u64, peer: SocketAddr, events: mpsc::S
         loop {
             match decoder.next_frame() {
                 Ok(Some(datagram)) => {
+                    idle_at = tokio::time::Instant::now() + TCP_IDLE_TIMEOUT;
                     if events.send(Event::Datagram(endpoint, datagram)).await.is_err() {
                         break;
                     }
