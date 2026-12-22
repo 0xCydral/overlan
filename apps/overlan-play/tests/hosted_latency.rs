@@ -864,6 +864,10 @@ impl Room {
     fn release_held(&self, player: u8) {
         self.release(player);
     }
+
+    fn release_left(&self, player: u8) {
+        self.release(player);
+    }
 }
 
 #[derive(Debug)]

@@ -182,7 +182,10 @@ it, and rewinds it with the game on a rollback. Nothing moves while a player is
 still taking in a state. In screen share the host maps
 each viewer's pad to the port it was given (a viewer is only told, with
 `seats` at frame 0, if it announced `CAP_REJOIN`). A viewer that leaves has
-its seat and controller kept for five minutes for that player.
+its seat and controller kept for five minutes for that player. When it said
+goodbye (its window was closed), a friend who finds no other free seat may take
+that one, with the seat's own controller; a dropped connection keeps its seat
+from everybody else.
 
 Measured on one PC (release build, zlib fast level, state half random bytes):
 1 MB packs in 5 ms (to 312 KB), 4 MB in 18 ms, 16 MB in 73 ms, 64 MB in 280 ms;

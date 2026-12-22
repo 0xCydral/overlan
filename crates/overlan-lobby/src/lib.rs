@@ -557,6 +557,9 @@ struct SeatState {
     /// When that player dropped from it: it is kept for them for
     /// [`HOLD_SEAT`].
     dropped: Option<Instant>,
+    /// That player left on purpose: a friend who finds no other seat may
+    /// have it.
+    yielded: bool,
     /// Set when the seat's player plays by watching the host's screen: the
     /// host's helper holds it for them.
     screen: Option<ScreenHold>,
@@ -603,7 +606,7 @@ impl Shared {
 
     /// The seat `who` may take: the one kept for them (by their token, else
     /// by their address and name), else the first free one that is not kept
-    /// for somebody else.
+    /// for somebody else, else one whose player left on purpose.
     fn free_seat(&self, seats: &[SeatState], who: &Who) -> Option<usize> {
         let usable = self.usable(seats);
         let kept = |keep: &dyn Fn(&Who) -> bool| usable.iter().position(|s| s.held_for().is_some_and(keep));
@@ -616,6 +619,7 @@ impl Shared {
                 })
             })
             .or_else(|| usable.iter().position(|s| !s.taken && s.held_for().is_none()))
+            .or_else(|| usable.iter().position(|s| !s.taken && s.yielded))
     }
 
     /// Whether a player coming from `ip` finds a seat to take (one kept for
@@ -623,10 +627,11 @@ impl Shared {
     fn open_for(&self, seats: &[SeatState], ip: IpAddr) -> bool {
         self.usable(seats).iter().any(|s| {
             !s.taken
-                && s.held_for().is_none_or(|held| {
-                    // A helper's seat is its friend's to take back.
-                    held.ip == ip || s.screen.as_ref().is_some_and(|hold| hold.viewer.ip == ip)
-                })
+                && (s.yielded
+                    || s.held_for().is_none_or(|held| {
+                        // A helper's seat is its friend's to take back.
+                        held.ip == ip || s.screen.as_ref().is_some_and(|hold| hold.viewer.ip == ip)
+                    }))
         })
     }
 
@@ -652,6 +657,7 @@ impl Shared {
             taken: true,
             who: Some(who),
             dropped: None,
+            yielded: false,
             screen: None,
         };
         u8::try_from(index + 2).ok()
@@ -695,6 +701,7 @@ impl Shared {
             // Kept like the seat of a player who dropped: the helper has
             // [`HOLD_SEAT`] to come.
             dropped: Some(Instant::now()),
+            yielded: false,
             screen: Some(ScreenHold {
                 viewer,
                 proxy,
@@ -856,7 +863,16 @@ impl Room {
         self.update_seat(player, |seat| {
             seat.taken = false;
             seat.dropped = seat.who.is_some().then(Instant::now);
+            seat.yielded = false;
         });
+    }
+
+    /// Player `player` left on purpose: their seat is kept for them as in
+    /// [`release_held`](Self::release_held), but only until a friend who
+    /// finds no other seat takes it.
+    pub fn release_left(&self, player: u8) {
+        self.release_held(player);
+        self.update_seat(player, |seat| seat.yielded = true);
     }
 
     fn update_seat(&self, player: u8, update: impl FnOnce(&mut SeatState)) {
@@ -1853,6 +1869,44 @@ mod tests {
         let (back, _) = join(local(&room), friend("Bo", 99, 4), Duration::ZERO)?;
         assert_eq!(back.player, 3);
         Ok(())
+    }
+
+    #[test]
+    fn a_seat_left_on_purpose_goes_to_a_friend_who_finds_no_other() -> Result<(), Error> {
+        let room = shared_room(2)?;
+        let (_, _a) = join(local(&room), friend("Ana", 11, 1), Duration::ZERO)?;
+        let _ = next_guest(&room);
+        room.release_left(2);
+        // While another seat is free, theirs waits for them.
+        let (bo, _b) = join(local(&room), friend("Bo", 22, 2), Duration::ZERO)?;
+        assert_eq!(bo.player, 3);
+        let (back, _a) = join(local(&room), friend("Ana", 12, 1), Duration::ZERO)?;
+        assert_eq!(back.player, 2);
+        let _ = (next_guest(&room), next_guest(&room));
+        room.release_left(2);
+        let (cy, _c) = join(local(&room), friend("Cy", 33, 3), Duration::ZERO)?;
+        assert_eq!(cy.player, 2, "nobody waits five minutes for a friend who left");
+        // It is an ordinary seat again: a lost connection keeps it.
+        let _ = next_guest(&room);
+        room.release_held(2);
+        assert!(matches!(
+            join(local(&room), friend("Ana", 13, 1), Duration::ZERO),
+            Err(Error::Refused(Refusal::Full))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_seat_left_on_purpose_reads_as_open_from_anywhere() {
+        let elsewhere = IpAddr::from([10, 0, 0, 9]);
+        let room = shared_room(1).unwrap_or_else(|e| panic!("{e}"));
+        let joined = join(local(&room), friend("Ana", 11, 1), Duration::ZERO);
+        assert!(joined.is_ok());
+        let open = |room: &Room| room.shared.open_for(&room.shared.seats(), elsewhere);
+        room.release_held(2);
+        assert!(!open(&room), "a dropped player's");
+        room.release_left(2);
+        assert!(open(&room), "a leaver's");
     }
 
     #[test]

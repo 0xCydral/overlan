@@ -219,16 +219,32 @@ pub(crate) struct ShareHost {
     stream: (u32, Instant, Option<f64>),
 }
 
-/// A viewer that left: its seat number, its controller port and when.
-type Left = (u8, Option<u8>, Instant);
+/// A viewer that left, and the controller port it had.
+#[derive(Debug)]
+struct Left {
+    player: u8,
+    port: Option<u8>,
+    name: String,
+    at: Instant,
+}
 
 /// Takes the controller port kept for seat `player` out of `kept`, if its
 /// player is the one who comes back; `otherwise` when nothing is kept for them.
-fn kept_port(kept: &mut Vec<Left>, player: u8, now: Instant, otherwise: Option<u8>) -> Option<u8> {
-    // The room gives the seat to anybody once it no longer holds it.
-    kept.retain(|(.., left)| now.duration_since(*left) < HOLD_SEAT);
-    match kept.iter().position(|(seat, ..)| *seat == player) {
-        Some(at) => kept.swap_remove(at).1,
+fn kept_port(
+    kept: &mut Vec<Left>,
+    player: u8,
+    name: &str,
+    now: Instant,
+    otherwise: Option<u8>,
+) -> Option<u8> {
+    // The room gives the seat to anybody once it no longer holds it, and to a
+    // friend who finds no other when its player left on purpose.
+    kept.retain(|left| now.duration_since(left.at) < HOLD_SEAT);
+    match kept.iter().position(|left| left.player == player) {
+        Some(at) => {
+            let left = kept.swap_remove(at);
+            if left.name == name { left.port } else { otherwise }
+        }
         None => otherwise,
     }
 }
@@ -709,7 +725,7 @@ impl ShareHost {
             }
             self.news.push(News::Joined(name.clone()));
             let usual = carried.unwrap_or(Some(guest.player - 1));
-            let mut port = kept_port(&mut self.kept, guest.player, now, usual);
+            let mut port = kept_port(&mut self.kept, guest.player, &name, now, usual);
             // The host may have given that controller to somebody else since.
             let taken = |port: u8| self.viewers.iter().any(|v| !v.left && v.port == Some(port));
             if port.is_some_and(taken) {
@@ -779,19 +795,28 @@ impl ShareHost {
             let silent = now.duration_since(v.seen) >= VIEWER_TIMEOUT;
             if quit || silent {
                 tracing::info!(viewer = %v.addr, quit, "a viewer left");
-                left.push((v.player, v.port, v.name.clone(), v.addr));
+                left.push((v.player, v.port, v.name.clone(), v.addr, v.left));
                 return false;
             }
             true
         });
-        for (player, port, name, addr) in left {
-            self.kept.retain(|(seat, ..)| *seat != player);
+        for (player, port, name, addr, on_purpose) in left {
+            self.kept.retain(|left| left.player != player);
             if self.viewers.iter().any(|v| v.addr == addr) {
                 // They are back in another seat: nobody to keep this one for.
                 self.room.release(player);
             } else {
-                self.room.release_held(player);
-                self.kept.push((player, port, now));
+                if on_purpose {
+                    self.room.release_left(player);
+                } else {
+                    self.room.release_held(player);
+                }
+                self.kept.push(Left {
+                    player,
+                    port,
+                    name: name.clone(),
+                    at: now,
+                });
             }
             self.rates.forget(player);
             self.news.push(News::Left(name));
@@ -2054,14 +2079,28 @@ mod tests {
     #[test]
     fn a_kept_controller_is_only_for_the_player_the_seat_is_held_for() {
         let left = Instant::now();
-        let watching = || vec![(2, None, left), (3, Some(1), left)];
+        let kept_for = |player, port, name: &str| Left {
+            player,
+            port,
+            name: name.to_owned(),
+            at: left,
+        };
+        let watching = || vec![kept_for(2, None, "Ana"), kept_for(3, Some(1), "Bo")];
         let mut kept = watching();
         let back = left + Duration::from_secs(60);
-        assert_eq!(kept_port(&mut kept, 2, back, Some(1)), None);
-        assert_eq!(kept_port(&mut kept, 2, back, Some(1)), Some(1), "used once");
+        assert_eq!(kept_port(&mut kept, 2, "Ana", back, Some(1)), None);
+        assert_eq!(
+            kept_port(&mut kept, 2, "Ana", back, Some(1)),
+            Some(1),
+            "used once"
+        );
         // The room gives the seat to anyone now: its next player starts afresh.
         let mut kept = watching();
-        assert_eq!(kept_port(&mut kept, 2, left + HOLD_SEAT, Some(1)), Some(1));
+        assert_eq!(kept_port(&mut kept, 2, "Ana", left + HOLD_SEAT, Some(1)), Some(1));
+        // So does the friend who took the seat of a player who left on purpose.
+        let mut kept = watching();
+        assert_eq!(kept_port(&mut kept, 2, "Cy", back, Some(1)), Some(1));
+        assert_eq!(kept.len(), 1, "forgotten");
     }
 
     #[test]
