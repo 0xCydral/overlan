@@ -281,8 +281,12 @@ fn minidump(exception: *mut EXCEPTION_POINTERS) -> Option<Vec<u8>> {
         )
     };
     drop(file);
-    let bytes = (written != 0).then(|| std::fs::read(&path).ok()).flatten();
+    let mut bytes = (written != 0).then(|| std::fs::read(&path).ok()).flatten();
     let _ = std::fs::remove_file(&path);
+    // Windows leaves some paths in, whatever `kind` asks for.
+    if let Some(bytes) = &mut bytes {
+        scrub::dump_folders(bytes);
+    }
     bytes
 }
 

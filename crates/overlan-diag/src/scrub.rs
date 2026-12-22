@@ -243,6 +243,47 @@ fn without_name(line: &str, name: &str) -> String {
     out
 }
 
+/// Blanks, in place, every Windows path a crash dump holds as UTF-16, but for
+/// the name of a program or library at its end. The length stays, because a
+/// dump refers to its contents by position.
+#[cfg(any(windows, test))]
+pub(crate) fn dump_folders(dump: &mut [u8]) {
+    fn unit(dump: &[u8], at: usize) -> Option<char> {
+        let bytes = dump.get(at..at + 2)?;
+        // Half of a surrogate pair is part of a name like any other letter.
+        Some(char::from_u32(u16::from_le_bytes([bytes[0], bytes[1]]).into()).unwrap_or('_'))
+    }
+    let separator = |c: char| c == '\\' || c == '/';
+    let mut at = 0;
+    while at + 6 <= dump.len() {
+        let is_root = unit(dump, at).is_some_and(|c| c.is_ascii_alphabetic())
+            && unit(dump, at + 2) == Some(':')
+            && unit(dump, at + 4).is_some_and(separator);
+        if !is_root {
+            at += 1;
+            continue;
+        }
+        let (mut end, mut name) = (at + 6, String::new());
+        let mut name_at = end;
+        while let Some(c) = unit(dump, end).filter(|c| !c.is_control() && !"\"<>|*?".contains(*c)) {
+            end += 2;
+            if separator(c) {
+                name.clear();
+                name_at = end;
+            } else {
+                name.push(c.to_ascii_lowercase());
+            }
+        }
+        let is_module = [".exe", ".dll", ".drv"].iter().any(|ext| name.ends_with(ext));
+        // The separator before the name stays: debuggers look for it.
+        let until = if is_module { name_at - 2 } else { end };
+        for blank in dump[at..until].as_chunks_mut::<2>().0 {
+            *blank = [b'?', 0];
+        }
+        at = end;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +436,33 @@ mod tests {
     fn a_profile_with_an_apostrophe_loses_the_whole_name() {
         assert_eq!(scrub(r"in C:\Users\O'Brien\AppData"), r"in ~\AppData");
         assert_eq!(scrub(r"in 'C:\Users\Ana' now"), "in '~' now");
+    }
+
+    #[test]
+    fn a_dump_keeps_the_modules_but_no_folder() {
+        let utf16 = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        // One byte in front: a string may start at any position.
+        let mut dump = vec![7];
+        dump.extend(utf16(
+            "C:\\Users\\Ana\\cores\\mgba.DLL\0D:\\Juegos Ana\0E:/ana/Zelda.gb\0ntdll.dll\0a:b\0C:\\",
+        ));
+        let len = dump.len();
+        dump_folders(&mut dump);
+        assert_eq!(dump.len(), len);
+        let units: Vec<u16> = dump[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(
+            String::from_utf16_lossy(&units),
+            format!(
+                "{}\\mgba.DLL\0{}\0{}\0ntdll.dll\0a:b\0???",
+                "?".repeat(r"C:\Users\Ana\cores".len()),
+                "?".repeat(r"D:\Juegos Ana".len()),
+                "?".repeat("E:/ana/Zelda.gb".len())
+            )
+        );
     }
 }
