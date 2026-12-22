@@ -250,8 +250,8 @@ A new direct path replaces the relay at once only while the relay has no
 numbers yet; afterwards it has to win like any other path. The app shows,
 per member, every measured path, the reason for the current one (fastest,
 only path, confirming a faster one, holding) and the state of the direct
-connection; *Settings → Advanced details* adds loss, jitter, scores, router
-types and switch counts, and *Settings → Diagnostics* copies all of it as a
+connection, with loss, jitter, scores, router types and switch counts under
+the technical details, and *Settings → Diagnostics* copies all of it as a
 text report.
 
 When the second-best path is within 30 ms of the best (or within 150 ms while
@@ -313,8 +313,9 @@ sends diagnostics to the network's own server (never to a third party):
   numbers every 5 seconds; nothing is measured twice, nothing touches the disk
   or the network while the game runs.
 - **Crash report**: when Overlan Play (or the app) dies, a helper thread that
-  was started beforehand writes a small Windows minidump (threads, stacks,
-  modules; no game memory) and a report with the exception, where it
+  was started beforehand writes a small Windows minidump (threads, the
+  pointers of their stacks, modules by name without their folders; no game
+  memory) and a report with the exception, where it
   happened, the end of the log and the video encoder that was being opened
   (the `encoder-probe/*.trying` notes). A panic does the same with its message
   and backtrace, because release builds abort and skip the exception filter.

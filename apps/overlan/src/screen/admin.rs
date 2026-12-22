@@ -37,6 +37,7 @@ pub(crate) enum View {
 /// The invite that was just created, kept so its code can be copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Created {
+    id: u32,
     label: String,
     code: String,
     expires_at: u64,
@@ -88,6 +89,9 @@ impl State {
     }
 
     pub(crate) fn set_invites(&mut self, invites: Vec<InviteInfo>) {
+        // The server refuses the code of an invite that was revoked or used.
+        self.created
+            .take_if(|created| !invites.iter().any(|i| i.id == created.id));
         self.invites = Some(invites);
     }
 
@@ -122,6 +126,7 @@ impl State {
             });
         }
         self.created = Some(Created {
+            id,
             label,
             code,
             expires_at,
@@ -656,5 +661,21 @@ mod tests {
                 Purpose::ListInvites
             )
         ));
+    }
+
+    #[test]
+    fn a_revoked_or_used_invite_can_no_longer_be_copied() {
+        let info = |id| InviteInfo {
+            id,
+            label: "Luis".into(),
+            expires_at: 9,
+        };
+        let mut state = State::default();
+        state.invite_created(2, "Luis".into(), "OVL1-ABC".into(), 9);
+        state.set_invites(vec![info(1), info(2)]);
+        assert!(state.update(Msg::CopyCode, Lang::En).is_some(), "still pending");
+        state.set_invites(vec![info(1)]);
+        assert_eq!(state.update(Msg::CopyCode, Lang::En), None);
+        assert_eq!(state.update(Msg::CopyMessage, Lang::En), None);
     }
 }

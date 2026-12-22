@@ -21,8 +21,6 @@ const FILE_NAME: &str = "ui.json";
 pub(crate) struct Prefs {
     /// The language the user picked, if any.
     pub(crate) language: Option<Lang>,
-    /// Show route decisions, path scores, loss, jitter and NAT details.
-    pub(crate) advanced: bool,
     /// The folder Overlan Play scans for games.
     pub(crate) games_dir: Option<std::path::PathBuf>,
     /// The first-run console picker of Overlan Play was answered.
@@ -40,7 +38,6 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             language: None,
-            advanced: false,
             games_dir: None,
             play_picked: false,
             covers: true,
@@ -109,7 +106,6 @@ mod tests {
         let path = dir.join(FILE_NAME);
         let prefs = Prefs {
             language: Some(Lang::Es),
-            advanced: true,
             games_dir: Some(PathBuf::from("games")),
             play_picked: true,
             covers: false,
@@ -142,7 +138,7 @@ mod tests {
         let dir = temp_dir("lenient");
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         let path = dir.join(FILE_NAME);
-        std::fs::write(&path, br#"{"theme":"light"}"#).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, br#"{"theme":"light","advanced":true}"#).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(Prefs::load_from(&path), Prefs::default());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -153,14 +149,12 @@ mod tests {
         let path = dir.join(FILE_NAME);
         Prefs {
             language: Some(Lang::En),
-            advanced: false,
             ..Prefs::default()
         }
         .save_to(&path)
         .unwrap_or_else(|e| panic!("{e}"));
         Prefs {
             language: Some(Lang::Es),
-            advanced: false,
             ..Prefs::default()
         }
         .save_to(&path)

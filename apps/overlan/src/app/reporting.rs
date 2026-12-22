@@ -154,10 +154,12 @@ pub(super) fn problem_report(last_session: Option<Report>, description: &str, lo
 }
 
 impl App {
-    /// Whether reports may go now: the server takes them, this device is
-    /// connected, and no game is running (nothing is sent while one is).
+    /// Whether reports may go now: the service is there, the server takes
+    /// them, this device is connected, and no game is running (nothing is
+    /// sent while one is).
     fn reports_may_go(&self) -> bool {
         self.running.is_none()
+            && self.handle.is_some()
             && self
                 .snapshot
                 .as_ref()
@@ -576,5 +578,44 @@ mod tests {
         app.prefs.diagnostics_noticed = false;
         drop(app.update(Message::DiagnosticsNotice(true)));
         assert!(app.prefs.diagnostics_noticed && !app.prefs.diagnostics);
+    }
+
+    #[tokio::test]
+    async fn a_report_caught_by_a_service_stop_goes_once_it_is_back() {
+        let mut rig = rig("service-stop", true);
+        rig.outbox
+            .push(&crash_report("Zelda"), None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let stop = || Message::Ipc(ipc::Event::Disconnected(ipc::LinkIssue::NotRunning));
+
+        // The service stops with the report on its way.
+        assert!(rig.tick().await.is_some(), "handed over");
+        drop(rig.app.update(stop()));
+        // While it is away nothing is taken, and the user is told nothing.
+        rig.app.reports.next = Instant::now();
+        assert!(rig.tick().await.is_none());
+        assert!(rig.app.toast.is_none());
+
+        let (handle, service) = Handle::detached();
+        rig.service = service;
+        drop(rig.app.update(Message::Ipc(ipc::Event::Connected(handle))));
+        rig.app.reports.next = Instant::now();
+        assert!(rig.tick().await.is_some(), "handed over again");
+    }
+
+    #[tokio::test]
+    async fn a_report_whose_request_cannot_be_written_is_tried_again() {
+        let mut rig = rig("closed-handle", true);
+        rig.outbox
+            .push(&crash_report("Zelda"), None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        rig.service.close();
+        assert!(rig.tick().await.is_none(), "the connection is gone");
+
+        let (handle, service) = Handle::detached();
+        rig.service = service;
+        drop(rig.app.update(Message::Ipc(ipc::Event::Connected(handle))));
+        rig.app.reports.next = Instant::now();
+        assert!(rig.tick().await.is_some(), "handed over again");
     }
 }

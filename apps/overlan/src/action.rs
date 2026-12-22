@@ -107,8 +107,6 @@ pub(crate) enum Action {
     Ask(Dialog),
     /// Change the interface language.
     SetLanguage(Lang),
-    /// Show or hide the advanced connection details.
-    SetAdvanced(bool),
     /// Overlan Play work, in order.
     Play(Vec<crate::screen::play::Request>),
     /// Open the context menu of `MenuTarget` next to a window rectangle (a
