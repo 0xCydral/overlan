@@ -2013,6 +2013,11 @@ impl Engine {
     #[allow(clippy::too_many_lines)] // a linear checklist reads best in one place
     fn tick_peer(&mut self, node: NodeId, my_node: NodeId, now: Instant) {
         let link_up = self.link.confirmed;
+        let has_shortcut = self.peers.get(&node).is_some_and(|p| {
+            p.shortcut
+                .as_ref()
+                .is_some_and(|s| self.shortcut_usable(p, s.via))
+        });
         let Some(peer) = self.peers.get_mut(&node) else {
             return;
         };
@@ -2085,7 +2090,7 @@ impl Engine {
                 .session
                 .as_ref()
                 .is_some_and(|s| peer.renew || s.timers(now).needs_rekey || s.age(now) >= REKEY_FALLBACK);
-        let can_reach = link_up || peer.direct.is_some();
+        let can_reach = link_up || peer.direct.is_some() || has_shortcut;
         if (needs_rekey || (online && needs_session && (preferred || fallback)))
             && can_reach
             && now >= peer.next_handshake
@@ -2839,13 +2844,19 @@ impl Engine {
     }
 
     /// `from` asks this device to pass `datagram` on to `to` (a shortcut).
-    /// Only peer transport datagrams are passed on, only over a direct path,
-    /// and within a rate budget per member.
+    /// Only peer transport and handshake datagrams are passed on (a session
+    /// is renewed over the shortcut while the server is down), only over a
+    /// direct path, and within a rate budget per member.
     fn forward(&mut self, from: NodeId, to: NodeId, datagram: &[u8], now: Instant) {
         if to == from || self.me.as_ref().is_some_and(|m| m.node_id == to) {
             return;
         }
-        if !matches!(Datagram::parse(datagram), Ok(Datagram::Transport { .. })) {
+        if !matches!(
+            Datagram::parse(datagram),
+            Ok(Datagram::Transport { .. }
+                | Datagram::HandshakeInit { .. }
+                | Datagram::HandshakeResponse { .. })
+        ) {
             return;
         }
         let Some(direct) = self
@@ -2872,16 +2883,26 @@ impl Engine {
         if from == via {
             return;
         }
-        let Ok(Datagram::Transport {
-            receiver,
-            counter,
-            ciphertext,
-        }) = Datagram::parse(datagram)
-        else {
-            return;
-        };
-        if self.indices.get(&receiver) == Some(&IndexOwner::Peer(from)) {
-            self.on_peer_transport(from, Via::Through(via), receiver, counter, ciphertext, now);
+        let path = Via::Through(via);
+        match Datagram::parse(datagram) {
+            Ok(Datagram::Transport {
+                receiver,
+                counter,
+                ciphertext,
+            }) if self.indices.get(&receiver) == Some(&IndexOwner::Peer(from)) => {
+                self.on_peer_transport(from, path, receiver, counter, ciphertext, now);
+            }
+            Ok(Datagram::HandshakeInit { sender, noise }) => {
+                self.on_peer_init_from(from, path, sender, noise, now);
+            }
+            Ok(Datagram::HandshakeResponse {
+                sender,
+                receiver,
+                noise,
+            }) if self.indices.get(&receiver) == Some(&IndexOwner::Peer(from)) => {
+                self.on_peer_response(path, sender, receiver, noise, now);
+            }
+            _ => {}
         }
     }
 

@@ -313,7 +313,9 @@ The server does not interpret the JSON: it is for people.
 - A client that hears nothing from the server for 4.5 s handshakes again
   while keeping its session (a restarted server answers at once; one that
   was only quiet just rekeys). After 10 s it considers the session lost.
-- Peer sessions are end to end: they survive server restarts and outages,
+- Peer sessions are end to end: they survive server restarts and outages
+  (a session that only has a shortcut is renewed over it; versions up to
+  0.21 do not pass handshakes on, so there it ends after 180 s),
   and a peer the server reports offline keeps its session while it still
   answers (20 s).
 - A member that loses the server may drop its relayed peer sessions

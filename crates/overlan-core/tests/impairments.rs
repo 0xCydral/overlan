@@ -578,3 +578,29 @@ fn a_new_network_under_a_live_link_checks_the_nat_again() {
     assert_eq!(seen, Some([198, 51, 100, 77].into()), "old public address");
     assert_eq!(net.disconnects(0), 0);
 }
+
+#[test]
+fn a_shortcut_outlives_a_long_server_outage() {
+    let mut net = Net::new(32);
+    net.join("Ana", NatKind::Hard, [198, 51, 100, 10]);
+    net.join("Ben", NatKind::Hard, [203, 0, 113, 20]);
+    net.join("Cleo", NatKind::Open, [203, 0, 113, 30]);
+    // Far from the server, both close to Cleo.
+    for host in 0..3 {
+        net.link(Site::Host(host), Site::Server, Impairment::delay_ms(80));
+    }
+    let via = Some(Path::Shortcut(net.node(2)));
+    let settled = net.run_until(secs(120), |n| n.path(0, 1) == via && n.path(1, 0) == via);
+    assert!(settled.is_some(), "never took the shortcut");
+    net.run(secs(15));
+    let (x, y) = game(&mut net, 0, 1, secs(400));
+    net.run(secs(5));
+    net.server_down(secs(400));
+    net.run(secs(396));
+    for f in [x, y] {
+        let r = net.report(f);
+        show("shortcut without server", &r);
+        assert!(r.max_outage < ms(1500), "outage {:?}", r.max_outage);
+        assert!(r.loss_pct() < 1.0, "lost {:.2}%", r.loss_pct());
+    }
+}
