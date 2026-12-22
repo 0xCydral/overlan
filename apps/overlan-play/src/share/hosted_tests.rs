@@ -59,6 +59,7 @@ fn again(room: SocketAddr, port: u16) -> Rejoiner {
         udp_port: port,
         token: 7,
         way: overlan_lobby::JoinWay::Play,
+        watched: None,
     }
 }
 

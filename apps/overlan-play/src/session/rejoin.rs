@@ -161,6 +161,21 @@ pub(crate) struct Rejoiner {
     pub(crate) token: u64,
     /// How this PC takes part: a host's helper takes its seat again as such.
     pub(crate) way: JoinWay,
+    /// The game the shared screen showed, as its room names it: a room that
+    /// shares its screen takes anybody, so the viewer has to check.
+    pub(crate) watched: Option<String>,
+}
+
+/// Whether the room still shares the screen of the game watched before.
+fn still_the_same(who: &Rejoiner) -> Result<(), Error> {
+    let Some(watched) = &who.watched else {
+        return Ok(());
+    };
+    if overlan_lobby::query(who.room)?.game == *watched {
+        Ok(())
+    } else {
+        Err(Error::Refused(Refusal::DifferentGame))
+    }
 }
 
 /// A player who lost the game, trying to take their seat again from a
@@ -200,7 +215,9 @@ impl Reconnect {
                     thread::sleep(every);
                     continue;
                 }
-                match overlan_lobby::join(who.room, joiner, Duration::ZERO) {
+                let seat =
+                    still_the_same(&who).and_then(|()| overlan_lobby::join(who.room, joiner, Duration::ZERO));
+                match seat {
                     Ok(seat) => {
                         let _ = tell.send(seat);
                         return;
@@ -393,7 +410,7 @@ mod tests {
 
     /// Tries to come back to a room, where the game was `game`, that now has
     /// another one: whether that reads as the old room being closed.
-    fn gives_up(mode: overlan_lobby::Mode, game: &str) -> anyhow::Result<bool> {
+    fn gives_up(mode: overlan_lobby::Mode, game: &str, watched: Option<&str>) -> anyhow::Result<bool> {
         let room = overlan_lobby::Room::open(
             0,
             overlan_lobby::Table {
@@ -420,6 +437,7 @@ mod tests {
             udp_port: 1,
             token: 7,
             way: JoinWay::Play,
+            watched: watched.map(str::to_owned),
         };
         let again = Reconnect::start(who, Duration::from_millis(20));
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -432,11 +450,19 @@ mod tests {
     #[test]
     fn a_room_with_another_game_is_not_the_one_that_was_lost() -> anyhow::Result<()> {
         use overlan_lobby::{Mode, NO_GAME};
-        assert!(gives_up(Mode::Rollback, "last")?);
+        assert!(gives_up(Mode::Rollback, "last", None)?);
         // The same game again, or one this PC never knew: come back to it.
-        assert!(!gives_up(Mode::Rollback, "next")?);
-        assert!(!gives_up(Mode::Share, "next")?);
-        assert!(!gives_up(Mode::Share, NO_GAME)?);
+        assert!(!gives_up(Mode::Rollback, "next", None)?);
+        assert!(!gives_up(Mode::Share, "next", None)?);
+        assert!(!gives_up(Mode::Share, NO_GAME, None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_viewer_does_not_sit_down_at_the_screen_of_the_next_game() -> anyhow::Result<()> {
+        use overlan_lobby::{Mode, NO_GAME};
+        assert!(gives_up(Mode::Share, NO_GAME, Some("last"))?);
+        assert!(!gives_up(Mode::Share, NO_GAME, Some("next"))?);
         Ok(())
     }
 

@@ -773,6 +773,7 @@ mod tests {
             udp_port: 1,
             token: 7,
             way: JoinWay::Play,
+            watched: None,
         };
         let joiner = Joiner {
             game: &who.game,

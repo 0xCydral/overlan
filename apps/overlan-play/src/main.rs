@@ -313,16 +313,17 @@ fn watch_shared(
     room: SocketAddr,
     seat: &Seat,
     stream: TcpStream,
-    again: Rejoiner,
+    mut again: Rejoiner,
     mut window: app::Window,
 ) -> Result<()> {
-    // The app does not say which console this is; the room does. (A room
-    // that does not answer costs only what depends on it.)
-    if window.console.is_none() {
-        window.console = overlan_lobby::query(again.room)
-            .inspect_err(|error| tracing::warn!(%error, "the room does not say its console"))
-            .ok()
-            .and_then(|offer| offer.console);
+    // The app does not say which console and game this is; the room does. (A
+    // room that does not answer costs only what depends on it.)
+    match overlan_lobby::query(again.room) {
+        Ok(offer) => {
+            window.console = window.console.or(offer.console);
+            again.watched = Some(offer.game);
+        }
+        Err(error) => tracing::warn!(%error, "the room does not say its game"),
     }
     let host = SocketAddr::new(room.ip(), seat.udp_port);
     let viewer = ShareViewer::start(host, args.udp_port, stream, again)?.with_players(
@@ -432,6 +433,7 @@ fn take_seat(args: &Args, room: SocketAddr) -> Result<(Seat, TcpStream, Rejoiner
         udp_port: args.udp_port,
         token,
         way,
+        watched: None,
     };
     Ok((seat, stream, again))
 }
@@ -466,6 +468,7 @@ fn watch_helper(
         udp_port: args.udp_port,
         token,
         way: JoinWay::Play,
+        watched: None,
     };
     Ok((seat, stream, again))
 }

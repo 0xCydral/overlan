@@ -346,7 +346,7 @@ still is not unstable. A viewer that is not heard from for 10 s, or whose seat c
 shows "Reconnecting..." instead of "the host left" and tries to take its
 seat again every half second for 150 s (a room that refuses the connection
 three times in a row has no host any more, which ends it, and so does another
-game's room that refuses the viewer's game). When the host is
+game's room, by refusing the viewer's game or by sharing another game's screen). When the host is
 heard again after 2 s or more of silence, the viewer drops what it was
 assembling and asks for a key picture at once, follows the sound's numbers
 afresh (a host started again counts from the beginning), and its sound queue

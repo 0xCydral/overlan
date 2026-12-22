@@ -140,6 +140,7 @@ fn who(room: &Room, player: u8, udp_port: u16) -> Rejoiner {
         udp_port,
         token: u64::from(player),
         way: JoinWay::Play,
+        watched: None,
     }
 }
 

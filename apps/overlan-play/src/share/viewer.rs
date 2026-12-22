@@ -1947,6 +1947,7 @@ mod tests {
             udp_port: 0,
             token: 0,
             way: overlan_lobby::JoinWay::Play,
+            watched: None,
         };
         let guest = ShareViewer::start(host, 0, seat, who)?.with_players("Host", "Me", 3);
         Ok((host_seat, guest))
