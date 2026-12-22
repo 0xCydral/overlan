@@ -325,9 +325,21 @@ cmd_backup() {
     echo "saved $1 (it contains the server's private key: keep it secret)"
 }
 
+# Only the rules open_firewall added: they carry its comments.
+close_firewall() {
+    command -v ufw >/dev/null 2>&1 || return 0
+    ufw show added 2>/dev/null |
+        grep -E "^ufw allow [0-9]+/(udp|tcp) comment 'Overlan( NAT check)?'\$" |
+        while read -r _ allow port _; do
+            ufw --force delete "$allow" "$port" >/dev/null </dev/null ||
+                echo "firewall: could not delete this ufw rule: $allow $port" >&2
+        done
+}
+
 cmd_uninstall() {
     need_root
     systemctl disable --now overlan-server 2>/dev/null || true
+    close_firewall || true
     rm -f "$UNIT" "$DEFAULTS" "$BIN"
     systemctl daemon-reload
     if [ "${1:-}" = "--purge" ]; then

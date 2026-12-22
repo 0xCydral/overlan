@@ -52,7 +52,7 @@ Other commands:
 | `overlan-server.sh set-address [--ip IP] [--port P]` | Change the address written into new invites. `--port` also moves the port the server listens on: see [Change the port](#change-the-port) first |
 | `overlan-server.sh backup FILE` | Copy of the network state (contains the server's private key) |
 | `overlan-server.sh update` | Install the latest public release (checksum verified; keeps the network) |
-| `overlan-server.sh uninstall [--purge]` | Remove the server (`--purge` also deletes the network) |
+| `overlan-server.sh uninstall [--purge]` | Remove the server and the `ufw` rules it added (`--purge` also deletes the network) |
 
 Logs: `journalctl -u overlan-server`.
 
