@@ -102,6 +102,9 @@ pub struct UpdateSetup {
     /// How long after start the app is reopened following an update, so the
     /// IPC endpoint is up by then.
     pub reopen_delay: Duration,
+    /// How long an installer may take to stop this service. Still running
+    /// after that, the service takes the installer for failed.
+    pub installer_limit: Duration,
 }
 
 impl UpdateSetup {
@@ -171,6 +174,9 @@ enum Command {
         reply_to: Option<Reply>,
         reopen_app: bool,
     },
+    InstallerFailed {
+        reopen_app: bool,
+    },
 }
 
 /// Talks to the updater task.
@@ -201,6 +207,14 @@ impl Handle {
                 reopen_app,
                 expected: (self.channel, version.to_owned()),
             })
+            .is_ok()
+    }
+
+    /// The installer was started and did not replace this service.
+    /// `reopen_app`: no GUI is open, so open the one the installer closed.
+    pub(crate) fn installer_failed(&self, reopen_app: bool) -> bool {
+        self.commands
+            .try_send(Command::InstallerFailed { reopen_app })
             .is_ok()
     }
 }
@@ -309,6 +323,7 @@ impl Updater {
                         self.send_status().await;
                         self.send(Event::Applied { reply_to, result }).await;
                     }
+                    Some(Command::InstallerFailed { reopen_app }) => self.installer_failed(reopen_app).await,
                 },
             }
         }
@@ -498,6 +513,23 @@ impl Updater {
         })
         .await
         .unwrap_or_else(|e| Err(ApplyFailure::Failed(e.to_string())))
+    }
+
+    /// Undoes [`Self::apply`] after an installer that did nothing: this
+    /// service goes on, and so does the app the installer closed.
+    async fn installer_failed(&mut self, reopen_app: bool) {
+        self.found_at_startup = false;
+        let (files, launcher) = (self.files.clone(), Arc::clone(&self.setup.launcher));
+        let _ = spawn_blocking(move || {
+            if files.take_relaunch_mark()
+                && reopen_app
+                && let Err(e) = launcher.open_app()
+            {
+                info!("could not reopen the app after the failed update: {e}");
+            }
+        })
+        .await;
+        self.send_status().await;
     }
 
     async fn answer_check(&self, reply_to: Option<Reply>, result: Result<Option<UpdateInfo>, String>) {

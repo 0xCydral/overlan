@@ -39,9 +39,11 @@ Installing and updating are the same sequence, safe to repeat after any
 failure:
 
 1. Check that the bundled `wintun.dll` has the pinned SHA-256 (see below).
-2. Close the running app (`overlan.exe` from the install folder): first by
-   asking its windows to close, then by ending it after five seconds.
-3. Write the new files next to the old ones under a `.new` name.
+2. Write the new files next to the old ones under a `.new` name. A full disk
+   fails here, before anything is closed.
+3. Close the running app (`overlan.exe` from the install folder) and a game in
+   progress: first by asking their windows to close, then by ending them after
+   five seconds.
 4. If the service exists, run `overlan-service.exe uninstall` (stops and
    deletes the service; keeps its data). A service that does not stop in time
    (up to 0.21.0, one that is downloading an update) is ended with

@@ -247,6 +247,9 @@ pub(crate) struct Service<P: Platform> {
     update: Option<ipc::UpdateInfo>,
     update_status: Option<updater::Status>,
     update_activity: UpdateActivity,
+    /// When the installer that was started counts as failed: it should have
+    /// ended this process by then.
+    installer_deadline: Option<Instant>,
     // Legacy clients consent without naming an offer. Only honor that on
     // uninterrupted Stable sessions.
     channel_changed: bool,
@@ -339,6 +342,7 @@ impl<P: Platform> Service<P> {
             update: None,
             update_status: None,
             update_activity: UpdateActivity::Idle,
+            installer_deadline: None,
             channel_changed: false,
             meter: ActivityMeter::new(Instant::now()),
             sleep: SleepDetector::new(Instant::now(), SystemTime::now()),
@@ -786,6 +790,7 @@ impl<P: Platform> Service<P> {
         self.tick_reports(now);
         self.pump();
         self.expire(now);
+        self.give_up_on_installer(now);
         self.apply_update_when_idle(now);
         if self.dirty || (self.link.is_some() && now.duration_since(self.last_snapshot) >= SNAPSHOT_EVERY) {
             self.dirty = false;
@@ -1413,10 +1418,16 @@ impl<P: Platform> Service<P> {
                         // The installer is replacing this service; nothing
                         // more to do but let the GUI know it started.
                         info!("the installer was started");
+                        self.installer_deadline = self
+                            .config
+                            .updates
+                            .as_ref()
+                            .map(|setup| Instant::now() + setup.installer_limit);
                         Response::Ok
                     }
                     Err(e) => {
                         self.update_activity = UpdateActivity::Idle;
+                        self.meter = ActivityMeter::new(Instant::now());
                         warn!("the update was not started: {e:?}");
                         match e {
                             updater::ApplyFailure::NothingReady => {
@@ -1433,6 +1444,26 @@ impl<P: Platform> Service<P> {
                 }
             }
         }
+    }
+
+    /// The installer ends this process. When that did not happen in time, it
+    /// failed (full disk, a program that does not close): updates work again,
+    /// and the next automatic attempt waits for a new quiet moment.
+    fn give_up_on_installer(&mut self, now: Instant) {
+        if self.installer_deadline.is_none_or(|at| now < at) {
+            return;
+        }
+        warn!("the installer did not replace the service; see setup.log");
+        self.installer_deadline = None;
+        self.update_activity = UpdateActivity::Idle;
+        self.meter = ActivityMeter::new(now);
+        if let Some(status) = &mut self.update_status {
+            status.found_at_startup = false;
+        }
+        if let Some(updater) = &self.updater {
+            updater.installer_failed(self.clients.is_empty());
+        }
+        self.dirty = true;
     }
 
     /// Starts a downloaded update by itself when it is safe to

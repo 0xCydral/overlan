@@ -397,7 +397,9 @@ All writes are atomic (write to temporary file, fsync, rename).
 - Installing = re-hash the file, then start `Overlan-Setup.exe --quiet`
   detached. The installer closes the app and replaces the service (which ends
   the old process); if an app was open, a marker file asks the new service to
-  reopen it in the console user's session.
+  reopen it in the console user's session. A service that still runs five
+  minutes later takes the installer for failed: it opens the app again, accepts
+  update requests, and tries by itself only after another 30 quiet minutes.
 - The server binary is versioned with the app; the release also carries a
   tarball of the server files, so the VPS is updated from a public URL (see
   the operations guide).

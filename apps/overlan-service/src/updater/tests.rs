@@ -133,6 +133,7 @@ fn setup(source: &Arc<FakeSource>, launcher: &Arc<FakeLauncher>, first_check: Du
         check_every: Duration::from_secs(3600),
         retry_after: Duration::from_secs(3600),
         reopen_delay: Duration::from_millis(10),
+        installer_limit: Duration::from_secs(3600),
     }
 }
 
@@ -574,5 +575,24 @@ async fn a_check_the_member_asked_for_downloads_during_a_game() {
             Ok(Some(_)) => {}
             other => panic!("the update was not downloaded: {other:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn an_installer_that_failed_leaves_the_app_open_again() {
+    for (reopen, opened) in [(true, 1), (false, 0)] {
+        let mut h = Harness::manual("gave-up", Published::Manifest(release(NEXT, BODY, &key())), BODY);
+        h.check().await.unwrap_or_else(|e| panic!("{e}"));
+        h.until_ready().await;
+        assert!(h.handle.apply(None, true, "0.2.0"));
+        let _ = h.next_status().await;
+        assert!(matches!(h.next().await, Event::Applied { result: Ok(()), .. }));
+
+        assert!(h.handle.installer_failed(reopen));
+        let status = h.next_status().await;
+        assert_eq!((status.attempts, status.found_at_startup), (1, false));
+        assert_eq!(status.update, Some(offered("0.2.0", true)));
+        assert_eq!(h.launcher.opened.load(Ordering::SeqCst), opened);
+        assert!(!h.dir.join("relaunch-gui").exists());
     }
 }

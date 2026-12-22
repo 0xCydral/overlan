@@ -370,6 +370,7 @@ fn update_setup(channel: overlan_ipc::UpdateChannel) -> (UpdateSetup, Arc<Instal
         check_every: Duration::from_secs(3600),
         retry_after: Duration::from_secs(3600),
         reopen_delay: Duration::from_secs(1),
+        installer_limit: Duration::from_secs(3600),
     };
     (setup, installers)
 }
@@ -456,6 +457,30 @@ async fn an_update_is_found_downloaded_and_installed_on_request() {
     // No second installer while the first is starting.
     let again = device.request(RequestKind::ApplyUpdate).await;
     assert!(matches!(again, Response::Error(ref f) if f.code == FailureCode::Busy));
+    device.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installer_that_never_stops_the_service_does_not_block_updates() {
+    let (mut setup, installers) = update_setup(overlan_ipc::UpdateChannel::Stable);
+    setup.installer_limit = Duration::from_secs(1);
+    let mut device = start_device_with(Some(setup)).await;
+    device.request(RequestKind::CheckForUpdates).await;
+    device
+        .wait_for("the update to be ready", |s| {
+            s.update.as_ref().is_some_and(|u| u.ready)
+        })
+        .await;
+    assert_eq!(device.request(RequestKind::ApplyUpdate).await, Response::Ok);
+    let again = device.request(RequestKind::ApplyUpdate).await;
+    assert!(matches!(again, Response::Error(ref f) if f.code == FailureCode::Busy));
+
+    // The installer gave up and this service is still here.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let checked = device.request(RequestKind::CheckForUpdates).await;
+    assert!(matches!(checked, Response::Update { .. }), "{checked:?}");
+    assert_eq!(device.request(RequestKind::ApplyUpdate).await, Response::Ok);
+    assert_eq!(installers.0.lock().unwrap_or_else(|e| panic!("{e}")).len(), 2);
     device.stop().await;
 }
 

@@ -153,7 +153,9 @@ Installed apps update themselves; members do nothing.
   no other member is online (nobody is playing). A join in progress is never
   interrupted.
 - Installing closes the app, replaces the service (the connection drops for a
-  few seconds) and opens the app again. Membership and settings are kept.
+  few seconds) and opens the app again. Membership and settings are kept. If
+  the installer fails before that, the app opens again within five minutes and
+  the reason is in `setup.log`.
 - The log shows every step: `%ProgramData%\Overlan\logs\service.log` (lines
   about "update" and "installer") and, for the installer itself,
   `setup.log` next to it. Downloads wait in `%ProgramData%\Overlan\updates`
