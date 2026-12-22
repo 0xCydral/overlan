@@ -375,9 +375,16 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   Install/Remove, the games folder and the credits.
 - **Archives.** `.zip` and `.7z` files are looked into (their index only)
   and listed with the game they hold; the first time one is played it is
-  unpacked into `<data>/games/<name>-<id>/` (a marker file says it
-  finished), and the game starts from there. A friend's copy is matched by
-  the size of the game inside, then unpacked and fingerprinted.
+  unpacked into `<data>/games/<name>-<id>/`, and the game starts from there
+  and keeps its saves there. A marker file says the unpacking finished and
+  names the folder that holds the game: the id comes from the archive's path,
+  size and date, so an archive that was moved, renamed or copied gets a new
+  one, and the folder that already holds the same game (same size and CRC-32)
+  is used again, saves included. With several, the archive's own folder wins
+  when it has saves, else the one saved last; no folder is ever deleted for
+  it. Files named to leave the folder (`..`, a drive) are not unpacked. A
+  friend's copy is matched by the size of the game inside, then unpacked and
+  fingerprinted.
 - **Create game** starts the player with `--host` and announces the room as
   this member "hosting" the game on port 7312 (the existing presence; no
   protocol change). The announcement is withdrawn when the player closes (or,

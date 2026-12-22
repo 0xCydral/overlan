@@ -3,13 +3,17 @@
 //!
 //! Emulators read plain files, so an archive is unpacked into
 //! `<data>/games/<name>-<id>/` and the game inside is started from there.
-//! A marker file says the unpacking finished; a half-unpacked folder (the PC
-//! was turned off) is simply unpacked again.
+//! A marker file says the unpacking finished and names the folder that holds
+//! the game; a half-unpacked folder (the PC was turned off) is simply
+//! unpacked again. The game's saves are written in that folder, so it is
+//! never replaced, and it is found again when the archive is moved.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
@@ -20,6 +24,9 @@ use super::switch::content;
 const COMPLETE: &str = ".overlan-unpacked";
 /// A disc image bigger than a CD is a `PlayStation 2` one.
 const CD_BYTES: u64 = 900 * 1024 * 1024;
+/// The biggest file looked at to tell a blank save (a cartridge's is 128 KiB
+/// at most).
+const SMALL: u64 = 1024 * 1024;
 
 /// The game inside an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,15 +52,27 @@ fn is_7z(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("7z"))
 }
 
-/// Lists the files of an archive: name and size.
-fn entries(path: &Path) -> io::Result<Vec<(String, u64)>> {
+/// A file as an archive lists it.
+struct Listed {
+    name: String,
+    size: u64,
+    /// The CRC-32 of its data, when the archive has it.
+    crc: Option<u32>,
+}
+
+/// Lists the files of an archive.
+fn listing(path: &Path) -> io::Result<Vec<Listed>> {
     if is_7z(path) {
         let archive = sevenz_rust2::Archive::open(path).map_err(io::Error::other)?;
         return Ok(archive
             .files
             .iter()
             .filter(|f| !f.is_directory)
-            .map(|f| (f.name.clone(), f.size))
+            .map(|f| Listed {
+                name: f.name.clone(),
+                size: f.size,
+                crc: f.has_crc.then(|| u32::try_from(f.crc).ok()).flatten(),
+            })
             .collect());
     }
     let mut zip = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
@@ -61,7 +80,11 @@ fn entries(path: &Path) -> io::Result<Vec<(String, u64)>> {
     for index in 0..zip.len() {
         let file = zip.by_index_raw(index).map_err(io::Error::other)?;
         if file.is_file() {
-            list.push((file.name().to_owned(), file.size()));
+            list.push(Listed {
+                name: file.name().to_owned(),
+                size: file.size(),
+                crc: Some(file.crc32()),
+            });
         }
     }
     Ok(list)
@@ -69,9 +92,10 @@ fn entries(path: &Path) -> io::Result<Vec<(String, u64)>> {
 
 /// What game an archive holds, if any (blocking: reads its index).
 pub(crate) fn inspect(path: &Path) -> Option<Inside> {
-    let entries = entries(path)
+    let listing = listing(path)
         .map_err(|error| tracing::debug!(%error, path = %path.display(), "not a readable archive"))
         .ok()?;
+    let entries: Vec<_> = listing.into_iter().map(|l| (l.name, l.size)).collect();
     pick(&entries)
 }
 
@@ -151,15 +175,32 @@ fn folder(data: &Path, archive: &Path) -> PathBuf {
     data.join("games").join(format!("{}-{id}", safe.trim()))
 }
 
+/// The mark in `folder`: the name of the folder in `<data>/games` that holds
+/// the game (empty as an older Overlan left it), or `None` without one.
+fn mark(folder: &Path) -> Option<String> {
+    fs::read_to_string(folder.join(COMPLETE)).ok()
+}
+
 /// The unpacked game file, if the archive was already unpacked.
 pub(crate) fn unpacked(data: &Path, archive: &Path, inside: &Inside) -> Option<PathBuf> {
     let folder = folder(data, archive);
-    let file = folder.join(relative(&inside.entry)?);
-    (folder.join(COMPLETE).is_file() && file.is_file()).then_some(file)
+    let home = match mark(&folder)?.trim() {
+        // An older Overlan unpacked it: [`unpack`] first looks for saves it
+        // left in another folder (a Switch game keeps none here).
+        "" if inside.console == Console::Switch => folder,
+        "" => return None,
+        name => data.join("games").join(relative(name)?),
+    };
+    let file = home.join(relative(&inside.entry)?);
+    file.is_file().then_some(file)
 }
 
 /// Unpacks `archive` (once) and returns the game file to start
 /// (blocking: large discs take a while).
+///
+/// The game's saves are written next to it, so the folder of an archive that
+/// was moved, renamed or copied since is found again by its contents and
+/// used as it is.
 pub(crate) fn unpack(data: &Path, archive: &Path, inside: &Inside) -> io::Result<PathBuf> {
     /// One at a time: a second request for the same game waits for the first
     /// and finds it unpacked.
@@ -170,8 +211,16 @@ pub(crate) fn unpack(data: &Path, archive: &Path, inside: &Inside) -> io::Result
     }
     let folder = folder(data, archive);
     let entry = relative(&inside.entry).ok_or_else(misplaced)?;
-    if folder.exists() {
+    let marked = mark(&folder).is_some();
+    if folder.exists() && !marked {
+        // Half unpacked: no game ever ran from it.
         fs::remove_dir_all(&folder)?;
+    }
+    if let Some(home) = home_of(data, &folder, &listing(archive)?, &entry) {
+        tracing::info!(archive = %archive.display(), folder = %home.display(), "the game is already unpacked");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join(COMPLETE), name_of(&home))?;
+        return Ok(home.join(entry));
     }
     let staging = folder.with_file_name(format!("{}.part", name_of(&folder)));
     if staging.exists() {
@@ -183,8 +232,14 @@ pub(crate) fn unpack(data: &Path, archive: &Path, inside: &Inside) -> io::Result
         if !staging.join(&entry).is_file() {
             return Err(misplaced());
         }
-        File::create(staging.join(COMPLETE))?;
-        fs::rename(&staging, &folder)
+        if marked {
+            // Its game file is gone, but its saves may be there.
+            put_back(&staging, &folder)?;
+            fs::write(folder.join(COMPLETE), name_of(&folder))
+        } else {
+            fs::write(staging.join(COMPLETE), name_of(&folder))?;
+            fs::rename(&staging, &folder)
+        }
     });
     if staging.exists() {
         let _ = fs::remove_dir_all(&staging);
@@ -268,6 +323,129 @@ fn extract(archive: &Path, to: &Path) -> io::Result<()> {
         write(&name, folder, size, &mut file)?;
     }
     Ok(())
+}
+
+/// Every file under `dir`, by its path inside it.
+fn files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(dir.join(&folder))? {
+            let entry = entry?;
+            let path = folder.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Whether a file is a save by its name (an archive may bring one along).
+fn is_save(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("srm") || e.eq_ignore_ascii_case("sav"))
+}
+
+/// Moves freshly unpacked files over those of `folder`, whose saves stay.
+fn put_back(staging: &Path, folder: &Path) -> io::Result<()> {
+    for file in files_in(staging)? {
+        let target = folder.join(&file);
+        if is_save(&file) && target.exists() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(staging.join(&file), target)?;
+    }
+    Ok(())
+}
+
+/// Whether `path` is the file an archive lists: same size and checksum.
+fn same_file(path: &Path, listed: &Listed) -> bool {
+    let sum = || -> io::Result<u32> {
+        let mut file = File::open(path)?;
+        let mut crc = flate2::Crc::new();
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(crc.sum());
+            }
+            crc.update(&buffer[..read]);
+        }
+    };
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == listed.size)
+        && listed.crc.is_some_and(|crc| sum().is_ok_and(|sum| sum == crc))
+}
+
+/// When a game was last saved in `folder`: the newest file the archive did
+/// not bring (what a console with a blank battery wrote does not count).
+fn last_save(folder: &Path, listing: &[Listed]) -> Option<SystemTime> {
+    let brought: HashMap<PathBuf, &Listed> = listing
+        .iter()
+        .filter_map(|l| Some((relative(&l.name)?, l)))
+        .collect();
+    let blank = |path: &Path| {
+        fs::metadata(path).is_ok_and(|m| m.len() <= SMALL)
+            && fs::read(path).is_ok_and(|bytes| bytes.iter().all(|b| *b == bytes[0]))
+    };
+    files_in(folder)
+        .ok()?
+        .into_iter()
+        .filter(|file| file != Path::new(COMPLETE))
+        .filter(|file| {
+            brought
+                .get(file)
+                .is_none_or(|listed| is_save(file) && !same_file(&folder.join(file), listed))
+        })
+        .map(|file| folder.join(file))
+        .filter(|path| !blank(path))
+        .filter_map(|path| fs::metadata(path).ok()?.modified().ok())
+        .max()
+}
+
+/// The folder where the game of an archive is already unpacked: its `own`
+/// when the game was saved there, else the one saved last among those that
+/// hold this very game (left when the archive had another name, place or
+/// date), else its own or any.
+fn home_of(data: &Path, own: &Path, listing: &[Listed], entry: &Path) -> Option<PathBuf> {
+    let has_game = |folder: &Path| folder.join(COMPLETE).is_file() && folder.join(entry).is_file();
+    let own = has_game(own).then(|| own.to_path_buf());
+    if let Some(own) = &own
+        && last_save(own, listing).is_some()
+    {
+        return Some(own.clone());
+    }
+    // The file to start and the biggest one (a cue sheet's track) tell one
+    // game from another.
+    let start = listing
+        .iter()
+        .find(|l| relative(&l.name).is_some_and(|name| name == entry))?;
+    let biggest = listing.iter().max_by_key(|l| l.size)?;
+    let same = |folder: &Path| {
+        [start, biggest]
+            .iter()
+            .all(|l| relative(&l.name).is_some_and(|name| same_file(&folder.join(name), l)))
+    };
+    let mut best: Option<(Option<SystemTime>, PathBuf)> = None;
+    for folder in fs::read_dir(data.join("games")).into_iter().flatten().flatten() {
+        let folder = folder.path();
+        if Some(&folder) == own.as_ref() || !has_game(&folder) || !same(&folder) {
+            continue;
+        }
+        let saved = last_save(&folder, listing);
+        if best.as_ref().is_none_or(|(newest, _)| saved > *newest) {
+            best = Some((saved, folder));
+        }
+    }
+    match (best, own) {
+        (Some((None, _)) | None, Some(own)) => Some(own),
+        (best, _) => best.map(|(_, folder)| folder),
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +540,13 @@ mod tests {
 
     fn look(archive: &Path) -> io::Result<Inside> {
         inspect(archive).ok_or_else(|| io::Error::other("nothing inside"))
+    }
+
+    fn set_age(path: &Path, seconds: u64) -> io::Result<()> {
+        File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(seconds))
     }
 
     #[test]
@@ -478,6 +663,39 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_or_dated_archive_keeps_its_saves() -> io::Result<()> {
+        type Make = fn(&Path, &[(&str, &[u8])]) -> io::Result<()>;
+        for (make, ext) in [(zip_of as Make, "zip"), (seven_of, "7z")] {
+            let root = temp("moved")?;
+            let data = root.join("data");
+            let first = root.join("Zelda").with_extension(ext);
+            make(&first, &[("Zelda.sfc", b"zelda"), ("info.txt", b"hello")])?;
+            let game = unpack(&data, &first, &look(&first)?)?;
+            fs::write(game.with_extension("srm"), b"my save")?;
+
+            let moved = root.join("Legend of Zelda").with_extension(ext);
+            fs::rename(&first, &moved)?;
+            let inside = look(&moved)?;
+            let again = unpack(&data, &moved, &inside)?;
+            assert_eq!(fs::read(again.with_extension("srm"))?, b"my save");
+            assert_eq!(unpacked(&data, &moved, &inside), Some(again));
+
+            set_age(&moved, 5000)?;
+            let dated = unpack(&data, &moved, &inside)?;
+            assert_eq!(fs::read(dated.with_extension("srm"))?, b"my save");
+
+            // Another game under the same names never gets those saves.
+            let hack = root.join("Hack.zip");
+            zip_of(&hack, &[("Zelda.sfc", b"ZELDA"), ("info.txt", b"hello")])?;
+            let hack_game = unpack(&data, &hack, &look(&hack)?)?;
+            assert_eq!(fs::read(&hack_game)?, b"ZELDA");
+            assert!(!hack_game.with_extension("srm").exists());
+            fs::remove_dir_all(&root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn names_stay_inside_the_folder_on_every_system() {
         assert_eq!(
             relative("a/b\\c.sfc"),
@@ -491,5 +709,57 @@ mod tests {
         for name in ["../a", "a\\..\\b", ".. /a", "C:\\a", "a/c:b", "...", "", "."] {
             assert_eq!(relative(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn saves_an_older_overlan_left_behind_are_found_again() -> io::Result<()> {
+        let root = temp("orphan")?;
+        let data = root.join("data");
+        let archive = root.join("Zelda.zip");
+        zip_of(&archive, &[("Zelda.sfc", b"zelda")])?;
+        let inside = look(&archive)?;
+        // As an older Overlan left them: an empty mark in each folder, the
+        // save in the first and a blank one, newer, in the archive's own.
+        let old = data.join("games").join("Zelda-00000000");
+        let own = folder(&data, &archive);
+        for dir in [&old, &own] {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("Zelda.sfc"), b"zelda")?;
+            fs::write(dir.join(COMPLETE), b"")?;
+        }
+        fs::write(old.join("Zelda.srm"), b"my save")?;
+        set_age(&old.join("Zelda.srm"), 5000)?;
+        fs::write(own.join("Zelda.srm"), [0xFF; 64])?;
+        let start = |inside: &Inside| match unpacked(&data, &archive, inside) {
+            Some(file) => Ok(file),
+            None => unpack(&data, &archive, inside),
+        };
+        assert_eq!(start(&inside)?, old.join("Zelda.sfc"));
+        assert_eq!(start(&inside)?, old.join("Zelda.sfc"));
+        assert!(own.join("Zelda.srm").exists(), "nothing is deleted");
+
+        // A real save of its own stays the one played.
+        fs::write(own.join(COMPLETE), b"")?;
+        fs::write(own.join("Zelda.srm"), b"newer save")?;
+        assert_eq!(start(&inside)?, own.join("Zelda.sfc"));
+        fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn unpacking_again_keeps_the_save() -> io::Result<()> {
+        let root = temp("again")?;
+        let data = root.join("data");
+        let archive = root.join("Zelda.zip");
+        zip_of(&archive, &[("Zelda.sfc", b"zelda"), ("Zelda.srm", b"shipped")])?;
+        let inside = look(&archive)?;
+        let game = unpack(&data, &archive, &inside)?;
+        assert_eq!(fs::read(game.with_extension("srm"))?, b"shipped");
+        fs::write(game.with_extension("srm"), b"my save")?;
+        // The game file goes (an antivirus, the user): it is unpacked again.
+        fs::remove_file(&game)?;
+        let again = unpack(&data, &archive, &inside)?;
+        assert_eq!(fs::read(&again)?, b"zelda");
+        assert_eq!(fs::read(again.with_extension("srm"))?, b"my save");
+        fs::remove_dir_all(&root)
     }
 }
