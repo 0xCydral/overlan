@@ -317,6 +317,15 @@ sends diagnostics to the network's own server (never to a third party):
   one counter in a fixed table per frame and a look at the session's own
   numbers every 5 seconds; nothing is measured twice, nothing touches the disk
   or the network while the game runs.
+- **Switch game summary**, written by the app when a Switch game played with
+  one's own copy ends (it runs in Ryubing alone, without Overlan Play): title,
+  length, ping, jitter, loss and route per member online (sampled from the
+  service once a second), and from Ryubing's log the graphics card, the frame
+  rate (Overlan's build writes it every ten seconds with `--overlan-stats`),
+  the times the game waited for the graphics card, and its warnings.
+- **Connection during a game**: while a game is open the service logs the
+  round trip, jitter, loss and path to every member online once a minute, so
+  the end of its log (which reports carry) shows the connection the game had.
 - **Crash report**: when Overlan Play (or the app) dies, a helper thread that
   was started beforehand writes a small Windows minidump (threads, the
   pointers of their stacks, modules by name without their folders; no game
@@ -326,7 +335,8 @@ sends diagnostics to the network's own server (never to a third party):
   and backtrace, because release builds abort and skip the exception filter.
   The crashed thread does nothing but hand over and wait.
 - **Problem report**: the member's one-line description with the last game
-  summary and the end of the player's log, from the app (Settings, Help and
+  summary (only if it is less than six hours old; during a Switch game, its
+  summary so far) and the end of that game's log, from the app (Settings, Help and
   diagnostics) so the owner can ask a friend to send it.
 - **Facts about the computer**: Overlan versions, Windows build, graphics cards
   and drivers, the OpenGL renderer (asked once when the window opens, never
