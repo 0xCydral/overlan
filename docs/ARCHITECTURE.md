@@ -313,8 +313,9 @@ sends diagnostics to the network's own server (never to a third party):
   numbers every 5 seconds; nothing is measured twice, nothing touches the disk
   or the network while the game runs.
 - **Crash report**: when Overlan Play (or the app) dies, a helper thread that
-  was started beforehand writes a small Windows minidump (threads, stacks,
-  modules; no game memory) and a report with the exception, where it
+  was started beforehand writes a small Windows minidump (threads, the
+  pointers of their stacks, modules by name without their folders; no game
+  memory) and a report with the exception, where it
   happened, the end of the log and the video encoder that was being opened
   (the `encoder-probe/*.trying` notes). A panic does the same with its message
   and backtrace, because release builds abort and skip the exception filter.

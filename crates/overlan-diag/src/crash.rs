@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpNormal, MiniDumpWithThreadInfo,
-    MiniDumpWriteDump, SetUnhandledExceptionFilter,
+    EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpFilterMemory, MiniDumpFilterModulePaths,
+    MiniDumpNormal, MiniDumpWithThreadInfo, MiniDumpWriteDump, SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
@@ -261,7 +261,9 @@ fn minidump(exception: *mut EXCEPTION_POINTERS) -> Option<Vec<u8>> {
         // The exception is in this same process.
         ClientPointers: 0,
     };
-    let kind = MiniDumpNormal | MiniDumpWithThreadInfo;
+    // Modules by name, without their folders (the user's name is in them),
+    // and of the stacks only the pointers a stack trace needs.
+    let kind = MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpFilterModulePaths | MiniDumpFilterMemory;
     // SAFETY: writes to a file this function owns; `info` outlives the call.
     let written = unsafe {
         MiniDumpWriteDump(
@@ -293,5 +295,38 @@ mod tests {
         assert!(module_offset(1).starts_with("0x"));
         let here = module_offset(describe as fn(*mut EXCEPTION_POINTERS, &mut Crash) as usize);
         assert!(here.contains("+0x"), "{here}");
+    }
+
+    #[test]
+    fn a_dump_names_the_modules_but_not_their_folders() {
+        let dir = std::env::temp_dir().join(format!("overlan-dump-{}", std::process::id()));
+        let _ = SETUP.set(Setup {
+            outbox: Outbox::in_data_dir(&dir),
+            log: None,
+            context: || Report::new(Kind::Crash),
+            in_driver: || None,
+        });
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        let utf16 = |text: Option<&std::ffi::OsStr>| -> Vec<u8> {
+            text.unwrap_or_default()
+                .to_string_lossy()
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let folder = utf16(exe.parent().map(std::path::Path::as_os_str));
+        let name = utf16(exe.file_name());
+        // The same folder on this thread's stack.
+        let mut on_stack = [0u8; 1024];
+        let len = folder.len().min(on_stack.len());
+        on_stack[..len].copy_from_slice(&folder[..len]);
+        std::hint::black_box(&on_stack);
+
+        let dump = minidump(std::ptr::null_mut()).unwrap_or_else(|| panic!("no dump"));
+        std::hint::black_box(&on_stack);
+        let _ = std::fs::remove_dir_all(&dir);
+        let holds = |what: &[u8]| dump.windows(what.len()).any(|w| w == what);
+        assert!(holds(&name), "the module is named");
+        assert!(!holds(&folder), "its folder is not");
     }
 }
