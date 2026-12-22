@@ -368,6 +368,24 @@ mod tests {
 
     #[test]
     fn a_dump_names_the_modules_but_not_their_folders() {
+        // Windows suspends every other thread while it writes the dump: a
+        // test thread that holds the heap's lock then hangs the dump. The
+        // dump is written in a copy of this program running this test alone.
+        const ALONE: &str = "OVERLAN_DIAG_DUMP_TEST_ALONE";
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        if std::env::var_os(ALONE).is_none() {
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "crash::tests::a_dump_names_the_modules_but_not_their_folders",
+                ])
+                .args(["--test-threads", "1"])
+                .env(ALONE, "1")
+                .status()
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(status.success(), "the dump test failed on its own: {status}");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("overlan-dump-{}", std::process::id()));
         let _ = SETUP.set(Setup {
             outbox: Outbox::in_data_dir(&dir),
@@ -375,7 +393,6 @@ mod tests {
             context: || Report::new(Kind::Crash),
             in_driver: || None,
         });
-        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
         let utf16 = |text: Option<&std::ffi::OsStr>| -> Vec<u8> {
             text.unwrap_or_default()
                 .to_string_lossy()
