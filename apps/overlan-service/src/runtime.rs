@@ -33,7 +33,7 @@ use overlan_tun::{TunConfig, TunDevice};
 use overlan_update::policy::{ActivityMeter, ApplyContext, should_apply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -75,6 +75,9 @@ pub struct Config {
     /// Tells whether a game is open on this PC: updates and diagnostic
     /// reports wait for it to end. Tests replace it.
     pub game_open: fn() -> bool,
+    /// Tells whether a game room is open on this PC (blocking). Tests
+    /// replace it.
+    pub room_open: fn() -> bool,
 }
 
 impl Default for Config {
@@ -85,6 +88,7 @@ impl Default for Config {
             admin_timeout: Duration::from_secs(10),
             updates: None,
             game_open,
+            room_open,
         }
     }
 }
@@ -92,6 +96,14 @@ impl Default for Config {
 const TICK: Duration = Duration::from_millis(100);
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(2);
 const LOCALS_EVERY: Duration = Duration::from_secs(30);
+/// The port of Overlan Play's game rooms (`overlan_lobby::ROOM_PORT`).
+const ROOM_PORT: u16 = 7312;
+/// How often an announced game room is looked for while no app is there to
+/// withdraw it.
+const ROOM_EVERY: Duration = Duration::from_secs(30);
+/// Looks in a row without a room after which it is withdrawn (a game takes a
+/// while to open its room).
+const ROOM_MISSES: u8 = 3;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const INVITE_TTL_SECS: u32 = 7 * 24 * 3600;
 const NET_QUEUE: usize = 1024;
@@ -126,6 +138,25 @@ enum NetEvent {
 struct Tagged {
     generation: u64,
     event: NetEvent,
+}
+
+/// Looks after an announced game room while no app is connected.
+#[derive(Debug)]
+struct RoomWatch {
+    next: Instant,
+    misses: u8,
+    /// The look in progress.
+    look: Option<oneshot::Receiver<bool>>,
+}
+
+impl RoomWatch {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now + ROOM_EVERY,
+            misses: 0,
+            look: None,
+        }
+    }
 }
 
 /// The adapter while it is open.
@@ -254,6 +285,7 @@ pub(crate) struct Service<P: Platform> {
     sleep: SleepDetector,
     /// Diagnostic reports to and from the server.
     reports: Reports,
+    room: RoomWatch,
 }
 
 /// Runs the service until `shutdown` resolves.
@@ -343,6 +375,7 @@ impl<P: Platform> Service<P> {
             meter: ActivityMeter::new(Instant::now()),
             sleep: SleepDetector::new(Instant::now(), SystemTime::now()),
             reports: Reports::new(Instant::now()),
+            room: RoomWatch::new(Instant::now()),
         })
     }
 
@@ -782,6 +815,7 @@ impl<P: Platform> Service<P> {
             self.open_adapter();
         }
         self.tick_reports(now);
+        self.watch_room(now);
         self.pump();
         self.expire(now);
         self.apply_update_when_idle(now);
@@ -1043,6 +1077,40 @@ impl<P: Platform> Service<P> {
             link.engine.command(Command::SetHosting(hosting), now);
         }
         Response::Ok
+    }
+
+    /// Withdraws an announced game room that is gone. The app does it when it
+    /// is open; without it, the room of a game that ended (or that a power
+    /// cut ended) would be announced until the app is opened again.
+    fn watch_room(&mut self, now: Instant) {
+        let announced = self
+            .profile
+            .as_ref()
+            .and_then(|p| p.hosting.as_ref())
+            .is_some_and(|h| h.port == Some(ROOM_PORT));
+        if !announced || !self.clients.is_empty() {
+            self.room = RoomWatch::new(now);
+            return;
+        }
+        if let Some(look) = &mut self.room.look {
+            match look.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => return,
+                Ok(false) => self.room.misses += 1,
+                Ok(true) | Err(oneshot::error::TryRecvError::Closed) => self.room.misses = 0,
+            }
+            self.room.look = None;
+            self.room.next = now + ROOM_EVERY;
+            if self.room.misses >= ROOM_MISSES {
+                info!("the announced game room is gone: withdrawing it");
+                let _ = self.set_hosting(None, now);
+                self.dirty = true;
+            }
+        } else if now >= self.room.next {
+            let (found, look) = oneshot::channel();
+            let room_open = self.config.room_open;
+            tokio::task::spawn_blocking(move || found.send(room_open()));
+            self.room.look = Some(look);
+        }
     }
 
     fn set_connection(&mut self, connection: ipc::ConnectionPrefs, now: Instant) -> Response {
@@ -1862,9 +1930,105 @@ fn game_open() -> bool {
     false
 }
 
+/// Whether a game room is open on this PC: something takes connections on
+/// the rooms' port.
+fn room_open() -> bool {
+    let room = SocketAddr::from((Ipv4Addr::LOCALHOST, ROOM_PORT));
+    std::net::TcpStream::connect_timeout(&room, TCP_CONNECT_TIMEOUT).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A service announcing a game on `port`, with nothing else running.
+    fn announcing(port: u16, room_open: fn() -> bool) -> Service<crate::platform::Native> {
+        let dir = std::env::temp_dir().join(format!(
+            "overlan-room-{}-{}",
+            std::process::id(),
+            overlan_crypto::session::random_index().get()
+        ));
+        let store = Store::open(&dir, crate::store::Protection::Unchanged).unwrap_or_else(|e| panic!("{e}"));
+        let profile = Profile {
+            server_key: encode_hex(&[7; 32]),
+            endpoints: Vec::new(),
+            network_name: "Friday".into(),
+            device_name: "Ana".into(),
+            move_sequence: 0,
+            hosting: Some(overlan_proto::types::Hosting {
+                game: "Kart".into(),
+                port: Some(port),
+            }),
+            online: false,
+            connection: ipc::ConnectionPrefs::default(),
+        };
+        store.save_profile(&profile).unwrap_or_else(|e| panic!("{e}"));
+        let (fast, bulk, _) = lanes::channel(1, 1);
+        let config = Config {
+            room_open,
+            ..Config::default()
+        };
+        let service = Service::new(
+            crate::platform::Native,
+            store,
+            config,
+            bulk,
+            fast,
+            mpsc::channel(1).0,
+        );
+        service.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Lets `service` look for the room `looks` times.
+    async fn look(service: &mut Service<crate::platform::Native>, looks: u32) {
+        for _ in 0..looks {
+            let now = service.room.next;
+            service.watch_room(now);
+            while service.room.look.is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                service.watch_room(now);
+            }
+        }
+    }
+
+    fn announced(service: &Service<crate::platform::Native>) -> bool {
+        // What is on disk is what a restart announces.
+        let stored = service.store.profile().unwrap_or_else(|e| panic!("{e}"));
+        stored.is_some_and(|p| p.hosting.is_some())
+    }
+
+    #[tokio::test]
+    async fn a_game_room_that_is_gone_is_withdrawn_without_the_app() {
+        let mut service = announcing(ROOM_PORT, || false);
+        look(&mut service, 2).await;
+        assert!(announced(&service), "a game may still be opening it");
+        look(&mut service, 1).await;
+        assert!(!announced(&service));
+        let _ = std::fs::remove_dir_all(service.store.dir());
+    }
+
+    #[tokio::test]
+    async fn other_announcements_stay() {
+        let mut open = announcing(ROOM_PORT, || true);
+        look(&mut open, 5).await;
+        assert!(announced(&open), "the room answers");
+        // One the user typed for a game of their own, and one the app watches.
+        let mut typed = announcing(25_565, || false);
+        let mut watched = announcing(ROOM_PORT, || false);
+        let (client, _messages) = mpsc::channel(1);
+        watched.clients.insert(1, client);
+        for service in [&mut typed, &mut watched] {
+            for _ in 0..5 {
+                let now = service.room.next;
+                service.watch_room(now);
+                assert!(service.room.look.is_none(), "not looked for");
+            }
+            assert!(announced(service));
+        }
+        for service in [&open, &typed, &watched] {
+            let _ = std::fs::remove_dir_all(service.store.dir());
+        }
+    }
 
     #[tokio::test]
     async fn datagrams_are_marked_by_class_and_the_socket_stays_usable() {
