@@ -1849,6 +1849,7 @@ impl ShareHost {
             sent += datagram.len() as u64;
         }
         self.figures.bytes += sent;
+        self.totals.bytes += sent;
         self.figures.audio_bytes += sent;
     }
 
@@ -1860,6 +1861,7 @@ impl ShareHost {
             count += 1;
         }
         self.figures.bytes += (datagram.len() * count) as u64;
+        self.totals.bytes += (datagram.len() * count) as u64;
     }
 
     fn broadcast(&mut self, datagram: &[u8]) {

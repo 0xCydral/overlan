@@ -685,6 +685,26 @@ fn one_viewer_cannot_ask_for_the_same_picture_without_end() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn the_advanced_panel_counts_pictures_and_sound() -> Result<()> {
+    let mut d = Desk::new()?;
+    d.host.send_media(Some((&picture(1), 1.0)), 48000.0, &[0; 480])?;
+    let counted = d.host.insight().hosting.map_or(0, |h| h.bytes);
+    let mut received = 0;
+    let mut buf = [0; 1500];
+    for guest in &d.guests {
+        guest.set_read_timeout(Some(Duration::from_millis(150)))?;
+        while let Ok(n) = guest.recv(&mut buf) {
+            received += n as u64;
+        }
+    }
+    assert!(
+        counted >= received,
+        "{counted} bytes counted, {received} received"
+    );
+    Ok(())
+}
+
 /// A picture of a full-size Switch share that takes `delay` to encode.
 fn hd(delay: Duration) -> Frame {
     Frame {
