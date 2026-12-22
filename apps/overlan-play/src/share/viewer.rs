@@ -1230,7 +1230,9 @@ impl Receiver {
             quiet_ms = quiet.as_millis(),
             "the host is heard again: starting over from a key picture"
         );
-        self.repair = Repair::default();
+        // The counts go on: the report is made of what they grew by.
+        let counts = std::mem::take(&mut self.repair).counts;
+        self.repair.counts = counts;
         self.repair.set_recoverable(self.recovers());
         self.broken = false;
         // Deltas refer to pictures that never arrived: wait for the new key.
@@ -2031,6 +2033,26 @@ mod tests {
         // No copy within a round trip: another key picture after all.
         receiver.housekeeping(now + Duration::from_millis(200));
         assert!(heard(&host, |p| (p == Packet::KeyRequest).then_some(())).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn an_outage_is_not_reported_as_loss() -> Result<()> {
+        let (mut receiver, host) = receiver()?;
+        receiver.repair.counts = Counts {
+            received: 100_000,
+            missed: 500,
+            ..Counts::default()
+        };
+        receiver.reported = receiver.repair.counts;
+        receiver.start_over(Duration::from_secs(3), Instant::now());
+        receiver.repair.counts.received += 50;
+        receiver.report();
+        let loss = heard(&host, |packet| match packet {
+            Packet::Report { loss_permille, .. } => Some(loss_permille),
+            _ => None,
+        });
+        assert_eq!(loss, Some(0));
         Ok(())
     }
 }
