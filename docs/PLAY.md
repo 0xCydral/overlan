@@ -74,7 +74,10 @@ time into a lock-free queue, and the queue is held a margin above what the
 device pulls by bending the resampling rate by at most 0.5% (2.5% for a second
 after a pile-up). For a game on this PC the margin starts at 5 ms, grows by how
 late the sound was after every break and gives back 10% for every 8 s of clean
-sound. A shared game's sound (a viewer) is sized from the jitter of its stream
+sound. The sound follows the system's default output: when that becomes another
+device (a headset connects), or the device fails, or there was none when the game
+started, the output is opened again, with a new try every 2 s until one works.
+A shared game's sound (a viewer) is sized from the jitter of its stream
 instead (`audio/jitter.rs`): each block is compared with the clock (`late =
 arrival - first arrival - sound before it`), the least lateness of the last 6 s
 is the on-time reference, and the queue is built on the 99.9th percentile of
@@ -910,8 +913,9 @@ start without saving, for tests.
 
 Everything on it is measured, and shows "—" where it does not apply:
 
-- **Juego**: game, console and core name and version, resolution, frames
-  per second against the core's target, the time between frame starts
+- **Juego**: game, console and core name and version, resolution, frames of
+  the game per second against the core's target (0 while it waits for another
+  player; a viewer's are the pictures it shows), the time between frame starts
   (average and p99), the work a frame took (step, sound, picture and sharing),
   how late frames start (p50/p99, from the precise clock of `clock.rs`), how
   old the buttons were at the start, run-ahead (frames, or why it is off),
@@ -926,8 +930,11 @@ Everything on it is measured, and shows "—" where it does not apply:
   and key frames per second, each viewer's ping, loss and frames per second,
   and the repair counters (resent, NACKs, key requests); watching shows
   pictures shown per second, bitrate, lost/rebuilt/repaired/given-up
-  packets, NACKs, key requests, display latency (average and worst) and
-  decode time. A second graph shows the round trip over 12 s.
+  packets, NACKs, key requests, display latency (average and worst; "~" marks
+  an estimate that does not depend on the two PCs' clocks agreeing: the delay
+  above the quickest picture of the last 10 s plus half the ping, so the fixed
+  time to encode and send is left out) and decode time. A second graph shows
+  the round trip over 12 s.
 - **Sonido**: device rate, queue against its target, underruns and breaks
   since the start, and how much the resampling rate is bent.
 - **Overlan**: whether each peer is reached directly, through a relay or
