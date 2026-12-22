@@ -106,11 +106,12 @@ cancel also exits 0. `--purge` (only with `--uninstall`) deletes
 
 ## Build
 
-The installer embeds the three files, so they must exist first and the
-installer must be built in a **separate** `cargo` invocation after them.
+The installer embeds four files (the three programs and `wintun.dll`), so they
+must exist first and the installer must be built in a **separate** `cargo`
+invocation after them.
 
 ```powershell
-cargo build --release -p overlan -p overlan-service
+cargo build --release -p overlan -p overlan-service -p overlan-play
 
 # The official Wintun DLL (see crates/overlan-tun/README.md): take
 # wintun/bin/amd64/wintun.dll from https://www.wintun.net/builds/wintun-0.14.1.zip
@@ -122,8 +123,8 @@ cargo build --release -p overlan-setup --features payload
 ```
 
 `OVERLAN_SETUP_PAYLOAD_DIR` points the build at another directory that holds
-`overlan.exe`, `overlan-service.exe` and `wintun.dll` (relative paths are
-relative to the workspace root; the default is `target/release`).
+`overlan.exe`, `overlan-service.exe`, `overlan-play.exe` and `wintun.dll`
+(relative paths are relative to the workspace root; the default is `target/release`).
 
 With the `payload` feature on, the build **fails** with a message listing
 the missing files, or the hash mismatch. Without the feature (the default),
@@ -131,7 +132,7 @@ nothing is embedded: `cargo check`, `clippy` and `test --workspace` work
 anywhere (including Linux, where the crate is a stub that prints "Windows
 only"), and a binary built that way refuses to install.
 
-The installer is about the size of the three files together (the release
+The installer is about the size of the four files together (the release
 profile uses fat LTO and stripping). The build script uses `embed-resource`
 (build-time only) to compile the manifest (`requireAdministrator`,
 per-monitor DPI so dialogs are crisp) and the version information into the
