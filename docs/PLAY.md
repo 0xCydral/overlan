@@ -908,8 +908,9 @@ start without saving, for tests.
 
 Everything on it is measured, and shows "—" where it does not apply:
 
-- **Juego**: game, console and core name and version, resolution, frames
-  per second against the core's target, the time between frame starts
+- **Juego**: game, console and core name and version, resolution, frames of
+  the game per second against the core's target (0 while it waits for another
+  player; a viewer's are the pictures it shows), the time between frame starts
   (average and p99), the work a frame took (step, sound, picture and sharing),
   how late frames start (p50/p99, from the precise clock of `clock.rs`), how
   old the buttons were at the start, run-ahead (frames, or why it is off),

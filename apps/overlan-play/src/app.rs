@@ -631,8 +631,11 @@ impl App {
                 if let Err(error) = self.share_frame(&sound) {
                     tracing::warn!(%error, "sharing the picture failed");
                 }
+                // A viewer runs no game: its frames are the pictures it shows.
+                counted = Some(frames_run + std::mem::take(&mut self.presented));
                 if self.settings.nerd {
                     self.nerd.frame(
+                        counted.unwrap_or(0),
                         started,
                         late,
                         started - polled,
@@ -640,8 +643,6 @@ impl App {
                         self.frame_time,
                     );
                 }
-                // A viewer runs no game: its frames are the pictures it shows.
-                counted = Some(frames_run + std::mem::take(&mut self.presented));
                 ran = true;
             }
             if paused {

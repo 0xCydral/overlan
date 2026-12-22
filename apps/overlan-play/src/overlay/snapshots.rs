@@ -688,6 +688,7 @@ fn nerd_facts_routed(base: Facts, insight: Insight, compact: bool, routes: Optio
             };
             at += gap;
             nerd.frame(
+                1,
                 at,
                 Duration::from_micros(40 + (i % 11) * 9),
                 Duration::from_micros(700 + (i % 5) * 60),
