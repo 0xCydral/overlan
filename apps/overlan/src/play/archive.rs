@@ -234,7 +234,7 @@ pub(crate) fn unpack(data: &Path, archive: &Path, inside: &Inside) -> io::Result
         }
         if marked {
             // Its game file is gone, but its saves may be there.
-            put_back(&staging, &folder)?;
+            put_back(&staging, &folder, &entry)?;
             fs::write(folder.join(COMPLETE), name_of(&folder))
         } else {
             fs::write(staging.join(COMPLETE), name_of(&folder))?;
@@ -350,8 +350,11 @@ fn is_save(path: &Path) -> bool {
 }
 
 /// Moves freshly unpacked files over those of `folder`, whose saves stay.
-fn put_back(staging: &Path, folder: &Path) -> io::Result<()> {
-    for file in files_in(staging)? {
+/// `entry` goes last: while it is missing, the game is not taken for unpacked.
+fn put_back(staging: &Path, folder: &Path, entry: &Path) -> io::Result<()> {
+    let mut files = files_in(staging)?;
+    files.sort_by_key(|file| file == entry);
+    for file in files {
         let target = folder.join(&file);
         if is_save(&file) && target.exists() {
             continue;
@@ -760,6 +763,27 @@ mod tests {
         let again = unpack(&data, &archive, &inside)?;
         assert_eq!(fs::read(&again)?, b"zelda");
         assert_eq!(fs::read(again.with_extension("srm"))?, b"my save");
+        fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn a_game_put_back_in_part_is_not_taken_for_complete() -> io::Result<()> {
+        let root = temp("part")?;
+        let data = root.join("data");
+        let archive = root.join("Zelda.zip");
+        zip_of(&archive, &[("Zelda.sfc", b"zelda"), ("tracks/1.pcm", b"music")])?;
+        let inside = look(&archive)?;
+        let game = unpack(&data, &archive, &inside)?;
+        fs::remove_file(&game)?;
+        // A folder in the way: the second file cannot be put back.
+        let track = game.with_file_name("tracks").join("1.pcm");
+        fs::remove_file(&track)?;
+        fs::create_dir_all(track.join("busy"))?;
+        assert!(unpack(&data, &archive, &inside).is_err());
+        assert!(unpacked(&data, &archive, &inside).is_none());
+        fs::remove_dir_all(&track)?;
+        unpack(&data, &archive, &inside)?;
+        assert_eq!(fs::read(&track)?, b"music");
         fs::remove_dir_all(&root)
     }
 }
