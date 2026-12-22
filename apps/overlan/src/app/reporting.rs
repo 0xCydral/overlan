@@ -33,7 +33,7 @@ pub(crate) const MAX_PROBLEM_CHARS: usize = 300;
 const LOG_BYTES: u64 = 16 * 1024;
 /// A game summary older than this is left out of the report of a problem:
 /// the member speaks of a game played since.
-const FRESH: Duration = Duration::from_secs(6 * 3600);
+const FRESH: Duration = Duration::from_hours(6);
 
 /// The queue of reports waiting for the service.
 #[derive(Debug)]

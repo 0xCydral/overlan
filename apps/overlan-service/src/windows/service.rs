@@ -144,7 +144,7 @@ pub fn install() -> Result<()> {
         delay: Duration::from_secs(5),
     };
     service.update_failure_actions(ServiceFailureActions {
-        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 3600)),
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_hours(24)),
         reboot_msg: None,
         command: None,
         actions: Some(vec![restart.clone(), restart.clone(), restart]),

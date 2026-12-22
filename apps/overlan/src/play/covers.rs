@@ -25,7 +25,7 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Height the art is scaled down to.
 const ART_HEIGHT: u32 = 420;
 /// How long a game without a cover is left alone.
-const RETRY_AFTER: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const RETRY_AFTER: Duration = Duration::from_hours(14 * 24);
 /// Regions tried after the file's own name, most common first.
 const REGIONS: [&str; 6] = [
     "USA",
