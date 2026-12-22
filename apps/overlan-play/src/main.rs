@@ -516,6 +516,20 @@ fn join_identities(core: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// How the room names `game` when it is played in `mode`: by its fingerprint,
+/// to match the friends' copies, or by its file name and size for a shared
+/// screen, which nobody needs a copy to watch (hashing a disc image would keep
+/// the room closed for as long as it takes to read).
+fn room_game(game: &Path, mode: Mode, size: u64) -> std::io::Result<String> {
+    if mode == Mode::Share {
+        let name = game
+            .file_name()
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        return Ok(format!("{name}:{size}"));
+    }
+    overlan_lobby::fingerprint(game)
+}
+
 fn host_session(
     args: &Args,
     core: &Path,
@@ -543,11 +557,12 @@ fn host_session(
         Mode::Link => 1,
         Mode::Rollback | Mode::Share | Mode::Lan => args.players.saturating_sub(1).max(1),
     };
+    let size = std::fs::metadata(game).context("cannot read the game")?.len();
     let table = Table {
         title,
         console: args.console.clone(),
-        game: overlan_lobby::fingerprint(game).context("cannot read the game")?,
-        size: std::fs::metadata(game).context("cannot read the game")?.len(),
+        game: room_game(game, mode, size).context("cannot read the game")?,
+        size,
         core: core_identity(core, usize::from(args.players))?,
         mode,
         udp_port: args.udp_port,
@@ -653,5 +668,22 @@ fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
     match ip {
         IpAddr::V4(ip) => Some(ip),
         IpAddr::V6(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_screen_names_its_game_without_reading_it() {
+        // Nothing to read at this path: only the fingerprint needs the file.
+        let game = Path::new("no such folder").join("Big Disc.iso");
+        let named = room_game(&game, Mode::Share, 4_000_000_000);
+        assert!(
+            matches!(named.as_deref(), Ok("Big Disc.iso:4000000000")),
+            "{named:?}"
+        );
+        assert!(room_game(&game, Mode::Rollback, 4_000_000_000).is_err());
     }
 }
