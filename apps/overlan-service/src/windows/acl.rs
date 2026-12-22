@@ -10,19 +10,24 @@
 
 #![allow(unsafe_code)]
 
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 use std::{fs, io};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, IsWellKnownSid,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
 };
 
 /// Full control for SYSTEM and administrators, inherited by files and
@@ -34,7 +39,7 @@ struct Descriptor(PSECURITY_DESCRIPTOR);
 impl Drop for Descriptor {
     fn drop(&mut self) {
         // SAFETY: allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`
-        // or `GetNamedSecurityInfoW`, and freed exactly once.
+        // or `GetSecurityInfo`, and freed exactly once.
         unsafe {
             LocalFree(self.0);
         }
@@ -113,18 +118,20 @@ pub(crate) fn protect_directory(dir: &Path) -> io::Result<()> {
 /// it before the parent was protected still owns it, and an owner can always
 /// give themselves access back.
 pub(crate) fn claim_folder(dir: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        // A link (a junction too) does not count as a folder here.
-        Ok(found) if found.is_dir() => {
-            if owned_by_the_system(dir)? {
+    match open_itself(dir) {
+        Ok(found) => {
+            // A link (a junction too) does not count as a folder here.
+            let is_dir = found.metadata()?.is_dir();
+            if is_dir && owned_by_the_system(&found)? {
                 return Ok(());
             }
-            tracing::warn!(dir = %dir.display(), "the folder belongs to a user: replacing it");
-            fs::remove_dir_all(dir)?;
-        }
-        Ok(_) => {
-            tracing::warn!(dir = %dir.display(), "not a folder: replacing it");
-            fs::remove_dir(dir).or_else(|_| fs::remove_file(dir))?;
+            drop(found);
+            tracing::warn!(dir = %dir.display(), is_dir, "not a folder of the system's: replacing it");
+            if is_dir {
+                fs::remove_dir_all(dir)?;
+            } else {
+                fs::remove_dir(dir).or_else(|_| fs::remove_file(dir))?;
+            }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -133,17 +140,25 @@ pub(crate) fn claim_folder(dir: &Path) -> io::Result<()> {
     protect_directory(dir)
 }
 
-/// Whether the owner of `path` is SYSTEM or the Administrators group.
-fn owned_by_the_system(path: &Path) -> io::Result<bool> {
-    let path = wide(&path.to_string_lossy());
+/// Opens `path` to look at it: the link itself when it is one, so that what is
+/// read next is all about the same thing.
+fn open_itself(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Whether the owner of `file` is SYSTEM or the Administrators group.
+fn owned_by_the_system(file: &fs::File) -> io::Result<bool> {
     let mut owner: PSID = ptr::null_mut();
     let mut raw: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `path` is NUL-terminated; `owner` and `raw` are valid out
-    // pointers, and the parts not asked for may be null. The allocation is
-    // owned by `Descriptor` below.
+    // SAFETY: the handle is open; `owner` and `raw` are valid out pointers,
+    // and the parts not asked for may be null. The allocation is owned by
+    // `Descriptor` below.
     let status = unsafe {
-        GetNamedSecurityInfoW(
-            path.as_ptr(),
+        GetSecurityInfo(
+            file.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &raw mut owner,
@@ -193,7 +208,7 @@ mod tests {
         let Some(dir) = folder("kept") else { return Ok(()) };
         let updates = dir.join("updates");
         claim_folder(&updates)?;
-        assert!(owned_by_the_system(&updates)?);
+        assert!(owned_by_the_system(&open_itself(&updates)?)?);
         fs::write(updates.join("channel"), "nightly")?;
         claim_folder(&updates)?;
         assert_eq!(fs::read(updates.join("channel"))?, b"nightly");
@@ -209,10 +224,16 @@ mod tests {
         fs::create_dir(&updates)?;
         fs::write(updates.join("Overlan-Setup-9.9.9.exe"), "planted")?;
         // An elevated test creates folders as the Administrators group.
-        let theirs = !owned_by_the_system(&updates)?;
+        if owned_by_the_system(&open_itself(&updates)?)? {
+            let given = std::process::Command::new("icacls")
+                .arg(&updates)
+                .args(["/setowner", &std::env::var("USERNAME").unwrap_or_default()])
+                .status()?;
+            assert!(given.success() && !owned_by_the_system(&open_itself(&updates)?)?);
+        }
         claim_folder(&updates)?;
-        assert_eq!(fs::read_dir(&updates)?.count(), usize::from(!theirs));
-        assert!(owned_by_the_system(&updates)?);
+        assert_eq!(fs::read_dir(&updates)?.count(), 0);
+        assert!(owned_by_the_system(&open_itself(&updates)?)?);
         fs::remove_dir_all(&dir)
     }
 
