@@ -421,6 +421,7 @@ impl<P: Platform> Service<P> {
             info!("offline");
         }
         self.chat.clear();
+        self.reports.connection_lost();
         self.dirty = true;
     }
 
@@ -554,6 +555,7 @@ impl<P: Platform> Service<P> {
             Event::Removed => {
                 info!("this device was removed from the network");
                 self.stop_link();
+                self.drop_reports();
                 if let Err(e) = self.store.forget_network() {
                     warn!("could not forget the network: {e:#}");
                 }
@@ -993,6 +995,7 @@ impl<P: Platform> Service<P> {
             );
         }
         self.stop_link();
+        self.drop_reports();
         let result = self
             .store
             .forget_network()
@@ -1189,6 +1192,12 @@ impl<P: Platform> Service<P> {
                 } => self.respond(client, request, response),
             }
         }
+    }
+
+    /// Nothing that waits for this network's server may reach the next one.
+    fn drop_reports(&mut self) {
+        let out = self.reports.reset();
+        self.run_reports(out);
     }
 
     fn tick_reports(&mut self, now: Instant) {
