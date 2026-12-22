@@ -382,6 +382,12 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   this member "hosting" the game on port 7312 (the existing presence; no
   protocol change). The announcement is withdrawn when the player closes (or,
   after a crash of the app, at its next start).
+- **Close game** asks first, because the player saves as it closes: `WM_CLOSE`
+  to its windows on Windows, `SIGTERM` elsewhere. The process is ended only
+  if it is still there after 5 s. A player that shares Ryubing's screen has no
+  window: the app writes `close` to its input, and it closes Ryubing's window,
+  waits up to 4 s and ends with it. Whatever else ends that player takes
+  Ryubing along (a job object), so Ryubing is never left running alone.
 - **Join** (Play tab, or the member's details) looks into the room, finds the
   local copy by size and fingerprint, installs the console if needed and
   starts the player with `--join`. Problems become plain messages: no copy of

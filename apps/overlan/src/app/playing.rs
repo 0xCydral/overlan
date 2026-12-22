@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::time::Instant;
 
 use iced::Task;
 use overlan_ipc::{Hosting, RequestKind};
@@ -19,6 +20,7 @@ use crate::action::Purpose;
 use crate::i18n::{Key, Lang};
 use crate::play::bios::{self, BiosError};
 use crate::play::catalog::Console;
+use crate::play::close;
 use crate::play::components::{self, InstallError};
 use crate::play::covers;
 use crate::play::join::{self, Choice, Pick};
@@ -40,8 +42,10 @@ pub(crate) struct Running {
     pub(crate) hosting: bool,
     /// What this device announced before (restored afterwards).
     previous: Option<Hosting>,
-    /// The user closed it from the app.
-    stopped: bool,
+    /// Since when the user wants it closed (from the app).
+    stopping: Option<Instant>,
+    /// It heard that it should close.
+    asked: bool,
     /// Who is in the room, the host included (from the local room query).
     pub(crate) players: Vec<overlan_lobby::Member>,
     /// A room query is in flight.
@@ -61,10 +65,23 @@ impl Running {
             title,
             hosting: false,
             previous: None,
-            stopped: false,
+            stopping: None,
+            asked: false,
             players: Vec::new(),
             querying: false,
             misses: 0,
+        }
+    }
+
+    /// Closes the game politely, so that it saves; it is ended only when it
+    /// is still there after [`close::GRACE`]. Called again until it is gone.
+    fn close(&mut self, now: Instant) {
+        let since = *self.stopping.get_or_insert(now);
+        if now.duration_since(since) >= close::GRACE {
+            tracing::warn!(game = %self.title, "the game did not close: ending it");
+            let _ = self.child.kill();
+        } else if !self.asked {
+            self.asked = close::ask(&mut self.child);
         }
     }
 
@@ -211,8 +228,7 @@ impl App {
             Request::Join { address } => self.join(address),
             Request::Stop => {
                 if let Some(running) = &mut self.running {
-                    running.stopped = true;
-                    let _ = running.child.kill();
+                    running.close(Instant::now());
                 }
                 Task::none()
             }
@@ -682,6 +698,9 @@ impl App {
         };
         let stopped = match running.child.try_wait() {
             Ok(None) => {
+                if running.stopping.is_some() {
+                    running.close(Instant::now());
+                }
                 // While a room is open, ask it who has taken a seat.
                 if running.hosting && !running.querying {
                     running.querying = true;
@@ -696,7 +715,15 @@ impl App {
                 }
                 return Task::none();
             }
-            Ok(Some(_)) if running.stopped => Stopped::Done,
+            // Closed from the app. The player's 1 still counts: it could not
+            // write the save (ending it gives 1 as well, on Windows).
+            Ok(Some(status))
+                if running
+                    .stopping
+                    .is_some_and(|since| status.code() != Some(1) || since.elapsed() >= close::GRACE) =>
+            {
+                Stopped::Done
+            }
             Ok(Some(status)) => Stopped::from_code(status.code()),
             Err(_) => Stopped::Done,
         };
@@ -1153,5 +1180,96 @@ mod tests {
         assert!(matches!(&lacking, Ok(c) if c.game().is_none() && c.title == "Super Mario Kart"));
         drop(room);
         std::fs::remove_dir_all(&dir)
+    }
+
+    // ---- the announced room, closing and joining, through the app ----
+
+    use std::time::Duration;
+
+    use crate::app::snapshots::app_with;
+
+    /// A game that runs `script`, once it says it is ready.
+    #[cfg(unix)]
+    fn scripted(name: &str, script: &str, input: std::process::Stdio) -> (Running, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("overlan-close-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&dir)
+            .stdin(input)
+            .spawn()
+            .unwrap_or_else(|e| panic!("sh: {e}"));
+        wait_until("the game to open", || dir.join("ready").exists());
+        (Running::new(child, "Kart".into()), dir)
+    }
+
+    #[cfg(unix)]
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_game_lets_the_game_save_first() {
+        use std::process::Stdio;
+        let by_signal = "trap 'echo x > saved; exit 0' TERM; : > ready; while :; do sleep 0.02; done";
+        // One that shares another program's window has none of its own: it
+        // reads its input.
+        let by_line = ": > ready; read line; [ \"$line\" = close ] && echo x > saved";
+        for (name, script, input) in [
+            ("signal", by_signal, Stdio::null()),
+            ("line", by_line, Stdio::piped()),
+        ] {
+            let (running, dir) = scripted(name, script, input);
+            let mut app = app_with(Lang::En, None);
+            app.running = Some(running);
+            drop(app.play_request(Request::Stop));
+            wait_until("the game to close", || {
+                drop(app.play_tick());
+                app.running.is_none()
+            });
+            assert!(dir.join("saved").exists(), "{name}: ended before it saved");
+            assert_eq!(app.problem, None, "{name}: closing it is no crash");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_that_could_not_save_as_it_closed_says_so() {
+        // The player ends with 1 when it could not write the save.
+        let script = "trap 'exit 1' TERM; : > ready; while :; do sleep 0.02; done";
+        let (running, dir) = scripted("unsaved", script, std::process::Stdio::null());
+        let mut app = app_with(Lang::En, None);
+        app.running = Some(running);
+        drop(app.play_request(Request::Stop));
+        wait_until("the game to close", || {
+            drop(app.play_tick());
+            app.running.is_none()
+        });
+        assert!(app.problem.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_that_does_not_close_is_ended_after_the_grace() {
+        let script = "trap '' TERM; : > ready; while :; do sleep 0.02; done";
+        let (mut running, dir) = scripted("deaf", script, std::process::Stdio::null());
+        let now = Instant::now();
+        running.close(now);
+        running.close(now + close::GRACE.saturating_sub(Duration::from_millis(1)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(running.child.try_wait(), Ok(None)), "it has its time");
+        running.close(now + close::GRACE);
+        wait_until("the game to end", || {
+            !matches!(running.child.try_wait(), Ok(None))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
