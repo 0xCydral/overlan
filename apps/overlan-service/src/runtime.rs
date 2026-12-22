@@ -35,7 +35,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use overlan_core::priority;
 
@@ -357,7 +357,13 @@ impl<P: Platform> Service<P> {
         let updater = config
             .updates
             .clone()
-            .map(|setup| updater::spawn(setup, store.dir().join("updates"), config.game_open, update_tx));
+            .and_then(|setup| match store.updates_dir() {
+                Ok(dir) => Some(updater::spawn(setup, dir, config.game_open, update_tx)),
+                Err(e) => {
+                    error!("automatic updates are off: {e:#}");
+                    None
+                }
+            });
         Ok(Self {
             platform: Arc::new(platform),
             config,
