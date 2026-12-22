@@ -296,11 +296,19 @@ impl Drop for Shadow {
     }
 }
 
-/// Removes the second-core folders of earlier runs that did not end cleanly.
+/// Whether `name` in the temporary folder is a run's folder of core copies:
+/// a second core's here, or the linked consoles' (see [`super::pair`]).
+fn holds_cores(name: &str) -> bool {
+    let run = name.strip_prefix("overlan-play-");
+    run.map(|run| run.strip_suffix("-shadow").unwrap_or(run))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Removes the folders of core copies of earlier runs that did not end cleanly.
 /// The folder of a run still going is kept: Windows refuses to delete a
 /// loaded library, so its removal fails harmlessly.
-fn sweep_leftovers() {
-    let own = format!("overlan-play-{}-shadow", std::process::id());
+pub(super) fn sweep_leftovers() {
+    let own = format!("overlan-play-{}", std::process::id());
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };
@@ -314,7 +322,8 @@ fn sweep_leftovers() {
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > Duration::from_secs(60)));
-        if settled && name != own && name.starts_with("overlan-play-") && name.ends_with("-shadow") {
+        let ours = name.strip_suffix("-shadow").unwrap_or(name) == own;
+        if settled && !ours && holds_cores(name) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -468,5 +477,26 @@ fn look(
         state,
         frame,
         pixels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_folders_of_core_copies_are_swept() {
+        for name in ["overlan-play-123", "overlan-play-123-shadow"] {
+            assert!(holds_cores(name), "{name}");
+        }
+        for name in [
+            "overlan-play-",
+            "overlan-play--shadow",
+            "overlan-play-settings-123",
+            "overlan-play-save-shadow",
+            "overlan-123",
+        ] {
+            assert!(!holds_cores(name), "{name}");
+        }
     }
 }
