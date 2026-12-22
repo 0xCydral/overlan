@@ -304,8 +304,8 @@ catalog! {
     ),
     EmptyOfflineTitle => ("You are offline", "Est\u{e1}s desconectado"),
     EmptyOfflineText => (
-        "Press the power button to join the network.",
-        "Pulsa el bot\u{f3}n de encendido para entrar a la red."
+        "Press Connect to join the network.",
+        "Pulsa Conectar para entrar a la red."
     ),
 
     // Hosting
@@ -625,8 +625,8 @@ catalog! {
         "Este equipo todav\u{ed}a no forma parte de ninguna red."
     ),
     FailOffline => (
-        "You're not connected. Press the power button first.",
-        "No est\u{e1}s conectado. Pulsa antes el bot\u{f3}n de encendido."
+        "You're not connected. Open the menu with your network's name and choose Connect.",
+        "No est\u{e1}s conectado. Abre el men\u{fa} con el nombre de tu red y elige Conectar."
     ),
     FailForbidden => (
         "Only the network owner can do that.",
@@ -1157,5 +1157,14 @@ mod tests {
     fn language_is_stored_as_a_short_code() {
         let json = serde_json::to_string(&Lang::Es).unwrap_or_default();
         assert_eq!(json, r#""es""#);
+    }
+
+    #[test]
+    fn being_offline_names_the_menu_entry_that_connects() {
+        for lang in Lang::ALL {
+            for key in [Key::FailOffline, Key::EmptyOfflineText] {
+                assert!(lang.t(key).contains(lang.t(Key::PowerConnect)), "{}", lang.t(key));
+            }
+        }
     }
 }
