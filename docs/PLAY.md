@@ -316,7 +316,9 @@ friends who reach the host from one address (a shared connection, two copies
 on one PC) never take each other's seats. A viewer whose old connection the
 host has not noticed losing yet is handed its own seat again by token.
 
-A viewer that is not heard from for 10 s, or whose seat connection closes,
+A viewer shows "Unstable connection" after 2 s without a packet, or without a
+picture while it waits for one to start from; a shared screen that merely stands
+still is not unstable. A viewer that is not heard from for 10 s, or whose seat connection closes,
 shows "Reconnecting..." instead of "the host left" and tries to take its
 seat again every half second for 150 s (a room that refuses the connection
 three times in a row has no host any more, which ends it). When the host is

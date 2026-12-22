@@ -44,7 +44,8 @@ const HELLO_EVERY: Duration = Duration::from_secs(1);
 const KEY_REQUEST_EVERY: Duration = Duration::from_millis(350);
 /// Repeat an offer this often while the host has not confirmed the seat.
 const OFFER_RETRY: Duration = Duration::from_millis(100);
-/// No picture for this long: the connection is shaky.
+/// Nothing heard for this long, or no picture while one is waited for: the
+/// connection is shaky.
 const QUIET_UNSTABLE: Duration = Duration::from_secs(2);
 /// No packet at all for this long: the host is gone.
 const QUIET_GONE: Duration = Duration::from_secs(10);
@@ -115,6 +116,8 @@ struct Inbox {
     rate: u32,
     last_packet: Option<Instant>,
     last_picture: Option<Instant>,
+    /// Nothing can be shown until the host sends a picture to start from.
+    waiting: bool,
     ping_ms: Option<u32>,
     waker: Option<Waker>,
     /// Pictures decoded but replaced by a newer one before being shown.
@@ -578,9 +581,14 @@ impl ShareViewer {
         self.watch_seat(now);
         self.follow_reconnect(now);
         self.collect();
-        let (last_packet, last_picture, ping_ms) = {
+        let (last_packet, last_picture, waiting, ping_ms) = {
             let inbox = lock(&self.inbox);
-            (inbox.last_packet, inbox.last_picture, inbox.ping_ms)
+            (
+                inbox.last_packet,
+                inbox.last_picture,
+                inbox.waiting,
+                inbox.ping_ms,
+            )
         };
         let quiet = now.duration_since(last_packet.unwrap_or(self.started).max(self.back));
         if !self.host_gone && self.again.is_none() && (self.seat_lost || quiet >= QUIET_GONE) {
@@ -597,7 +605,10 @@ impl ShareViewer {
             Status::Reconnecting {
                 secs: u32::try_from(again.waited().as_secs()).unwrap_or(u32::MAX),
             }
-        } else if last_picture.is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE) {
+        // A screen that stands still sends no pictures, on a good link too.
+        } else if last_picture.is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE)
+            && (waiting || last_packet.is_none_or(|t| now.duration_since(t) >= QUIET_UNSTABLE))
+        {
             Status::Unstable
         } else if last_picture.is_some() {
             Status::Watching { ping_ms }
@@ -1484,6 +1495,8 @@ impl Receiver {
         {
             self.request_key(now);
         }
+        lock(&self.inbox).waiting =
+            self.broken || self.repair.needs_key() || self.repair.waiting_for_recovery();
         self.repeat_mark(now);
         self.prefer(now);
         self.ask_remote(now);
@@ -1882,12 +1895,16 @@ mod tests {
 
     /// A viewer named "Me" in seat 3, and the host's end of its seat.
     fn third_seat() -> Result<(std::net::TcpStream, ShareViewer)> {
+        third_seat_at(SocketAddr::from(([127, 0, 0, 1], 9)))
+    }
+
+    /// The same, watching the host at `host`.
+    fn third_seat_at(host: SocketAddr) -> Result<(std::net::TcpStream, ShareViewer)> {
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let seat = TcpStream::connect(listener.local_addr()?)?;
         let (host_seat, _) = listener.accept()?;
-        let host = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
         let who = Rejoiner {
             room: host,
             game: String::new(),
@@ -2233,6 +2250,48 @@ mod tests {
         assert_eq!(pile_up(&mut receiver, 46..76, slow).0, 75);
         let still = slow + Duration::from_millis(1100);
         assert_eq!(pile_up(&mut receiver, 76..136, still), (76, Some(135)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_still_picture_on_a_good_link_is_not_unstable() -> Result<()> {
+        let host = UdpSocket::bind(("127.0.0.1", 0))?;
+        let (_seat, mut guest) = third_seat_at(host.local_addr()?)?;
+        let me = guest.socket.local_addr()?.port();
+        let send = |bytes: &[u8]| host.send_to(bytes, ("127.0.0.1", me));
+        let client = lock(&guest.inbox).client;
+        send(&Packet::Challenge { client, seat: 5 }.encode())?;
+        let picture = wire::Picture {
+            width: 16,
+            height: 16,
+            aspect_milli: 1000,
+        };
+        let pixels = Frame {
+            width: 16,
+            height: 16,
+            pixels: vec![0x0012_3456; 256],
+        };
+        let bitstream = exact::encode_within(&pixels, 4000, Duration::MAX).context("not encoded")?;
+        for datagram in wire::fragments(1, wire::Kind::EXACT, picture, 0, &bitstream, 0) {
+            send(&datagram)?;
+        }
+        let mut hold = |length| -> Result<Status> {
+            let until = Instant::now() + length;
+            while Instant::now() < until {
+                send(&Packet::Hello { caps: 0 }.encode())?;
+                guest.step(Pad::default());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(guest.status())
+        };
+        let status = hold(QUIET_UNSTABLE + Duration::from_millis(300))?;
+        assert!(matches!(status, Status::Watching { .. }), "{status:?}");
+        // Pictures come again but cannot be shown: that is a shaky link.
+        for datagram in wire::fragments(100, wire::Kind::key(false), picture, 0, &[1; 100], 0) {
+            send(&datagram)?;
+        }
+        let status = hold(Duration::from_millis(300))?;
+        assert!(matches!(status, Status::Unstable), "{status:?}");
         Ok(())
     }
 }
