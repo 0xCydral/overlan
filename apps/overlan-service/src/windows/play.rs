@@ -1,5 +1,5 @@
-//! Whether a game is open on this PC (`overlan-play.exe`, alone or online):
-//! an update must never close it.
+//! Whether a game is open on this PC (`overlan-play.exe`, alone or online,
+//! or Ryubing with a Switch game): an update must never close it.
 
 #![allow(unsafe_code)]
 
@@ -8,17 +8,19 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 
-/// The game player's executable.
-const PLAY_EXE: &str = "overlan-play.exe";
+/// The programs a game runs in: the game player, and the Switch emulator
+/// the app starts on its own for a Switch game played with one's own copy.
+const GAME_EXES: [&str; 2] = ["overlan-play.exe", "Ryujinx.exe"];
 
-/// Whether any `overlan-play.exe` runs. When the programs cannot be listed,
-/// a game counts as open: better a late update than a closed game.
+/// Whether a game runs. When the programs cannot be listed, a game counts
+/// as open: better a late update than a closed game.
 pub(crate) fn game_open() -> bool {
-    running(PLAY_EXE)
+    running(&GAME_EXES)
 }
 
-/// Whether a program named `exe` runs (true when the list cannot be read).
-fn running(exe: &str) -> bool {
+/// Whether a program named one of `exes` runs (true when the list cannot be
+/// read).
+fn running(exes: &[&str]) -> bool {
     // SAFETY: plain call; the handle is closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -39,7 +41,8 @@ fn running(exe: &str) -> bool {
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(entry.szExeFile.len());
-        found = String::from_utf16_lossy(&entry.szExeFile[..length]).eq_ignore_ascii_case(exe);
+        let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
+        found = exes.iter().any(|exe| name.eq_ignore_ascii_case(exe));
         // SAFETY: as above.
         more = unsafe { Process32NextW(snapshot, &raw mut entry) } != 0;
     }
@@ -61,7 +64,8 @@ mod tests {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        assert!(running(&name));
-        assert!(!running("no-such-program-overlan.exe"));
+        assert!(running(&[&name]));
+        assert!(running(&["no-such-program-overlan.exe", &name.to_uppercase()]));
+        assert!(!running(&["no-such-program-overlan.exe"]));
     }
 }
