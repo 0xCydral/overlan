@@ -56,6 +56,8 @@ const WAIT_LIMIT: Duration = Duration::from_secs(120);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(150);
 
 mod drops;
+#[cfg(test)]
+mod going_on_tests;
 mod resume;
 
 /// GGRS types: the input is a player's pad, the state the core's save

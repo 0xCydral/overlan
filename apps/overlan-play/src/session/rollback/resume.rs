@@ -96,6 +96,11 @@ impl Rejoin {
             resuming: false,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn epoch(&self) -> u32 {
+        self.epoch
+    }
 }
 
 /// A player in the game a host takes newcomers into.
