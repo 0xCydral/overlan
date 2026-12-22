@@ -395,7 +395,15 @@ fn a_guest_does_not_wait_in_the_waiting_room_of_the_next_game() -> Result<()> {
     let port = host.game.room.as_ref().context("a room")?.port();
     host.game.rejoin = None;
     drop(host);
-    let next = room(port, GAME, 1)?;
+    // The old room's thread lets go of the port a moment later.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let next = loop {
+        match room(port, GAME, 1) {
+            Err(error) if Instant::now() > deadline => return Err(error),
+            Err(_) => thread::sleep(Duration::from_millis(5)),
+            Ok(next) => break next,
+        }
+    };
     play(&mut pcs, SOON, "the guest waits for a state", |pcs| {
         pcs[0].game.status() == Status::HostLeft
     })?;
