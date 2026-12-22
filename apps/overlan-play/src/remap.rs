@@ -333,6 +333,10 @@ struct PadState {
     capture: Option<Capture>,
 }
 
+/// How long a pad may take to let go of its answer. One that never rests (an
+/// axis at one end of what the mapping expects) gets the menu back after it.
+const SETTLE: Duration = Duration::from_secs(2);
+
 /// The running screen.
 #[derive(Debug)]
 pub(crate) struct Remap {
@@ -345,9 +349,9 @@ pub(crate) struct Remap {
     choosing: bool,
     focus: Option<Part>,
     asking: Option<Asking>,
-    /// The pad was not at rest yet since it was asked for something: what it
-    /// holds is the answer, not a command.
-    settling: bool,
+    /// When the pad was last asked for something, while it was not at rest
+    /// since: what it holds is the answer, not a command.
+    settling: Option<Instant>,
     note: Option<(String, Instant)>,
     outcome: Option<Outcome>,
 }
@@ -375,7 +379,7 @@ impl Remap {
             choosing: false,
             focus: None,
             asking: None,
-            settling: false,
+            settling: None,
             note: None,
             outcome: None,
         }
@@ -396,7 +400,7 @@ impl Remap {
 
     /// How the controller being set up takes part in the menu.
     pub(crate) fn pad_mode(&self) -> PadMode {
-        if self.asking.is_some() || self.settling {
+        if self.asking.is_some() || self.settling.is_some() {
             PadMode::Asking
         } else if self.focus.is_some() {
             PadMode::Moves
@@ -530,7 +534,7 @@ impl Remap {
         };
         pad.snapshot.clone_from(snapshot);
         if let Some(asking) = &self.asking {
-            self.settling = true;
+            self.settling = Some(now);
             let role = asking.control.roles()[asking.step];
             let found = pad
                 .capture
@@ -547,7 +551,9 @@ impl Remap {
             return;
         }
         pad.capture.get_or_insert_with(|| Capture::new(snapshot.clone()));
-        self.settling &= commands_held(&pad.info.mapping, snapshot);
+        self.settling = self
+            .settling
+            .filter(|&asked| now < asked + SETTLE && commands_held(&pad.info.mapping, snapshot));
         let mapping = &pad.mapping;
         let lit: Vec<Control> = Control::ALL
             .into_iter()
@@ -1637,6 +1643,26 @@ mod tests {
         remap.tick(&stick, now);
         assert_eq!(remap.pad_mode(), PadMode::Asking);
         remap.tick(&rest(), now);
+        assert_eq!(remap.pad_mode(), PadMode::Moves);
+    }
+
+    #[test]
+    fn a_pad_that_is_never_at_rest_gets_the_menu_back() {
+        // A trigger at one end of what the mapping takes for the stick.
+        let now = Instant::now();
+        let mut remap = Remap::new(vec![info(0, "Pad")], KeyMap::default());
+        remap.toggle();
+        let mut idle = rest();
+        idle.axes[1] = 32_767;
+        let mut pressed = idle.clone();
+        pressed.buttons[0] = true;
+        remap.click(Part::Control(Control::East), now);
+        remap.tick(&idle, now);
+        remap.tick(&pressed, now);
+        assert!(!remap.view(now).capturing);
+        remap.tick(&idle, now);
+        assert_eq!(remap.pad_mode(), PadMode::Asking);
+        remap.tick(&idle, now + SETTLE);
         assert_eq!(remap.pad_mode(), PadMode::Moves);
     }
 
