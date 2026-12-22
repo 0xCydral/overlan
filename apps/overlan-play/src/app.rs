@@ -33,6 +33,7 @@ use crate::nerd::{self, Nerd};
 use crate::overlay::{self, Facts, Item, Menu, Overlay, Page, QualityNote, Rect};
 use crate::pad::Pad;
 use crate::pointer::{Aim, Buttons, Mouse, Touch};
+use crate::quit;
 use crate::remap;
 use crate::route::Watcher;
 use crate::runahead::{Ran, RunAhead};
@@ -1642,7 +1643,9 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if quit::asked() {
+            event_loop.exit();
+        } else if self.window.is_some() {
             self.tick(event_loop);
         }
     }

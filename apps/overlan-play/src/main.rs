@@ -39,6 +39,7 @@ mod overlay;
 mod pad;
 mod pairtest;
 mod pointer;
+mod quit;
 mod remap;
 mod route;
 mod runahead;
@@ -348,6 +349,7 @@ fn play(
             let _ = proxy.send_event(());
         }));
     }
+    quit::listen();
     let mut app = app::App::new(session, core, av, window, save);
     let ended = event_loop
         .run_app(&mut app)

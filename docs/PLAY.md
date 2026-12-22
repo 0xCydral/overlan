@@ -365,7 +365,7 @@ A session can never cost anyone their save (`save.rs`):
   memory that never holds still) it is written, on a thread of its own. A
   crash loses seconds, not the session.
 - It is written once more when the game ends, before anything else is taken
-  down.
+  down: the window closed, "Quit", or on Linux SIGTERM or Ctrl+C (`quit.rs`).
 - A save that is there but could not be loaded is never written over: the
   session saves to `<save>.overlan-<n>` next to it, and a notice says so.
 - A save that cannot be written shows a notice and is tried again. At the end
@@ -1025,6 +1025,7 @@ Overlan itself will start the player with full arguments.
 | `remap` | The logic of "Configurar mando" (testing, asking, swapping, saving), without SDL or a window |
 | `keymap` | The keyboard's layout (what each key does, the defaults, what is saved) |
 | `save` | Cartridge saves: loading, writing during play, the one-time backup |
+| `quit` | The signals that ask the player to end (Linux) |
 | `guide` | The guided console start for testers |
 
 ## License
