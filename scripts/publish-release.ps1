@@ -44,8 +44,10 @@
 .PARAMETER ArtifactsDir
     A folder holding Overlan-Setup.exe, overlan-server-linux-x86_64.tar.gz,
     overlan-server-linux-aarch64.tar.gz and overlan-linux-x86_64.tar.gz to use instead of waiting for CI (dry
-    runs, and recovery after a CI failure: the tag is still made and
-    pushed, and the installer must report the released version).
+    runs, or a release when CI cannot build: the tag is still made and
+    pushed, and the installer must report the released version). It cannot
+    finish a release whose tag is already pushed; that needs -Resume, or
+    the next version number.
 
 .PARAMETER Resume
     Finish a release whose tag is already pushed, after its Build workflow
@@ -294,7 +296,7 @@ if ($ArtifactsDir) {
     try {
         Run gh run watch $runId --exit-status | Out-Host
     } catch {
-        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). If it failed for a reason outside the code (a network timeout), run it again (gh run rerun $runId --failed) and finish with -Resume. Only if the build failed, fix the problem on $ReleaseBranch and remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag`n$_"
+        throw "The Build workflow failed or could not be watched. Check run $runId first (gh run view $runId). If it failed for a reason outside the code (a network timeout), run it again (gh run rerun $runId --failed) and finish with -Resume. Only if the build failed, remove the tag with: git push origin :refs/tags/$Tag; git tag -d $Tag, then fix the problem on $ReleaseBranch and release the next version number ($Version is already used there)`n$_"
     }
     Say 'Downloading the build artifacts'
     $download = Join-Path $OutDir 'artifacts'

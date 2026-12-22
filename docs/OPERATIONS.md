@@ -194,9 +194,14 @@ afterwards), notes, a signed and verified `latest.json` over placeholder
 files (or real ones with `-ArtifactsDir`), and prints what it would release.
 Nothing is committed, tagged, pushed or released.
 
-If the Build workflow fails, the tag is already pushed; the script says how to
-delete it (`git push origin :refs/tags/vX.Y.Z; git tag -d vX.Y.Z`), then fix
-main and run it again.
+If the Build workflow fails, the version commit and the tag are already pushed:
+
+- **For a reason outside the code** (a network timeout): run it again with
+  `gh run rerun <id> --failed` and finish with the same command plus `-Resume`.
+- **Because of the code:** delete the tag
+  (`git push origin :refs/tags/vX.Y.Z; git tag -d vX.Y.Z`), fix main and release
+  the **next** version number. The script refuses the same one, which main
+  already carries.
 
 ### Server
 
