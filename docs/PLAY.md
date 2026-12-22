@@ -828,7 +828,8 @@ detected) and the optional click; a d-pad for its four directions, hats and
 buttons alike. What another control already used is swapped with it (a short
 line says so). Pads nobody mapped are mapped from scratch the same way.
 Restablecer goes back to the defaults of that device, Cancelar throws the
-changes away and Guardar keeps them: a controller's per model in the player's
+changes away and Guardar keeps them: a controller's per model (two alike
+change together on the screen) in the player's
 settings (`pad_mappings`, SDL mapping strings, applied at every start), the
 keyboard's as `key_bindings` (action name to key names, empty while it is the
 default layout; the controls page of the menu shows the current keys). F11,
