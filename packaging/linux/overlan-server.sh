@@ -5,7 +5,7 @@
 #                                         (run it again without --name to update the binary)
 #   overlan-server.sh status                # also tells how many diagnostic reports are kept
 #   overlan-server.sh owner-code            # new owner code (only before the owner joined)
-#   overlan-server.sh set-address [--port P] [--ip IP]
+#   overlan-server.sh set-address [--ip IP] [--port P [--announced]]
 #   overlan-server.sh backup FILE           # copy of the network state (keep it secret)
 #   overlan-server.sh update                # install the latest public release
 #   overlan-server.sh uninstall [--purge]
@@ -74,13 +74,27 @@ open_firewall() {
     fi
 }
 
+# Members only try the address they know, and the notice of a new one reaches
+# them through this server: moving the port before that leaves them all out.
+check_port_change() {
+    old_port=$(current_port)
+    if [ "$ANNOUNCED" -eq 1 ] || [ -z "$old_port" ] || [ "$old_port" = "$PORT" ]; then
+        return 0
+    fi
+    members=$(as_user "$BIN" status --data-dir "$DATA" | sed -n 's/.*"members": *\([0-9]*\).*/\1/p')
+    [ "$members" != 0 ] || return 0
+    die "members still connect to port $old_port and would lose the server. First announce the address with port $PORT from the owner's app (Owner tools, Server address), then run this again with --announced"
+}
+
 parse_address_args() {
     PORT=""
     IP=""
+    ANNOUNCED=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --port) PORT=$2; shift 2 ;;
             --ip) IP=$2; shift 2 ;;
+            --announced) ANNOUNCED=1; shift ;;
             *) die "unknown option: $1" ;;
         esac
     done
@@ -112,12 +126,14 @@ cmd_install() {
     PORT=""
     IP=""
     RESTORE=""
+    ANNOUNCED=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --name) NAME=$2; shift 2 ;;
             --port) PORT=$2; shift 2 ;;
             --ip) IP=$2; shift 2 ;;
             --restore) RESTORE=$2; shift 2 ;;
+            --announced) ANNOUNCED=1; shift ;;
             *) die "unknown option: $1" ;;
         esac
     done
@@ -140,6 +156,9 @@ cmd_install() {
     fi
 
     [ -z "$RESTORE" ] || [ -f "$RESTORE" ] || die "no such file: $RESTORE"
+    if [ -z "$RESTORE" ] && [ -f "$STATE" ]; then
+        check_port_change
+    fi
 
     # Everything that can be prepared or checked happens while the old server
     # still runs; after the stop, files only change places.
@@ -254,6 +273,7 @@ cmd_set_address() {
             die "this VPS only sees its private address $IP; pass --ip with the public IP"
         fi
     fi
+    check_port_change
     with_server_stopped apply_address
     open_firewall "$PORT"
 }

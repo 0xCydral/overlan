@@ -156,6 +156,17 @@ run set-address --ip 198.51.100.7
 succeeds; running
 grep -q "endpoint=198.51.100.7:443" "$T/data/state.json" || fail "invites keep the old address"
 
+vps "set-address moving the port of a live network" 3
+run set-address --ip 203.0.113.5 --port 8443
+refuses; unchanged; never_stopped; says "--announced"
+
+vps "set-address moving an announced port" 3
+run set-address --ip 203.0.113.5 --port 8443 --announced
+succeeds; running
+grep -q ":8443$" "$T/active" || fail "not listening on the new port"
+grep -q -e "--no-reports" "$T/active" || fail "lost OVERLAN_ARGS"
+grep -q "endpoint=203.0.113.5:8443" "$T/data/state.json" || fail "invites keep the old port"
+
 vps "set-address moving the port of an empty network" 0
 run set-address --ip 203.0.113.5 --port 8443
 succeeds; running
@@ -185,6 +196,10 @@ vps "update to a server that does not start" 3
 fake_server "$T/release/overlan-server" cannot-start
 run install
 refuses; unchanged
+
+vps "install moving the port of a live network" 3
+run install --port 8443
+refuses; unchanged; never_stopped; says "--announced"
 
 # ---- restore
 

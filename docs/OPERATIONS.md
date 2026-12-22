@@ -49,7 +49,7 @@ Other commands:
 |---|---|
 | `overlan-server.sh status` | Service state and a JSON summary of the network |
 | `overlan-server.sh owner-code` | A new owner code, while no owner has joined yet |
-| `overlan-server.sh set-address [--ip IP] [--port P]` | Change the address written into new invites |
+| `overlan-server.sh set-address [--ip IP] [--port P]` | Change the address written into new invites. `--port` also moves the port the server listens on: see [Change the port](#change-the-port) first |
 | `overlan-server.sh backup FILE` | Copy of the network state (contains the server's private key) |
 | `overlan-server.sh update` | Install the latest public release (checksum verified; keeps the network) |
 | `overlan-server.sh uninstall [--purge]` | Remove the server (`--purge` also deletes the network) |
@@ -288,6 +288,23 @@ Things to know:
   running at step 3. If the old VPS disappeared first, restore the backup on
   the new one and send every member a new invite (they choose *Leave network*
   in Settings and join again).
+
+### Change the port
+
+The server listens on one port, and members only try the one they know, so the
+order matters here too:
+
+1. **Announce** `SAME_IP:NEW_PORT` from the owner's app (Owner tools →
+   *Server address*). Online members, the owner included, switch to the new
+   port and wait there.
+2. **Move the server** at once:
+   `./overlan-server.sh set-address --ip SAME_IP --port NEW_PORT --announced`,
+   and open the new port (UDP and TCP, plus the next one up on UDP) in the
+   provider's firewall panel. Everyone is back within a minute or so.
+
+Members who were offline during the announcement keep trying the old port and
+need a new invite. Without `--announced` the script refuses to move the port
+of a network that has members.
 
 ## 8. Troubleshooting
 
