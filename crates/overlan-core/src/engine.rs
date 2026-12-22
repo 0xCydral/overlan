@@ -126,6 +126,10 @@ const CONNECT_RETRY: Duration = Duration::from_secs(30);
 /// This recovers when the other side kept a stale session, for example
 /// after this device restarted.
 const FALLBACK_INITIATE_AFTER: Duration = Duration::from_millis(2500);
+/// The member with the lower node id accepts the other side's handshake
+/// although its own is pending once it went this long without a session:
+/// the other side may refuse its stamps (its clock was set back).
+const YIELD_AFTER: Duration = Duration::from_secs(5);
 const PEER_QUEUE: usize = 16;
 
 // Path choice (see `routing`).
@@ -2602,6 +2606,15 @@ impl Engine {
             .is_some_and(|last| hello.stamp <= *last)
         {
             debug!(%node, "ignoring a replayed peer handshake");
+            // Or the peer restarted after its clock was set back. When
+            // nothing arrives on the session it is gone on that side: a
+            // handshake from here, whose stamp the peer accepts, renews it.
+            if let Some(peer) = self.peers.get_mut(&node)
+                && peer.session.is_some()
+                && now.saturating_duration_since(peer.last_rx.max(peer.session_since)) >= STALE_AFTER
+            {
+                peer.renew = true;
+            }
             return;
         }
         // Tie-break when both sides initiate: the lower id's handshake wins.
@@ -2610,7 +2623,13 @@ impl Engine {
         // two different sessions.
         let my_node = self.me.as_ref().map(|m| m.node_id);
         let preferred = my_node.is_some_and(|me| me < node);
+        let yields = preferred
+            && peer.session.is_none()
+            && peer
+                .waiting_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= YIELD_AFTER);
         if preferred
+            && !yields
             && (peer.handshake.is_some()
                 || (peer.session.is_some()
                     && now.saturating_duration_since(peer.session_since) < FALLBACK_INITIATE_AFTER))
@@ -2622,8 +2641,10 @@ impl Engine {
             return;
         };
         self.peer_stamps.insert(node, hello.stamp);
-        // Our own pending handshake lost the tie-break.
-        if let Some(peer) = self.peers.get_mut(&node)
+        // Our own pending handshake lost the tie-break (a yielding side
+        // keeps it).
+        if !yields
+            && let Some(peer) = self.peers.get_mut(&node)
             && let Some((_, index, _)) = peer.handshake.take()
         {
             self.indices.remove(&index);
@@ -2633,18 +2654,23 @@ impl Engine {
         write_handshake_response(&mut datagram, local, sender, &noise_out);
         let session = Session::new(keys, local, sender, now);
         if let Some(peer) = self.peers.get_mut(&node)
-            && peer.session.is_some()
-            && now.saturating_duration_since(peer.last_rx) < STALE_AFTER
+            && (yields
+                || (peer.session.is_some() && now.saturating_duration_since(peer.last_rx) < STALE_AFTER))
         {
             // A rekey (or the peer starting over): keep sending on the
             // current session until the peer uses the new one, which it does
             // right after reading this answer. If the answer is lost, the
             // current session keeps working and the peer simply retries.
+            // A yielding side waits for the same proof: this device may have
+            // restarted and forgotten the peer's stamps, so the handshake
+            // may be a replay, and nobody can use a session set up by one.
             self.indices.insert(local, IndexOwner::Peer(node));
             if let Some(old) = peer.next.replace(session) {
                 self.indices.remove(&old.local_index());
             }
-            peer.waiting_since = None;
+            if !yields {
+                peer.waiting_since = None;
+            }
             self.route_peer_datagram(node, datagram, via, now);
             return;
         }
@@ -2662,6 +2688,11 @@ impl Engine {
         let Some(next) = peer.next.take() else {
             return;
         };
+        if peer.session.is_none() {
+            // The first session, set up by yielding.
+            peer.next_ping = now;
+            self.out.push_back(Output::Event(Event::PeersChanged));
+        }
         if let Some(old) = peer.session.replace(next)
             && let Some((older, _)) = peer.previous.replace((old, now + SESSION_GRACE))
         {
@@ -2707,6 +2738,13 @@ impl Engine {
         };
         // Renewing a live session (not replacing a stale one).
         let renewing = peer.session.is_some() && now.saturating_duration_since(peer.last_rx) < STALE_AFTER;
+        // Our own handshake was answered after all: the one accepted by
+        // yielding must not replace this session later.
+        if peer.session.is_none()
+            && let Some(unproven) = peer.next.take()
+        {
+            self.indices.remove(&unproven.local_index());
+        }
         if let Some(old) = peer.session.replace(session)
             && let Some((older, _)) = peer.previous.replace((old, now + SESSION_GRACE))
         {

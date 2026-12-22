@@ -181,6 +181,14 @@ wall clock (ms) and incremented per handshake, so they keep increasing across
 restarts and a captured handshake cannot be replayed to replace a live
 session.
 
+A member whose clock was set back before a restart sends stamps the others
+refuse. Two rules connect it again within seconds. A member that refuses a
+stamp while its session with that peer has been silent for 3 s starts a
+handshake itself. A lower `node_id` without a session for 5 s answers the
+other side's handshake although its own is pending; it uses that session only
+once a packet authenticated with its keys arrives, which a replayed handshake
+can never produce.
+
 Who initiates between peers:
 
 - Normally the peer with the lower `node_id`, for new sessions and rekeys.
