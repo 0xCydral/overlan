@@ -313,8 +313,16 @@ fn watch_shared(
     seat: &Seat,
     stream: TcpStream,
     again: Rejoiner,
-    window: app::Window,
+    mut window: app::Window,
 ) -> Result<()> {
+    // The app does not say which console this is; the room does. (A room
+    // that does not answer costs only what depends on it.)
+    if window.console.is_none() {
+        window.console = overlan_lobby::query(again.room)
+            .inspect_err(|error| tracing::warn!(%error, "the room does not say its console"))
+            .ok()
+            .and_then(|offer| offer.console);
+    }
     let host = SocketAddr::new(room.ip(), seat.udp_port);
     let viewer = ShareViewer::start(host, args.udp_port, stream, again)?.with_players(
         &seat.host_name,

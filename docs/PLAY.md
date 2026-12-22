@@ -763,7 +763,15 @@ logged as its format string.
 
 Each player's controls are a `Pad`: the 16 joypad buttons plus both analog
 sticks (-127..127 per axis), served to cores as `RETRO_DEVICE_ANALOG`. Keys:
-arrows also move the left stick; I/J/K/L move the right stick.
+arrows also move the left stick; I/J/K/L move the right stick. A gamepad's
+left stick also presses the d-pad on consoles whose controller has no stick
+(NES, SNES, Genesis, Game Boy, GBA, DS, the PS1 with the digital controller it
+is given, a Wii remote alone), and only there: on the N64, GameCube, PS2, PSP,
+Switch and a Wii remote with a Nunchuk or as a Classic Controller the two are
+different controls. It always moves around the menu. Each player's PC decides
+this for its own gamepads before anything is sent (a viewer asks the room which
+console it is), so every PC plays the same buttons. A viewer older than this
+still sends both, as the host cannot tell its gamepad from its arrow keys.
 
 ## Game rooms
 
@@ -828,10 +836,14 @@ detected) and the optional click; a d-pad for its four directions, hats and
 buttons alike. What another control already used is swapped with it (a short
 line says so). Pads nobody mapped are mapped from scratch the same way.
 Restablecer goes back to the defaults of that device, Cancelar throws the
-changes away and Guardar keeps them: a controller's per model in the player's
+changes away and Guardar keeps them: a controller's per model (two alike
+change together on the screen) in the player's
 settings (`pad_mappings`, SDL mapping strings, applied at every start), the
 keyboard's as `key_bindings` (action name to key names, empty while it is the
-default layout; the controls page of the menu shows the current keys). F11,
+default layout; the controls page of the menu shows the current keys). Keys go
+by their US names until they are pressed once in this run; then by what the
+player's own layout prints on them (N with a tilde on a Spanish keyboard),
+unless another key already goes by that name. F11,
 F3, F4 and Esc, and the Windows key, cannot be given to a control. Only
 buttons travel, so nothing of this touches the wire format, and the order of
 the players and seats does not change. The pad being set up does not move the

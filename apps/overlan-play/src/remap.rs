@@ -411,10 +411,28 @@ impl Remap {
             pads: self
                 .pads
                 .iter()
-                .filter(|pad| pad.mapping != pad.info.mapping)
-                .map(|pad| (pad.info.index, pad.mapping.clone()))
+                .enumerate()
+                .filter(|(_, pad)| pad.mapping != pad.info.mapping)
+                // Once per model (see `share_mapping`).
+                .filter(|(at, pad)| {
+                    !self.pads[..*at]
+                        .iter()
+                        .any(|other| other.info.guid == pad.info.guid && other.mapping != other.info.mapping)
+                })
+                .map(|(_, pad)| (pad.info.index, pad.mapping.clone()))
                 .collect(),
             keys: (self.keys != *saved_keys).then(|| self.keys.clone()),
+        }
+    }
+
+    /// Shows the buttons of this pad on every other one of its model: they
+    /// are kept by model.
+    fn share_mapping(&mut self) {
+        let Some((guid, mapping)) = self.pad().map(|pad| (pad.info.guid.clone(), pad.mapping.clone())) else {
+            return;
+        };
+        for pad in self.pads.iter_mut().filter(|pad| pad.info.guid == guid) {
+            pad.mapping.clone_from(&mapping);
         }
     }
 
@@ -517,6 +535,7 @@ impl Remap {
                 let rebound = pad.mapping.rebind(role, source);
                 let family = pad.info.family;
                 let control = asking.control;
+                self.share_mapping();
                 self.report(rebound, control, family, now);
                 self.next_step();
             }
@@ -613,6 +632,7 @@ impl Remap {
             (Before::Keys(keys), _) => self.keys = keys,
             (Before::Pad(_), None) => {}
         }
+        self.share_mapping();
     }
 
     /// Leaves one step unchanged and goes on to the next.
@@ -731,6 +751,7 @@ impl Remap {
         if let Some(pad) = self.pads.get_mut(self.device) {
             pad.mapping = pad.info.default.clone();
             pad.tested = 0;
+            self.share_mapping();
         } else {
             self.keys = KeyMap::default();
             self.keys_tested = 0;
@@ -1321,7 +1342,10 @@ mod tests {
     #[test]
     fn reset_goes_back_to_the_defaults_of_this_device_only() {
         let now = Instant::now();
-        let mut remap = Remap::new(vec![info(0, "One"), info(1, "Two")], KeyMap::default());
+        // Two models: pads of one model share their buttons.
+        let mut two = info(1, "Two");
+        two.guid = "03000000aaaa0000bbbb000000000000".to_owned();
+        let mut remap = Remap::new(vec![info(0, "One"), two], KeyMap::default());
         remap.tick(&rest(), now);
         remap.click(Part::Control(Control::East), now);
         press(&mut remap, &button(7), now);
@@ -1341,6 +1365,42 @@ mod tests {
         let changes = remap.changes(&KeyMap::default());
         assert_eq!(changes.pads.len(), 1);
         assert_eq!(changes.pads[0].0, 0);
+    }
+
+    /// The buttons are kept per model, so two pads of one model show the
+    /// same, whichever was changed.
+    #[test]
+    fn two_pads_of_one_model_change_together() {
+        let now = Instant::now();
+        let mut remap = Remap::new(vec![info(0, "Pad"), info(1, "Pad")], KeyMap::default());
+        remap.tick(&rest(), now);
+        remap.click(Part::Control(Control::East), now);
+        press(&mut remap, &button(7), now);
+        remap.choose(1);
+        remap.tick(&rest(), now);
+        assert_eq!(remap.pads[1].mapping.source(Role::East), Some(Source::Button(7)));
+        // A second change, on the other pad, keeps the first; giving one up
+        // half way takes it back from both.
+        remap.click(Part::Control(Control::North), now);
+        press(&mut remap, &button(6), now);
+        remap.click(Part::Control(Control::Dpad), now);
+        press(&mut remap, &button(9), now);
+        remap.click(Part::Cancel, now);
+        for pad in &remap.pads {
+            assert_eq!(pad.mapping.source(Role::East), Some(Source::Button(7)));
+            assert_eq!(pad.mapping.source(Role::North), Some(Source::Button(6)));
+            assert_eq!(pad.mapping.source(Role::DpadUp), Some(Source::Hat(0, 1)));
+        }
+        assert_eq!(remap.changes(&KeyMap::default()).pads.len(), 1, "kept once");
+        remap.click(Part::Reset, now);
+        assert_eq!(remap.pads[0].mapping, remap.pads[0].info.default);
+        assert_eq!(
+            remap.changes(&KeyMap::default()),
+            Changes {
+                pads: vec![],
+                keys: None
+            }
+        );
     }
 
     #[test]
