@@ -611,6 +611,121 @@ fn members_see_the_app_version_each_other_runs() {
     assert!(has(&owner.inbox(&h, &out), luis.node()));
 }
 
+/// Joins one more member and welcomes it; returns it with what it was sent.
+fn join(h: &mut Harness, owner: &Client, port: u16, name: &str) -> (Client, Vec<Outgoing>) {
+    let token = invite(h, owner, name);
+    let mut member = Client::new(port);
+    assert!(member.connect(h, name, Some(&token), None));
+    let out = member.keepalive(h);
+    (member, out)
+}
+
+/// The members a client knows after reading `inbox`, the way every released
+/// client does: a snapshot replaces its list, a change adds to it.
+fn known_members(inbox: &[ServerMessage]) -> std::collections::BTreeSet<u32> {
+    let mut known = std::collections::BTreeSet::new();
+    for message in inbox {
+        match message {
+            ServerMessage::Peers(list) => known = list.iter().map(|p| p.node_id.0).collect(),
+            ServerMessage::PeerChanged(peer) => {
+                known.insert(peer.node_id.0);
+            }
+            _ => {}
+        }
+    }
+    known
+}
+
+#[test]
+fn a_welcome_lists_every_member_of_a_large_network() {
+    let (mut h, mut owner, _) = setup_owner();
+    let members: Vec<_> = (0..249)
+        .map(|i| join(&mut h, &owner, 2000 + i, &format!("Member {i}")).0)
+        .collect();
+    // Everyone goes offline; two come back, the last ones to have joined.
+    h.advance(OFFLINE_AFTER);
+    h.tick();
+    assert_eq!(h.core.online(), 0);
+    let mut back = members;
+    for member in &mut back[247..] {
+        assert!(member.connect(&mut h, "Back", None, None));
+        member.keepalive(&mut h);
+    }
+
+    assert!(owner.connect(&mut h, "Jean", None, None));
+    let out = owner.keepalive(&mut h);
+    let inbox = owner.inbox(&h, &out);
+    assert_eq!(known_members(&inbox).len(), 250);
+    let versions: usize = inbox
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::Versions(list) => Some(list.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(versions, 250);
+    // A client drops the sessions of members missing from the snapshot, so
+    // the ones that are online must be in it.
+    let snapshot = inbox.iter().find_map(|m| match m {
+        ServerMessage::Peers(list) => Some(list),
+        _ => None,
+    });
+    let snapshot = snapshot.unwrap_or_else(|| panic!("no snapshot"));
+    for member in &back[247..] {
+        assert!(snapshot.iter().any(|p| p.node_id == member.node() && p.online));
+    }
+}
+
+#[test]
+fn a_long_chat_still_brings_its_newest_messages() {
+    let (mut h, owner, _) = setup_owner();
+    for i in 0..50 {
+        h.advance(Duration::from_secs(2));
+        owner.send(&mut h, &ClientMessage::Chat(format!("{i:02} {}", "ñ".repeat(30))));
+    }
+    let (ana, out) = join(&mut h, &owner, 1010, "Ana");
+    let inbox = ana.inbox(&h, &out);
+    let history = inbox
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::ChatHistory(list) => Some(list),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no chat history"));
+    // As many as one message holds, in order, up to the last one.
+    let numbers: Vec<u32> = history.iter().filter_map(|e| e.text[..2].parse().ok()).collect();
+    assert!(numbers.len() >= 10, "{numbers:?}");
+    assert_eq!(numbers.last(), Some(&49));
+    assert!(numbers.is_sorted_by(|a, b| a + 1 == *b), "{numbers:?}");
+}
+
+#[test]
+fn a_chat_message_nobody_can_read_does_not_hide_the_others() {
+    let (mut h, owner, _) = setup_owner();
+    owner.send(&mut h, &ClientMessage::Chat("hello".into()));
+    // Fits a client message, but not with the author and time added to it.
+    let out = owner.send(&mut h, &ClientMessage::Chat("ñ".repeat(596)));
+    assert!(out.is_empty(), "sent a message no client accepts");
+    let (ana, out) = join(&mut h, &owner, 1011, "Ana");
+    assert!(ana.inbox(&h, &out).iter().any(
+        |m| matches!(m, ServerMessage::ChatHistory(list) if list.len() == 1 && list[0].text == "hello")
+    ));
+}
+
+#[test]
+fn a_long_invite_list_still_answers_the_owner() {
+    let (mut h, owner, _) = setup_owner();
+    for i in 0..120 {
+        invite(&mut h, &owner, &format!("friend {i}"));
+    }
+    let AdminResponse::Invites(list) = owner.admin(&mut h, AdminRequest::ListInvites) else {
+        panic!("no list");
+    };
+    // The newest ones, as many as fit.
+    assert!(list.len() >= 40, "{}", list.len());
+    assert_eq!(list.last().map(|i| i.label.as_str()), Some("friend 119"));
+}
+
 // ------------------------------------------------------------------ reports
 
 mod reports {

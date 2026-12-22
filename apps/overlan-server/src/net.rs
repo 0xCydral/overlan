@@ -284,7 +284,11 @@ async fn serve_tcp(stream: TcpStream, id: u64, peer: SocketAddr, events: mpsc::S
         let mut frame = Vec::with_capacity(MAX_DATAGRAM_LEN + 2);
         while let Some(datagram) = rx.recv().await {
             frame.clear();
-            if encode_frame(&mut frame, &datagram).is_err() || writer.write_all(&frame).await.is_err() {
+            // One that cannot be framed is lost, like an oversized UDP one.
+            if encode_frame(&mut frame, &datagram).is_err() {
+                continue;
+            }
+            if writer.write_all(&frame).await.is_err() {
                 break;
             }
         }

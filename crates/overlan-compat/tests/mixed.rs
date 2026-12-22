@@ -965,3 +965,21 @@ fn an_update_mid_game_resumes_within_seconds() {
         },
     );
 }
+
+/// More members than fit one message: a member of either version still
+/// learns about all of them from the current server's welcome.
+#[test]
+fn a_new_member_of_either_version_sees_a_large_network() {
+    for version in [Version::V013, Version::Current] {
+        let mut net = Net::with_server(300, Version::Current);
+        for i in 0..30 {
+            net.join_as(
+                &format!("Member {i}"),
+                NatKind::Easy,
+                [198, 51, 100, 10 + i],
+                version,
+            );
+        }
+        assert_eq!(net.hosts[29].engine.sim_paths().len(), 29, "{version}");
+    }
+}

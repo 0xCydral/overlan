@@ -6,13 +6,17 @@ use std::time::{Duration, Instant};
 use overlan_crypto::session::random_index;
 use overlan_crypto::sign::OwnerKey;
 use overlan_crypto::token::Token;
-use overlan_crypto::{Initiator, StaticKey};
-use overlan_proto::Datagram;
+use overlan_crypto::{Initiator, Session, StaticKey};
+use overlan_proto::control::{ClientMessage, ServerMessage};
 use overlan_proto::datagram::write_handshake_init;
+#[cfg(target_os = "linux")]
+use overlan_proto::datagram::write_relay;
 use overlan_proto::handshake::{ClientHello, ServerHello};
 use overlan_proto::ipv4::Ipv4Net;
+use overlan_proto::payload::{KIND_CONTROL, Payload};
 use overlan_proto::tcp::{FrameDecoder, encode_frame};
 use overlan_proto::types::Role;
+use overlan_proto::{Datagram, NodeId};
 use overlan_server::net::{self, ListenConfig};
 use overlan_server::{ServerCore, State, StateStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,6 +33,11 @@ struct Running {
 }
 
 async fn start(tcp: bool) -> Running {
+    start_with(tcp, &[]).await
+}
+
+/// Starts a server that already has `members` (ids from 1, in order).
+async fn start_with(tcp: bool, members: &[(&str, &StaticKey)]) -> Running {
     let dir = std::env::temp_dir().join(format!(
         "overlan-net-test-{}-{}",
         std::process::id(),
@@ -42,7 +51,11 @@ async fn start(tcp: bool) -> Running {
         .unwrap_or_else(|e| panic!("{e}"));
     let addr = probe.local_addr().unwrap_or_else(|e| panic!("{e}"));
     drop(probe);
-    let state = State::create("Test", net, vec![addr], bootstrap.hash()).unwrap_or_else(|e| panic!("{e}"));
+    let mut state =
+        State::create("Test", net, vec![addr], bootstrap.hash()).unwrap_or_else(|e| panic!("{e}"));
+    for (name, key) in members {
+        state.add_member(name, key.public().0, Role::Member, 0);
+    }
     let server_key = state.server_key().public();
     let store = StateStore::new(&dir);
     let core = ServerCore::new(state, Instant::now());
@@ -67,7 +80,12 @@ async fn start(tcp: bool) -> Running {
 }
 
 impl Running {
-    async fn stop(mut self) {
+    async fn stop(self) {
+        self.stop_and(|_| {}).await;
+    }
+
+    /// Stops the server and checks the state it saved.
+    async fn stop_and(mut self, check: impl FnOnce(State)) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -76,10 +94,8 @@ impl Running {
             matches!(result, Ok(Ok(Ok(())))),
             "server did not shut down cleanly: {result:?}"
         );
-        assert!(
-            StateStore::new(&self.dir).load().is_ok(),
-            "state must be persisted on shutdown"
-        );
+        let state = StateStore::new(&self.dir).load();
+        check(state.unwrap_or_else(|e| panic!("state must be persisted on shutdown: {e}")));
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -188,4 +204,143 @@ async fn connect(addr: SocketAddr) -> TcpStream {
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     }
+}
+
+/// A handshake of a registered member, and what completes it.
+fn member_init(
+    server: &Running,
+    key: &StaticKey,
+    name: &str,
+) -> (Initiator, Vec<u8>, overlan_proto::SessionIndex) {
+    let hello = ClientHello {
+        protocol: 1,
+        app_version: "test".into(),
+        device_name: name.into(),
+        join_token: None,
+        owner_key: None,
+        fresh: true,
+    };
+    let mut noise = Vec::new();
+    let initiator = Initiator::start(key, &server.server_key, &hello.encode(), &mut noise)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let index = random_index();
+    let mut datagram = Vec::new();
+    write_handshake_init(&mut datagram, index, &noise);
+    (initiator, datagram, index)
+}
+
+/// A member connected over TCP.
+struct TcpMember {
+    stream: TcpStream,
+    decoder: FrameDecoder,
+    session: Session,
+}
+
+impl TcpMember {
+    async fn connect(server: &Running, key: &StaticKey) -> Self {
+        let mut stream = connect(server.addr).await;
+        let (initiator, datagram, index) = member_init(server, key, "Ana");
+        write_frame(&mut stream, &datagram).await;
+        let mut decoder = FrameDecoder::new();
+        let response = read_frame(&mut stream, &mut decoder)
+            .await
+            .unwrap_or_else(|| panic!("no answer to the handshake"));
+        let Ok(Datagram::HandshakeResponse { sender, noise, .. }) = Datagram::parse(&response) else {
+            panic!("expected a handshake response");
+        };
+        let (_, keys) = initiator.finish(noise).unwrap_or_else(|e| panic!("{e}"));
+        let session = Session::new(keys, index, sender, Instant::now());
+        Self {
+            stream,
+            decoder,
+            session,
+        }
+    }
+
+    async fn send(&mut self, message: &ClientMessage) {
+        let mut plaintext = vec![KIND_CONTROL];
+        plaintext.extend_from_slice(&message.encode());
+        let mut datagram = Vec::new();
+        self.session
+            .encrypt(&plaintext, Instant::now(), &mut datagram)
+            .unwrap_or_else(|e| panic!("{e}"));
+        write_frame(&mut self.stream, &datagram).await;
+    }
+
+    /// The next control message this client can read; `None` once the server
+    /// closed the connection.
+    async fn next(&mut self) -> Option<ServerMessage> {
+        loop {
+            let frame = read_frame(&mut self.stream, &mut self.decoder).await?;
+            let Ok(Datagram::Transport {
+                counter, ciphertext, ..
+            }) = Datagram::parse(&frame)
+            else {
+                continue;
+            };
+            let mut buf = vec![0u8; ciphertext.len()];
+            let len = self
+                .session
+                .decrypt(counter, ciphertext, Instant::now(), &mut buf)
+                .unwrap_or_else(|e| panic!("{e}"));
+            if let Ok(Payload::Control(bytes)) = Payload::parse(&buf[..len])
+                && let Ok(message) = ServerMessage::decode(bytes)
+            {
+                return Some(message);
+            }
+        }
+    }
+}
+
+async fn write_frame(stream: &mut TcpStream, datagram: &[u8]) {
+    let mut frame = Vec::new();
+    encode_frame(&mut frame, datagram).unwrap_or_else(|e| panic!("{e}"));
+    stream.write_all(&frame).await.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The next frame, or `None` when the server closed the connection.
+async fn read_frame(stream: &mut TcpStream, decoder: &mut FrameDecoder) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        if let Some(frame) = decoder.next_frame().unwrap_or_else(|e| panic!("{e}")) {
+            return Some(frame);
+        }
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("the server sends nothing"))
+            .unwrap_or(0);
+        if n == 0 {
+            return None;
+        }
+        decoder.extend(&buf[..n]);
+    }
+}
+
+#[tokio::test]
+async fn a_long_chat_does_not_disconnect_members_on_tcp() {
+    let key = StaticKey::generate();
+    let server = start_with(true, &[("Ana", &key)]).await;
+    let mut ana = TcpMember::connect(&server, &key).await;
+    for i in 0..5 {
+        ana.send(&ClientMessage::Chat(format!("{i} {}", "x".repeat(700))))
+            .await;
+    }
+    ana.send(&ClientMessage::Ping(1)).await;
+    while ana.next().await.unwrap_or_else(|| panic!("closed")) != ServerMessage::Pong(1) {}
+    drop(ana);
+
+    // The app starts again: the welcome brings the chat.
+    let mut ana = TcpMember::connect(&server, &key).await;
+    ana.send(&ClientMessage::Ping(2)).await;
+    let mut history = Vec::new();
+    loop {
+        match ana.next().await {
+            Some(ServerMessage::Pong(2)) => break,
+            Some(ServerMessage::ChatHistory(list)) => history = list,
+            Some(_) => {}
+            None => panic!("the server closed the connection after its welcome"),
+        }
+    }
+    assert!(history.last().is_some_and(|e| e.text.starts_with("4 ")));
+    server.stop().await;
 }
