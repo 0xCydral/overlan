@@ -425,7 +425,7 @@ mod session {
     use anyhow::{Context, Result, bail};
 
     use super::super::backend::{Kind, Vendor};
-    use super::super::native::{HardwareEncoder, deferred, load_system_library, output_len};
+    use super::super::native::{HardwareEncoder, deferred, load_system_library, output_len, wait_for};
     use super::super::slots::Step;
     use super::super::{gpu, h264, yuv};
     use super::{
@@ -889,7 +889,8 @@ mod session {
             // wait) means the runtime goes on using the picture's
             // structures, so the encoder is given up on and closed.
             // SAFETY: a live session and a sync point it just gave.
-            let status = unsafe { (api.sync)(open.session, sync, 2000) };
+            let wait = u32::try_from(wait_for(number).as_millis()).unwrap_or(u32::MAX);
+            let status = unsafe { (api.sync)(open.session, sync, wait) };
             if status != 0 {
                 return Err(failed(status, "the Intel encoder did not finish the picture"));
             }

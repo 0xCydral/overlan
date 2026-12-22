@@ -22,6 +22,11 @@ pub(super) const WAIT: std::time::Duration = std::time::Duration::from_millis(25
 /// ones).
 pub(super) const FIRST_PICTURES: u64 = 3;
 
+/// How long to wait for picture `number` (from 0).
+pub(super) fn wait_for(number: u64) -> std::time::Duration {
+    if number < FIRST_PICTURES { FIRST_WAIT } else { WAIT }
+}
+
 /// A hardware H.264 encoder at one picture size.
 pub(super) trait HardwareEncoder {
     fn kind(&self) -> Kind;
@@ -157,5 +162,13 @@ mod tests {
         assert_eq!(output_len(false, MAX_PICTURE_BYTES + 1, None), None, "absurd");
         assert_eq!(output_len(false, MAX_PICTURE_BYTES, None), Some(16 << 20));
         assert_eq!(output_len(false, 1001, Some(1000)), None, "past the buffer");
+    }
+
+    #[test]
+    fn only_the_first_pictures_may_take_long() {
+        assert_eq!(wait_for(0), FIRST_WAIT);
+        assert_eq!(wait_for(FIRST_PICTURES - 1), FIRST_WAIT);
+        assert_eq!(wait_for(FIRST_PICTURES), WAIT);
+        assert_eq!(wait_for(100_000), WAIT);
     }
 }
