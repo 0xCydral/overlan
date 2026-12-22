@@ -415,9 +415,16 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   Install/Remove, the games folder and the credits.
 - **Archives.** `.zip` and `.7z` files are looked into (their index only)
   and listed with the game they hold; the first time one is played it is
-  unpacked into `<data>/games/<name>-<id>/` (a marker file says it
-  finished), and the game starts from there. A friend's copy is matched by
-  the size of the game inside, then unpacked and fingerprinted.
+  unpacked into `<data>/games/<name>-<id>/`, and the game starts from there
+  and keeps its saves there. A marker file says the unpacking finished and
+  names the folder that holds the game: the id comes from the archive's path,
+  size and date, so an archive that was moved, renamed or copied gets a new
+  one, and the folder that already holds the same game (same size and CRC-32)
+  is used again, saves included. With several, the archive's own folder wins
+  when it has saves, else the one saved last; no folder is ever deleted for
+  it. Files named to leave the folder (`..`, a drive) are not unpacked. A
+  friend's copy is matched by the size of the game inside, then unpacked and
+  fingerprinted.
 - **Create game** starts the player with `--host` and announces the room as
   this member "hosting" the game on port 7312 (the existing presence; no
   protocol change). The announcement is withdrawn when the player closes (or,
@@ -571,7 +578,10 @@ last says the unpacking finished).
 `title.keys`) and its system software (the firmware, a `.zip` of NCAs),
 both dumped from the user's own Switch. "Set up Switch" (game page,
 Settings > Consoles) looks for them in the games folder and asks with a
-file dialog only for what it does not find. Before installing anything it
+file dialog only for what it does not find. Of several `prod.keys` there it
+takes the one that opens the newest files, and what it finds there never
+replaces newer keys or firmware already in place (a file the user picks or
+drops always does). Before installing anything it
 reads every firmware NCA header (AES-XTS, the `header_key`) and refuses a
 firmware that needs a newer key generation than the keys have, saying
 which: Ryubing itself would only fail later with "Unable to decrypt NCA
@@ -612,9 +622,9 @@ DLCs the game's plus `0x1000` and up. Updates and DLCs are taken out of the
 games and joined to theirs; with no keys yet, the title id in the file name
 (`[0100152000023001]`) is enough to keep them out. The version comes from
 the meta NCA's `.cnmt` and, as the game shows it, from `control.nacp`. What
-a file is stays known until its size or time changes, so a new scan reads
-only new files. An update or DLC inside a `.zip`/`.7z` is not used (Ryubing
-needs the file).
+a file is stays known until its size or time, or the user's keys, change, so
+a new scan reads only new files. An update or DLC inside a `.zip`/`.7z` is not
+used (Ryubing needs the file); one packed with its game does not hide it.
 
 Ryubing, started with a game, loads what `games/<id>/updates.json` and
 `dlc.json` in its folder say (the files its own manager writes); its own
@@ -623,7 +633,8 @@ shows. Before every start Overlan writes both: the newest update (when it is
 newer than the game file) and every DLC the user did not switch off on the
 game's page (`disabled_dlc` in `play-settings.json`). A DLC that needs
 newer keys than those in place stays off; an update that does stops the
-start with a message.
+start with a message, even next to an older one that would open (its version
+cannot be read without those keys, so it is known by its key generation).
 
 A shared Switch room tells friends the host's version and DLCs
 (`Offer::content`, an optional field older players skip). A friend joining with

@@ -32,7 +32,7 @@ rfd = "0.17.2"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 sha2.workspace = true
 # Games kept in .7z archives (extracted once before playing).
-sevenz-rust2 = { version = "0.20", default-features = false, features = ["util"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["util"] }
 # Cover art: decoded once, scaled and turned into a blurred backdrop.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Switch: reads the (AES-XTS encrypted) headers of game and firmware files
@@ -50,6 +50,8 @@ tar = "0.4"
 [dev-dependencies]
 # The snapshot tests lay out and draw the views without a window.
 iced_runtime = "0.14"
+# Builds the .7z files the archive tests unpack.
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress", "util"] }
 
 [build-dependencies]
 # Embeds the icon and the version information (Windows).

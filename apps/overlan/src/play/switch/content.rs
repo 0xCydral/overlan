@@ -211,36 +211,40 @@ struct Reader {
     keys: Keys,
     titles: Keys,
     header_key: [u8; 32],
+    /// Which keys these are, to read files again when they change.
+    stamp: keys::Stamp,
 }
 
 impl Reader {
     fn load(data: &Path) -> Option<Self> {
         let root = super::root(data);
+        let stamp = keys::stamp(&root);
         let keys = keys::load(&root)?;
         let header_key = keys.header_key()?;
         Some(Self {
             titles: keys::load_titles(&root),
             keys,
             header_key,
+            stamp,
         })
     }
 }
 
 /// What files were found to be, so a new scan reads only new or changed
-/// files: by path, with the size and time of change it had and whether keys
-/// were there to read it.
+/// files: by path, with the size and time of change it had and the keys it
+/// was read with.
 static SEEN: Mutex<Option<HashMap<PathBuf, Seen>>> = Mutex::new(None);
 
-/// A file as it was when read: size, time of change, whether keys were
-/// there, and what it was found to be.
-type Seen = (u64, SystemTime, bool, Option<Kind>);
+/// A file as it was when read: size, time of change, the keys in place (if
+/// any), and what it was found to be.
+type Seen = (u64, SystemTime, Option<keys::Stamp>, Option<Kind>);
 
 /// What `path` is (blocking: it reads the file's headers, once).
 fn kind_of(path: &Path, reader: Option<&Reader>) -> Option<Kind> {
     let stamp = fs::metadata(path)
         .ok()
         .map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
-    let keyed = reader.is_some();
+    let keyed = reader.map(|reader| reader.stamp);
     if let Some((len, modified)) = stamp {
         let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((l, m, k, kind)) = seen.as_ref().and_then(|seen| seen.get(path))
@@ -353,6 +357,15 @@ fn named(path: &Path) -> Option<Kind> {
             generation: 0,
         }
     })
+}
+
+/// Whether the file `name` is an update or a DLC, not a game, by the title id
+/// in it.
+pub(crate) fn named_extra(name: &str) -> bool {
+    matches!(
+        named(Path::new(name)),
+        Some(Kind::Update { .. } | Kind::Addons { .. })
+    )
 }
 
 /// The title id in a file name: 16 hex digits starting with `01`, on their
@@ -501,12 +514,20 @@ pub(crate) enum UpdateError {
 }
 
 /// Checks the update the game plays with against the keys in place
-/// (`newest`, their newest generation).
+/// (`newest`, their newest generation). Those keys cannot read the version of
+/// an update that needs newer ones (it stays 0), so it is not the one
+/// [`Extras::update`] gives, and stops the start all the same.
 pub(crate) fn check(extras: &Extras, newest: Option<u8>) -> Result<(), UpdateError> {
-    match extras.update() {
-        Some(update) if Some(update.generation) > newest => Err(UpdateError::KeysTooOld),
-        _ => Ok(()),
+    let unread = extras.updates.iter().filter(|update| update.version == 0);
+    if extras
+        .update()
+        .into_iter()
+        .chain(unread)
+        .any(|update| Some(update.generation) > newest)
+    {
+        return Err(UpdateError::KeysTooOld);
     }
+    Ok(())
 }
 
 /// Tells Ryubing (data folder `root`) to load the game's update and the
@@ -578,6 +599,7 @@ mod tests {
             header_key: KEY,
             titles: Keys::default(),
             keys,
+            stamp: keys::Stamp::default(),
         }
     }
 
@@ -666,6 +688,7 @@ mod tests {
             header_key: keys.header_key().unwrap_or_else(|| panic!("no header key")),
             titles: Keys::default(),
             keys,
+            stamp: keys::Stamp::default(),
         };
         for file in files.split(';') {
             let kind = read(Path::new(file), &reader);
@@ -736,7 +759,7 @@ mod tests {
         for (path, kind) in kinds {
             let meta = fs::metadata(&path).ok();
             if let Some(meta) = meta {
-                map.insert(path, (meta.len(), meta.modified()?, false, kind));
+                map.insert(path, (meta.len(), meta.modified()?, None, kind));
             }
         }
         drop(seen);
@@ -877,5 +900,50 @@ mod tests {
         );
         // A title that ends inside a letter of the name is no prefix.
         assert_eq!(without_title("\u{d1}and\u{fa}", "N"), "\u{d1}and\u{fa}");
+    }
+
+    #[test]
+    fn an_update_the_keys_cannot_read_stops_the_start() {
+        // What `read` makes of an update sealed with newer keys: its
+        // generation, from the header, and no version.
+        let unread = Update {
+            path: "v4.nsp".into(),
+            version: 0,
+            version_name: None,
+            generation: 0x12,
+        };
+        let mut extras = Extras {
+            updates: vec![unread.clone()],
+            ..extras(Path::new("games"))
+        };
+        assert_eq!(check(&extras, Some(0x11)), Err(UpdateError::KeysTooOld));
+        assert_eq!(check(&extras, Some(0x12)), Ok(()));
+        // Next to an older one that can be read, too.
+        extras.updates = self::extras(Path::new("games")).updates;
+        extras.updates.push(unread);
+        assert_eq!(check(&extras, Some(0x11)), Err(UpdateError::KeysTooOld));
+    }
+
+    #[test]
+    fn new_keys_read_the_files_again() -> io::Result<()> {
+        let dir = temp("new-keys");
+        let system = super::super::root(&dir).join("system");
+        fs::create_dir_all(&system)?;
+        let keys = |header: &[u8; 32]| {
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = 000102030405060708090a0b0c0d0e0f\n",
+                overlan_lobby::to_hex(header)
+            )
+        };
+        let file = dir.join("Kart.nsp");
+        nsp(&file, &[("p.nca", PROGRAM, GAME, 0)])?;
+        fs::write(system.join("prod.keys"), keys(&[9; 32]))?;
+        assert_eq!(kind_of(&file, Reader::load(&dir).as_ref()), None);
+        fs::write(system.join("prod.keys"), keys(&KEY) + "\n")?;
+        assert!(matches!(
+            kind_of(&file, Reader::load(&dir).as_ref()),
+            Some(Kind::Game { id: GAME, .. })
+        ));
+        fs::remove_dir_all(dir)
     }
 }

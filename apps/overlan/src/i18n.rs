@@ -418,6 +418,7 @@ catalog! {
     ImportTitlesAdded => ("Switch title.keys added.", "title.keys de Switch a\u{f1}adido."),
     ReasonNotAGame => ("not a game of a console Overlan plays", "no es un juego de una consola que Overlan juegue"),
     ReasonLooseTrack => ("a disc track: drop its .cue file with it", "es una pista de disco: arrastra tambi\u{e9}n su archivo .cue"),
+    ReasonMissingTrack => ("a track it lists is missing: drop its .bin files with it", "falta una pista de las que indica: arrastra tambi\u{e9}n sus archivos .bin"),
     ReasonArchiveNoGame => ("no game inside", "no tiene ning\u{fa}n juego dentro"),
     ReasonTitleKeysAlone => ("drop it together with prod.keys", "arr\u{e1}stralo junto con prod.keys"),
     ReasonUnreadable => ("could not be read", "no se pudo leer"),
