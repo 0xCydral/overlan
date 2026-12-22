@@ -386,8 +386,8 @@ is 1380, which fits common PPPoE and IPv6 paths without fragmentation.
 Members that announce `Hello` bit 1 probe each path (direct, relay,
 shortcut) with padded kind `0x04` payloads whose size equals an inner packet
 of 1380, 1300, 1232, 1180, 1100, 1000, 900, 750 and 576 bytes, three tries
-per size, 400 ms apart, largest first; the first size answered with `MtuAck`
-is the path's limit. A full path is re-checked every minute, a limited one
+per size, 400 ms apart, largest first; the largest size answered with
+`MtuAck`, however late, is the path's limit. A full path is re-checked every minute, a limited one
 every 30 s, and all are probed again after a network change.
 
 An inner packet over the limit of its path goes on another path that carries
