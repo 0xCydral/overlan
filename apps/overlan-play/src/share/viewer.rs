@@ -56,6 +56,15 @@ const REPORT_EVERY: Duration = Duration::from_millis(500);
 const RECEIVE_WAIT: Duration = Duration::from_millis(4);
 /// Ping assumed before it is measured.
 const DEFAULT_PING_MS: u32 = 100;
+/// Datagrams read in one go before decoding: more than the socket holds.
+const READ_AHEAD: usize = 2048;
+/// More complete pictures than this waiting for the decoder, for this long:
+/// it does not keep up. A burst after a hiccup or a late repair is as many,
+/// but a decoder that keeps up is soon through it.
+const BEHIND: usize = 15;
+const BEHIND_FOR: Duration = Duration::from_secs(1);
+/// Pictures are skipped to catch up at most this often.
+const CATCH_UP_EVERY: Duration = Duration::from_secs(5);
 /// A long-term reference mark is sent this many times, this far apart: it
 /// is the only way the host learns the viewer holds it, and it travels over
 /// UDP.
@@ -856,6 +865,9 @@ struct Receiver {
     /// A request to go on from a long-term reference: when it was last made
     /// and how many times.
     recovering: Option<(Instant, u32)>,
+    /// Since when the decoder is behind, and when it last caught up.
+    behind: Option<Instant>,
+    caught_up: Option<Instant>,
     /// The newest long-term reference mark decoded, still to be sent again.
     mark: Option<(Packet<'static>, u8, Instant)>,
     /// How late pictures arrive (see [`Delays`]).
@@ -1086,6 +1098,8 @@ impl Receiver {
             host_caps: 0,
             caps,
             recovering: None,
+            behind: None,
+            caught_up: None,
             mark: None,
             delays: Delays::default(),
             sound: Gaps::default(),
@@ -1119,7 +1133,13 @@ impl Receiver {
         let mut buffer = [0u8; 2048];
         while !stop.load(Ordering::Relaxed) {
             match self.socket.recv_from(&mut buffer) {
-                Ok((len, from)) if from.ip() == self.host.ip() => self.handle(&buffer[..len]),
+                Ok((len, from)) if from.ip() == self.host.ip() => {
+                    self.handle(&buffer[..len]);
+                    self.read_ahead(&mut buffer);
+                    let now = Instant::now();
+                    self.catch_up(now);
+                    self.decode_ready(now);
+                }
                 // Timeouts, strangers, and ports reported closed (Windows
                 // reports them here): keep going.
                 Ok(_) | Err(_) => {}
@@ -1128,6 +1148,56 @@ impl Receiver {
         }
     }
 
+    /// Reads everything that came while the last pictures were decoded, so a
+    /// decoder that does not keep up shows here and not as an ever longer
+    /// queue in the socket.
+    fn read_ahead(&mut self, buffer: &mut [u8]) {
+        // The window's thread sends on the same socket: its packets are small
+        // and the send buffer is roomy, so not waiting does not hurt them.
+        if self.socket.set_nonblocking(true).is_err() {
+            return;
+        }
+        for _ in 0..READ_AHEAD {
+            match self.socket.recv_from(buffer) {
+                Ok((len, from)) if from.ip() == self.host.ip() => self.handle(&buffer[..len]),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if let Err(error) = self.socket.set_nonblocking(false) {
+            tracing::warn!(%error, "cannot wait for packets");
+        }
+    }
+
+    /// Skips the pictures that wait when the decoder stays behind.
+    fn catch_up(&mut self, now: Instant) {
+        let ready = self.repair.ready();
+        if ready <= BEHIND {
+            self.behind = None;
+            return;
+        }
+        let since = *self.behind.get_or_insert(now);
+        if now.duration_since(since) < BEHIND_FOR
+            || self
+                .caught_up
+                .is_some_and(|t| now.duration_since(t) < CATCH_UP_EVERY)
+        {
+            return;
+        }
+        tracing::info!(ready, "pictures come faster than they are decoded: skipping");
+        self.behind = None;
+        self.caught_up = Some(now);
+        let requests = self.repair.skip();
+        if let Some(newest) = requests.recover {
+            self.ask_to_recover(newest, now);
+        }
+        if requests.key {
+            self.request_key(now);
+        }
+    }
+
+    /// Takes in one packet of the host (pictures wait for
+    /// [`Self::decode_ready`]).
     fn handle(&mut self, datagram: &[u8]) {
         let now = Instant::now();
         self.figures.bytes += datagram.len() as u64;
@@ -1163,7 +1233,6 @@ impl Receiver {
                     self.delays.add(fragment.stamp, now);
                 }
                 self.repair.push(&fragment, data, now);
-                self.decode_ready(now);
             }
             Some(Packet::Audio { seq, rate, data }) => {
                 let mut block = Vec::new();
@@ -2121,6 +2190,49 @@ mod tests {
         for rate in [0, 1, 7_999, 192_001, u32::MAX] {
             assert_eq!(hear(2, rate), (32_040, 200), "{rate} Hz");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_decoder_skips_what_piled_up() -> Result<()> {
+        let (mut receiver, _host) = receiver()?;
+        let pixels = Frame {
+            width: 16,
+            height: 16,
+            pixels: vec![0x0012_3456; 256],
+        };
+        let bitstream = exact::encode_within(&pixels, 4000, Duration::MAX).context("not encoded")?;
+        let picture = wire::Picture {
+            width: 16,
+            height: 16,
+            aspect_milli: 1000,
+        };
+        let now = Instant::now();
+        let pile_up = |receiver: &mut Receiver, numbers: std::ops::Range<u32>, now| {
+            for number in numbers {
+                for datagram in wire::fragments(number, wire::Kind::EXACT, picture, number, &bitstream, 0) {
+                    if let Some(Packet::Video { fragment, data }) = Packet::decode(&datagram) {
+                        receiver.repair.push(&fragment, data, now);
+                    }
+                }
+            }
+            receiver.catch_up(now);
+            receiver.decode_ready(now);
+            (
+                receiver.totals.decodes,
+                lock(&receiver.inbox).picture.as_ref().map(|p| p.stamp),
+            )
+        };
+        // A burst after a hiccup or a late repair is played: a decoder that
+        // keeps up is through it at once.
+        assert_eq!(pile_up(&mut receiver, 1..41, now), (40, Some(40)));
+        let later = now + Duration::from_millis(400);
+        assert_eq!(pile_up(&mut receiver, 41..46, later), (45, Some(45)));
+        // Still behind a second later: only the newest.
+        let slow = now + Duration::from_secs(5);
+        assert_eq!(pile_up(&mut receiver, 46..76, slow).0, 75);
+        let still = slow + Duration::from_millis(1100);
+        assert_eq!(pile_up(&mut receiver, 76..136, still), (76, Some(135)));
         Ok(())
     }
 }

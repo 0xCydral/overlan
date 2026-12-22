@@ -239,6 +239,9 @@ viewer waits for is asked for piece by piece too, and another key frame only if
 the copies do not come within a round trip. The last frame before the screen
 stands still has nothing after it to show a loss: its pieces are asked for once
 none came for 40 ms.
+A viewer whose decoder stays more than 15 pictures behind for a second skips
+to the newest key frame it has, or asks for a recovery or key frame, at most
+every 5 s.
 Pictures are decoded on a receiving thread and handed to the window as they
 come, and the sound goes straight from that thread into the sound queue; a lost
 Opus datagram is made up by the next one, longer bursts by Opus itself, and a lost ADPCM block by repeating

@@ -295,15 +295,7 @@ impl Repair {
                 .iter()
                 .find(|(_, p)| p.complete() && (p.key || (recovery && p.recovery)))
                 .map(|(&f, _)| f)?;
-            self.settle(start);
-            self.frames.retain(|&f, _| f >= start);
-            self.next = Some(start);
-            self.stride = if self.frames.get(&start).is_some_and(|p| p.half) {
-                2
-            } else {
-                1
-            };
-            self.overdue = None;
+            self.start_at(start);
         }
         let mut next = self.next?;
         if !self.frames.get(&next).is_some_and(Partial::complete) {
@@ -319,15 +311,7 @@ impl Repair {
                     to = key,
                     "a key frame is here: no need to wait for the pictures before it"
                 );
-                self.settle(key);
-                self.frames.retain(|&f, _| f >= key);
-                self.stride = if self.frames.get(&key).is_some_and(|p| p.half) {
-                    2
-                } else {
-                    1
-                };
-                self.overdue = None;
-                self.next = Some(key);
+                self.start_at(key);
                 next = key;
             }
         }
@@ -377,6 +361,19 @@ impl Repair {
         })
     }
 
+    /// Goes on from `frame`, which needs none before it.
+    fn start_at(&mut self, frame: u32) {
+        self.settle(frame);
+        self.frames.retain(|&f, _| f >= frame);
+        self.next = Some(frame);
+        self.stride = if self.frames.get(&frame).is_some_and(|p| p.half) {
+            2
+        } else {
+            1
+        };
+        self.overdue = None;
+    }
+
     /// What to ask the host for now. `retry` is how long to wait for a copy
     /// before asking again (about a round trip), `patience` how long a frame
     /// may be overdue before giving up on it.
@@ -412,9 +409,7 @@ impl Repair {
             );
             self.counts.given_up += 1;
             // A long break: old pictures are not worth showing, a key frame.
-            self.give_up(false);
-            requests.key = true;
-            return requests;
+            return self.give_up(false);
         }
         if self
             .overdue
@@ -422,13 +417,7 @@ impl Repair {
         {
             tracing::debug!(frame = next, "a picture stayed missing: giving up on it");
             self.counts.given_up += 1;
-            self.give_up(self.recoverable);
-            if self.resume == Resume::Recovery {
-                requests.recover = Some(newest);
-            } else {
-                requests.key = true;
-            }
-            return requests;
+            return self.give_up(self.recoverable);
         }
         for frame in (next..newest).step_by(self.stride() as usize) {
             match self.frames.get_mut(&frame) {
@@ -509,10 +498,39 @@ impl Repair {
             .is_some_and(|(_, p)| p.nacks == 1 && p.nacked.is_some_and(|t| now.duration_since(t) < retry))
     }
 
+    /// How many frames wait for the decoder alone: in line and complete.
+    pub(crate) fn ready(&self) -> usize {
+        let Some(next) = self.next else { return 0 };
+        (next..)
+            .step_by(self.stride() as usize)
+            .take_while(|frame| self.frames.get(frame).is_some_and(Partial::complete))
+            .count()
+    }
+
+    /// Skips the frames that wait: to the newest key frame here, or else to
+    /// one the host is to be asked for.
+    pub(crate) fn skip(&mut self) -> Requests {
+        let key = self
+            .frames
+            .iter()
+            .rev()
+            .find(|(_, p)| p.key && p.complete())
+            .map(|(&f, _)| f);
+        if let Some(key) = key
+            && self.next.is_some_and(|next| key > next)
+        {
+            self.start_at(key);
+            return Requests::default();
+        }
+        self.counts.given_up += 1;
+        self.give_up(self.recoverable)
+    }
+
     /// Shows nothing until the next key frame, or (`recoverable`) the next
     /// picture that refers to a long-term reference. The frames here stay
     /// until then, so their losses are counted once (see [`Self::settle`]).
-    fn give_up(&mut self, recoverable: bool) {
+    /// Returns what to ask the host for.
+    fn give_up(&mut self, recoverable: bool) -> Requests {
         self.resume = if recoverable {
             Resume::Recovery
         } else {
@@ -520,6 +538,11 @@ impl Repair {
         };
         self.next = None;
         self.overdue = None;
+        Requests {
+            key: !recoverable,
+            recover: self.newest_frame().filter(|_| recoverable),
+            ..Requests::default()
+        }
     }
 
     /// Forgets everything (the host started over).
