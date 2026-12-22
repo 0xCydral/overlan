@@ -242,7 +242,7 @@ pub(crate) fn unpack(data: &Path, archive: &Path, inside: &Inside) -> io::Result
             let (theirs, game) = (archive.with_extension("sav"), staging.join(&entry));
             let has_one = ["sav", "srm"].iter().any(|e| game.with_extension(e).exists());
             if theirs.is_file() && !has_one {
-                fs::copy(&theirs, game.with_extension("sav"))?;
+                copy_save(&theirs, &game.with_extension("sav"))?;
             }
             fs::write(staging.join(COMPLETE), name_of(&folder))?;
             fs::rename(&staging, &folder)
@@ -253,6 +253,14 @@ pub(crate) fn unpack(data: &Path, archive: &Path, inside: &Inside) -> io::Result
     }
     done?;
     Ok(folder.join(entry))
+}
+
+/// Copies a save, naming it when that fails: the player would otherwise start
+/// from nothing.
+fn copy_save(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)
+        .map(drop)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot copy the save {}: {e}", from.display())))
 }
 
 fn misplaced() -> io::Error {
@@ -770,6 +778,12 @@ mod tests {
         fs::remove_file(&game)?;
         assert_eq!(unpack(&data, &archive, &look(&archive)?)?, game);
         assert_eq!(fs::read(&save)?, b"my progress");
+        // One that cannot be copied is named: without it the player would
+        // start from nothing.
+        copy_save(&root.join("gone.sav"), &root.join("Metroid.sav")).map_or_else(
+            |error| assert!(error.to_string().contains("gone.sav"), "{error}"),
+            |()| panic!("nothing to copy"),
+        );
         // A save the archive brings is the one meant for it.
         let own = root.join("Kart.zip");
         zip_of(&own, &[("Kart.sfc", b"kart"), ("Kart.srm", b"shipped")])?;

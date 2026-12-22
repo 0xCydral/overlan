@@ -150,7 +150,8 @@ impl Choice {
 /// Looks for the copy of the room's game in `games`: for a shared Switch
 /// game, whose room names it without a fingerprint, the same size (and, when
 /// several have it, the same file name); for the rest, the same bytes
-/// (blocking: it reads the candidates).
+/// (blocking: it reads the candidates). [`Unavailable::Unpack`] when one that
+/// could be it is in an archive that cannot be unpacked.
 pub(crate) fn find_local_copy(offer: &Offer, games: &[Game], data: &Path) -> Result<Game, Unavailable> {
     let console = offer.console.as_deref().and_then(Console::from_id);
     if offer.mode == Mode::Share {
