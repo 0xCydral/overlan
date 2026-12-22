@@ -205,14 +205,20 @@ impl Handle {
     }
 }
 
-/// Starts the updater task; `dir` is the updates folder.
-pub(crate) fn spawn(setup: UpdateSetup, dir: PathBuf, events: mpsc::Sender<Event>) -> Handle {
+/// Starts the updater task; `dir` is the updates folder and `game_open` tells
+/// whether a game is open on this PC.
+pub(crate) fn spawn(
+    setup: UpdateSetup,
+    dir: PathBuf,
+    game_open: fn() -> bool,
+    events: mpsc::Sender<Event>,
+) -> Handle {
     let (commands, rx) = mpsc::channel(8);
     let files = Files::new(dir);
     if let Err(e) = files.create() {
         warn!("could not create the updates folder: {e}");
     }
-    let updater = Updater::new(setup, files, events);
+    let updater = Updater::new(setup, files, game_open, events);
     let channel = updater.channel;
     tokio::spawn(updater.run(rx));
     Handle { commands, channel }
@@ -228,6 +234,7 @@ struct Updater {
     channel: UpdateChannel,
     setup: UpdateSetup,
     files: Files,
+    game_open: fn() -> bool,
     events: mpsc::Sender<Event>,
     ready: Option<Ready>,
     offer: Option<UpdateInfo>,
@@ -235,11 +242,12 @@ struct Updater {
 }
 
 impl Updater {
-    fn new(setup: UpdateSetup, files: Files, events: mpsc::Sender<Event>) -> Self {
+    fn new(setup: UpdateSetup, files: Files, game_open: fn() -> bool, events: mpsc::Sender<Event>) -> Self {
         Self {
             setup,
             channel: files.channel(),
             files,
+            game_open,
             events,
             ready: None,
             offer: None,
@@ -251,17 +259,19 @@ impl Updater {
         self.start().await;
         let sleep = tokio::time::sleep(self.setup.first_check);
         tokio::pin!(sleep);
+        // Whether the member is waiting for the next timed check.
+        let mut asked = false;
         loop {
             tokio::select! {
                 () = &mut sleep => {
-                    let ok = self.check(None).await;
+                    let ok = self.check(None, std::mem::take(&mut asked)).await;
                     let wait = if ok { self.setup.check_every } else { self.setup.retry_after };
                     sleep.as_mut().reset(tokio::time::Instant::now() + wait);
                 }
                 command = commands.recv() => match command {
                     None => return,
                     Some(Command::Check { reply_to }) => {
-                        let ok = self.check(reply_to).await;
+                        let ok = self.check(reply_to, true).await;
                         let wait = if ok { self.setup.check_every } else { self.setup.retry_after };
                         sleep.as_mut().reset(tokio::time::Instant::now() + wait);
                     }
@@ -275,6 +285,7 @@ impl Updater {
                             self.offer = None;
                             self.ready = None;
                             self.found_at_startup = false;
+                            asked = true;
                             sleep.as_mut().reset(tokio::time::Instant::now());
                         }
                         self.send(Event::Selected { reply_to, result: result.map(|()| channel) }).await;
@@ -339,8 +350,10 @@ impl Updater {
         }
     }
 
-    /// One look at the published manifest. `true` unless the look failed.
-    async fn check(&mut self, reply_to: Option<Reply>) -> bool {
+    /// One look at the published manifest. `true` unless it has to be
+    /// repeated soon: it failed, or the download waits for a game to end
+    /// (unless the member `asked` for it).
+    async fn check(&mut self, reply_to: Option<Reply>, asked: bool) -> bool {
         let source = Arc::clone(&self.setup.source);
         let (key, current, channel) = (self.setup.public_key, self.setup.current, self.channel);
         let fetched = spawn_blocking(move || {
@@ -397,6 +410,12 @@ impl Updater {
         self.answer_check(reply_to, Ok(self.offer.clone())).await;
         if already {
             return true;
+        }
+
+        // A download fills the connection the game needs.
+        if !asked && spawn_blocking(self.game_open).await.unwrap_or(true) {
+            info!(version = %verified.version(), "a game is open; the update is downloaded later");
+            return false;
         }
 
         info!(version = %verified.version(), size = verified.size(), "downloading the update");

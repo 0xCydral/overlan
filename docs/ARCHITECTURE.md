@@ -386,7 +386,9 @@ All writes are atomic (write to temporary file, fsync, rename).
   verifies the Ed25519 signature against the key compiled into the app
   (`overlan-update`); and for a newer release downloads the installer into
   `%ProgramData%\Overlan\updates` (SYSTEM and administrators only), checking
-  the signed size and SHA-256. Hosts are limited to GitHub's.
+  the signed size and SHA-256. Hosts are limited to GitHub's. While a game is
+  open, a release found by the timer is offered but not downloaded; the service
+  looks again every 15 minutes. A check the member asked for downloads at once.
 - The service actor decides *when* to install, with a pure rule
   (`overlan_update::policy`): when the GUI sends `ApplyUpdate`; at once when
   the service starts with a verified installer already on disk; or after the

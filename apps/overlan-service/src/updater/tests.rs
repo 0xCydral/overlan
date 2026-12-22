@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ed25519_dalek::SigningKey;
 use overlan_update::{INSTALLER_NAME, encode_hex, installer_url};
@@ -160,7 +160,7 @@ impl Harness {
         let launcher = Arc::new(launcher);
         let dir = dir(name);
         let (tx, events) = mpsc::channel(32);
-        let handle = spawn(setup(&source, &launcher, first), dir.clone(), tx);
+        let handle = spawn(setup(&source, &launcher, first), dir.clone(), || false, tx);
         Self {
             source,
             launcher,
@@ -441,7 +441,12 @@ async fn an_installer_downloaded_before_a_restart_is_ready_at_once() {
     let source = FakeSource::new(Published::Offline, BODY);
     let launcher = Arc::new(FakeLauncher::default());
     let (tx, mut events) = mpsc::channel(8);
-    let handle = spawn(setup(&source, &launcher, Duration::from_secs(3600)), dir, tx);
+    let handle = spawn(
+        setup(&source, &launcher, Duration::from_secs(3600)),
+        dir,
+        || false,
+        tx,
+    );
     let Some(Event::Status(status)) = events.recv().await else {
         panic!("expected a status");
     };
@@ -513,6 +518,7 @@ async fn the_app_is_reopened_after_an_update() {
     let _handle = spawn(
         setup(&source, &launcher, Duration::from_secs(3600)),
         dir.clone(),
+        || false,
         tx,
     );
     for _ in 0..100 {
@@ -523,4 +529,50 @@ async fn the_app_is_reopened_after_an_update() {
     }
     assert_eq!(launcher.opened.load(Ordering::SeqCst), 1);
     assert!(!dir.join("relaunch-gui").exists(), "the marker is consumed");
+}
+
+#[tokio::test]
+async fn a_timed_check_does_not_download_during_a_game() {
+    static GAME: AtomicBool = AtomicBool::new(true);
+    let source = FakeSource::new(Published::Manifest(release(NEXT, BODY, &key())), BODY);
+    let launcher = Arc::new(FakeLauncher::default());
+    let (tx, mut events) = mpsc::channel(32);
+    let mut setup = setup(&source, &launcher, Duration::from_millis(10));
+    setup.retry_after = Duration::from_millis(50);
+    let _handle = spawn(setup, dir("game"), || GAME.load(Ordering::SeqCst), tx);
+    // The release is offered, twice, and still not downloaded.
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(Event::Status(status))) => assert_eq!(status.update, Some(offered("0.2.0", false))),
+            other => panic!("expected an offer, got {other:?}"),
+        }
+    }
+    assert_eq!(source.downloads.load(Ordering::SeqCst), 0);
+    // The game ends: the next look downloads it.
+    GAME.store(false, Ordering::SeqCst);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(Event::Status(status))) if status.update == Some(offered("0.2.0", true)) => break,
+            Ok(Some(_)) => {}
+            other => panic!("the update was not downloaded: {other:?}"),
+        }
+    }
+    assert_eq!(source.downloads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_check_the_member_asked_for_downloads_during_a_game() {
+    let source = FakeSource::new(Published::Manifest(release(NEXT, BODY, &key())), BODY);
+    let launcher = Arc::new(FakeLauncher::default());
+    let (tx, mut events) = mpsc::channel(32);
+    let setup = setup(&source, &launcher, Duration::from_secs(3600));
+    let handle = spawn(setup, dir("game-asked"), || true, tx);
+    assert!(handle.check(Some((1, 7))));
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(Event::Status(status))) if status.update == Some(offered("0.2.0", true)) => break,
+            Ok(Some(_)) => {}
+            other => panic!("the update was not downloaded: {other:?}"),
+        }
+    }
 }

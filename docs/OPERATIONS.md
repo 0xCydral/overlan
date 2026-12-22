@@ -144,7 +144,8 @@ Installed apps update themselves; members do nothing.
   looks right away.
 - A newer release is downloaded and checked in the background (signature of
   the release list, then the installer's size and SHA-256; see
-  [SECURITY.md](SECURITY.md)). The app then shows *"Overlan X is ready — Update
+  [SECURITY.md](SECURITY.md)); while a game is open the download waits, unless
+  the member asked for the check. The app then shows *"Overlan X is ready — Update
   now"*.
 - It is installed when the member presses **Update now**, or by itself when the
   service starts with a downloaded update waiting (typically after a reboot),

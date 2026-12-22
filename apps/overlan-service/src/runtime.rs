@@ -314,7 +314,7 @@ impl<P: Platform> Service<P> {
         let updater = config
             .updates
             .clone()
-            .map(|setup| updater::spawn(setup, store.dir().join("updates"), update_tx));
+            .map(|setup| updater::spawn(setup, store.dir().join("updates"), config.game_open, update_tx));
         Ok(Self {
             platform: Arc::new(platform),
             config,
