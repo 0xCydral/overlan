@@ -36,14 +36,22 @@ struct Memory {
     clock: Vec<u8>,
 }
 
+/// What the player has to hear about a save that was found and not loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    Nothing,
+    /// The core had no memory for it: only if that memory shows up later.
+    IfMemoryShows,
+    Due,
+}
+
 /// The save file of the game being played.
 #[derive(Debug)]
 pub(crate) struct SaveFile {
     path: PathBuf,
     /// The save as it was found, if there was one.
     data: Option<Vec<u8>>,
-    /// The save was found but not loaded: the player has to be told.
-    untold: bool,
+    notice: Notice,
     /// What the file at `path` holds (empty: there is none yet).
     on_disk: Memory,
     /// The memory at the last look.
@@ -78,7 +86,7 @@ impl SaveFile {
         let mut file = Self {
             path,
             data: None,
-            untold: false,
+            notice: Notice::Nothing,
             on_disk: Memory::default(),
             seen: Memory::default(),
             compared: false,
@@ -131,6 +139,7 @@ impl SaveFile {
             // Most likely this core never has a save memory. If one shows up
             // later, it did not start from this save.
             self.set_aside();
+            self.notice = Notice::IfMemoryShows;
             return;
         };
         let len = data.len().min(memory.len());
@@ -160,7 +169,7 @@ impl SaveFile {
     /// to a file of its own, and the player is told.
     fn not_loaded(&mut self) {
         self.set_aside();
-        self.untold = true;
+        self.notice = Notice::Due;
     }
 
     fn set_aside(&mut self) {
@@ -172,10 +181,12 @@ impl SaveFile {
     /// The file this session saves to, once, when the save that was found
     /// could not be loaded.
     pub(crate) fn take_notice(&mut self) -> Option<String> {
-        std::mem::take(&mut self.untold).then(|| {
-            let name = self.path.file_name().unwrap_or_default();
-            name.to_string_lossy().into_owned()
-        })
+        if self.notice != Notice::Due {
+            return None;
+        }
+        self.notice = Notice::Nothing;
+        let name = self.path.file_name().unwrap_or_default();
+        Some(name.to_string_lossy().into_owned())
     }
 
     /// Looks at the save now and then while playing, and writes it when it
@@ -255,6 +266,9 @@ impl SaveFile {
         let Some(memory) = memory else {
             return tell;
         };
+        if self.notice == Notice::IfMemoryShows {
+            self.notice = Notice::Due;
+        }
         if !self.differs(&memory) {
             self.changed = None;
             return tell;
@@ -543,6 +557,20 @@ mod tests {
         file.close(Some(holds(b"----")), None)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(fs::read(&path).unwrap_or_default(), b"mine");
+    }
+
+    #[test]
+    fn a_save_memory_that_shows_up_late_is_told() {
+        let dir = Folder::new("late");
+        let mut file = SaveFile::open(dir.put("game.srm", b"mine"));
+        file.load_into(None);
+        let start = Instant::now();
+        file.consider(start, None);
+        assert_eq!(file.take_notice(), None);
+        look(&mut file, start, 5, b"----");
+        assert_eq!(file.take_notice().as_deref(), Some("game.srm.overlan-1"));
+        look(&mut file, start, 10, b"----");
+        assert_eq!(file.take_notice(), None, "told once");
     }
 
     #[test]
