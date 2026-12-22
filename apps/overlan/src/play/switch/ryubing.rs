@@ -80,11 +80,7 @@ pub(crate) fn prepare(program: &Path, root: &Path, settings: Prepare<'_>) -> io:
     name_profiles(root, settings.name)
 }
 
-/// The command that starts `game`.
-pub(crate) fn command(program: &Path, root: &Path, game: &Path) -> Command {
-    with_arguments(program, arguments(root, game))
-}
-
+/// The command that runs Ryubing with `arguments`.
 fn with_arguments(program: &Path, arguments: Vec<OsString>) -> Command {
     let mut command = Command::new(program);
     command.args(arguments);
@@ -464,7 +460,7 @@ mod tests {
     #[test]
     fn ryubing_runs_from_its_own_folder() {
         let program = Path::new("components").join("ryujinx").join("Ryujinx.exe");
-        let command = command(&program, Path::new("root"), Path::new("Kart.nsp"));
+        let command = with_arguments(&program, arguments(Path::new("root"), Path::new("Kart.nsp")));
         assert_eq!(command.get_current_dir(), program.parent());
     }
 
