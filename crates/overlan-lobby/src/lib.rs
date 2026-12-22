@@ -69,7 +69,7 @@ pub const CAP_SCREEN: u32 = 4;
 
 /// How long a seat whose player dropped is kept for them: they get it back
 /// when they return (see [`Who`]).
-const HOLD_SEAT: Duration = Duration::from_secs(300);
+pub const HOLD_SEAT: Duration = Duration::from_secs(300);
 
 /// Longest request or answer line.
 const MAX_LINE: usize = 16 * 1024;

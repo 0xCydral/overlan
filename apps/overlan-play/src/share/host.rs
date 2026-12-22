@@ -10,7 +10,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{CAP_REJOIN, FrameRate, Heard, Listener, Member, NO_PORT, Notice, Room};
+use overlan_lobby::{CAP_REJOIN, FrameRate, HOLD_SEAT, Heard, Listener, Member, NO_PORT, Notice, Room};
 
 use super::adpcm;
 use super::encoder::{Request, VideoEncoder};
@@ -45,6 +45,9 @@ const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// How often the host measures each viewer's ping.
 const PING_EVERY: Duration = Duration::from_secs(1);
+/// A viewer asks for a missing picture at most this many times: what it may be
+/// sent again in a second is never less than that.
+const RESEND_TRIES: usize = 4;
 /// A viewer's report older than this no longer counts.
 const REPORT_FRESH: Duration = Duration::from_secs(3);
 /// The lighter stream's bitrate scale at most.
@@ -103,6 +106,8 @@ struct Viewer {
     ping_ms: Option<u32>,
     /// Their last report: fragments lost per thousand, and when.
     loss: Option<(u16, Instant)>,
+    /// Datagrams sent to them again, and since when (counted by the second).
+    resent: (usize, Instant),
     /// When the first key frame since they sat down went out: before it
     /// they cannot show anything, and asking for it is no sign of loss.
     keyed: Option<Instant>,
@@ -157,6 +162,8 @@ pub(crate) struct ShareHost {
     /// viewer; it is not started again before `low_banned`.
     low_empty: Option<Instant>,
     low_banned: Option<Instant>,
+    /// Times it was tried and the PC could not keep up.
+    low_bans: u32,
     /// The last time viewers were reassigned to streams.
     last_balance: Option<Instant>,
     /// Pixels of the last picture (to guess what encoding costs).
@@ -167,6 +174,9 @@ pub(crate) struct ShareHost {
     /// The speed of the game the pictures come from (pictures a second; 0:
     /// not known), to send no more than a screen can show.
     source_fps: f64,
+    /// Pictures a shared program showed, and since when (see
+    /// [`ShareHost::saw_picture`]).
+    source_seen: Option<(u32, Instant)>,
     audio: adpcm::Encoder,
     audio_seq: u32,
     /// Opus sound, for the viewers that can play it (none: it was not
@@ -180,7 +190,7 @@ pub(crate) struct ShareHost {
     name: String,
     /// The controller port of each viewer that left a moment ago, for when
     /// they come back to the seat held for them (by seat number).
-    kept: Vec<(u8, Option<u8>)>,
+    kept: Vec<Left>,
     news: Vec<News>,
     figures: Figures,
     /// The same counts since the start (the advanced panel).
@@ -207,6 +217,20 @@ pub(crate) struct ShareHost {
     /// stream had over the last [`speed::REPORT_EVERY`]: what a viewer can
     /// show at most.
     stream: (u32, Instant, Option<f64>),
+}
+
+/// A viewer that left: its seat number, its controller port and when.
+type Left = (u8, Option<u8>, Instant);
+
+/// Takes the controller port kept for seat `player` out of `kept`, if its
+/// player is the one who comes back; `otherwise` when nothing is kept for them.
+fn kept_port(kept: &mut Vec<Left>, player: u8, now: Instant, otherwise: Option<u8>) -> Option<u8> {
+    // The room gives the seat to anybody once it no longer holds it.
+    kept.retain(|(.., left)| now.duration_since(*left) < HOLD_SEAT);
+    match kept.iter().position(|(seat, ..)| *seat == player) {
+        Some(at) => kept.swap_remove(at).1,
+        None => otherwise,
+    }
 }
 
 /// What the host logs every [`stats::EVERY`].
@@ -353,12 +377,14 @@ impl ShareHost {
             streams: [Stream::new(quality), Stream::new(Quality::Auto)],
             low_empty: None,
             low_banned: None,
+            low_bans: 0,
             last_balance: None,
             remotes: false,
             pixels: 0,
             frame: 0,
             shown: 0,
             source_fps: 0.0,
+            source_seen: None,
             audio: adpcm::Encoder::default(),
             audio_seq: 0,
             opus: new_opus(),
@@ -614,6 +640,20 @@ impl ShareHost {
         self.streams.iter().any(|s| s.key) && !self.viewers.is_empty()
     }
 
+    /// The shared program showed a new picture: how many come a second tells how
+    /// many of them to send (see [`thin_by`]). A core says its speed itself.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn saw_picture(&mut self, now: Instant) {
+        let (seen, since) = self.source_seen.get_or_insert((0, now));
+        let elapsed = now.duration_since(*since);
+        if elapsed >= Duration::from_secs(1) {
+            self.source_fps = f64::from(*seen) / elapsed.as_secs_f64();
+            self.source_seen = Some((1, now));
+        } else {
+            *seen += 1;
+        }
+    }
+
     /// Every viewer's controls by player number, about to be played.
     pub(crate) fn pads(&mut self) -> Vec<(u8, Pad)> {
         self.sample_pads(None)
@@ -668,10 +708,13 @@ impl ShareHost {
                 stale.left = true;
             }
             self.news.push(News::Joined(name.clone()));
-            let port = match self.kept.iter().position(|(player, _)| *player == guest.player) {
-                Some(at) => self.kept.swap_remove(at).1,
-                None => carried.unwrap_or(Some(guest.player - 1)),
-            };
+            let usual = carried.unwrap_or(Some(guest.player - 1));
+            let mut port = kept_port(&mut self.kept, guest.player, now, usual);
+            // The host may have given that controller to somebody else since.
+            let taken = |port: u8| self.viewers.iter().any(|v| !v.left && v.port == Some(port));
+            if port.is_some_and(taken) {
+                port = (1..u8::MAX).find(|&free| !taken(free));
+            }
             let rejoin = guest.caps & CAP_REJOIN != 0;
             self.viewers.push(Viewer {
                 addr: guest.udp,
@@ -686,6 +729,7 @@ impl ShareHost {
                 seen: now,
                 ping_ms: None,
                 loss: None,
+                resent: (0, now),
                 keyed: None,
                 seat,
                 opus: false,
@@ -741,13 +785,13 @@ impl ShareHost {
             true
         });
         for (player, port, name, addr) in left {
-            self.kept.retain(|(seat, _)| *seat != player);
+            self.kept.retain(|(seat, ..)| *seat != player);
             if self.viewers.iter().any(|v| v.addr == addr) {
                 // They are back in another seat: nobody to keep this one for.
                 self.room.release(player);
             } else {
                 self.room.release_held(player);
-                self.kept.push((player, port));
+                self.kept.push((player, port, now));
             }
             self.rates.forget(player);
             self.news.push(News::Left(name));
@@ -1074,11 +1118,8 @@ impl ShareHost {
                     self.totals.nacks += 1;
                     // On a full connection copies only add to the queue;
                     // the viewer skips to a key frame instead.
-                    let which = viewer.stream;
-                    let bound = matches!(viewer.binding, Some(Binding::Bound { .. }));
-                    let seat = viewer.challenge;
-                    if !self.streams[which.index()].rate.congested(now) {
-                        self.resend(which, frame, &missing, from, bound, seat);
+                    if !self.streams[viewer.stream.index()].rate.congested(now) {
+                        self.resend(index, frame, &missing, now);
                     }
                 }
                 Some(Packet::Report {
@@ -1278,13 +1319,17 @@ impl ShareHost {
         viewer.input.receive(seq, pad, stamp);
     }
 
-    /// Sends fragments of a recent frame of stream `which` again to one
-    /// viewer (`missing` empty: all of it).
+    /// Sends fragments of a recent frame again to viewer `index` (`missing`
+    /// empty: all of it), up to what its stream sent it lately every second:
+    /// a request is a few bytes, and must not cost the host more than that.
     /// Only to the seat it went out to, and raw RGB only to a viewer that
     /// confirmed its seat (`bound`).
-    fn resend(&mut self, which: Which, frame: u32, missing: &[u16], to: SocketAddr, bound: bool, seat: u64) {
-        let Some(Kept { datagrams, .. }) = self.streams[which.index()]
-            .sent
+    fn resend(&mut self, index: usize, frame: u32, missing: &[u16], now: Instant) {
+        let viewer = &mut self.viewers[index];
+        let bound = matches!(viewer.binding, Some(Binding::Bound { .. }));
+        let seat = viewer.challenge;
+        let history = &self.streams[viewer.stream.index()].sent;
+        let Some(Kept { datagrams, .. }) = history
             .iter()
             .find(|kept| kept.frame == frame && (!kept.exact || bound) && kept.seats.contains(&seat))
         else {
@@ -1295,6 +1340,19 @@ impl ShareHost {
         } else {
             missing.iter().map(|&i| usize::from(i)).collect()
         };
+        let lately: usize = history
+            .iter()
+            .filter(|kept| kept.seats.contains(&seat))
+            .map(|kept| kept.datagrams.len())
+            .sum();
+        if now.duration_since(viewer.resent.1) >= Duration::from_secs(1) {
+            viewer.resent = (0, now);
+        }
+        if viewer.resent.0 + indices.len() > lately.max(datagrams.len() * RESEND_TRIES) {
+            return;
+        }
+        viewer.resent.0 += indices.len();
+        let to = viewer.addr;
         let mut resent = 0;
         let mut bytes = 0;
         for index in indices {
@@ -1337,29 +1395,37 @@ impl ShareHost {
             | if self.remotes { wire::CAP_REMOTE } else { 0 }
     }
 
-    /// Whether a viewer's reports speak for the stream it follows: not when
-    /// it struggles while another viewer of the same stream does not, and
-    /// can move to the lighter one.
+    /// Whether a viewer's reports speak for the stream it follows. One that
+    /// struggles while another viewer of the same stream does not is moved to
+    /// the lighter one instead, if it can be; if it cannot, the stream follows
+    /// it, and the clean reports of the others must not hide its own.
     fn speaks_for_stream(&mut self, index: usize, now: Instant) -> bool {
         if super::keys_only() {
             return true;
         }
-        let me = &mut self.viewers[index];
+        let allowed = self.low_allowed(now);
         // A viewer that wants the best picture is not moved aside: the stream
         // follows its link as it would a lone viewer's.
-        if me.pref == Preference::Max {
-            return true;
-        }
-        if me.stream != Which::Main || me.caps & wire::CAP_PROFILES == 0 || !me.health.struggling(now) {
-            return true;
-        }
-        let which = me.stream;
-        let others_fine = self
+        let movable = |v: &Viewer| {
+            allowed
+                && v.stream == Which::Main
+                && v.pref != Preference::Max
+                && v.caps & wire::CAP_PROFILES != 0
+        };
+        let which = self.viewers[index].stream;
+        let struggling = self.viewers[index].health.struggling(now);
+        let stays = !movable(&self.viewers[index]);
+        let mut others = self
             .viewers
             .iter_mut()
             .enumerate()
-            .any(|(i, v)| i != index && v.stream == which && !v.health.struggling(now));
-        !others_fine
+            .filter(|(i, v)| *i != index && v.stream == which)
+            .map(|(_, v)| (v.health.struggling(now), !movable(v)));
+        if struggling {
+            stays || others.all(|(struggling, _)| struggling)
+        } else {
+            !others.any(|(struggling, stays)| struggling && stays)
+        }
     }
 
     fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
@@ -1603,17 +1669,16 @@ impl ShareHost {
         {
             return false;
         }
-        profile::affordable(self.streams[0].encode_ms(), self.low_cost_ms(), FRAME_MS)
+        self.low_fits()
     }
 
-    /// What encoding a picture of the lighter stream takes, measured or
-    /// guessed.
-    fn low_cost_ms(&self) -> f64 {
-        let low = &self.streams[1];
-        if low.encoder.is_some() && low.encode_ms() > 0.0 {
-            low.encode_ms()
-        } else {
-            profile::guess_encode_ms(self.pixels)
+    /// Whether the PC has time for the lighter stream next to the main one: by
+    /// what it takes once that is known, else whether it is worth a try.
+    fn low_fits(&self) -> bool {
+        let main = self.streams[0].encode_ms();
+        match self.streams[1].measured_ms() {
+            Some(low) => profile::affordable(main, low, FRAME_MS),
+            None => profile::worth_trying(main, profile::guess_encode_ms(self.pixels), FRAME_MS),
         }
     }
 
@@ -1628,16 +1693,15 @@ impl ShareHost {
         self.last_balance = Some(now);
         // A lighter stream the PC cannot keep up with is dropped.
         let low_in_use = self.viewers.iter().any(|v| v.stream == Which::Low);
-        if low_in_use
-            && self.streams[1].encoder.is_some()
-            && !profile::affordable(self.streams[0].encode_ms(), self.low_cost_ms(), FRAME_MS)
-        {
+        if low_in_use && self.streams[1].encoder.is_some() && !self.low_fits() {
             tracing::warn!(
                 main_ms = self.streams[0].encode_ms(),
-                low_ms = self.low_cost_ms(),
+                low_ms = self.streams[1].encode_ms(),
                 "the PC cannot encode two streams: everyone follows the main one"
             );
-            self.low_banned = Some(now + LOW_BAN);
+            // Each try that fails makes the next one wait twice as long.
+            self.low_banned = Some(now + LOW_BAN * (1 << self.low_bans.min(3)));
+            self.low_bans += 1;
             let players: Vec<u8> = self
                 .viewers
                 .iter()
@@ -1785,6 +1849,7 @@ impl ShareHost {
             sent += datagram.len() as u64;
         }
         self.figures.bytes += sent;
+        self.totals.bytes += sent;
         self.figures.audio_bytes += sent;
     }
 
@@ -1796,6 +1861,7 @@ impl ShareHost {
             count += 1;
         }
         self.figures.bytes += (datagram.len() * count) as u64;
+        self.totals.bytes += (datagram.len() * count) as u64;
     }
 
     fn broadcast(&mut self, datagram: &[u8]) {
@@ -1983,6 +2049,19 @@ mod tests {
     fn failed_exact_probes_back_off_to_four_seconds() {
         let waits: Vec<u32> = (0..6).map(exact_cooldown).collect();
         assert_eq!(waits, [30, 60, 120, 240, 240, 240]);
+    }
+
+    #[test]
+    fn a_kept_controller_is_only_for_the_player_the_seat_is_held_for() {
+        let left = Instant::now();
+        let watching = || vec![(2, None, left), (3, Some(1), left)];
+        let mut kept = watching();
+        let back = left + Duration::from_secs(60);
+        assert_eq!(kept_port(&mut kept, 2, back, Some(1)), None);
+        assert_eq!(kept_port(&mut kept, 2, back, Some(1)), Some(1), "used once");
+        // The room gives the seat to anyone now: its next player starts afresh.
+        let mut kept = watching();
+        assert_eq!(kept_port(&mut kept, 2, left + HOLD_SEAT, Some(1)), Some(1));
     }
 
     #[test]

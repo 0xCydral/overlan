@@ -246,7 +246,8 @@ Mbit/s above) times the host's quality: High 1.8x, Medium 1x, Low 0.5x and
 30 pictures a second, or Automatic, which backs off 25% when a viewer
 loses a picture (repairs not counted), when its smoothed packet loss
 passes 8% or when its packets queue up more than 40 ms twice in a row, and
-climbs 15% after 10 s without loss (0.4x to 1.8x). Viewers report loss and
+climbs 15% after 10 s of calm (0.4x to 1.8x; smoothed loss under 2% and a
+single late report are calm, a queue of 15 ms in two reports within 750 ms is not). Viewers report loss and
 queueing (from the host's send stamps) every 500 ms.
 **Repairing a loss without a key frame.** Hosts and viewers that announce the
 recover capability (hello caps bit 2; v0.14.x ones ignore it, and a host
@@ -276,12 +277,12 @@ Hardware LTR was measured on this PC's AMD encoder (CBR, N64): 2.99 Mbit/s again
 
 **Video encoders.** Whatever encodes, the stream is the same: H.264 Constrained Baseline, one slice, no B-pictures, constant bit rate with a video buffer of about 1.5 pictures, key pictures on request and every 1800 pictures, so 0.14.x viewers decode it as before. The host tries, in order, the maker's own runtime for each graphics card it finds (biggest card first): NVIDIA NVENC (`nvEncodeAPI64.dll`, P3 preset with the ultra low latency tuning), AMD AMF (`amfrt64.dll`, ultra low latency usage), Intel oneVPL / Quick Sync (`libvpl.dll`, or the driver's `libmfxhw64.dll`; fastest target usage, `AsyncDepth` 1, low power when the hardware has it), then Media Foundation's hardware encoder, then OpenH264 on the CPU. All of those runtimes come with the graphics driver and are loaded when needed: nothing of theirs is shipped or linked. NVIDIA and AMD take the picture as an NV12 Direct3D 11 texture converted on the GPU (BT.601 limited range, byte for byte what the CPU conversion gives, a test checks it), so the picture is uploaded once and never read back; Intel gets NV12 in system memory from the CPU conversion. Every encoder has to pass two test pictures (a key picture, Baseline, which OpenH264 decodes) and a long-term reference check (marks, a loss, a repair that must be as clean as the picture before the loss) before it is believed to keep references; one that fails the second goes on without them (key pictures repair). Then the usual 2 s trial (budget 12 ms a picture, never slower than the CPU by the old rule) and the watch afterwards apply to the first choice; any failure, at the start or in the middle of a share, hands over to the next encoder in the list and finally the CPU, with a key picture, without stopping the share, and a failed encoder is not tried again in that run. `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` forces one (`hardware` skips the CPU comparison, a named one uses only that encoder and the CPU if it fails). The host log and the nerd panel show the encoder in use (`encoder=`, e.g. `AMD AMF (AMD Radeon RX 7800 XT)`) and the encode time. Setting an encoder up (a few hundred milliseconds with the tests) never holds the game up: it is built on a worker thread, one at a time, while OpenH264, which starts in milliseconds, sends the first pictures; the hardware encoder takes over from a key picture once it is ready (a viewer's first picture comes sooner, not later). The same goes for a new picture size, a refused bitrate (the old encoder keeps going until the new one is ready) and the next encoder after a failure. `OVERLAN_PLAY_HW_LTR=0` still turns off the long-term references of every hardware encoder.
 
-**Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps sends one picture out of every 2 (`thin_by`): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
+**Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps sends one picture out of every 2 (`thin_by`; a core says its speed, a shared program's pictures are counted every second): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
 
 **One struggling viewer.** The host normally encodes once for everybody and
 its bit rate follows the worst viewer. When one viewer keeps losing
 pictures (pictures queuing up on the way, alone or with smoothed loss over 8% or repeated troubles: a link that is full; random loss with a flat delay does not count, a lighter stream would not lose fewer pictures and parity and repairs are for it) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
-frame; it is measured, never assumed), the host starts a second, lighter
+frame; until 30 pictures measured it, a guess only rules out what cannot fit in a whole frame), the host starts a second, lighter
 OpenH264 stream (every picture, at most 0.5x the bit rate, with a rate of its
 own that follows only the viewers on it) for the struggling viewer and the
 others keep their quality. The viewer follows without being told (both
@@ -289,7 +290,8 @@ streams share the picture numbers), returns to
 the main stream after 20 s without trouble (the hold doubles after each
 return, up to 4 minutes) and the lighter stream stops 5 s after nobody uses
 it. A PC that cannot keep up is never asked to: the lower stream is banned
-for 60 s. Viewers that did not announce the capability (v0.14.x) never move.
+for 60 s, twice as long after each failed try (8 minutes at most), and
+meanwhile the main stream follows the struggling viewer down. Viewers that did not announce the capability (v0.14.x) never move.
 
 Controller ports follow the highest seat taken (multitaps plug in when a
 third player joins). Viewers leave as soon as their seat connection
@@ -306,7 +308,10 @@ starts (older versions send none), and the room gives a returning player the
 seat kept for their token, else the one kept for their address and name, so
 friends who reach the host from one address (a shared connection, two copies
 on one PC) never take each other's seats. A viewer whose old connection the
-host has not noticed losing yet is handed its own seat again by token.
+host has not noticed losing yet is handed its own seat again by token. When
+the host gave the kept controller to somebody else meanwhile, the returning
+viewer gets the first free one; after the five minutes the seat's next player
+starts with the seat's own controller.
 
 A viewer that is not heard from for 10 s, or whose seat connection closes,
 shows "Reconnecting..." instead of "the host left" and tries to take its

@@ -632,6 +632,128 @@ fn empty_encode_retries_key_on_a_still_external_picture() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_viewer_back_from_a_drop_never_shares_a_controller() -> Result<()> {
+    let mut d = Desk::new()?;
+    d.events[0].send(Heard::Gone).map_err(io::Error::other)?;
+    d.host.poll();
+    // The host gives the absent friend's controller to the one still here.
+    d.host.move_seat(0, true);
+    let ports = |d: &Desk| -> Vec<Option<u8>> { d.host.seat_rows().iter().map(|row| row.port).collect() };
+    assert_eq!(ports(&d), [Some(1)]);
+    d.join(0, 2)?;
+    d.host.poll();
+    assert_eq!(ports(&d), [Some(2), Some(1)]);
+    Ok(())
+}
+
+#[test]
+fn a_program_faster_than_the_screen_is_thinned_out() -> Result<()> {
+    let mut d = Desk::new()?;
+    let start = Instant::now();
+    for i in 0..=130 {
+        d.host.saw_picture(start + Duration::from_micros(8_333) * i);
+    }
+    for _ in 0..120 {
+        d.host.send_media(Some((&picture(1), 1.0)), 48000.0, &[])?;
+    }
+    let sent = d.host.insight().hosting.map_or(0, |h| h.pictures);
+    assert!((55..=65).contains(&sent), "{sent} of 120 pictures sent");
+    Ok(())
+}
+
+#[test]
+fn one_viewer_cannot_ask_for_the_same_picture_without_end() -> Result<()> {
+    let mut d = Desk::new()?;
+    send(&mut d.host, picture(1))?;
+    let nack = Packet::Nack {
+        frame: 1,
+        missing: Vec::new(),
+    }
+    .encode();
+    for _ in 0..100 {
+        d.guests[0].send(&nack)?;
+    }
+    d.host.poll();
+    let resent = d.host.insight().hosting.map_or(0, |h| h.resent);
+    // The picture is two datagrams; a real viewer asks up to four times.
+    assert_eq!(resent, 8);
+    // The other viewer's repairs are its own.
+    d.guests[1].send(&nack)?;
+    d.host.poll();
+    assert_eq!(d.host.insight().hosting.map_or(0, |h| h.resent), 10);
+    Ok(())
+}
+
+#[test]
+fn the_advanced_panel_counts_pictures_and_sound() -> Result<()> {
+    let mut d = Desk::new()?;
+    d.host.send_media(Some((&picture(1), 1.0)), 48000.0, &[0; 480])?;
+    let counted = d.host.insight().hosting.map_or(0, |h| h.bytes);
+    let mut received = 0;
+    let mut buf = [0; 1500];
+    for guest in &d.guests {
+        guest.set_read_timeout(Some(Duration::from_millis(150)))?;
+        while let Ok(n) = guest.recv(&mut buf) {
+            received += n as u64;
+        }
+    }
+    assert!(
+        counted >= received,
+        "{counted} bytes counted, {received} received"
+    );
+    Ok(())
+}
+
+/// A picture of a full-size Switch share that takes `delay` to encode.
+fn hd(delay: Duration) -> Frame {
+    Frame {
+        width: 1280,
+        height: 720,
+        pixels: vec![1; 1280 * 720],
+        delay,
+    }
+}
+
+#[test]
+fn a_720p_share_tries_the_lighter_stream_and_drops_it_when_too_slow() -> Result<()> {
+    use stream::Which;
+    let mut d = Desk::new()?;
+    for guest in &d.guests {
+        let caps = wire::CAP_PROFILES;
+        guest.send(&Packet::Hello { caps }.encode())?;
+    }
+    // One link fills up, the other is fine.
+    let report = |queued_ms| Packet::Report {
+        loss_permille: 0,
+        queued_ms,
+    };
+    for _ in 0..2 {
+        d.guests[0].send(&report(60).encode())?;
+        d.guests[1].send(&report(0).encode())?;
+    }
+    d.host.poll();
+    let streams = |d: &Desk| -> Vec<Which> { d.host.viewer_qualities().iter().map(|v| v.stream).collect() };
+    let quick = hd(Duration::ZERO);
+    d.host.send_media(Some((&quick, 0.0)), 48000.0, &[])?;
+    assert_eq!(streams(&d), [Which::Low, Which::Main]);
+    // Quick enough: it stays past the first look at what it costs.
+    let until = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < until {
+        d.host.send_media(Some((&quick, 0.0)), 48000.0, &[])?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(streams(&d), [Which::Low, Which::Main]);
+    // Too slow for two: measured, and undone.
+    let slow = hd(Duration::from_millis(12));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while streams(&d) != [Which::Main, Which::Main] {
+        assert!(Instant::now() < deadline, "the lighter stream was kept");
+        d.host.send_media(Some((&slow, 0.0)), 48000.0, &[])?;
+    }
+    Ok(())
+}
+
 // A controlled scheduling comparison, not a display or WAN measurement.
 // Both runs use the same real UDP receive, input latch and sampling code.
 // The baseline calls the slow codec double directly, without any video I/O.
@@ -706,7 +828,7 @@ fn roomy(socket: &UdpSocket) {
     PORT.set(socket.local_addr().map_or(0, |addr| addr.port()));
 }
 
-/// No test splits viewers into streams or repairs from long-term references.
+/// The host may split viewers into streams.
 fn keys_only() -> bool {
     false
 }
@@ -728,6 +850,7 @@ struct Guest {
     caps: u32,
 }
 const CAP_REJOIN: u32 = 1;
+const HOLD_SEAT: Duration = Duration::from_secs(300);
 const NO_PORT: u8 = u8::MAX;
 #[derive(Debug)]
 struct Room(mpsc::Receiver<Guest>, Cell<Option<u8>>);

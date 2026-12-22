@@ -11,6 +11,7 @@ use anyhow::Result;
 use overlan_lobby::{CAP_REJOIN, Joiner, Mode, NO_GAME, Room, Table};
 
 use super::quality::Quality;
+use super::wire::{self, Packet};
 use super::{ShareHost, ShareViewer};
 use crate::libretro::host::{self, Frame};
 use crate::pad::Pad;
@@ -324,6 +325,61 @@ fn a_screen_played_elsewhere_takes_its_buttons_from_its_one_viewer() -> Result<(
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(host.viewer_pad(), Pad::default());
+    Ok(())
+}
+
+/// The automatic scale after one viewer reported (loss, queue) `bad` for a
+/// while and another nothing, on a picture too big for a lighter stream.
+fn scale_with_one_full_link(bad: (u16, u16)) -> Result<f64> {
+    let room = room(2)?;
+    let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
+    let host_port = free_port()?;
+    let mut host = ShareHost::start(room, host_port, Quality::Auto, "P1")?;
+    let mut guests = Vec::new();
+    for token in [7, 8] {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.connect((Ipv4Addr::LOCALHOST, host_port))?;
+        let seat = sit_as(room_addr, socket.local_addr()?.port(), "P", token)?;
+        guests.push((socket, seat));
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while host.viewer_count() < 2 {
+        host.poll();
+        assert!(Instant::now() < deadline, "the viewers never sat down");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let frame = Frame {
+        width: 1920,
+        height: 1080,
+        pixels: vec![0; 1920 * 1080],
+    };
+    host.send_media(Some((&frame, 0.0)), 48000.0, &[])?;
+    let caps = wire::CAP_PROFILES;
+    for (socket, _) in &guests {
+        socket.send(&Packet::Hello { caps }.encode())?;
+    }
+    for _ in 0..6 {
+        for ((socket, _), (loss_permille, queued_ms)) in guests.iter().zip([bad, (0, 0)]) {
+            let report = Packet::Report {
+                loss_permille,
+                queued_ms,
+            };
+            socket.send(&report.encode())?;
+        }
+        host.poll();
+        std::thread::sleep(Duration::from_millis(450));
+    }
+    Ok(host.insight().hosting.map_or(0.0, |hosting| hosting.scale))
+}
+
+#[test]
+fn the_stream_follows_a_full_link_that_has_no_lighter_one_to_go_to() -> Result<()> {
+    // The first report always counts; the ones after it must too.
+    let dropping = scale_with_one_full_link((150, 60))?;
+    assert!(dropping < 0.6, "loss and a queue: {dropping}");
+    // Only a queue: the other viewer's clean reports must not hide it.
+    let queuing = scale_with_one_full_link((0, 60))?;
+    assert!(queuing < 1.0, "a queue alone: {queuing}");
     Ok(())
 }
 
