@@ -639,6 +639,12 @@ impl App {
         let unpacked;
         let game = match game.playable(&data) {
             Some(path) if game.archive.is_some() => {
+                let (data, archive, file) = (data.clone(), game.path.clone(), path.clone());
+                std::thread::spawn(move || {
+                    if let Err(error) = crate::play::archive::free_copies(&data, &archive, &file) {
+                        tracing::warn!(%error, "cannot free the space of a second copy");
+                    }
+                });
                 unpacked = Game {
                     path,
                     archive: None,

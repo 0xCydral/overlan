@@ -175,6 +175,10 @@ fn folder(data: &Path, archive: &Path) -> PathBuf {
     data.join("games").join(format!("{}-{id}", safe.trim()))
 }
 
+/// One change to the unpacked games at a time: a second request for the same
+/// game waits for the first and finds it unpacked.
+static ONE: Mutex<()> = Mutex::new(());
+
 /// The mark in `folder`: the name of the folder in `<data>/games` that holds
 /// the game (empty as an older Overlan left it), or `None` without one.
 fn mark(folder: &Path) -> Option<String> {
@@ -202,9 +206,6 @@ pub(crate) fn unpacked(data: &Path, archive: &Path, inside: &Inside) -> Option<P
 /// was moved, renamed or copied since is found again by its contents and
 /// used as it is.
 pub(crate) fn unpack(data: &Path, archive: &Path, inside: &Inside) -> io::Result<PathBuf> {
-    /// One at a time: a second request for the same game waits for the first
-    /// and finds it unpacked.
-    static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(file) = unpacked(data, archive, inside) {
         return Ok(file);
@@ -261,6 +262,54 @@ fn copy_save(from: &Path, to: &Path) -> io::Result<()> {
     fs::copy(from, to)
         .map(drop)
         .map_err(|e| io::Error::new(e.kind(), format!("cannot copy the save {}: {e}", from.display())))
+}
+
+/// Takes the game's files out of the other folders that hold the game of
+/// `archive`, played from `file` (blocking: it reads them all). Only from a
+/// complete copy without a save, and only files the archive brings: anything
+/// else in the folder stays, and so does the folder.
+pub(crate) fn free_copies(data: &Path, archive: &Path, file: &Path) -> io::Result<()> {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let games = data.join("games");
+    let Some(home) = file.strip_prefix(&games).ok().and_then(|f| f.iter().next()) else {
+        return Ok(());
+    };
+    let home = games.join(home);
+    let Some(entry) = file.strip_prefix(&home).ok() else {
+        return Ok(());
+    };
+    let listing = listing(archive)?;
+    let mut brought: Vec<(PathBuf, &Listed)> = listing
+        .iter()
+        .filter_map(|l| Some((relative(&l.name)?, l)))
+        .filter(|(name, _)| !is_save(name))
+        .collect();
+    // First out: while it is missing, the game is not taken for unpacked.
+    brought.sort_by_key(|(name, _)| name != entry);
+    let whole = |folder: &Path| brought.iter().all(|(name, l)| same_file(&folder.join(name), l));
+    for found in fs::read_dir(&games)? {
+        let found = found?;
+        let folder = found.path();
+        let spare = found.file_type()?.is_dir()
+            && folder != home
+            && folder.join(COMPLETE).is_file()
+            && folder.join(entry).is_file()
+            && files_in(&folder).is_ok()
+            && last_save(&folder, &listing).is_none()
+            && whole(&folder);
+        if !spare {
+            continue;
+        }
+        // The copy that stays is a good one.
+        if !whole(&home) {
+            break;
+        }
+        tracing::info!(folder = %folder.display(), "freeing the space of a second copy of a game");
+        for (name, _) in &brought {
+            fs::remove_file(folder.join(name))?;
+        }
+    }
+    Ok(())
 }
 
 fn misplaced() -> io::Error {
@@ -432,12 +481,11 @@ fn last_save(folder: &Path, listing: &[Listed]) -> Option<SystemTime> {
 /// date), else its own or any.
 fn home_of(data: &Path, own: &Path, listing: &[Listed], entry: &Path) -> Option<PathBuf> {
     let has_game = |folder: &Path| folder.join(COMPLETE).is_file() && folder.join(entry).is_file();
-    let own = has_game(own).then(|| own.to_path_buf());
-    if let Some(own) = &own
-        && last_save(own, listing).is_some()
-    {
-        return Some(own.clone());
+    // Saved there, but the game's files are gone: they are put back.
+    if own.join(COMPLETE).is_file() && last_save(own, listing).is_some() {
+        return has_game(own).then(|| own.to_path_buf());
     }
+    let own = has_game(own).then(|| own.to_path_buf());
     // The file to start and the biggest one (a cue sheet's track) tell one
     // game from another.
     let start = listing
@@ -829,6 +877,63 @@ mod tests {
         fs::remove_dir_all(&track)?;
         unpack(&data, &archive, &inside)?;
         assert_eq!(fs::read(&track)?, b"music");
+        fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn only_spare_copies_without_saves_give_their_space_back() -> io::Result<()> {
+        let root = temp("spare")?;
+        let data = root.join("data");
+        let files: &[(&str, &[u8])] = &[("Zelda.sfc", b"zelda"), ("tracks/1.pcm", b"music")];
+        let archive = root.join("Zelda.zip");
+        zip_of(&archive, files)?;
+        let inside = look(&archive)?;
+        let game = unpack(&data, &archive, &inside)?;
+        let copy = |name: &str| -> io::Result<PathBuf> {
+            let dir = data.join("games").join(name);
+            fs::create_dir_all(dir.join("tracks"))?;
+            for (file, bytes) in files {
+                fs::write(dir.join(file), bytes)?;
+            }
+            fs::write(dir.join(COMPLETE), b"")?;
+            Ok(dir)
+        };
+        // The one another archive of the same game was unpacked into.
+        let second = root.join("Copy.zip");
+        zip_of(&second, files)?;
+        let spare = copy(&name_of(&folder(&data, &second)))?;
+        fs::write(spare.join("Zelda.srm"), [0xFF; 64])?;
+        let kept = [copy("saved")?, copy("noted")?, copy("hacked")?, copy("half")?];
+        fs::write(kept[0].join("Zelda.srm"), b"my save")?;
+        fs::write(kept[1].join("Zelda.cht"), b"a cheat")?;
+        fs::write(kept[2].join("tracks/1.pcm"), b"MUSIC")?;
+        fs::remove_file(kept[3].join(COMPLETE))?;
+
+        // With the copy in use damaged, the others are what is left.
+        let track = game.with_file_name("tracks").join("1.pcm");
+        fs::write(&track, b"MUSIC")?;
+        free_copies(&data, &archive, &game)?;
+        assert!(spare.join("Zelda.sfc").exists());
+
+        fs::write(&track, b"music")?;
+        free_copies(&data, &archive, &game)?;
+        assert!(!spare.join("Zelda.sfc").exists());
+        assert!(!spare.join("tracks/1.pcm").exists());
+        assert!(
+            spare.join("Zelda.srm").exists(),
+            "only what the archive brings goes"
+        );
+        for dir in kept.iter().map(PathBuf::as_path).chain(game.parent()) {
+            assert!(dir.join("Zelda.sfc").exists(), "{}", dir.display());
+            assert!(dir.join("tracks/1.pcm").exists(), "{}", dir.display());
+        }
+
+        // A save written there after all (its game was still open) is played:
+        // the game comes back beside it.
+        fs::write(spare.join("Zelda.srm"), b"late save")?;
+        let again = unpack(&data, &second, &look(&second)?)?;
+        assert_eq!(again, spare.join("Zelda.sfc"));
+        assert_eq!(fs::read(again.with_extension("srm"))?, b"late save");
         fs::remove_dir_all(&root)
     }
 }

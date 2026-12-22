@@ -438,8 +438,12 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   size and date, so an archive that was moved, renamed or copied gets a new
   one, and the folder that already holds the same game (same size and CRC-32)
   is used again, saves included. With several, the archive's own folder wins
-  when it has saves, else the one saved last; no folder is ever deleted for
-  it. Files named to leave the folder (`..`, a drive) are not unpacked. A
+  when it has saves, else the one saved last. Starting an archived game takes
+  the game's files out of the other folders that hold it, to free the space:
+  only from a complete copy without a save, only files with the archive's
+  size and CRC-32, and never the folder or anything else in it (that archive
+  uses the shared folder next time). A folder whose archive is gone and that
+  is the only copy stays as it is. Files named to leave the folder (`..`, a drive) are not unpacked. A
   friend's copy is matched by the size of the game inside, then unpacked and
   fingerprinted.
 - **Create game** starts the player with `--host` and announces the room as
