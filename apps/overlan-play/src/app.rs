@@ -1464,7 +1464,7 @@ impl App {
             return Ok(());
         }
         if let Some(Screen::Gl(presenter)) = &mut self.screen {
-            host::with(|h| presenter.read_back(&mut h.frame));
+            host::with(|h| presenter.read_back(&mut h.frame, h.serial));
         }
         self.session.send_shared(self.core.as_ref(), sound)
     }
@@ -1493,7 +1493,7 @@ impl App {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
                 Screen::Gl(presenter) => {
                     presenter.set_filter(filter);
-                    presenter.present(window, &h.frame, h.surface.as_ref(), aspect, layer)
+                    presenter.present(window, &h.frame, h.serial, h.surface.as_ref(), aspect, layer)
                 }
             }
         });
