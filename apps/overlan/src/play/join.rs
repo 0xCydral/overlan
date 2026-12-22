@@ -122,16 +122,15 @@ impl Choice {
         }
     }
 
-    /// The way that suits best: the copy of one's own when there is one (the
-    /// game runs here, so it answers sooner), else the screen. A copy of
-    /// another version than the host's would not find the host's game: the
-    /// screen suits better then.
+    /// The way that suits best: the copy of one's own when it plays in the
+    /// friend's room (the game runs here, so it answers sooner), else the
+    /// screen. One's own Ryubing is not in the room: the friends only meet
+    /// once both enter the game's local wireless mode.
     pub(crate) fn recommended(&self) -> Option<Pick> {
-        let other_version = |copy: &CopyWay| copy.mismatch.as_ref().is_some_and(|m| m.versions.is_some());
         if self
             .copy
             .as_ref()
-            .is_some_and(|copy| copy.game.is_ok() && !(other_version(copy) && self.screen.is_ok()))
+            .is_some_and(|copy| copy.kind == CopyKind::Emulator && copy.game.is_ok())
         {
             Some(Pick::Copy)
         } else if self.screen.is_ok() {
@@ -304,12 +303,14 @@ mod tests {
         );
         assert_eq!(without.recommended(), Some(Pick::Screen));
         let with = choice(&offer, Some(game(Console::Switch, "Kart.nsp", 4)));
-        assert_eq!(with.recommended(), Some(Pick::Copy));
+        // One's own Ryubing takes no seat in the room: friends would not see
+        // each other until both enter the game's local wireless mode.
+        assert_eq!(with.recommended(), Some(Pick::Screen));
         assert_eq!(with.copy.map(|c| c.kind), Some(CopyKind::Ryubing));
     }
 
     #[test]
-    fn a_switch_copy_of_another_version_is_told_and_the_screen_suggested() {
+    fn how_a_switch_copy_differs_is_told() {
         use overlan_lobby::{Addon, Content};
 
         use crate::play::switch::content::{Extras, Update, addon_key};
@@ -350,10 +351,9 @@ mod tests {
             ..Extras::default()
         });
 
-        // The same copy: nothing to tell, and the own copy suits best.
+        // The same copy: nothing to tell.
         let same = choice(&offer, Some(mine.clone()));
         assert_eq!(same.copy.as_ref().and_then(|c| c.mismatch.clone()), None);
-        assert_eq!(same.recommended(), Some(Pick::Copy));
 
         // A DLC switched off: told, but the copy still finds the host.
         let off = BTreeSet::from([addon_key(0x0100_1520_0002_3002)]);
@@ -365,9 +365,8 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(mismatch.missing, ["Wave 2"]);
         assert_eq!(mismatch.versions, None);
-        assert_eq!(without_wave.recommended(), Some(Pick::Copy));
 
-        // Another version: told, and the screen suggested.
+        // Another version: told.
         if let Some(extras) = &mut mine.extras {
             extras.updates.clear();
             extras.version_name = Some("1.0.0".into());
@@ -379,7 +378,6 @@ mod tests {
             .and_then(|c| c.mismatch.clone())
             .unwrap_or_default();
         assert_eq!(mismatch.versions, Some(("3.0.3".into(), "1.0.0".into())));
-        assert_eq!(older.recommended(), Some(Pick::Screen));
     }
 
     #[test]

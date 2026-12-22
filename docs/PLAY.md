@@ -668,8 +668,10 @@ cannot be read without those keys, so it is known by its key generation).
 A shared Switch room tells friends the host's version and DLCs
 (`Offer::content`, an optional field older players skip). A friend joining with
 their own Ryubing sees, before joining, whether their version or DLCs
-differ, and the screen is suggested when the version does: the game's
-local wireless play does not find copies of another version.
+differ: the game's local wireless play does not find copies of another
+version. The screen is the way suggested in any case: it takes a seat in the
+room, while an own Ryubing only meets the host's once both enter the game's
+local wireless mode.
 
 ## Linked GBAs
 
