@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{GUID, w};
 
 use super::ring::{Player, Ring};
-use super::should_move;
+use super::{channel_sound, should_move};
 
 /// `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_EXTENSIBLE`.
 const FORMAT_FLOAT: u16 = 3;
@@ -382,10 +382,8 @@ impl Output {
                         .chunks_exact_mut(self.channels)
                         .zip(scratch.as_chunks::<2>().0)
                     {
-                        frame.fill(0.0);
-                        frame[0] = sound[0];
-                        if self.channels > 1 {
-                            frame[1] = sound[1];
+                        for (i, sample) in frame.iter_mut().enumerate() {
+                            *sample = channel_sound(*sound, i, self.channels);
                         }
                     }
                     self.render.ReleaseBuffer(frames, 0)?;

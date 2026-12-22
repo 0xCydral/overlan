@@ -488,6 +488,15 @@ fn keeps_playing(error: cpal::ErrorKind) -> bool {
     matches!(error, Xrun | DeviceChanged | RealtimeDenied)
 }
 
+/// What output channel `index` of `channels` plays of a stereo frame: a single
+/// speaker gets both sides, and channels past the second stay silent.
+fn channel_sound(sound: [f32; 2], index: usize, channels: usize) -> f32 {
+    if channels == 1 {
+        return f32::midpoint(sound[0], sound[1]);
+    }
+    sound.get(index).copied().unwrap_or(0.0)
+}
+
 /// Opens the best output there is: the low-latency one on Windows, else (or
 /// when it fails) cpal's default device.
 fn open(ring: &Arc<Ring>) -> anyhow::Result<(Backend, f64)> {
@@ -598,11 +607,7 @@ where
             ring.set_callback_frames(frames);
             for (frame, sound) in data.chunks_exact_mut(channels).zip(scratch.as_chunks::<2>().0) {
                 for (i, sample) in frame.iter_mut().enumerate() {
-                    *sample = T::from_sample(match i {
-                        0 => sound[0],
-                        1 => sound[1],
-                        _ => 0.0,
-                    });
+                    *sample = T::from_sample(channel_sound(*sound, i, channels));
                 }
             }
             let time = info.timestamp();
@@ -686,5 +691,17 @@ mod tests {
         ] {
             assert!(!keeps_playing(kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_single_speaker_plays_both_sides() {
+        let heard = |channels: usize| -> Vec<f32> {
+            (0..channels)
+                .map(|i| channel_sound([0.5, 0.25], i, channels))
+                .collect()
+        };
+        assert_eq!(heard(1), [0.375]);
+        assert_eq!(heard(2), [0.5, 0.25]);
+        assert_eq!(heard(4), [0.5, 0.25, 0.0, 0.0]);
     }
 }
