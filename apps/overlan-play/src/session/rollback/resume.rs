@@ -20,7 +20,7 @@ use super::{Player, Ports, Reach, Rollback, WAIT_LIMIT};
 use crate::i18n::{Key, tn};
 use crate::libretro::{Core, button};
 use crate::pad::Pad;
-use crate::session::rejoin::{Incoming, RECONNECT_EVERY, Reconnect, Rejoiner, send_state};
+use crate::session::rejoin::{Incoming, RECONNECT_EVERY, RECONNECT_FOR, Reconnect, Rejoiner, send_state};
 use crate::session::{News, SeatRow, Status};
 
 /// A returning PC that has its seat again waits this long for the state
@@ -268,7 +268,7 @@ impl Rollback {
     /// own.
     pub(super) fn lost_the_game(&mut self) {
         let Some(rejoin) = &mut self.rejoin else { return };
-        if rejoin.again.is_some() {
+        if rejoin.again.is_some() || self.over.is_some() {
             return;
         }
         let Some(who) = rejoin.who.clone() else {
@@ -285,7 +285,8 @@ impl Rollback {
         self.seats.clear();
     }
 
-    /// Takes the seat the host gave back and waits for its state.
+    /// Takes the seat the host gave back and waits for its state, or gives
+    /// up when the host is not there any more.
     fn follow_reconnect(&mut self) {
         let Some(rejoin) = &mut self.rejoin else { return };
         if let Some(since) = rejoin.reconnected
@@ -297,9 +298,16 @@ impl Rollback {
             self.lost_the_game();
             return;
         }
-        let Some((seat, stream)) = rejoin.again.as_ref().and_then(Reconnect::seat) else {
+        let Some(again) = &rejoin.again else { return };
+        let found = again.seat();
+        let gone = again.room_closed() || again.waited() > RECONNECT_FOR;
+        // A room that has not started is the next game's, not this one.
+        if found.as_ref().map_or(gone, |(seat, _)| !seat.late) {
+            rejoin.again = None;
+            self.host_gone();
             return;
-        };
+        }
+        let Some((seat, stream)) = found else { return };
         match overlan_lobby::Listener::new(stream) {
             Ok(listener) => {
                 tracing::info!(seat = seat.player, "back in the room: waiting for the state");

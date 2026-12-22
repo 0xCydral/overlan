@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use overlan_lobby::{CAP_REJOIN, JoinWay, Joiner, Notice, Outbox, Resume, Seat};
+use overlan_lobby::{CAP_REJOIN, Error, JoinWay, Joiner, Notice, Outbox, Refusal, Resume, Seat};
 
 /// Bytes of compressed state in one piece.
 pub(super) const PIECE: usize = 128 * 1024;
@@ -207,8 +207,14 @@ impl Reconnect {
                     }
                     Err(error) => {
                         tracing::debug!(%error, "the game is not taking us back yet");
-                        let nobody = matches!(&error, overlan_lobby::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused);
-                        refusals = if nobody { refusals + 1 } else { 0 };
+                        refusals = match &error {
+                            Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => refusals + 1,
+                            // Another room opened in its place.
+                            Error::Refused(
+                                Refusal::DifferentGame | Refusal::DifferentCore | Refusal::Version,
+                            ) => REFUSALS_FOR_CLOSED,
+                            _ => 0,
+                        };
                         refused.store(refusals >= REFUSALS_FOR_CLOSED, Ordering::Relaxed);
                     }
                 }
@@ -228,8 +234,9 @@ impl Reconnect {
         self.found.try_recv().ok()
     }
 
-    /// The host's PC answers that nobody listens in the room any more: the
-    /// host left for good (a dropped network times out instead).
+    /// The host's PC answers that nobody listens in the room any more, or
+    /// another game's room is there: the host left for good (a dropped
+    /// network times out instead).
     pub(crate) fn room_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
@@ -382,6 +389,55 @@ mod tests {
         }
         assert!(!incoming.complete());
         assert!(incoming.finish().is_none());
+    }
+
+    /// Tries to come back to a room, where the game was `game`, that now has
+    /// another one: whether that reads as the old room being closed.
+    fn gives_up(mode: overlan_lobby::Mode, game: &str) -> anyhow::Result<bool> {
+        let room = overlan_lobby::Room::open(
+            0,
+            overlan_lobby::Table {
+                title: "next".into(),
+                console: None,
+                game: "next".into(),
+                size: 0,
+                core: "cc".into(),
+                mode,
+                udp_port: 0,
+                delay: 0,
+                options: std::collections::BTreeMap::new(),
+                seats: 1,
+                host_name: "P1".into(),
+                screens: false,
+                content: None,
+            },
+        )?;
+        let who = Rejoiner {
+            room: SocketAddr::from(([127, 0, 0, 1], room.port())),
+            game: game.into(),
+            core: "cc".into(),
+            name: "P2".into(),
+            udp_port: 1,
+            token: 7,
+            way: JoinWay::Play,
+        };
+        let again = Reconnect::start(who, Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !again.room_closed() && again.seat().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(again.room_closed())
+    }
+
+    #[test]
+    fn a_room_with_another_game_is_not_the_one_that_was_lost() -> anyhow::Result<()> {
+        use overlan_lobby::{Mode, NO_GAME};
+        assert!(gives_up(Mode::Rollback, "last")?);
+        // The same game again, or one this PC never knew: come back to it.
+        assert!(!gives_up(Mode::Rollback, "next")?);
+        assert!(!gives_up(Mode::Share, "next")?);
+        assert!(!gives_up(Mode::Share, NO_GAME)?);
+        Ok(())
     }
 
     /// Prints how long packing and unpacking take for console-sized states:

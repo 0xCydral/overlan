@@ -135,7 +135,10 @@ waiting. A room in a game that can go on from a state keeps the leaver's seat
 for five minutes for the same player (see "A viewer's connection drops" for how players are told apart) and accepts joiners while it runs.
 
 When somebody comes back (the app joins again, or their own window retries
-every 2 s for 150 s after losing the game) the host saves a state, zlib
+every 2 s for 150 s after losing the game, and then says the host left; it
+says so earlier when the host sent `End`, when the room refuses the connection
+three times in a row, or when another game's room or a waiting room answers in
+its place) the host saves a state, zlib
 (fastest level) packs it on a thread of its own, and it travels in the seats'
 TCP connections as hex `state` notices of at most 128 KB of packed data after
 a `resume` notice (epoch, roster, controller of each player, frame, sizes).
