@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Bigger than any real keys file.
 const MAX_FILE: u64 = 256 * 1024;
@@ -88,6 +89,17 @@ pub(crate) fn load(root: &Path) -> Option<Keys> {
 pub(crate) fn newest_in(path: &Path) -> Option<u8> {
     let keys = Keys::parse(&read_limited(path)?);
     keys.newest().filter(|_| keys.usable())
+}
+
+/// The size and time of change of `prod.keys` and `title.keys` in place: it
+/// tells new keys from old ones and holds nothing of them.
+pub(crate) type Stamp = [Option<(u64, SystemTime)>; 2];
+
+pub(crate) fn stamp(root: &Path) -> Stamp {
+    ["prod.keys", "title.keys"].map(|name| {
+        let meta = fs::metadata(dir(root).join(name)).ok()?;
+        Some((meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+    })
 }
 
 /// The title keys in place (`rights id = encrypted title key`), if any.

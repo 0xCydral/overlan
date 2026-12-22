@@ -574,9 +574,9 @@ DLCs the game's plus `0x1000` and up. Updates and DLCs are taken out of the
 games and joined to theirs; with no keys yet, the title id in the file name
 (`[0100152000023001]`) is enough to keep them out. The version comes from
 the meta NCA's `.cnmt` and, as the game shows it, from `control.nacp`. What
-a file is stays known until its size or time changes, so a new scan reads
-only new files. An update or DLC inside a `.zip`/`.7z` is not used (Ryubing
-needs the file).
+a file is stays known until its size or time, or the user's keys, change, so
+a new scan reads only new files. An update or DLC inside a `.zip`/`.7z` is not
+used (Ryubing needs the file); one packed with its game does not hide it.
 
 Ryubing, started with a game, loads what `games/<id>/updates.json` and
 `dlc.json` in its folder say (the files its own manager writes); its own

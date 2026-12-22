@@ -211,36 +211,40 @@ struct Reader {
     keys: Keys,
     titles: Keys,
     header_key: [u8; 32],
+    /// Which keys these are, to read files again when they change.
+    stamp: keys::Stamp,
 }
 
 impl Reader {
     fn load(data: &Path) -> Option<Self> {
         let root = super::root(data);
+        let stamp = keys::stamp(&root);
         let keys = keys::load(&root)?;
         let header_key = keys.header_key()?;
         Some(Self {
             titles: keys::load_titles(&root),
             keys,
             header_key,
+            stamp,
         })
     }
 }
 
 /// What files were found to be, so a new scan reads only new or changed
-/// files: by path, with the size and time of change it had and whether keys
-/// were there to read it.
+/// files: by path, with the size and time of change it had and the keys it
+/// was read with.
 static SEEN: Mutex<Option<HashMap<PathBuf, Seen>>> = Mutex::new(None);
 
-/// A file as it was when read: size, time of change, whether keys were
-/// there, and what it was found to be.
-type Seen = (u64, SystemTime, bool, Option<Kind>);
+/// A file as it was when read: size, time of change, the keys in place (if
+/// any), and what it was found to be.
+type Seen = (u64, SystemTime, Option<keys::Stamp>, Option<Kind>);
 
 /// What `path` is (blocking: it reads the file's headers, once).
 fn kind_of(path: &Path, reader: Option<&Reader>) -> Option<Kind> {
     let stamp = fs::metadata(path)
         .ok()
         .map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
-    let keyed = reader.is_some();
+    let keyed = reader.map(|reader| reader.stamp);
     if let Some((len, modified)) = stamp {
         let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((l, m, k, kind)) = seen.as_ref().and_then(|seen| seen.get(path))
@@ -595,6 +599,7 @@ mod tests {
             header_key: KEY,
             titles: Keys::default(),
             keys,
+            stamp: keys::Stamp::default(),
         }
     }
 
@@ -683,6 +688,7 @@ mod tests {
             header_key: keys.header_key().unwrap_or_else(|| panic!("no header key")),
             titles: Keys::default(),
             keys,
+            stamp: keys::Stamp::default(),
         };
         for file in files.split(';') {
             let kind = read(Path::new(file), &reader);
@@ -753,7 +759,7 @@ mod tests {
         for (path, kind) in kinds {
             let meta = fs::metadata(&path).ok();
             if let Some(meta) = meta {
-                map.insert(path, (meta.len(), meta.modified()?, false, kind));
+                map.insert(path, (meta.len(), meta.modified()?, None, kind));
             }
         }
         drop(seen);
@@ -916,5 +922,28 @@ mod tests {
         extras.updates = self::extras(Path::new("games")).updates;
         extras.updates.push(unread);
         assert_eq!(check(&extras, Some(0x11)), Err(UpdateError::KeysTooOld));
+    }
+
+    #[test]
+    fn new_keys_read_the_files_again() -> io::Result<()> {
+        let dir = temp("new-keys");
+        let system = super::super::root(&dir).join("system");
+        fs::create_dir_all(&system)?;
+        let keys = |header: &[u8; 32]| {
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = 000102030405060708090a0b0c0d0e0f\n",
+                overlan_lobby::to_hex(header)
+            )
+        };
+        let file = dir.join("Kart.nsp");
+        nsp(&file, &[("p.nca", PROGRAM, GAME, 0)])?;
+        fs::write(system.join("prod.keys"), keys(&[9; 32]))?;
+        assert_eq!(kind_of(&file, Reader::load(&dir).as_ref()), None);
+        fs::write(system.join("prod.keys"), keys(&KEY) + "\n")?;
+        assert!(matches!(
+            kind_of(&file, Reader::load(&dir).as_ref()),
+            Some(Kind::Game { id: GAME, .. })
+        ));
+        fs::remove_dir_all(dir)
     }
 }
