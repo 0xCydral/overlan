@@ -21,8 +21,8 @@
 //!
 //! A driver that crashes the whole program cannot be caught: while a native
 //! encoder is first opened a note is left on disk, removed once it passed its
-//! test pictures, and a note found at the next start skips that encoder with
-//! that driver version ([`probe`]). A call into a driver that never returns
+//! test pictures, and two runs in a row that died meanwhile skip that encoder
+//! with that driver version ([`probe`]). A call into a driver that never returns
 //! (NVENC and AMF are used synchronously) cannot be interrupted from here;
 //! only the first open, test pictures included, is covered by the note, and
 //! the bounded waits AMF's calls have (`QueryOutput`, `SubmitInput`).
@@ -61,7 +61,7 @@ mod nvenc_sys;
 mod policy;
 #[cfg(any(windows, test))]
 mod probe;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod selftest;
 mod slots;
 #[cfg(any(windows, test))]
@@ -150,6 +150,10 @@ pub(crate) struct VideoEncoder {
     /// a key picture.
     #[cfg(windows)]
     pending: Option<hardware::Pending>,
+    /// No hardware encoder opened, one of them for a passing reason: when to
+    /// set one up again.
+    #[cfg(windows)]
+    retry_at: Option<Instant>,
 }
 
 /// Where the encoders' crash notes are kept: under the folder the player's
@@ -251,6 +255,8 @@ impl VideoEncoder {
             rebuilds: policy::Rebuilds::default(),
             #[cfg(windows)]
             pending,
+            #[cfg(windows)]
+            retry_at: None,
         })
     }
 
@@ -392,11 +398,19 @@ impl VideoEncoder {
     #[cfg(windows)]
     fn adopt_hardware(&mut self) {
         let Some(pending) = &self.pending else {
+            if self.retry_at.is_some_and(|at| Instant::now() >= at) {
+                self.retry_at = None;
+                self.pending = hardware::build_later(self.size, self.scale, Choice::get(), None);
+            }
             return;
         };
         match pending.poll() {
             hardware::Poll::Waiting => {}
-            hardware::Poll::Nothing => self.pending = None,
+            hardware::Poll::Nothing(again) => {
+                self.pending = None;
+                // (A hardware encoder that is only being replaced goes on.)
+                self.retry_at = again.filter(|_| matches!(self.backend, Backend::Cpu(_)));
+            }
             hardware::Poll::Ready(run, scale) => {
                 self.pending = None;
                 hardware::start_com();
@@ -531,7 +545,8 @@ fn even_pixels<'a>(frame: &'a Frame, size: (u32, u32), cropped: &'a mut Vec<u32>
 /// Whether shared windows may be captured above 720p. Only a hardware
 /// encoder keeps up with 1080p at 60 pictures a second without taking CPU
 /// time from the game, so this holds once one has opened, and stops for
-/// good once none works (the capture never swings between the two sizes).
+/// good once none works or the one at work is too slow for them (the capture
+/// never swings between the two sizes).
 #[cfg(windows)]
 pub(crate) fn large_pictures() -> bool {
     hardware::large_pictures()
@@ -540,7 +555,7 @@ pub(crate) fn large_pictures() -> bool {
 /// The hardware encoder at work, and what replaces it when it does not do.
 #[cfg(windows)]
 mod hardware {
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::Instant;
@@ -553,7 +568,7 @@ mod hardware {
     use super::media_foundation::Hardware;
     use super::native::HardwareEncoder;
     use super::nvenc::Nvenc;
-    use super::policy::{Backoff, RuledOut};
+    use super::policy::{Backoff, Large, RuledOut};
     use super::probe;
     use super::slots::Step;
     use super::trial::{Trial, Verdict, Watch};
@@ -652,24 +667,17 @@ mod hardware {
         })
     }
 
-    /// What [`large_pictures`] answers: no encoder tried yet, one opened,
-    /// or none works.
-    const UNKNOWN: u8 = 0;
-    const WORKS: u8 = 1;
-    const NONE: u8 = 2;
-    static LARGE: AtomicU8 = AtomicU8::new(UNKNOWN);
+    /// What [`large_pictures`] answers.
+    static LARGE: Mutex<Large> = Mutex::new(Large::Unknown);
 
     pub(super) fn large_pictures() -> bool {
-        LARGE.load(Ordering::Relaxed) == WORKS
+        *LARGE.lock().unwrap_or_else(PoisonError::into_inner) == Large::Works
     }
 
-    /// Records whether a hardware encoder opened. A failure is final.
-    fn note_hardware(opened: bool) {
-        if opened {
-            let _ = LARGE.compare_exchange(UNKNOWN, WORKS, Ordering::Relaxed, Ordering::Relaxed);
-        } else {
-            LARGE.store(NONE, Ordering::Relaxed);
-        }
+    /// Records how a hardware encoder turned out.
+    fn note_large(change: impl FnOnce(Large) -> Large) {
+        let mut large = LARGE.lock().unwrap_or_else(PoisonError::into_inner);
+        *large = change(*large);
     }
 
     /// The hardware encoders `choice` would try on this PC, best first.
@@ -680,22 +688,23 @@ mod hardware {
 
     /// The first hardware encoder of `choice`'s plan for `size` pictures at
     /// `bps` that opens (those after `after` only, when an encoder just
-    /// failed); none when `cancelled` is set meanwhile.
+    /// failed); none when `cancelled` is set meanwhile. With none comes when
+    /// to try again, if one failed for a passing reason.
     fn start_after(
         size: (u32, u32),
         bps: u32,
         choice: Choice,
         after: Option<Kind>,
         cancelled: &AtomicBool,
-    ) -> Option<Run> {
+    ) -> Result<Run, Option<Instant>> {
         let (width, height) = size;
         let plan = plan(choice);
         let skip = after
             .and_then(|kind| plan.iter().position(|k| *k == kind))
             .map_or(0, |at| at + 1);
-        for kind in plan.into_iter().skip(skip) {
+        for kind in plan.iter().copied().skip(skip) {
             if cancelled.load(Ordering::Relaxed) {
-                return None;
+                return Err(None);
             }
             if let Some(reason) = ruled_out(kind, size) {
                 tracing::info!(width, height, encoder = %kind, %reason, "video encoder: skipped");
@@ -713,8 +722,8 @@ mod hardware {
                         setup_ms = begun.elapsed().as_millis(),
                         "video encoder: hardware"
                     );
-                    note_hardware(true);
-                    return Some(Run::new(encoder, choice));
+                    note_large(Large::opened);
+                    return Ok(Run::new(encoder, choice));
                 }
                 Err(error) => {
                     let reason = format!("{error:#}");
@@ -729,16 +738,21 @@ mod hardware {
             height,
             "video encoder: OpenH264 on the CPU (no suitable hardware encoder)"
         );
-        note_hardware(false);
-        None
+        let again = RULED_OUT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .again(&plan);
+        note_large(|large| large.none_opened(again.is_some()));
+        Err(again)
     }
 
     /// One hardware encoder is set up at a time (they would fight over the
     /// driver, and over the crash notes).
     static BUILDING: Mutex<()> = Mutex::new(());
 
-    /// A [`Run`] on its way from the worker that built it.
-    struct Handoff(Option<Run>);
+    /// A [`Run`] on its way from the worker that built it, or when to try
+    /// again (see [`start_after`]).
+    struct Handoff(Result<Run, Option<Instant>>);
 
     // SAFETY: the encoder was built and tested by one thread, which hands
     // it over whole through a channel (a happens-before edge) and never
@@ -761,8 +775,9 @@ mod hardware {
     /// What a [`Pending`] has.
     pub(super) enum Poll {
         Waiting,
-        /// The worker found no encoder (or was told to stop).
-        Nothing,
+        /// The worker found no encoder (or was told to stop); when to try
+        /// again, if ever.
+        Nothing(Option<Instant>),
         Ready(Box<Run>, f64),
     }
 
@@ -770,8 +785,9 @@ mod hardware {
         /// Whether the worker is done; cheap enough to ask on every picture.
         pub(super) fn poll(&self) -> Poll {
             match self.receiver.try_recv() {
-                Ok(Handoff(Some(run))) => Poll::Ready(Box::new(run), self.scale),
-                Ok(Handoff(None)) | Err(TryRecvError::Disconnected) => Poll::Nothing,
+                Ok(Handoff(Ok(run))) => Poll::Ready(Box::new(run), self.scale),
+                Ok(Handoff(Err(again))) => Poll::Nothing(again),
+                Err(TryRecvError::Disconnected) => Poll::Nothing(None),
                 Err(TryRecvError::Empty) => Poll::Waiting,
             }
         }
@@ -801,7 +817,7 @@ mod hardware {
             .spawn(move || {
                 let _one_at_a_time = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
                 let run = if stop.load(Ordering::Relaxed) {
-                    None
+                    Err(None)
                 } else {
                     start_after(size, bits_per_second(size, scale), choice, after, &stop)
                 };
@@ -959,8 +975,7 @@ mod hardware {
                             // Not even the CPU starts: the next hardware
                             // encoder, awaited (nothing else to encode with).
                             let never = AtomicBool::new(false);
-                            if let Some(run) = start_after(size, bps, self.choice, Some(retry.after), &never)
-                            {
+                            if let Ok(run) = start_after(size, bps, self.choice, Some(retry.after), &never) {
                                 return Outcome::Failed(Backend::Hardware(Box::new(run)), None);
                             }
                             // Nothing else to do: no picture until the next
@@ -1040,7 +1055,9 @@ mod hardware {
                         %reason,
                         "the hardware encoder is too slow here: OpenH264 on the CPU takes over"
                     );
-                    too_slow(self.encoder.kind(), self.encoder.size(), &reason);
+                    let size = self.encoder.size();
+                    too_slow(self.encoder.kind(), size, &reason);
+                    note_large(|large| large.too_slow(size));
                     self.trial = None;
                     self.watch = None;
                     self.cpu(scale)
@@ -1107,6 +1124,8 @@ mod tests {
             rebuilds: policy::Rebuilds::default(),
             #[cfg(windows)]
             pending: None,
+            #[cfg(windows)]
+            retry_at: None,
         })
     }
 
@@ -1147,6 +1166,8 @@ mod tests {
             rebuilds: policy::Rebuilds::default(),
             #[cfg(windows)]
             pending: None,
+            #[cfg(windows)]
+            retry_at: None,
         })
     }
 
