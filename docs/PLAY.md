@@ -891,7 +891,9 @@ row under the cursor (or moves through a list), "‹ Volver" and the X leave a
 page, and a click outside the menu closes it. The waiting room and the pause
 have Start and Leave buttons. "Configurar mando" takes its own clicks and
 never closes on an outside click, so nothing half changed is lost: only
-Cancelar and Guardar leave it. With nothing of the overlay under the cursor
+Cancelar and Guardar leave it. A button or key that acted on the menu reaches
+the game only once it is let go and pressed again. With nothing of the overlay
+under the cursor
 the click is the game's (the DS touch screen, a light gun, the Wii pointer).
 
 ### Stats for nerds

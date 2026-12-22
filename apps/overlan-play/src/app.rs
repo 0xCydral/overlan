@@ -100,6 +100,66 @@ enum Nav {
     Back,
 }
 
+/// What the gamepads' buttons do to the menu, and what the game gets of them.
+#[derive(Debug, Default)]
+struct PadMenu {
+    /// Buttons on the previous frame (menu presses are edges).
+    held: u16,
+    guide_held: bool,
+    /// Buttons that acted on the menu and are still down: the game gets them
+    /// once they are let go and pressed again.
+    spent: u16,
+}
+
+impl PadMenu {
+    /// Menu commands of a frame: Guide, or Select and Start together, opens
+    /// and closes it; inside it (`open`), the d-pad moves, the bottom face
+    /// button accepts and the right one goes back.
+    fn commands(&mut self, buttons: u16, guide_down: bool, open: bool) -> Vec<Nav> {
+        let pressed = buttons & !self.held;
+        self.held = buttons;
+        let guide = guide_down && !self.guide_held;
+        self.guide_held = guide_down;
+        let bit = |id: u16| 1u16 << id;
+        let both = bit(button::SELECT) | bit(button::START);
+        let together = buttons & both == both && pressed & both != 0;
+        self.spent &= buttons;
+        if open {
+            self.spent |= pressed;
+        }
+        if together {
+            self.spent |= both;
+        }
+        if guide || together {
+            return vec![Nav::Toggle];
+        }
+        if !open {
+            return Vec::new();
+        }
+        [
+            (button::UP, Nav::Up),
+            (button::DOWN, Nav::Down),
+            (button::LEFT, Nav::Left),
+            (button::RIGHT, Nav::Right),
+            (button::B, Nav::Accept),
+            (button::START, Nav::Accept),
+            (button::A, Nav::Back),
+        ]
+        .into_iter()
+        .filter(|(id, _)| pressed & bit(*id) != 0)
+        .map(|(_, nav)| nav)
+        .collect()
+    }
+
+    /// `pad` as the game gets it: without what the menu used.
+    fn for_game(&self, pad: Pad) -> Pad {
+        Pad {
+            buttons: pad.buttons & !self.spent,
+            ..pad
+        }
+    }
+}
+
 /// The running player. Fields drop in order: the session (which may still
 /// talk to the core) goes before the core.
 #[allow(clippy::struct_excessive_bools)] // independent switches of one window
@@ -133,9 +193,7 @@ pub(crate) struct App {
     settings_path: Option<PathBuf>,
     overlay: Overlay,
     menu: Option<Menu>,
-    /// Gamepad buttons on the previous frame (menu presses are edges).
-    held: u16,
-    guide_held: bool,
+    pad_menu: PadMenu,
     /// Drops before the window: an OpenGL context needs its window.
     screen: Option<Screen>,
     window: Option<Arc<OsWindow>>,
@@ -358,8 +416,7 @@ impl App {
             settings_path: window.settings_path,
             overlay: Overlay::new(),
             menu: None,
-            held: 0,
-            guide_held: false,
+            pad_menu: PadMenu::default(),
             screen: None,
             window: None,
             frame_time: frame_time(fps),
@@ -557,7 +614,8 @@ impl App {
             }
             let pad = self.input.poll();
             let mut polled = Instant::now();
-            for nav in self.pad_navigation(pad) {
+            let open = self.menu.is_some();
+            for nav in self.pad_menu.commands(pad.buttons, self.input.guide, open) {
                 self.navigate(nav, event_loop);
             }
             self.sync_cursor();
@@ -576,6 +634,7 @@ impl App {
                 } else {
                     pad
                 };
+                let pad = self.pad_menu.for_game(pad);
                 let pad = match &mut self.bot {
                     Some(bot) => {
                         let auto = bot.next();
@@ -868,41 +927,6 @@ impl App {
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
-    }
-
-    /// Menu commands from a gamepad: Guide, or Select and Start together,
-    /// opens and closes it; inside it, the d-pad moves, the bottom face
-    /// button accepts and the right one goes back.
-    fn pad_navigation(&mut self, pad: Pad) -> Vec<Nav> {
-        let buttons = pad.buttons;
-        let pressed = buttons & !self.held;
-        self.held = buttons;
-        let guide = self.input.guide && !self.guide_held;
-        self.guide_held = self.input.guide;
-        let bit = |id: u16| 1u16 << id;
-        let both = bit(button::SELECT) | bit(button::START);
-        let mut navs = Vec::new();
-        if guide || (buttons & both == both && pressed & both != 0) {
-            navs.push(Nav::Toggle);
-            return navs;
-        }
-        if self.menu.is_none() {
-            return navs;
-        }
-        for (id, nav) in [
-            (button::UP, Nav::Up),
-            (button::DOWN, Nav::Down),
-            (button::LEFT, Nav::Left),
-            (button::RIGHT, Nav::Right),
-            (button::B, Nav::Accept),
-            (button::START, Nav::Accept),
-            (button::A, Nav::Back),
-        ] {
-            if pressed & bit(id) != 0 {
-                navs.push(nav);
-            }
-        }
-        navs
     }
 
     /// What the settings key of the picture filter is: the console, or the
@@ -1574,7 +1598,11 @@ impl App {
             }
             return;
         }
-        self.input.key(code, pressed);
+        // A key still down from the menu only repeats: the game waits for a
+        // new press.
+        if !event.repeat {
+            self.input.key(code, pressed);
+        }
     }
 }
 
@@ -1805,6 +1833,67 @@ mod tests {
             verdict = watch.look(2, 800, 119.88, 48_000.0);
         }
         assert_eq!(verdict, RateVerdict::Fine);
+    }
+
+    /// What the game gets of `buttons` in a frame that began with the menu
+    /// `open`, and the commands of that frame.
+    fn frame(menu: &mut PadMenu, buttons: u16, open: bool) -> (u16, Vec<Nav>) {
+        let commands = menu.commands(buttons, false, open);
+        let pad = Pad {
+            buttons,
+            ..Pad::default()
+        };
+        (menu.for_game(pad).buttons, commands)
+    }
+
+    #[test]
+    fn a_button_that_closed_the_menu_reaches_the_game_only_when_pressed_again() {
+        const RIGHT: u16 = 1 << button::RIGHT;
+        for (id, nav) in [
+            (button::START, Nav::Accept),
+            (button::B, Nav::Accept),
+            (button::A, Nav::Back),
+        ] {
+            let (mut menu, press) = (PadMenu::default(), 1 << id);
+            frame(&mut menu, 0, true);
+            // The press closes the menu within its own frame.
+            assert_eq!(frame(&mut menu, press, true), (0, vec![nav]));
+            assert_eq!(frame(&mut menu, press, false).0, 0, "still held");
+            assert_eq!(
+                frame(&mut menu, press | RIGHT, false).0,
+                RIGHT,
+                "the others work at once"
+            );
+            assert_eq!(frame(&mut menu, 0, false).0, 0);
+            assert_eq!(frame(&mut menu, press, false).0, press, "a new press");
+        }
+    }
+
+    #[test]
+    fn select_and_start_stay_with_the_menu_until_each_is_let_go() {
+        const SELECT: u16 = 1 << button::SELECT;
+        const START: u16 = 1 << button::START;
+        let mut menu = PadMenu::default();
+        // Select alone is the game's; with Start it opens the menu.
+        assert_eq!(frame(&mut menu, SELECT, false), (SELECT, vec![]));
+        assert_eq!(frame(&mut menu, SELECT | START, false).1, [Nav::Toggle]);
+        frame(&mut menu, SELECT, true);
+        // Start again, Select never let go: it closes.
+        assert_eq!(frame(&mut menu, SELECT | START, true), (0, vec![Nav::Toggle]));
+        assert_eq!(frame(&mut menu, SELECT | START, false).0, 0);
+        assert_eq!(frame(&mut menu, SELECT, false).0, 0);
+        assert_eq!(frame(&mut menu, 0, false).0, 0);
+        assert_eq!(frame(&mut menu, START, false).0, START);
+    }
+
+    #[test]
+    fn what_the_game_held_before_the_menu_goes_on_after_it() {
+        // The accelerator, held while the menu opens and closes by Guide.
+        const GAS: u16 = 1 << button::R2;
+        let mut menu = PadMenu::default();
+        assert_eq!(frame(&mut menu, GAS, false).0, GAS);
+        frame(&mut menu, GAS, true);
+        assert_eq!(frame(&mut menu, GAS, false).0, GAS);
     }
 
     #[test]
