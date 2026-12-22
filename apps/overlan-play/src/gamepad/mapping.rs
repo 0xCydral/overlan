@@ -340,7 +340,8 @@ impl Mapping {
 
     /// Gives `role` the source the player chose. One that another control
     /// used goes to that control, which gets the one `role` let go of; when
-    /// it cannot use it (a stick axis needs an axis) it is left without.
+    /// it cannot use it (a stick axis needs an axis, and one that rests in
+    /// the middle would hold down anything else) it is left without.
     pub(crate) fn rebind(&mut self, role: Role, source: Source) -> Rebound {
         let former = self.source(role);
         let other = Role::ALL
@@ -351,7 +352,10 @@ impl Mapping {
             return Rebound::Free;
         };
         match former {
-            Some(former) if !other.is_stick_axis() || matches!(former, Source::Axis { .. }) => {
+            Some(former)
+                if role.is_stick_axis() == other.is_stick_axis()
+                    && (!other.is_stick_axis() || matches!(former, Source::Axis { .. })) =>
+            {
                 self.set(other, former);
                 Rebound::Swapped(other)
             }
@@ -747,5 +751,49 @@ mod tests {
         assert_eq!(friendly_name("\u{fffd}\u{fffd}\u{fffd}x"), "Mando genérico");
         assert_eq!(friendly_name("USB Gamepad"), "Mando genérico");
         assert_eq!(friendly_name("usb  joystick"), "Mando genérico");
+    }
+
+    /// A trigger and a stick rest in different places, so the axis of one is
+    /// held down on the other.
+    #[test]
+    fn a_trigger_and_a_stick_never_swap_their_axes() {
+        let six = || {
+            Mapping::guess(
+                GUID,
+                "Pad",
+                Shape {
+                    buttons: 10,
+                    axes: 6,
+                    hats: 1,
+                    triggers_rest_low: false,
+                    off_center: 0,
+                },
+            )
+        };
+        let mut mapping = six();
+        assert_eq!(
+            mapping.rebind(Role::RightX, Source::axis(4)),
+            Rebound::Dropped(Role::LeftTrigger)
+        );
+        assert_eq!(mapping.source(Role::RightX), Some(Source::axis(4)));
+        assert_eq!(mapping.source(Role::LeftTrigger), None);
+        let mut mapping = six();
+        let pulled = Source::Axis {
+            index: 3,
+            half: Half::Positive,
+            inverted: false,
+        };
+        assert_eq!(
+            mapping.rebind(Role::LeftTrigger, pulled),
+            Rebound::Dropped(Role::RightY)
+        );
+        assert_eq!(mapping.source(Role::RightY), None);
+        // The two triggers still swap.
+        let mut mapping = six();
+        let right = mapping.source(Role::RightTrigger).unwrap_or(pulled);
+        assert_eq!(
+            mapping.rebind(Role::LeftTrigger, right),
+            Rebound::Swapped(Role::RightTrigger)
+        );
     }
 }
