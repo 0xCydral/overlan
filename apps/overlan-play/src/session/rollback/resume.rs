@@ -435,7 +435,12 @@ impl Rollback {
                 .memory
                 .iter()
                 .find(|(seat, _)| *seat == guest.player)
-                .map(|(_, port)| *port);
+                .map(|(_, port)| *port)
+                // Back before the host missed them: they still play there.
+                .or_else(|| {
+                    let handle = self.players.iter().position(|p| p.seat == guest.player)?;
+                    self.ports.latest().get(handle).copied()
+                });
             let taken = used(&members);
             let port = match remembered {
                 Some(None) => None,
@@ -444,6 +449,8 @@ impl Rollback {
                     .filter_map(|p| u8::try_from(p).ok())
                     .find(|p| !taken.contains(p)),
             };
+            // Their old connection closing is no news any more.
+            self.seats.retain(|(seat, _)| *seat != guest.player);
             match overlan_lobby::Listener::new(guest.stream) {
                 Ok(seat) => self.seats.push((guest.player, seat)),
                 Err(error) => {

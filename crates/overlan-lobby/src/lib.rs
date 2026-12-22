@@ -792,7 +792,22 @@ impl Room {
 
     /// The next player who took a seat, if any.
     pub fn guest(&self) -> Option<Guest> {
-        self.guests.try_recv().ok()
+        let guest = self.guests.try_recv().ok()?;
+        // The host may have let go of the seat meanwhile, on hearing that the
+        // player's old connection closed: it is taken all the same.
+        self.update_seat(guest.player, |seat| {
+            let theirs = guest.screen || seat.who.as_ref().is_none_or(|who| who.token == guest.token);
+            if !seat.taken && theirs {
+                seat.taken = true;
+                seat.dropped = None;
+                seat.who.get_or_insert_with(|| Who {
+                    ip: guest.udp.ip(),
+                    name: guest.name.clone(),
+                    token: guest.token,
+                });
+            }
+        });
+        Some(guest)
     }
 
     /// The next friend who joined to play by watching the host's screen:
@@ -1053,11 +1068,10 @@ fn serve(mut stream: TcpStream, shared: &Shared, found: &Found) -> Result<(), Er
                     name: name.clone(),
                     token,
                 };
-                // A shared screen's viewer that lost its connection and comes
-                // back before the host noticed gets its seat again, not
-                // another one.
+                // A player who lost the connection and comes back before the
+                // host noticed gets their seat again, not another one.
                 shared
-                    .take_seat(who, table.mode == Mode::Share)
+                    .take_seat(who, matches!(table.mode, Mode::Share | Mode::Rollback))
                     .map(|player| (player, name))
             } else {
                 // The host's helper plays under the name of the friend it
@@ -1826,6 +1840,30 @@ mod tests {
             join(local(&room), friend("Ana", 12, 1), Duration::ZERO),
             Err(Error::Refused(Refusal::Full))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_player_that_comes_back_to_a_running_game_early_keeps_its_seat() -> Result<(), Error> {
+        let mut table = table(Mode::Rollback);
+        table.seats = 2;
+        let room = Room::open(0, table)?;
+        let back = Joiner {
+            token: 7,
+            ..who_back(1)
+        };
+        let _ = join(local(&room), back, Duration::ZERO)?;
+        let _ = next_guest(&room);
+        room.start();
+        room.allow_rejoin(3);
+        let (seat, _stream) = join(local(&room), back, Duration::ZERO)?;
+        assert_eq!(seat.player, 2, "not the spare seat");
+        // The host learns of the old connection before it meets the player
+        // again: the seat is theirs all the same.
+        room.release_held(2);
+        assert_eq!(room.players(), 1);
+        assert_eq!(next_guest(&room).player, 2);
+        assert_eq!(room.players(), 2);
         Ok(())
     }
 

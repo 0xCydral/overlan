@@ -246,10 +246,17 @@ impl Lobby {
             if let Some(helpers) = &mut self.helpers {
                 helpers.took_seat(&guest);
             }
+            // Back before their old connection was missed: it goes, unheard.
+            let before = guests.len();
+            guests.retain(|g| g.member.player != guest.player);
+            let back = guests.len() < before;
+            changed |= back;
             match Listener::new(guest.stream) {
                 Ok(seat) => {
-                    tracing::info!(player = guest.player, %name, "a friend joined the room");
-                    self.news.push(News::Joined(name.clone()));
+                    tracing::info!(player = guest.player, %name, back, "a friend joined the room");
+                    if !back {
+                        self.news.push(News::Joined(name.clone()));
+                    }
                     guests.push(Seated {
                         member: Member {
                             player: guest.player,
