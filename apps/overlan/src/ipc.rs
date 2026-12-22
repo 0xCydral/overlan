@@ -149,6 +149,8 @@ async fn keep_connected(endpoint: &Endpoint, output: &mut events::Sender<Event>)
         let issue = match overlan_ipc::connect(endpoint).await {
             Ok((reader, writer)) => {
                 backoff = Backoff::new();
+                // A working connection makes the next problem news again.
+                announced = None;
                 match serve(reader, writer, output).await {
                     Session::Detached => return,
                     Session::Ended(issue) => issue,
@@ -411,10 +413,14 @@ mod tests {
         drop(first);
         assert!(matches!(events.next().await, Event::Disconnected(_)));
 
-        let _second = overlan_ipc::accept(&mut listener)
+        let second = overlan_ipc::accept(&mut listener)
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(matches!(events.next().await, Event::Connected(_)));
+
+        // The same problem after a working connection is news again.
+        drop(second);
+        assert!(matches!(events.next().await, Event::Disconnected(_)));
     }
 
     #[test]
