@@ -118,8 +118,8 @@ pub(crate) enum Message {
     SwitchFilePicked(SwitchFile, Option<PathBuf>),
     /// A Switch game was checked and Ryubing prepared (or not).
     SwitchPrepared(Box<Game>, Way, Result<(), SwitchStartError>),
-    /// The games folder was scanned.
-    LibraryScanned(Vec<Game>),
+    /// The games folder was scanned (by which scan).
+    LibraryScanned(u64, Vec<Game>),
     /// A game's cover was fetched (or it has none).
     CoverFetched(PathBuf, Option<Cover>),
     /// Files are dragged over the window (`true`) or left it.
@@ -245,6 +245,8 @@ pub(crate) struct App {
     /// Overlan Play's own settings (sound, shared picture).
     play_settings: PlaySettings,
     running: Option<Running>,
+    /// The latest scan of the games folder: an earlier one is ignored.
+    scan: u64,
     /// A game to start once its console is installed.
     pending_start: Option<(Game, Way)>,
     /// How the last game was started (to start it again after a failure).
@@ -323,6 +325,7 @@ impl App {
             play_data,
             play_settings,
             running: None,
+            scan: 0,
             pending_start: None,
             last_start: None,
             problem: None,
@@ -449,7 +452,7 @@ impl App {
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
-                | Message::LibraryScanned(_)
+                | Message::LibraryScanned(..)
                 | Message::FilesHovered(_)
                 | Message::Import(ImportUpdate::Progress(_))
                 | Message::OpenMenu(..)
@@ -505,7 +508,7 @@ impl App {
             Message::SwitchSetUp(status, result) => self.switch_set_up(*status, result),
             Message::SwitchFilePicked(file, path) => self.switch_file_picked(file, path),
             Message::SwitchPrepared(game, way, result) => self.switch_prepared(*game, way, result),
-            Message::LibraryScanned(games) => self.library_scanned(games),
+            Message::LibraryScanned(scan, games) => self.library_scanned(scan, games),
             Message::CoverFetched(path, cover) => {
                 self.play
                     .update(play::Msg::Event(play::Event::Cover(path, cover)));

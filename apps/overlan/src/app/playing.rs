@@ -297,17 +297,23 @@ impl App {
         let Some(folder) = self.prefs.games_dir.clone() else {
             return Task::none();
         };
+        self.scan += 1;
+        let scan = self.scan;
         self.play.update(screen::Msg::Event(Event::Scanning));
         let choices = self.play_settings.game_players.clone();
         let data = self.play_data.clone();
         Task::perform(
             blocking(move || library::scan(&folder, data.as_deref(), &choices)),
-            |games| Message::LibraryScanned(games.unwrap_or_default()),
+            move |games| Message::LibraryScanned(scan, games.unwrap_or_default()),
         )
     }
 
-    /// Shows the scanned library and its covers.
-    pub(super) fn library_scanned(&mut self, games: Vec<Game>) -> Task<Message> {
+    /// Shows the scanned library and its covers. A scan that a later one
+    /// overtook (another folder was picked) is ignored.
+    pub(super) fn library_scanned(&mut self, scan: u64, games: Vec<Game>) -> Task<Message> {
+        if scan != self.scan {
+            return Task::none();
+        }
         self.play.update(screen::Msg::Event(Event::Scanned(games)));
         self.load_covers()
     }
@@ -1187,6 +1193,24 @@ mod tests {
     use std::time::Duration;
 
     use crate::app::snapshots::app_with;
+
+    #[test]
+    fn an_earlier_scan_does_not_replace_the_latest_one() {
+        let mut app = app_with(Lang::En, None);
+        app.prefs.games_dir = Some(PathBuf::from("a"));
+        drop(app.scan_games());
+        let first = app.scan;
+        app.prefs.games_dir = Some(PathBuf::from("b"));
+        drop(app.scan_games());
+        let latest = Game {
+            title: "Latest".into(),
+            ..game()
+        };
+        drop(app.update(Message::LibraryScanned(app.scan, vec![latest])));
+        drop(app.update(Message::LibraryScanned(first, vec![game()])));
+        let titles: Vec<&str> = app.play.games.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, ["Latest"]);
+    }
 
     /// A game that runs `script`, once it says it is ready.
     #[cfg(unix)]
