@@ -95,7 +95,9 @@ fn nca_name(entry: &str) -> Option<String> {
     if name == "00" {
         name = parts.next()?;
     }
-    (name.contains(".nca") && !name.contains("..")).then(|| name.to_owned())
+    // A name of its own in the folder it is joined to: no drive, share or
+    // folder on Windows either.
+    (name.contains(".nca") && !name.contains("..") && !name.contains(['\\', ':'])).then(|| name.to_owned())
 }
 
 /// Whether `path` looks like a firmware zip (cheap: reads its directory).
@@ -221,6 +223,11 @@ mod tests {
         assert_eq!(nca_name("fw/0a1b.cnmt.nca").as_deref(), Some("0a1b.nca"));
         assert_eq!(nca_name("0a1b.nca/00").as_deref(), Some("0a1b.nca"));
         assert_eq!(nca_name("readme.txt"), None);
+        // Never a name that leaves the folder, on Windows too.
+        assert_eq!(nca_name("c:\\x.nca"), None);
+        assert_eq!(nca_name("\\\\server\\share\\y.nca"), None);
+        assert_eq!(nca_name("fw/c:y.nca"), None);
+        assert_eq!(nca_name("../..nca"), None);
     }
 
     #[test]
