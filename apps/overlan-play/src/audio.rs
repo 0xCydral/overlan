@@ -53,6 +53,9 @@ const GRACE: Duration = Duration::from_secs(3);
 /// The least margin of a stream over a network (milliseconds) beside the
 /// jitter it measures; more is learnt from the glitches it has.
 const LIVE_FLOOR_MS: f64 = 2.0;
+/// The sample rates taken for real, in Hz. The rate of a shared game's sound
+/// comes from another PC, and one near zero would stretch a packet into minutes.
+const RATES: std::ops::RangeInclusive<f64> = 8_000.0..=192_000.0;
 /// How long to wait before opening a device that failed again.
 const REOPEN_AFTER: Duration = Duration::from_secs(2);
 
@@ -172,6 +175,11 @@ impl Audio {
     }
 
     fn with_output(in_rate: f64, ring: Arc<Ring>, backend: Option<Backend>, out_rate: f64) -> Self {
+        let in_rate = if RATES.contains(&in_rate) {
+            in_rate
+        } else {
+            48_000.0
+        };
         let feed = Arc::new(Mutex::new(Feed {
             ready: backend.is_some(),
             ring,
@@ -312,8 +320,9 @@ impl Audio {
 }
 
 impl Feed {
+    /// An absurd rate is ignored: the sound goes on at the one in use.
     fn set_input_rate(&mut self, in_rate: f64) {
-        if (in_rate - self.in_rate).abs() >= 0.5 {
+        if RATES.contains(&in_rate) && (in_rate - self.in_rate).abs() >= 0.5 {
             self.in_rate = in_rate;
             self.resampler = Resampler::new(in_rate, self.out_rate);
         }
@@ -634,6 +643,23 @@ mod tests {
         // A hidden helper never plays: its sound would be heard twice.
         let silent = Audio::silent(48_000.0);
         assert!(!locked(&silent.feed).ring.is_broken());
+    }
+
+    #[test]
+    fn an_absurd_sample_rate_is_refused() {
+        let block = vec![0i16; 2 * 2_000];
+        for rate in [0.0, 1.0, 7_000.0, 1e9, f64::NAN, f64::INFINITY] {
+            let audio = Audio::silent(rate);
+            let mut feed = locked(&audio.feed);
+            feed.push(&block, true);
+            assert!(feed.scratch.len() < 3 * block.len(), "started at {rate}");
+            assert!(feed.scratch.len() > block.len() / 3, "started at {rate}");
+            feed.set_input_rate(32_000.0);
+            feed.set_input_rate(rate);
+            assert!((feed.in_rate - 32_000.0).abs() < 1e-9, "{rate} was taken");
+            feed.push(&block, true);
+            assert!(feed.scratch.len() < 3 * block.len(), "changed to {rate}");
+        }
     }
 
     #[test]
