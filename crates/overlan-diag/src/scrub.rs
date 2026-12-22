@@ -24,7 +24,7 @@ const GAME_EXTENSIONS: &[&str] = &[
     "nes", "fds", "sfc", "smc", "gb", "gbc", "gba", "nds", "dsi", "3ds", "cia", "cci", "cxi", "n64", "z64",
     "v64", "gcm", "iso", "rvz", "wbfs", "ciso", "gcz", "wad", "dol", "xci", "nsp", "nca", "nro", "cue",
     "bin", "chd", "img", "sav", "srm", "state", "dsv", "sta", "zip", "7z", "rar", "pbp", "cso", "zso", "md",
-    "gen", "smd",
+    "gen", "smd", "wia",
 ];
 
 /// Removes personal data from `text` (see the module's documentation).
@@ -94,24 +94,23 @@ fn game_extension(rest: &[u8]) -> Option<usize> {
 /// a network share or a `/` that starts a word) when it has one, else the last
 /// word, so a sentence around a bare file name is not swallowed.
 fn path_start(bytes: &[u8], dot: usize) -> usize {
+    // How far back the path may reach: to a character no path holds, or a
+    // colon that is not a drive's (`C:\`).
     let mut start = dot;
     while start > 0 {
         match bytes[start - 1] {
-            b'"' | b'\'' | b'`' | b'<' | b'>' | b'|' | b'=' | b';' | b'\t' => break,
-            // A colon belongs to a drive (`C:\`) or ends the span.
-            b':' if !is_drive(bytes, start - 2) => break,
+            b'"' | b'<' | b'>' | b'|' | b'\t' => break,
+            b':' if start < 2 || !is_drive(bytes, start - 2) => break,
             _ => start -= 1,
         }
     }
-    (start..dot)
-        .rev()
-        .find(|&at| is_drive(bytes, at) || is_share(bytes, at) || is_unix_root(bytes, at))
-        .or_else(|| {
-            bytes[start..dot]
-                .iter()
-                .rposition(|b| *b == b' ')
-                .map(|space| start + space + 1)
-        })
+    // A name may hold an apostrophe, `=` or `;`, so the root is looked for
+    // beyond them: too much replaced is better than a folder that leaves.
+    let last = |found: &dyn Fn(usize) -> bool| (start..dot).rev().find(|&at| found(at));
+    last(&|at| is_drive(bytes, at))
+        .or_else(|| last(&|at| is_share(bytes, at) || is_unix_root(bytes, at)))
+        // No folder: the name starts after what ends a value, or a space.
+        .or_else(|| last(&|at| matches!(bytes[at], b'\'' | b'`' | b'=' | b';' | b' ')).map(|at| at + 1))
         .unwrap_or(start)
 }
 
@@ -131,7 +130,8 @@ fn is_share(bytes: &[u8], at: usize) -> bool {
 }
 
 fn is_unix_root(bytes: &[u8], at: usize) -> bool {
-    bytes.get(at) == Some(&b'/') && (at == 0 || matches!(bytes[at - 1], b' ' | b'(' | b'['))
+    bytes.get(at) == Some(&b'/')
+        && (at == 0 || matches!(bytes[at - 1], b' ' | b'(' | b'[' | b'=' | b'"' | b'\'' | b'`'))
 }
 
 /// Replaces game files (with their folders) by [`GAME_FILE`].
@@ -169,7 +169,14 @@ fn profiles(line: &str) -> String {
         let start = start.max(copied);
         let name_end = bytes[name_start..]
             .iter()
-            .position(|b| is_separator(*b) || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'|'))
+            .enumerate()
+            .position(|(n, b)| match b {
+                // Inside a name (`O'Brien`) it is part of it.
+                b'\'' => !bytes
+                    .get(name_start + n + 1)
+                    .is_some_and(u8::is_ascii_alphanumeric),
+                _ => is_separator(*b) || matches!(b, b'"' | b'<' | b'>' | b'|'),
+            })
             .map_or(bytes.len(), |n| name_start + n);
         out.push_str(&line[copied..start]);
         out.push('~');
@@ -356,5 +363,37 @@ mod tests {
             scrub_with("owner jchis in Jean Chistopher's folder", &names),
             "owner <user> in <user>'s folder"
         );
+    }
+
+    #[test]
+    fn a_path_may_hold_the_characters_that_end_other_values() {
+        for path in [
+            r"D:\Juegos Ana\Kirby's Dream Land.srm",
+            r"D:\Ana; juegos\a=b\Zelda.gb",
+            r"\\nas\Ana's games\Zelda.gb",
+            "/mnt/juegos ana/Kirby's Dream Land.srm",
+            r"D:\Juegos Ana\Metroid.wia",
+        ] {
+            assert_eq!(
+                scrub(&format!("save written path={path}")),
+                "save written path=<game file>"
+            );
+        }
+        assert_eq!(
+            scrub("cannot open '/mnt/juegos ana/Zelda.gb'"),
+            "cannot open '<game file>'"
+        );
+        // Without a folder they still end the value.
+        assert_eq!(
+            scrub("game='Zelda.nds';core=mgba"),
+            "game='<game file>';core=mgba"
+        );
+        assert_eq!(scrub(":a.nds"), ":<game file>");
+    }
+
+    #[test]
+    fn a_profile_with_an_apostrophe_loses_the_whole_name() {
+        assert_eq!(scrub(r"in C:\Users\O'Brien\AppData"), r"in ~\AppData");
+        assert_eq!(scrub(r"in 'C:\Users\Ana' now"), "in '~' now");
     }
 }
