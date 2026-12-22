@@ -105,6 +105,7 @@ STUB
 #!/bin/sh
 case "\$*" in
     "show added") cat "$T/ufw" 2>/dev/null ;;
+    status) echo "Status: active" ;;
     *) echo "\$*" >> "$T/ufw.log" ;;
 esac
 STUB
@@ -240,7 +241,18 @@ run install --restore "$T/backup.json" --port 8443
 succeeds; running
 grep -q "members=9 endpoint=203.0.113.5:8443" "$T/data/state.json" || fail "not restored"
 
-# ---- uninstall
+# ---- the firewall
+
+vps "install leaves the rules that are there alone" none
+cat > "$T/ufw" <<'RULES'
+Added user rules (see 'ufw status' for running firewall):
+ufw allow 443/tcp comment 'my website'
+ufw allow 4444/udp
+RULES
+run install --name LAN
+succeeds
+printf '%s\n' "allow 443/udp comment Overlan" "allow 444/udp comment Overlan NAT check" > "$T/want"
+cmp -s "$T/want" "$T/ufw.log" || fail "added: $(cat "$T/ufw.log" 2>/dev/null)"
 
 vps "uninstall closes the ports it opened" 3
 cat > "$T/ufw" <<'RULES'
@@ -248,12 +260,11 @@ Added user rules (see 'ufw status' for running firewall):
 ufw allow 22/tcp
 ufw allow 443/tcp comment 'my website'
 ufw allow 443/udp comment 'Overlan'
-ufw allow 443/tcp comment 'Overlan'
 ufw allow 444/udp comment 'Overlan NAT check'
 RULES
 run uninstall
 succeeds
-printf '%s\n' "--force delete allow 443/udp" "--force delete allow 443/tcp" "--force delete allow 444/udp" > "$T/want"
+printf '%s\n' "--force delete allow 443/udp" "--force delete allow 444/udp" > "$T/want"
 cmp -s "$T/want" "$T/ufw.log" || fail "deleted: $(cat "$T/ufw.log" 2>/dev/null)"
 [ -f "$T/data/state.json" ] || fail "the network is gone"
 
