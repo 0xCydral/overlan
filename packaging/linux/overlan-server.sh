@@ -5,7 +5,7 @@
 #                                         (run it again without --name to update the binary)
 #   overlan-server.sh status                # also tells how many diagnostic reports are kept
 #   overlan-server.sh owner-code            # new owner code (only before the owner joined)
-#   overlan-server.sh set-address [--port P] [--ip IP]
+#   overlan-server.sh set-address [--ip IP] [--port P [--announced]]
 #   overlan-server.sh backup FILE           # copy of the network state (keep it secret)
 #   overlan-server.sh update                # install the latest public release
 #   overlan-server.sh uninstall [--purge]
@@ -54,10 +54,10 @@ current_port() {
 # the operator put there, which an update must not lose.
 write_defaults() {
     args=$(sed -n 's/^OVERLAN_ARGS=//p' "$DEFAULTS" 2>/dev/null || true)
-    printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$1" > "$DEFAULTS"
-    if [ -n "$args" ]; then
-        printf 'OVERLAN_ARGS=%s\n' "$args" >> "$DEFAULTS"
-    fi
+    {
+        printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$1"
+        [ -z "$args" ] || printf 'OVERLAN_ARGS=%s\n' "$args"
+    } > "$DEFAULTS.new" && mv -f "$DEFAULTS.new" "$DEFAULTS"
 }
 
 # The main port (UDP and TCP), plus the next port up on UDP: the NAT check
@@ -74,16 +74,50 @@ open_firewall() {
     fi
 }
 
+# Members only try the address they know, and the notice of a new one reaches
+# them through this server: moving the port before that leaves them all out.
+check_port_change() {
+    old_port=$(current_port)
+    if [ "$ANNOUNCED" -eq 1 ] || [ -z "$old_port" ] || [ "$old_port" = "$PORT" ]; then
+        return 0
+    fi
+    members=$(as_user "$BIN" status --data-dir "$DATA" | sed -n 's/.*"members": *\([0-9]*\).*/\1/p')
+    [ "$members" != 0 ] || return 0
+    die "members still connect to port $old_port and would lose the server. First announce the address with port $PORT from the owner's app (Owner tools, Server address), then run this again with --announced"
+}
+
 parse_address_args() {
     PORT=""
     IP=""
+    ANNOUNCED=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --port) PORT=$2; shift 2 ;;
             --ip) IP=$2; shift 2 ;;
+            --announced) ANNOUNCED=1; shift ;;
             *) die "unknown option: $1" ;;
         esac
     done
+}
+
+# Runs when `install` ends, however it ends. When it failed after stopping the
+# server, the old files (kept as `.old`) and the old server come back.
+finish_install() {
+    rc=$?
+    set +e
+    trap - EXIT HUP INT TERM
+    if [ "$STAGE" = swap ] && [ -f "$BIN.old" ]; then
+        systemctl stop overlan-server
+        for file in "$BIN" "$DEFAULTS" "$UNIT"; do
+            [ ! -f "$file.old" ] || mv -f "$file.old" "$file"
+        done
+        [ "$STATE_REPLACED" -eq 0 ] || mv -f "$STATE.old" "$STATE"
+        systemctl daemon-reload
+        [ "$WAS_ACTIVE" -eq 0 ] || systemctl start overlan-server
+        echo "the previous server was put back" >&2
+    fi
+    rm -rf "$BIN.new" "$BIN.old" "$DEFAULTS.old" "$UNIT.old" "$DATA/restore.new"
+    exit "$rc"
 }
 
 cmd_install() {
@@ -92,12 +126,14 @@ cmd_install() {
     PORT=""
     IP=""
     RESTORE=""
+    ANNOUNCED=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --name) NAME=$2; shift 2 ;;
             --port) PORT=$2; shift 2 ;;
             --ip) IP=$2; shift 2 ;;
             --restore) RESTORE=$2; shift 2 ;;
+            --announced) ANNOUNCED=1; shift ;;
             *) die "unknown option: $1" ;;
         esac
     done
@@ -119,19 +155,49 @@ cmd_install() {
         fi
     fi
 
-    if systemctl is-active --quiet overlan-server 2>/dev/null; then
-        systemctl stop overlan-server
+    [ -z "$RESTORE" ] || [ -f "$RESTORE" ] || die "no such file: $RESTORE"
+    if [ -z "$RESTORE" ] && [ -f "$STATE" ]; then
+        check_port_change
     fi
-    install -m 0755 "$SELF_DIR/overlan-server" "$BIN"
+
+    # Everything that can be prepared or checked happens while the old server
+    # still runs; after the stop, files only change places.
+    STAGE=prepare
+    WAS_ACTIVE=0
+    STATE_REPLACED=0
+    trap finish_install EXIT
+    trap 'exit 1' HUP INT TERM
+    rm -f "$BIN.old" "$DEFAULTS.old" "$UNIT.old"
+    install -m 0755 "$SELF_DIR/overlan-server" "$BIN.new"
+    "$BIN.new" --version >/dev/null || die "this overlan-server binary does not run on this machine"
     id "$USER_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USER_NAME"
     install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA"
+    if [ -n "$RESTORE" ]; then
+        install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA/restore.new"
+        install -o "$USER_NAME" -g "$USER_NAME" -m 0600 "$RESTORE" "$DATA/restore.new/state.json"
+        as_user "$BIN.new" set-endpoints --data-dir "$DATA/restore.new" --endpoint "$IP:$PORT" >/dev/null ||
+            die "cannot restore $RESTORE"
+    fi
+    for file in "$BIN" "$DEFAULTS" "$UNIT"; do
+        [ ! -f "$file" ] || cp -p "$file" "$file.old"
+    done
+
+    if systemctl is-active --quiet overlan-server 2>/dev/null; then
+        WAS_ACTIVE=1
+    fi
+    STAGE=swap
+    [ "$WAS_ACTIVE" -eq 0 ] || systemctl stop overlan-server
+    mv -f "$BIN.new" "$BIN"
     write_defaults "$PORT"
     install -m 0644 "$SELF_DIR/overlan-server.service" "$UNIT"
 
     if [ -n "$RESTORE" ]; then
-        [ -f "$RESTORE" ] || die "no such file: $RESTORE"
-        install -o "$USER_NAME" -g "$USER_NAME" -m 0600 "$RESTORE" "$STATE"
-        as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT" >/dev/null
+        if [ -f "$STATE" ]; then
+            mv -f "$STATE" "$STATE.old"
+            STATE_REPLACED=1
+            echo "the network it replaces is kept in $STATE.old"
+        fi
+        mv -f "$DATA/restore.new/state.json" "$STATE"
         echo "restored the network; new invites point to $IP:$PORT"
     elif [ -f "$STATE" ]; then
         echo "a network already exists; keeping it (binary and service updated)"
@@ -142,9 +208,11 @@ cmd_install() {
 
     systemctl daemon-reload
     systemctl enable --now overlan-server >/dev/null
-    open_firewall "$PORT"
+    # A firewall that refuses is no reason to go back to the old server.
+    open_firewall "$PORT" || echo "warning: could not open port $PORT in the firewall" >&2
     sleep 1
     systemctl is-active --quiet overlan-server || die "the server did not start; see: journalctl -u overlan-server"
+    STAGE=done
 
     if [ -f "$DATA/init.json" ]; then
         echo
@@ -164,21 +232,32 @@ cmd_status() {
     fi
 }
 
+# Runs a command with the server stopped. The server comes back whether or not
+# the command worked; the command's failure is the result.
 with_server_stopped() {
     was_active=0
     if systemctl is-active --quiet overlan-server; then
         was_active=1
         systemctl stop overlan-server
     fi
-    "$@"
+    rc=0
+    "$@" || rc=$?
     if [ "$was_active" -eq 1 ]; then
-        systemctl start overlan-server
+        systemctl start overlan-server || die "the server did not start; see: journalctl -u overlan-server"
     fi
+    return "$rc"
 }
 
 cmd_owner_code() {
     need_root
-    with_server_stopped as_user "$BIN" bootstrap --data-dir "$DATA" | sed -n 's/.*"bootstrap_code": *"\([^"]*\)".*/\1/p'
+    # Not piped straight into sed: that would hide a refusal.
+    answer=$(with_server_stopped as_user "$BIN" bootstrap --data-dir "$DATA")
+    printf '%s\n' "$answer" | sed -n 's/.*"bootstrap_code": *"\([^"]*\)".*/\1/p'
+}
+
+# The settings change only once the server accepted the address.
+apply_address() {
+    as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT" && write_defaults "$PORT"
 }
 
 cmd_set_address() {
@@ -194,8 +273,8 @@ cmd_set_address() {
             die "this VPS only sees its private address $IP; pass --ip with the public IP"
         fi
     fi
-    write_defaults "$PORT"
-    with_server_stopped as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT"
+    check_port_change
+    with_server_stopped apply_address
     open_firewall "$PORT"
 }
 
