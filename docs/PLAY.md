@@ -755,7 +755,15 @@ logged as its format string.
 
 Each player's controls are a `Pad`: the 16 joypad buttons plus both analog
 sticks (-127..127 per axis), served to cores as `RETRO_DEVICE_ANALOG`. Keys:
-arrows also move the left stick; I/J/K/L move the right stick.
+arrows also move the left stick; I/J/K/L move the right stick. A gamepad's
+left stick also presses the d-pad on consoles whose controller has no stick
+(NES, SNES, Genesis, Game Boy, GBA, DS, the PS1 with the digital controller it
+is given, a Wii remote alone), and only there: on the N64, GameCube, PS2, PSP,
+Switch and a Wii remote with a Nunchuk or as a Classic Controller the two are
+different controls. It always moves around the menu. Each player's PC decides
+this for its own gamepads before anything is sent (a viewer asks the room which
+console it is), so every PC plays the same buttons. A viewer older than this
+still sends both, as the host cannot tell its gamepad from its arrow keys.
 
 ## Game rooms
 

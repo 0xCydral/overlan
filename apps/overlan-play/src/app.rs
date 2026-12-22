@@ -25,7 +25,7 @@ use crate::filter::{self, Filter};
 use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
 use crate::i18n::{Key, t, tf, tn};
-use crate::input::Input;
+use crate::input::{Input, stick_is_dpad};
 use crate::keymap::KeyMap;
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
@@ -555,6 +555,7 @@ impl App {
             if frames == 0 {
                 self.speed.late.add(late);
             }
+            self.input.stick_is_dpad = stick_is_dpad(self.console.as_deref(), self.my_remote());
             let pad = self.input.poll();
             let mut polled = Instant::now();
             for nav in self.pad_navigation(pad) {
@@ -871,10 +872,11 @@ impl App {
     }
 
     /// Menu commands from a gamepad: Guide, or Select and Start together,
-    /// opens and closes it; inside it, the d-pad moves, the bottom face
-    /// button accepts and the right one goes back.
+    /// opens and closes it; inside it, the d-pad and the left stick move, the
+    /// bottom face button accepts and the right one goes back.
     fn pad_navigation(&mut self, pad: Pad) -> Vec<Nav> {
-        let buttons = pad.buttons;
+        // The left stick moves around the menu whatever it does in the game.
+        let buttons = pad.buttons | self.input.stick;
         let pressed = buttons & !self.held;
         self.held = buttons;
         let guide = self.input.guide && !self.guide_held;
@@ -1209,6 +1211,15 @@ impl App {
         let viewer = self.session.share_viewer()?;
         let port = viewer.port()?;
         Some((port, Style::from_byte(viewer.remote()?)))
+    }
+
+    /// How this PC's player holds its Wii remote, when it is known.
+    fn my_remote(&self) -> Option<Style> {
+        if self.core.is_some() {
+            Some(self.wiimotes[0])
+        } else {
+            self.viewer_remote().map(|(_, style)| style)
+        }
     }
 
     /// Holds the Wii remote of `port` another way: the host's own, a
