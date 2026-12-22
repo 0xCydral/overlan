@@ -157,6 +157,8 @@ pub(crate) struct ShareHost {
     /// viewer; it is not started again before `low_banned`.
     low_empty: Option<Instant>,
     low_banned: Option<Instant>,
+    /// Times it was tried and the PC could not keep up.
+    low_bans: u32,
     /// The last time viewers were reassigned to streams.
     last_balance: Option<Instant>,
     /// Pixels of the last picture (to guess what encoding costs).
@@ -353,6 +355,7 @@ impl ShareHost {
             streams: [Stream::new(quality), Stream::new(Quality::Auto)],
             low_empty: None,
             low_banned: None,
+            low_bans: 0,
             last_balance: None,
             remotes: false,
             pixels: 0,
@@ -1337,29 +1340,37 @@ impl ShareHost {
             | if self.remotes { wire::CAP_REMOTE } else { 0 }
     }
 
-    /// Whether a viewer's reports speak for the stream it follows: not when
-    /// it struggles while another viewer of the same stream does not, and
-    /// can move to the lighter one.
+    /// Whether a viewer's reports speak for the stream it follows. One that
+    /// struggles while another viewer of the same stream does not is moved to
+    /// the lighter one instead, if it can be; if it cannot, the stream follows
+    /// it, and the clean reports of the others must not hide its own.
     fn speaks_for_stream(&mut self, index: usize, now: Instant) -> bool {
         if super::keys_only() {
             return true;
         }
-        let me = &mut self.viewers[index];
+        let allowed = self.low_allowed(now);
         // A viewer that wants the best picture is not moved aside: the stream
         // follows its link as it would a lone viewer's.
-        if me.pref == Preference::Max {
-            return true;
-        }
-        if me.stream != Which::Main || me.caps & wire::CAP_PROFILES == 0 || !me.health.struggling(now) {
-            return true;
-        }
-        let which = me.stream;
-        let others_fine = self
+        let movable = |v: &Viewer| {
+            allowed
+                && v.stream == Which::Main
+                && v.pref != Preference::Max
+                && v.caps & wire::CAP_PROFILES != 0
+        };
+        let which = self.viewers[index].stream;
+        let struggling = self.viewers[index].health.struggling(now);
+        let stays = !movable(&self.viewers[index]);
+        let mut others = self
             .viewers
             .iter_mut()
             .enumerate()
-            .any(|(i, v)| i != index && v.stream == which && !v.health.struggling(now));
-        !others_fine
+            .filter(|(i, v)| *i != index && v.stream == which)
+            .map(|(_, v)| (v.health.struggling(now), !movable(v)));
+        if struggling {
+            stays || others.all(|(struggling, _)| struggling)
+        } else {
+            !others.any(|(struggling, stays)| struggling && stays)
+        }
     }
 
     fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
@@ -1603,17 +1614,16 @@ impl ShareHost {
         {
             return false;
         }
-        profile::affordable(self.streams[0].encode_ms(), self.low_cost_ms(), FRAME_MS)
+        self.low_fits()
     }
 
-    /// What encoding a picture of the lighter stream takes, measured or
-    /// guessed.
-    fn low_cost_ms(&self) -> f64 {
-        let low = &self.streams[1];
-        if low.encoder.is_some() && low.encode_ms() > 0.0 {
-            low.encode_ms()
-        } else {
-            profile::guess_encode_ms(self.pixels)
+    /// Whether the PC has time for the lighter stream next to the main one: by
+    /// what it takes once that is known, else whether it is worth a try.
+    fn low_fits(&self) -> bool {
+        let main = self.streams[0].encode_ms();
+        match self.streams[1].measured_ms() {
+            Some(low) => profile::affordable(main, low, FRAME_MS),
+            None => profile::worth_trying(main, profile::guess_encode_ms(self.pixels), FRAME_MS),
         }
     }
 
@@ -1628,16 +1638,15 @@ impl ShareHost {
         self.last_balance = Some(now);
         // A lighter stream the PC cannot keep up with is dropped.
         let low_in_use = self.viewers.iter().any(|v| v.stream == Which::Low);
-        if low_in_use
-            && self.streams[1].encoder.is_some()
-            && !profile::affordable(self.streams[0].encode_ms(), self.low_cost_ms(), FRAME_MS)
-        {
+        if low_in_use && self.streams[1].encoder.is_some() && !self.low_fits() {
             tracing::warn!(
                 main_ms = self.streams[0].encode_ms(),
-                low_ms = self.low_cost_ms(),
+                low_ms = self.streams[1].encode_ms(),
                 "the PC cannot encode two streams: everyone follows the main one"
             );
-            self.low_banned = Some(now + LOW_BAN);
+            // Each try that fails makes the next one wait twice as long.
+            self.low_banned = Some(now + LOW_BAN * (1 << self.low_bans.min(3)));
+            self.low_bans += 1;
             let players: Vec<u8> = self
                 .viewers
                 .iter()

@@ -214,6 +214,14 @@ pub(crate) fn affordable(main_ms: f64, low_ms: f64, frame_ms: f64) -> bool {
     main_ms + low_ms <= frame_ms * BUDGET
 }
 
+/// Whether the lighter stream may be tried before it was ever measured:
+/// `guess_ms` is only a guess, so it only rules out
+/// a main encoder that leaves no room, or two that do not even fit in a frame.
+/// A try that turns out too slow is undone.
+pub(crate) fn worth_trying(main_ms: f64, guess_ms: f64, frame_ms: f64) -> bool {
+    affordable(main_ms, 0.0, frame_ms) && main_ms + guess_ms <= frame_ms
+}
+
 /// A guess of what encoding a picture of `pixels` takes the CPU (ms), until
 /// the lighter encoder has run: `OpenH264` at low bitrates.
 pub(crate) fn guess_encode_ms(pixels: u32) -> f64 {
@@ -265,6 +273,30 @@ mod tests {
         assert!(queued.struggling(start + Duration::from_millis(500)));
         queued.report(0, 0, start + Duration::from_secs(1));
         assert!(!queued.struggling(start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_jittery_report_now_and_then_is_still_a_calm_connection() {
+        let start = Instant::now();
+        let mut health = Health::new(start);
+        let at = |half: u64| start + Duration::from_millis(500 * half);
+        for i in 0..120 {
+            health.report(12, if i % 18 == 0 { 16 } else { 5 }, at(i));
+        }
+        assert!(health.calm_for(at(120)) >= CALM_BEFORE_RETURN);
+        // A queue that stays is not.
+        health.report(0, 16, at(120));
+        health.report(0, 16, at(121));
+        assert_eq!(health.calm_for(at(121)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_720p_picture_is_tried_and_what_cannot_fit_is_not() {
+        let frame = 1000.0 / 60.0;
+        assert!(worth_trying(3.0, guess_encode_ms(1280 * 720), frame));
+        // The main encoder alone takes the budget, or the guess is far out.
+        assert!(!worth_trying(10.0, guess_encode_ms(256 * 240), frame));
+        assert!(!worth_trying(3.0, guess_encode_ms(1920 * 1080), frame));
     }
 
     #[test]

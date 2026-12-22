@@ -282,7 +282,7 @@ Hardware LTR was measured on this PC's AMD encoder (CBR, N64): 2.99 Mbit/s again
 **One struggling viewer.** The host normally encodes once for everybody and
 its bit rate follows the worst viewer. When one viewer keeps losing
 pictures (pictures queuing up on the way, alone or with smoothed loss over 8% or repeated troubles: a link that is full; random loss with a flat delay does not count, a lighter stream would not lose fewer pictures and parity and repairs are for it) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
-frame; it is measured, never assumed), the host starts a second, lighter
+frame; until 30 pictures measured it, a guess only rules out what cannot fit in a whole frame), the host starts a second, lighter
 OpenH264 stream (every picture, at most 0.5x the bit rate, with a rate of its
 own that follows only the viewers on it) for the struggling viewer and the
 others keep their quality. The viewer follows without being told (both
@@ -290,7 +290,8 @@ streams share the picture numbers), returns to
 the main stream after 20 s without trouble (the hold doubles after each
 return, up to 4 minutes) and the lighter stream stops 5 s after nobody uses
 it. A PC that cannot keep up is never asked to: the lower stream is banned
-for 60 s. Viewers that did not announce the capability (v0.14.x) never move.
+for 60 s, twice as long after each failed try (8 minutes at most), and
+meanwhile the main stream follows the struggling viewer down. Viewers that did not announce the capability (v0.14.x) never move.
 
 Controller ports follow the highest seat taken (multitaps plug in when a
 third player joins). Viewers leave as soon as their seat connection
