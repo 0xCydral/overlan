@@ -289,6 +289,8 @@ pub(crate) fn free_copies(data: &Path, archive: &Path, file: &Path) -> io::Resul
     for found in fs::read_dir(&games)? {
         let found = found?;
         let folder = found.path();
+        // A file the archive does not bring (a save, or the game file of
+        // another game with some files in common) keeps the whole folder.
         let spare = found.file_type()?.is_dir()
             && folder != home
             && folder.join(COMPLETE).is_file()
@@ -914,6 +916,10 @@ mod tests {
         fs::write(kept[2].join("tracks/1.pcm"), b"MUSIC")?;
         fs::remove_file(kept[3].join(COMPLETE))?;
 
+        // Another game with the same music, not saved yet.
+        let other = copy("other")?;
+        fs::rename(other.join("Zelda.sfc"), other.join("Hack.sfc"))?;
+
         // With the copy in use damaged, the others are what is left.
         let track = game.with_file_name("tracks").join("1.pcm");
         fs::write(&track, b"MUSIC")?;
@@ -932,6 +938,9 @@ mod tests {
             assert!(dir.join("Zelda.sfc").exists(), "{}", dir.display());
             assert!(dir.join("tracks/1.pcm").exists(), "{}", dir.display());
         }
+
+        assert!(other.join("Hack.sfc").exists());
+        assert!(other.join("tracks/1.pcm").exists());
 
         // A removal cut short (the PC was turned off) goes on the next time.
         fs::write(spare.join("tracks/1.pcm"), b"music")?;
