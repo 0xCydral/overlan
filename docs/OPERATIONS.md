@@ -208,7 +208,8 @@ the folder that holds `overlan-server.sh`:
 ```
 
 It downloads the latest release, checks it against the published
-`.sha256`, and reinstalls the binary keeping the network, port and members.
+`.sha256`, and reinstalls the binary keeping the network, port and members. If
+the new server does not start, the previous one is put back.
 
 ### Diagnostic reports
 
@@ -268,7 +269,9 @@ Members keep working without new invites. The order matters:
    to the new VPS (for example with `scp`, straight between the two servers).
 2. **Restore** on the new VPS with the release files next to the script:
    `./overlan-server.sh install --restore overlan-backup.json [--port 443]`.
-   New invites now point to the new address.
+   New invites now point to the new address. If that VPS already had a network,
+   it is kept in `/var/lib/overlan-server/state.json.old` (it contains that
+   network's private key: delete it when you no longer need it).
 3. **Announce** the move from the owner's app: Owner tools → *Server address*
    → enter `NEW_IP:PORT` → *Announce*. The notice is signed with the owner key;
    every online member reconnects to the new server within seconds.
