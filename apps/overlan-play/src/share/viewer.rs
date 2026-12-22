@@ -39,10 +39,13 @@ const TRY_AGAIN_EVERY: Duration = Duration::from_millis(500);
 /// Announce ourselves this often (keeps the host's seat and NAT mapping).
 const HELLO_EVERY: Duration = Duration::from_secs(1);
 /// Ask for a key frame at most this often.
-const KEY_REQUEST_EVERY: Duration = Duration::from_millis(300);
+/// Hosts drop a request that comes within 300 ms of the last key frame: a
+/// little over that, or every second request goes unanswered.
+const KEY_REQUEST_EVERY: Duration = Duration::from_millis(350);
 /// Repeat an offer this often while the host has not confirmed the seat.
 const OFFER_RETRY: Duration = Duration::from_millis(100);
-/// No picture for this long: the connection is shaky.
+/// Nothing heard for this long, or no picture while one is waited for: the
+/// connection is shaky.
 const QUIET_UNSTABLE: Duration = Duration::from_secs(2);
 /// No packet at all for this long: the host is gone.
 const QUIET_GONE: Duration = Duration::from_secs(10);
@@ -54,6 +57,15 @@ const REPORT_EVERY: Duration = Duration::from_millis(500);
 const RECEIVE_WAIT: Duration = Duration::from_millis(4);
 /// Ping assumed before it is measured.
 const DEFAULT_PING_MS: u32 = 100;
+/// Datagrams read in one go before decoding: more than the socket holds.
+const READ_AHEAD: usize = 2048;
+/// More complete pictures than this waiting for the decoder, for this long:
+/// it does not keep up. A burst after a hiccup or a late repair is as many,
+/// but a decoder that keeps up is soon through it.
+const BEHIND: usize = 15;
+const BEHIND_FOR: Duration = Duration::from_secs(1);
+/// Pictures are skipped to catch up at most this often.
+const CATCH_UP_EVERY: Duration = Duration::from_secs(5);
 /// A long-term reference mark is sent this many times, this far apart: it
 /// is the only way the host learns the viewer holds it, and it travels over
 /// UDP.
@@ -69,6 +81,10 @@ const REMOTE_EVERY: Duration = Duration::from_millis(250);
 const PREFER_EVERY: (Duration, Duration) = (Duration::from_millis(80), Duration::from_millis(300));
 /// Pictures a second and bit rate are measured over this long.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
+
+/// Sound rates a host can mean. Resampling from a far lower one makes
+/// thousands of samples out of each.
+const SOUND_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 
 /// Wakes the window when a picture is ready.
 pub(crate) type Waker = Box<dyn Fn() + Send>;
@@ -100,6 +116,8 @@ struct Inbox {
     rate: u32,
     last_packet: Option<Instant>,
     last_picture: Option<Instant>,
+    /// Nothing can be shown until the host sends a picture to start from.
+    waiting: bool,
     ping_ms: Option<u32>,
     waker: Option<Waker>,
     /// Pictures decoded but replaced by a newer one before being shown.
@@ -190,6 +208,8 @@ pub(crate) struct ShareViewer {
     last_hello: Option<Instant>,
     last_offer_retry: Option<Instant>,
     seq: u32,
+    /// The buttons sent last.
+    sent_buttons: u16,
     joining_buttons: u16,
     /// What this viewer announces it can do (see [`wire::CAP_OPUS`]).
     caps: u8,
@@ -306,6 +326,7 @@ impl ShareViewer {
             last_hello: None,
             last_offer_retry: None,
             seq: 0,
+            sent_buttons: 0,
             joining_buttons: 0,
             caps,
             rate: 0,
@@ -505,9 +526,17 @@ impl ShareViewer {
         }
     }
 
-    /// Sends this player's buttons and picks up what arrived.
-    pub(crate) fn step(&mut self, mut local: Pad) {
-        let now = Instant::now();
+    /// A look at the controls between two frames: a button pressed or let go
+    /// leaves at once, without waiting for the next [`Self::step`]. Sticks do
+    /// wait: they tremble, and would send a packet every time.
+    pub(crate) fn press(&mut self, local: Pad) {
+        if local.buttons != self.sent_buttons {
+            self.send_controls(local, Instant::now());
+        }
+    }
+
+    fn send_controls(&mut self, mut local: Pad, now: Instant) {
+        self.sent_buttons = local.buttons;
         self.seq = self.seq.wrapping_add(1);
         let (client, binding, unconfirmed) = {
             let inbox = lock(&self.inbox);
@@ -556,6 +585,12 @@ impl ShareViewer {
         } else if !unconfirmed {
             self.last_offer_retry = None;
         }
+    }
+
+    /// Sends this player's buttons and picks up what arrived.
+    pub(crate) fn step(&mut self, local: Pad) {
+        let now = Instant::now();
+        self.send_controls(local, now);
         if self
             .last_hello
             .is_none_or(|t| now.duration_since(t) >= HELLO_EVERY)
@@ -566,9 +601,14 @@ impl ShareViewer {
         self.watch_seat(now);
         self.follow_reconnect(now);
         self.collect();
-        let (last_packet, last_picture, ping_ms) = {
+        let (last_packet, last_picture, waiting, ping_ms) = {
             let inbox = lock(&self.inbox);
-            (inbox.last_packet, inbox.last_picture, inbox.ping_ms)
+            (
+                inbox.last_packet,
+                inbox.last_picture,
+                inbox.waiting,
+                inbox.ping_ms,
+            )
         };
         let quiet = now.duration_since(last_packet.unwrap_or(self.started).max(self.back));
         if !self.host_gone && self.again.is_none() && (self.seat_lost || quiet >= QUIET_GONE) {
@@ -585,7 +625,10 @@ impl ShareViewer {
             Status::Reconnecting {
                 secs: u32::try_from(again.waited().as_secs()).unwrap_or(u32::MAX),
             }
-        } else if last_picture.is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE) {
+        // A screen that stands still sends no pictures, on a good link too.
+        } else if last_picture.is_some_and(|t| now.duration_since(t) >= QUIET_UNSTABLE)
+            && (waiting || last_packet.is_none_or(|t| now.duration_since(t) >= QUIET_UNSTABLE))
+        {
             Status::Unstable
         } else if last_picture.is_some() {
             Status::Watching { ping_ms }
@@ -607,7 +650,7 @@ impl ShareViewer {
             let mut inbox = lock(&self.inbox);
             (inbox.picture.take(), std::mem::take(&mut inbox.sound), inbox.rate)
         };
-        if rate != self.rate && (8_000..=192_000).contains(&rate) {
+        if rate != self.rate && SOUND_RATES.contains(&rate) {
             tracing::info!(rate, "sound from the host");
             self.rate = rate;
             let mut info = Self::initial_av();
@@ -858,6 +901,9 @@ struct Receiver {
     /// A request to go on from a long-term reference: when it was last made
     /// and how many times.
     recovering: Option<(Instant, u32)>,
+    /// Since when the decoder is behind, and when it last caught up.
+    behind: Option<Instant>,
+    caught_up: Option<Instant>,
     /// The newest long-term reference mark decoded, still to be sent again.
     mark: Option<(Packet<'static>, u8, Instant)>,
     /// How late pictures arrive (see [`Delays`]).
@@ -1093,6 +1139,8 @@ impl Receiver {
             host_caps: 0,
             caps,
             recovering: None,
+            behind: None,
+            caught_up: None,
             mark: None,
             delays: Delays::default(),
             sound: Gaps::default(),
@@ -1126,7 +1174,13 @@ impl Receiver {
         let mut buffer = [0u8; 2048];
         while !stop.load(Ordering::Relaxed) {
             match self.socket.recv_from(&mut buffer) {
-                Ok((len, from)) if from.ip() == self.host.ip() => self.handle(&buffer[..len]),
+                Ok((len, from)) if from.ip() == self.host.ip() => {
+                    self.handle(&buffer[..len]);
+                    self.read_ahead(&mut buffer);
+                    let now = Instant::now();
+                    self.catch_up(now);
+                    self.decode_ready(now);
+                }
                 // Timeouts, strangers, and ports reported closed (Windows
                 // reports them here): keep going.
                 Ok(_) | Err(_) => {}
@@ -1135,6 +1189,56 @@ impl Receiver {
         }
     }
 
+    /// Reads everything that came while the last pictures were decoded, so a
+    /// decoder that does not keep up shows here and not as an ever longer
+    /// queue in the socket.
+    fn read_ahead(&mut self, buffer: &mut [u8]) {
+        // The window's thread sends on the same socket: its packets are small
+        // and the send buffer is roomy, so not waiting does not hurt them.
+        if self.socket.set_nonblocking(true).is_err() {
+            return;
+        }
+        for _ in 0..READ_AHEAD {
+            match self.socket.recv_from(buffer) {
+                Ok((len, from)) if from.ip() == self.host.ip() => self.handle(&buffer[..len]),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if let Err(error) = self.socket.set_nonblocking(false) {
+            tracing::warn!(%error, "cannot wait for packets");
+        }
+    }
+
+    /// Skips the pictures that wait when the decoder stays behind.
+    fn catch_up(&mut self, now: Instant) {
+        let ready = self.repair.ready();
+        if ready <= BEHIND {
+            self.behind = None;
+            return;
+        }
+        let since = *self.behind.get_or_insert(now);
+        if now.duration_since(since) < BEHIND_FOR
+            || self
+                .caught_up
+                .is_some_and(|t| now.duration_since(t) < CATCH_UP_EVERY)
+        {
+            return;
+        }
+        tracing::info!(ready, "pictures come faster than they are decoded: skipping");
+        self.behind = None;
+        self.caught_up = Some(now);
+        let requests = self.repair.skip();
+        if let Some(newest) = requests.recover {
+            self.ask_to_recover(newest, now);
+        }
+        if requests.key {
+            self.request_key(now);
+        }
+    }
+
+    /// Takes in one packet of the host (pictures wait for
+    /// [`Self::decode_ready`]).
     fn handle(&mut self, datagram: &[u8]) {
         let now = Instant::now();
         self.figures.bytes += datagram.len() as u64;
@@ -1170,11 +1274,10 @@ impl Receiver {
                     self.delays.add(fragment.stamp, now);
                 }
                 self.repair.push(&fragment, data, now);
-                self.decode_ready(now);
             }
             Some(Packet::Audio { seq, rate, data }) => {
                 let mut block = Vec::new();
-                if !adpcm::decode(data, &mut block) {
+                if !SOUND_RATES.contains(&rate) || !adpcm::decode(data, &mut block) {
                     tracing::debug!("sound block lost");
                     return;
                 }
@@ -1235,14 +1338,24 @@ impl Receiver {
 
     /// The host is heard again after `quiet` of nothing: what was in flight
     /// before is gone, so pictures start over from a key picture asked for
-    /// right now (the sound queue restarts by itself after such a pause).
+    /// right now. The host may be a new one that numbers its sound from the
+    /// start again, so the sound is followed afresh too (its queue restarts by
+    /// itself after such a pause).
     fn start_over(&mut self, quiet: Duration, now: Instant) {
         tracing::info!(
             quiet_ms = quiet.as_millis(),
             "the host is heard again: starting over from a key picture"
         );
-        self.repair = Repair::default();
+        // The counts go on: the report is made of what they grew by.
+        let counts = std::mem::take(&mut self.repair).counts;
+        self.repair.counts = counts;
         self.repair.set_recoverable(self.recovers());
+        // A host started again may read its clock differently.
+        self.delays = Delays::default();
+        self.sound = Gaps::default();
+        if let Some(opus) = &mut self.opus {
+            opus.restart();
+        }
         self.broken = false;
         // Deltas refer to pictures that never arrived: wait for the new key.
         self.need_h264_key = true;
@@ -1403,10 +1516,19 @@ impl Receiver {
         if let Some(newest) = requests.recover {
             self.ask_to_recover(newest, now);
         }
-        self.keep_recovering(now);
-        if requests.key || ((self.repair.needs_key() || self.broken) && self.key_request_due(now)) {
+        // The pieces a picture to start from still needs were just asked for:
+        // another one is asked for only if they do not come.
+        let copies_due = self.repair.copies_due(now, retry);
+        if !copies_due {
+            self.keep_recovering(now);
+        }
+        if requests.key
+            || (((self.repair.needs_key() && !copies_due) || self.broken) && self.key_request_due(now))
+        {
             self.request_key(now);
         }
+        lock(&self.inbox).waiting =
+            self.broken || self.repair.needs_key() || self.repair.waiting_for_recovery();
         self.repeat_mark(now);
         self.prefer(now);
         self.ask_remote(now);
@@ -2019,5 +2141,251 @@ mod tests {
         delays.add(wall.wrapping_sub(60), now);
         let queued = delays.queued();
         assert!((45..=60).contains(&queued), "{queued}");
+    }
+
+    /// The receiving side alone, and its host's socket.
+    fn receiver() -> Result<(Receiver, UdpSocket)> {
+        let host = UdpSocket::bind(("127.0.0.1", 0))?;
+        host.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let socket = Udp::new(UdpSocket::bind(("127.0.0.1", 0))?);
+        let receiver = Receiver::new(
+            socket,
+            host.local_addr()?,
+            ViewerDecoder::new()?,
+            Some(opus::Receiver::new()?),
+            Arc::default(),
+            0,
+        );
+        Ok((receiver, host))
+    }
+
+    /// The next packet the host gets that `pick` takes.
+    fn heard<T>(host: &UdpSocket, pick: impl Fn(Packet<'_>) -> Option<T>) -> Option<T> {
+        let mut bytes = [0; 2048];
+        while let Ok(n) = host.recv(&mut bytes) {
+            if let Some(found) = Packet::decode(&bytes[..n]).and_then(&pick) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_rest_of_a_key_picture_is_asked_for_before_another_one() -> Result<()> {
+        let (mut receiver, host) = receiver()?;
+        let picture = wire::Picture {
+            width: 64,
+            height: 64,
+            aspect_milli: 1000,
+        };
+        let key = wire::fragments(1, wire::Kind::key(true), picture, 0, &[1; 4000], 1);
+        let next = wire::fragments(2, wire::Kind::key(false), picture, 0, &[1; 100], 0);
+        for datagram in key.iter().skip(2).chain(&next) {
+            receiver.handle(datagram);
+        }
+        let now = Instant::now() + Duration::from_millis(10);
+        receiver.last_key_request = now.checked_sub(Duration::from_secs(1));
+        receiver.housekeeping(now);
+        let asked = heard(&host, |packet| match packet {
+            Packet::Nack { frame, missing } => Some((frame, missing)),
+            Packet::KeyRequest => Some((0, Vec::new())),
+            _ => None,
+        });
+        assert_eq!(asked, Some((1, vec![0, 1])));
+        // No copy within a round trip: another key picture after all.
+        receiver.housekeeping(now + Duration::from_millis(200));
+        assert!(heard(&host, |p| (p == Packet::KeyRequest).then_some(())).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn an_outage_is_not_reported_as_loss() -> Result<()> {
+        let (mut receiver, host) = receiver()?;
+        receiver.repair.counts = Counts {
+            received: 100_000,
+            missed: 500,
+            ..Counts::default()
+        };
+        receiver.reported = receiver.repair.counts;
+        receiver.start_over(Duration::from_secs(3), Instant::now());
+        receiver.repair.counts.received += 50;
+        receiver.report();
+        let loss = heard(&host, |packet| match packet {
+            Packet::Report { loss_permille, .. } => Some(loss_permille),
+            _ => None,
+        });
+        assert_eq!(loss, Some(0));
+        Ok(())
+    }
+
+    /// The host has not been heard for `quiet`.
+    fn silence(receiver: &Receiver, quiet: Duration) {
+        let mut inbox = lock(&receiver.inbox);
+        inbox.last_packet = inbox.last_packet.and_then(|at| at.checked_sub(quiet));
+    }
+
+    #[test]
+    fn a_host_that_starts_over_is_heard_at_once() -> Result<()> {
+        // Its sound is numbered from the start again.
+        let datagrams = opus::Sender::new()?.push(opus::RATE, &[1000; opus::FRAME * 2]);
+        let frames: Vec<&[u8]> = datagrams[0].frames.iter().map(Vec::as_slice).collect();
+        let opus = |seq| {
+            Packet::AudioOpus {
+                seq,
+                stamp: 0,
+                frames: frames.clone(),
+            }
+            .encode()
+        };
+        let block = adpcm::Encoder::default().encode(&[1000; 200]);
+        let old = |seq| {
+            Packet::Audio {
+                seq,
+                rate: 48_000,
+                data: &block,
+            }
+            .encode()
+        };
+        let packets: [&dyn Fn(u32) -> Vec<u8>; 2] = [&opus, &old];
+        for packet in packets {
+            let (mut receiver, _host) = receiver()?;
+            receiver.handle(&packet(240_000));
+            let before = lock(&receiver.inbox).sound.len();
+            assert!(before > 0);
+            silence(&receiver, Duration::from_secs(3));
+            receiver.handle(&packet(1));
+            assert_eq!(lock(&receiver.inbox).sound.len(), before * 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sound_at_an_impossible_rate_is_dropped() -> Result<()> {
+        let (mut receiver, _host) = receiver()?;
+        let block = adpcm::Encoder::default().encode(&[1000; 200]);
+        let mut hear = |seq, rate| {
+            let data = &block;
+            receiver.handle(&Packet::Audio { seq, rate, data }.encode());
+            let inbox = lock(&receiver.inbox);
+            (inbox.rate, inbox.sound.len())
+        };
+        assert_eq!(hear(1, 32_040), (32_040, 200));
+        for rate in [0, 1, 7_999, 192_001, u32::MAX] {
+            assert_eq!(hear(2, rate), (32_040, 200), "{rate} Hz");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_decoder_skips_what_piled_up() -> Result<()> {
+        let (mut receiver, _host) = receiver()?;
+        let pixels = Frame {
+            width: 16,
+            height: 16,
+            pixels: vec![0x0012_3456; 256],
+        };
+        let bitstream = exact::encode_within(&pixels, 4000, Duration::MAX).context("not encoded")?;
+        let picture = wire::Picture {
+            width: 16,
+            height: 16,
+            aspect_milli: 1000,
+        };
+        let now = Instant::now();
+        let pile_up = |receiver: &mut Receiver, numbers: std::ops::Range<u32>, now| {
+            for number in numbers {
+                for datagram in wire::fragments(number, wire::Kind::EXACT, picture, number, &bitstream, 0) {
+                    if let Some(Packet::Video { fragment, data }) = Packet::decode(&datagram) {
+                        receiver.repair.push(&fragment, data, now);
+                    }
+                }
+            }
+            receiver.catch_up(now);
+            receiver.decode_ready(now);
+            (
+                receiver.totals.decodes,
+                lock(&receiver.inbox).picture.as_ref().map(|p| p.stamp),
+            )
+        };
+        // A burst after a hiccup or a late repair is played: a decoder that
+        // keeps up is through it at once.
+        assert_eq!(pile_up(&mut receiver, 1..41, now), (40, Some(40)));
+        let later = now + Duration::from_millis(400);
+        assert_eq!(pile_up(&mut receiver, 41..46, later), (45, Some(45)));
+        // Still behind a second later: only the newest.
+        let slow = now + Duration::from_secs(5);
+        assert_eq!(pile_up(&mut receiver, 46..76, slow).0, 75);
+        let still = slow + Duration::from_millis(1100);
+        assert_eq!(pile_up(&mut receiver, 76..136, still), (76, Some(135)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_still_picture_on_a_good_link_is_not_unstable() -> Result<()> {
+        let host = UdpSocket::bind(("127.0.0.1", 0))?;
+        let (_seat, mut guest) = third_seat_at(host.local_addr()?)?;
+        let me = guest.socket.local_addr()?.port();
+        let send = |bytes: &[u8]| host.send_to(bytes, ("127.0.0.1", me));
+        let client = lock(&guest.inbox).client;
+        send(&Packet::Challenge { client, seat: 5 }.encode())?;
+        let picture = wire::Picture {
+            width: 16,
+            height: 16,
+            aspect_milli: 1000,
+        };
+        let pixels = Frame {
+            width: 16,
+            height: 16,
+            pixels: vec![0x0012_3456; 256],
+        };
+        let bitstream = exact::encode_within(&pixels, 4000, Duration::MAX).context("not encoded")?;
+        for datagram in wire::fragments(1, wire::Kind::EXACT, picture, 0, &bitstream, 0) {
+            send(&datagram)?;
+        }
+        let mut hold = |length| -> Result<Status> {
+            let until = Instant::now() + length;
+            while Instant::now() < until {
+                send(&Packet::Hello { caps: 0 }.encode())?;
+                guest.step(Pad::default());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(guest.status())
+        };
+        let status = hold(QUIET_UNSTABLE + Duration::from_millis(300))?;
+        assert!(matches!(status, Status::Watching { .. }), "{status:?}");
+        // Pictures come again but cannot be shown: that is a shaky link.
+        for datagram in wire::fragments(100, wire::Kind::key(false), picture, 0, &[1; 100], 0) {
+            send(&datagram)?;
+        }
+        let status = hold(Duration::from_millis(300))?;
+        assert!(matches!(status, Status::Unstable), "{status:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_press_between_two_frames_leaves_at_once() -> Result<()> {
+        let host = UdpSocket::bind(("127.0.0.1", 0))?;
+        host.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let (_seat, mut guest) = third_seat_at(host.local_addr()?)?;
+        let held = |buttons, x| Pad {
+            buttons,
+            sticks: [x, 0, 0, 0],
+        };
+        let next = || {
+            heard(&host, |packet| match packet {
+                Packet::Input { pad, .. } => Some(pad),
+                _ => None,
+            })
+        };
+        guest.step(held(0, 0));
+        assert_eq!(next(), Some(held(0, 0)));
+        guest.press(held(1, 0));
+        assert_eq!(next(), Some(held(1, 0)));
+        // Nothing new, or only a stick that trembles: the next frame's turn.
+        guest.press(held(1, 0));
+        guest.press(held(1, 3));
+        assert_eq!(next(), None);
+        guest.press(held(0, 3));
+        assert_eq!(next(), Some(held(0, 3)));
+        Ok(())
     }
 }

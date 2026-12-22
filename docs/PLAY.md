@@ -237,12 +237,20 @@ viewer's reported loss). A piece still missing is asked for again (NACK,
 up to 4 times, from the host's last 120 frames) until roughly two and a half
 round trips have passed; only then does the viewer skip to a key frame
 (at once after more than 30 frames missing in a row, a dropped connection,
-whose old pictures are not worth showing).
+whose old pictures are not worth showing). A key or recovery frame that the
+viewer waits for is asked for piece by piece too, and another key frame only if
+the copies do not come within a round trip. The last frame before the screen
+stands still has nothing after it to show a loss: its pieces are asked for once
+none came for 40 ms.
+A viewer whose decoder stays more than 15 pictures behind for a second skips
+to the newest key frame it has, or asks for a recovery or key frame, at most
+every 5 s.
 Pictures are decoded on a receiving thread and handed to the window as they
 come, and the sound goes straight from that thread into the sound queue; a lost
 Opus datagram is made up by the next one, longer bursts by Opus itself, and a lost ADPCM block by repeating
 the last one quietly, then silence, so the sound queue never drains on loss. Viewers send
-their buttons every frame; the host feeds them into the game as players 2,
+their buttons every frame, and at once (looked at every 4 ms) when one is
+pressed or let go in between; the host feeds them into the game as players 2,
 3 and 4, so no virtual controller driver is involved. Bit rate follows the
 picture size (1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
 Mbit/s above) times the host's quality: High 1.8x, Medium 1x, Low 0.5x and
@@ -250,8 +258,9 @@ Mbit/s above) times the host's quality: High 1.8x, Medium 1x, Low 0.5x and
 loses a picture (repairs not counted), when its smoothed packet loss
 passes 8% or when its packets queue up more than 40 ms twice in a row, and
 climbs 15% after 10 s of calm (0.4x to 1.8x; smoothed loss under 2% and a
-single late report are calm, a queue of 15 ms in two reports within 750 ms is not). Viewers report loss and
-queueing (from the host's send stamps) every 500 ms.
+single late report are calm, a queue of 15 ms in two reports within 750 ms is
+not). Viewers report loss (the frames they gave up on included) and queueing
+(from the host's send stamps) every 500 ms.
 **Repairing a loss without a key frame.** Hosts and viewers that announce the
 recover capability (hello caps bit 2; v0.14.x ones ignore it, and a host
 that does not announce it is answered with key requests as before) repair
@@ -316,13 +325,16 @@ the host gave the kept controller to somebody else meanwhile, the returning
 viewer gets the first free one; after the five minutes the seat's next player
 starts with the seat's own controller.
 
-A viewer that is not heard from for 10 s, or whose seat connection closes,
+A viewer shows "Unstable connection" after 2 s without a packet, or without a
+picture while it waits for one to start from; a shared screen that merely stands
+still is not unstable. A viewer that is not heard from for 10 s, or whose seat connection closes,
 shows "Reconnecting..." instead of "the host left" and tries to take its
 seat again every half second for 150 s (a room that refuses the connection
 three times in a row has no host any more, which ends it). When the host is
 heard again after 2 s or more of silence, the viewer drops what it was
-assembling and asks for a key picture at once, and its sound queue starts
-over by itself (a push after a pause of 250 ms does). A host that ends the
+assembling and asks for a key picture at once, follows the sound's numbers
+afresh (a host started again counts from the beginning), and its sound queue
+starts over by itself (a push after a pause of 250 ms does). A host that ends the
 game sends `End` over every seat before closing it, which a viewer reads as
 the real end; a viewer that closes its window says `Bye` and closes its
 seat, which the host takes as leaving at once. Older viewers read `End` as
