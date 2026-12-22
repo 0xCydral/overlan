@@ -101,10 +101,27 @@ pub(crate) enum Request {
     Recover,
 }
 
+/// How a picture is coded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum Codec {
+    /// Constrained Baseline: every viewer takes it.
+    #[default]
+    H264,
+    /// Main profile, 8 bit: only viewers that said so take it.
+    #[allow(dead_code)] // until an encoder makes it
+    Hevc,
+}
+
 /// An encoded picture.
 #[derive(Debug)]
 pub(crate) struct Encoded {
     pub(crate) bitstream: Vec<u8>,
+    #[allow(dead_code)] // until the host reads it
+    pub(crate) codec: Codec,
+    /// Marked as a long-term reference. Said for HEVC only, whose pictures do
+    /// not say it themselves.
+    #[allow(dead_code)] // as above
+    pub(crate) marked: bool,
     /// A key picture.
     pub(crate) key: bool,
     /// Refers to a long-term reference (see [`Request::Recover`]).
@@ -264,16 +281,17 @@ impl VideoEncoder {
     /// planes are half size) at `scale` times the usual bitrate.
     #[cfg(test)]
     pub(crate) fn for_frame(current: Option<Self>, frame: &Frame, scale: f64) -> Result<Option<Self>> {
-        Self::for_stream(current, frame, scale, false)
+        Self::for_stream(current, frame, scale, false, false)
     }
 
     /// As [`Self::for_frame`], for the lighter stream (`low`): always on the
-    /// CPU.
+    /// CPU. `hevc`: every viewer of the stream takes HEVC.
     pub(crate) fn for_stream(
         current: Option<Self>,
         frame: &Frame,
         scale: f64,
         low: bool,
+        _hevc: bool,
     ) -> Result<Option<Self>> {
         let size = (frame.width & !1, frame.height & !1);
         if size.0 == 0 || size.1 == 0 {
@@ -385,6 +403,8 @@ impl VideoEncoder {
             }
             Ok(Encoded {
                 bitstream,
+                codec: Codec::H264,
+                marked: false,
                 key: is_key,
                 recovery: repair && !is_key,
             })

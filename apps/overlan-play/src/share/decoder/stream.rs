@@ -398,7 +398,7 @@ mod tests {
         use crate::share::video::VideoDecoder;
 
         let first = scene(320, 240, 0);
-        let mut encoder = VideoEncoder::for_stream(None, &first, 1.0, true)?.context("an encoder")?;
+        let mut encoder = VideoEncoder::for_stream(None, &first, 1.0, true, false)?.context("an encoder")?;
         let mut decoder = VideoDecoder::new()?;
         let mut parser = Parser::default();
         let mut shown = Frame::default();

@@ -1496,7 +1496,7 @@ impl ShareHost {
             self.streams[index].rate.scale(now)
         };
         let stream = &mut self.streams[index];
-        stream.encoder = VideoEncoder::for_stream(stream.encoder.take(), frame, scale, low)?;
+        stream.encoder = VideoEncoder::for_stream(stream.encoder.take(), frame, scale, low, false)?;
         let Some(encoder) = &mut stream.encoder else {
             return Ok(false);
         };

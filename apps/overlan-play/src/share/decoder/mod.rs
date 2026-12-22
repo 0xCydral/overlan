@@ -20,6 +20,8 @@ use super::video::{Marking, VideoDecoder};
 use crate::libretro::host::Frame;
 
 #[cfg(windows)]
+pub(crate) mod d3d11_hevc;
+#[cfg(windows)]
 mod hardware;
 #[cfg(windows)]
 pub(crate) mod interop;
@@ -550,7 +552,7 @@ mod hardware_tests {
 
     fn stream(size: (u32, u32), pictures: u32) -> Result<Vec<Vec<u8>>> {
         let first = scene(size.0, size.1, 0);
-        let mut encoder = VideoEncoder::for_stream(None, &first, 1.0, true)?.context("an encoder")?;
+        let mut encoder = VideoEncoder::for_stream(None, &first, 1.0, true, false)?.context("an encoder")?;
         (0..pictures)
             .map(|i| {
                 let request = if i == 0 { Request::Key } else { Request::Next };

@@ -1213,6 +1213,7 @@ mod encoder {
             frame: &Frame,
             _: f64,
             _: bool,
+            _: bool,
         ) -> Result<Option<Self>> {
             anyhow::ensure!(!frame.pixels.is_empty(), "missing test pixels");
             Ok(Some(current.unwrap_or(Self { first: true })))
