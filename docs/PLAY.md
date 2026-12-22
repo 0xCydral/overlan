@@ -380,8 +380,12 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   the size of the game inside, then unpacked and fingerprinted.
 - **Create game** starts the player with `--host` and announces the room as
   this member "hosting" the game on port 7312 (the existing presence; no
-  protocol change). The announcement is withdrawn when the player closes (or,
-  after a crash of the app, at its next start).
+  protocol change). The announcement is withdrawn when the player closes. A
+  room announced while the app runs no game (the app was closed and opened
+  again, or the service was away when the game ended) is asked every second
+  whether it still answers: while it does, it stays announced and no second
+  game starts; after three silences it is withdrawn. With no app open, the
+  service looks at port 7312 every 30 s and withdraws after three misses.
 - **Close game** asks first, because the player saves as it closes: `WM_CLOSE`
   to its windows on Windows, `SIGTERM` elsewhere. The process is ended only
   if it is still there after 5 s. A player that shares Ryubing's screen has no

@@ -40,8 +40,6 @@ pub(crate) struct Running {
     pub(crate) title: String,
     /// Its room is announced to the network.
     pub(crate) hosting: bool,
-    /// What this device announced before (restored afterwards).
-    previous: Option<Hosting>,
     /// Since when the user wants it closed (from the app).
     stopping: Option<Instant>,
     /// It heard that it should close.
@@ -63,6 +61,24 @@ const JOIN_PATIENCE: Duration = Duration::from_secs(8);
 /// The wait before it is asked again.
 const JOIN_AGAIN: Duration = Duration::from_secs(1);
 
+/// The room this device announces while no game of this app runs: its game
+/// may still be open, started by an earlier run of the app, or be gone.
+#[derive(Debug, Default)]
+pub(crate) struct RoomWatch {
+    /// What this device announced before the last game (put back after it).
+    before: Option<Hosting>,
+    querying: bool,
+    /// Queries in a row without an answer.
+    misses: u8,
+    /// The room answered the last query.
+    open: bool,
+}
+
+/// Whether it is a room of Overlan Play's, not something the user typed.
+fn is_play_room(hosting: &Hosting) -> bool {
+    hosting.port == Some(overlan_lobby::ROOM_PORT)
+}
+
 impl Running {
     /// A game played without a room of Overlan's.
     pub(super) const fn new(child: Child, title: String) -> Self {
@@ -70,7 +86,6 @@ impl Running {
             child,
             title,
             hosting: false,
-            previous: None,
             stopping: None,
             asked: false,
             players: Vec::new(),
@@ -586,8 +601,14 @@ impl App {
         }
     }
 
+    /// Whether a game is open: this app's, or one an earlier run of the app
+    /// started, whose room still answers.
+    pub(super) fn game_open(&self) -> bool {
+        self.running.is_some() || (self.lone_room() && self.room.open)
+    }
+
     pub(super) fn start_game(&mut self, game: &Game, way: Way) -> Task<Message> {
-        if self.running.is_some() {
+        if self.game_open() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
         // A console not installed yet is installed first, then the game
@@ -665,14 +686,13 @@ impl App {
     /// Keeps `child` as the running game, whose room (on Overlan Play's
     /// usual port) is announced to the network while it runs.
     pub(super) fn run_hosted(&mut self, child: Child, title: &str) -> Task<Message> {
-        let previous = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.hosting.clone())
-            .filter(|h| h.port != Some(overlan_lobby::ROOM_PORT));
+        let announced = self.snapshot.as_ref().and_then(|s| s.hosting.clone());
+        // (An earlier game's room, not withdrawn yet, is not put back.)
+        if !announced.as_ref().is_some_and(is_play_room) {
+            self.room.before = announced;
+        }
         self.running = Some(Running {
             hosting: true,
-            previous,
             ..Running::new(child, title.to_owned())
         });
         let room = Hosting {
@@ -688,7 +708,7 @@ impl App {
     /// Starts the player to watch the screen of the room at `address`; with
     /// `helper`, a helper on the host's PC plays the seat.
     fn start_watching(&mut self, address: IpAddr, title: String, helper: bool) -> Task<Message> {
-        if self.running.is_some() {
+        if self.game_open() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
@@ -732,7 +752,7 @@ impl App {
     /// Notices when the game has closed.
     pub(super) fn play_tick(&mut self) -> Task<Message> {
         let Some(running) = &mut self.running else {
-            return Task::none();
+            return self.watch_room();
         };
         let stopped = match running.child.try_wait() {
             Ok(None) => {
@@ -770,10 +790,11 @@ impl App {
         };
         tracing::info!(game = %running.title, ?stopped, "Overlan Play closed");
         let mut tasks = Vec::new();
-        if running.hosting {
+        // (With the service away, `watch_room` withdraws it once it is back.)
+        if running.hosting && self.handle.is_some() {
             tasks.push(self.send(
                 RequestKind::SetHosting {
-                    hosting: running.previous,
+                    hosting: self.room.before.clone(),
                 },
                 Purpose::SetHosting,
             ));
@@ -800,19 +821,52 @@ impl App {
         Task::none()
     }
 
-    /// A room announced by an earlier run of the app whose game is gone.
-    pub(super) fn clear_stale_room(&mut self) -> Task<Message> {
-        let stale = self.running.is_none()
+    /// Whether this device announces a room of Overlan Play's while this app
+    /// runs no game: an earlier run of the app started it, or it ended while
+    /// the service was away.
+    pub(super) fn lone_room(&self) -> bool {
+        self.running.is_none()
+            && self.handle.is_some()
             && self
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.hosting.as_ref())
-                .is_some_and(|h| h.port == Some(overlan_lobby::ROOM_PORT));
-        if stale {
-            self.send(RequestKind::SetHosting { hosting: None }, Purpose::SetHosting)
-        } else {
-            Task::none()
+                .is_some_and(is_play_room)
+    }
+
+    /// Asks a room announced without a game of this app whether it is still
+    /// open ([`Self::room_checked`]).
+    pub(super) fn watch_room(&mut self) -> Task<Message> {
+        if self.room.querying || !self.lone_room() {
+            return Task::none();
         }
+        self.room.querying = true;
+        Task::perform(
+            blocking(|| {
+                let room = overlan_lobby::room_address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                !matches!(overlan_lobby::query(room), Err(overlan_lobby::Error::Io(_)))
+            }),
+            |open| Message::RoomChecked(open.unwrap_or(false)),
+        )
+    }
+
+    /// The announced room answered, or did not: after a few times without an
+    /// answer its game is gone, and the announcement is withdrawn.
+    pub(super) fn room_checked(&mut self, open: bool) -> Task<Message> {
+        self.room.querying = false;
+        self.room.open = open;
+        if open || !self.lone_room() {
+            self.room.misses = 0;
+            return Task::none();
+        }
+        self.room.misses += 1;
+        if self.room.misses < ROOM_MISSES || self.pending.any(|p| *p == Purpose::SetHosting) {
+            return Task::none();
+        }
+        self.room.misses = 0;
+        tracing::info!("the announced room is gone: withdrawing it");
+        let hosting = self.room.before.clone();
+        self.send(RequestKind::SetHosting { hosting }, Purpose::SetHosting)
     }
 
     /// Unpacks an archived game (once), then starts it.
@@ -1232,7 +1286,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::app::snapshots::{app_with, member, snapshot};
-    use crate::ipc::Handle;
+    use crate::ipc::{self, Handle};
 
     fn play_room() -> Hosting {
         Hosting {
@@ -1251,8 +1305,82 @@ mod tests {
         (app, service)
     }
 
+    /// The rooms the service was told to announce.
+    fn announced(service: &mut UnboundedReceiver<ServiceRequest>) -> Vec<Option<Hosting>> {
+        std::iter::from_fn(|| service.try_recv().ok())
+            .filter_map(|request| match request.command {
+                RequestKind::SetHosting { hosting } => Some(hosting),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn toast_text(app: &App) -> Option<&str> {
         app.toast.as_ref().map(|t| t.text.as_str())
+    }
+
+    fn ended_child() -> Child {
+        let mut child = std::env::current_exe()
+            .and_then(|exe| {
+                std::process::Command::new(exe)
+                    .arg("--list")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+            })
+            .unwrap_or_else(|error| panic!("a child process: {error}"));
+        let _ = child.wait();
+        child
+    }
+
+    #[tokio::test]
+    async fn a_room_that_still_answers_stays_announced_and_blocks_a_second_game() {
+        // The app was closed and opened again while its game went on.
+        let (mut app, mut service) = announcing(None);
+        let mut state = snapshot(Status::Connected);
+        state.hosting = Some(play_room());
+        app.snapshot = None;
+        drop(app.apply_snapshot(state));
+        for _ in 0..5 {
+            drop(app.update(Message::RoomChecked(true)));
+        }
+        assert_eq!(announced(&mut service), [], "friends still see the room");
+        drop(app.start_game(&game(), Way::Host));
+        assert_eq!(toast_text(&app), Some(Lang::En.t(Key::PlayBusy)));
+        // The game ends: its room goes, and another game may start.
+        for _ in 0..ROOM_MISSES {
+            assert_eq!(announced(&mut service), [], "a short silence keeps it");
+            drop(app.update(Message::RoomChecked(false)));
+        }
+        assert_eq!(announced(&mut service), [None]);
+        assert!(!app.game_open());
+    }
+
+    #[tokio::test]
+    async fn a_game_that_ended_while_the_service_was_away_is_withdrawn_afterwards() {
+        let typed = Hosting {
+            game: "Minecraft".into(),
+            port: Some(25_565),
+        };
+        let (mut app, mut service) = announcing(Some(typed.clone()));
+        drop(app.run_hosted(ended_child(), "Kart"));
+        assert_eq!(announced(&mut service), [Some(play_room())]);
+        if let Some(state) = &mut app.snapshot {
+            state.hosting = Some(play_room());
+        }
+        drop(app.update(Message::Ipc(ipc::Event::Disconnected(ipc::LinkIssue::NotRunning))));
+        drop(app.update(Message::PlayTick));
+        assert!(app.running.is_none(), "the game closed");
+        let (handle, mut service) = Handle::detached();
+        drop(app.update(Message::Ipc(ipc::Event::Connected(handle))));
+        for _ in 0..ROOM_MISSES {
+            drop(app.update(Message::PlayTick));
+            drop(app.update(Message::RoomChecked(false)));
+        }
+        assert_eq!(
+            announced(&mut service),
+            [Some(typed)],
+            "what was announced before is back"
+        );
     }
 
     #[test]

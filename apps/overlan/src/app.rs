@@ -43,7 +43,7 @@ use crate::prefs::{self, Prefs};
 use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, settings};
 
 use self::importing::ImportUpdate;
-use self::playing::{JoinError, PlayFound, Running};
+use self::playing::{JoinError, PlayFound, RoomWatch, Running};
 pub(crate) use self::reporting::MAX_PROBLEM_CHARS;
 use self::switching::{SwitchFile, SwitchStartError};
 
@@ -139,6 +139,8 @@ pub(crate) enum Message {
     /// The room of the game with this process id answered who is in it (or
     /// could not be reached).
     RoomMembers(u32, Option<Vec<overlan_lobby::Member>>),
+    /// The room announced while no game of this app runs answered (or not).
+    RoomChecked(bool),
     /// Time to look for a diagnostic report to hand to the service.
     ReportTick,
     Navigate(Tab),
@@ -245,6 +247,8 @@ pub(crate) struct App {
     /// Overlan Play's own settings (sound, shared picture).
     play_settings: PlaySettings,
     running: Option<Running>,
+    /// The room announced while no game of this app runs.
+    room: RoomWatch,
     /// The latest scan of the games folder: an earlier one is ignored.
     scan: u64,
     /// A friend's room that does not answer is asked again until then.
@@ -327,6 +331,7 @@ impl App {
             play_data,
             play_settings,
             running: None,
+            room: RoomWatch::default(),
             scan: 0,
             join_until: None,
             pending_start: None,
@@ -375,7 +380,7 @@ impl App {
         // Reports wait for the end of a game, so their clock runs when none
         // does as well: a slow one, which costs nothing.
         subscriptions.push(iced::time::every(reporting::LOOK_EVERY).map(|_| Message::ReportTick));
-        if self.running.is_some() {
+        if self.running.is_some() || self.lone_room() {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PlayTick));
         }
         Subscription::batch(subscriptions)
@@ -455,6 +460,7 @@ impl App {
                 | Message::ToastExpired(_)
                 | Message::RequestTimedOut(_)
                 | Message::CoverFetched(..)
+                | Message::RoomChecked(_)
                 | Message::LibraryScanned(..)
                 | Message::FilesHovered(_)
                 | Message::Import(ImportUpdate::Progress(_))
@@ -519,6 +525,7 @@ impl App {
             }
             Message::PlayTick => self.play_tick(),
             Message::RoomMembers(game, members) => self.room_members(game, members),
+            Message::RoomChecked(open) => self.room_checked(open),
             Message::ReportTick => self.report_tick(),
             Message::ReportRead(entry, read) => self.report_read(&entry, read),
             Message::ReportFolder(folder, id, json, dump) => self.write_report(folder, &id, &json, &dump),
@@ -1092,11 +1099,7 @@ impl App {
         if self.tab != Tab::Settings {
             self.settings.sync(self.snapshot.as_ref());
         }
-        if first {
-            self.clear_stale_room()
-        } else {
-            Task::none()
-        }
+        if first { self.watch_room() } else { Task::none() }
     }
 
     /// Resets everything that belongs to a network the device just left.
