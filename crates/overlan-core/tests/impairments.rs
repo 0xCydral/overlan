@@ -7,6 +7,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use overlan_core::{Command, Preferences, TransportPreference};
 use support::{FlowReport, Impairment, NatKind, Net, Path, Site};
 
 /// A typical real-time game: 60 packets per second of 200 bytes.
@@ -523,4 +524,39 @@ fn relayed_traffic_over_the_tcp_fallback_survives_loss() {
         assert_eq!(r.received, r.sent, "TCP loses nothing");
     }
     assert_eq!(net.disconnects(1), 0);
+}
+
+/// Members 0 and 1 without a direct path: relay only.
+fn relayed_members(seed: u64) -> Net {
+    let mut net = two_members(seed);
+    net.link(Site::Host(0), Site::Host(1), Impairment::delay_ms(15).loss(1.0));
+    let settled = net.run_until(secs(30), |n| {
+        n.path(0, 1) == Some(Path::Relay) && n.path(1, 0) == Some(Path::Relay)
+    });
+    assert!(settled.is_some(), "no relay path");
+    net.run(secs(10));
+    net
+}
+
+#[test]
+fn a_tcp_connection_that_never_answers_does_not_stop_relayed_traffic() {
+    let mut net = relayed_members(30);
+    net.hosts[0].tcp_silent = true;
+    let (x, y) = game(&mut net, 0, 1, secs(30));
+    net.run(secs(5));
+    let now = net.now;
+    let prefs = Preferences {
+        transport: TransportPreference::Tcp,
+        ..Preferences::default()
+    };
+    net.hosts[0].engine.command(Command::SetPreferences(prefs), now);
+    net.pump(0);
+    net.run(secs(26));
+    for f in [x, y] {
+        let r = net.report(f);
+        show("silent TCP", &r);
+        assert!(r.max_gap < ms(500), "gap {:?}", r.max_gap);
+        assert_eq!(r.received, r.sent);
+    }
+    assert_eq!(net.disconnects(0), 0);
 }

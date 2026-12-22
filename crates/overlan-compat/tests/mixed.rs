@@ -120,6 +120,10 @@ impl SimEngine for AnyEngine {
         each!(self, AnyEngine, e => e.sim_create_invite(now));
     }
 
+    fn sim_locals(&mut self, list: Vec<std::net::SocketAddr>, now: Instant) {
+        each!(self, AnyEngine, e => e.sim_locals(list, now));
+    }
+
     fn sim_node(&self) -> Option<u32> {
         each!(self, AnyEngine, e => e.sim_node())
     }

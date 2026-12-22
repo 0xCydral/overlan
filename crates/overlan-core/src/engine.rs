@@ -868,8 +868,9 @@ impl Engine {
     }
 
     /// Moves a live UDP session to TCP without dropping it: the host opens
-    /// the TCP connection, datagrams queue meanwhile, and the server
-    /// follows the session to the connection it arrives on.
+    /// the TCP connection, datagrams keep going over UDP meanwhile (see
+    /// `transmit_server`), and the server follows the session to the
+    /// connection it arrives on.
     fn try_tcp(&mut self, now: Instant) {
         let addr = self.config.server_endpoints.get(self.link.endpoint).copied();
         let Some(addr) = addr.or_else(|| self.config.server_endpoints.first().copied()) else {
@@ -3241,13 +3242,19 @@ impl Engine {
 
     fn transmit_server(&mut self, datagram: Vec<u8>, now: Instant) {
         self.link.last_tx = now;
-        let transmit = match self.link.transport {
-            ServerTransport::Udp(to) => Transmit::Udp {
+        // While a TCP connection is on trial the UDP session still works: a
+        // port that never answers must not hold up relayed traffic.
+        let udp = match self.link.transport {
+            ServerTransport::Udp(to) => Some(to),
+            ServerTransport::Tcp(to) => self.link.tcp_trial.then_some(to),
+        };
+        let transmit = match udp {
+            Some(to) => Transmit::Udp {
                 socket: MAIN_SOCKET,
                 to,
                 datagram,
             },
-            ServerTransport::Tcp(_) => Transmit::ServerTcp(datagram),
+            None => Transmit::ServerTcp(datagram),
         };
         self.out.push_back(Output::Transmit(transmit));
     }
