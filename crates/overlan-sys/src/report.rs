@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::SysError;
+
 /// One configuration step of [`apply`](crate::apply).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Step {
@@ -74,6 +76,24 @@ impl AppliedReport {
         self.steps.push(StepReport { step, outcome });
     }
 
+    /// Adds the outcome of `step`. A failure is logged and does not stop the
+    /// steps after it; `failed` keeps the first one for the caller to return.
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))] // unused where there is no backend
+    pub(crate) fn record(
+        &mut self,
+        failed: &mut Option<SysError>,
+        step: Step,
+        result: Result<Outcome, SysError>,
+    ) {
+        match result {
+            Ok(outcome) => self.push(step, outcome),
+            Err(error) => {
+                tracing::warn!(%step, "network configuration step failed: {error}");
+                failed.get_or_insert(error);
+            }
+        }
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))] // only the Windows backend reports warnings
     pub(crate) fn warn(&mut self, message: impl Into<String>) {
         self.warnings.push(message.into());
@@ -108,6 +128,18 @@ mod tests {
             Some(&Outcome::Skipped("n/a".into()))
         );
         assert_eq!(report.outcome(Step::NetworkProfile), None);
+    }
+
+    #[test]
+    fn a_failed_step_keeps_the_first_error_and_the_later_steps() {
+        let mut report = AppliedReport::default();
+        let mut failed = None;
+        report.record(&mut failed, Step::Firewall, Err(SysError::PermissionDenied));
+        report.record(&mut failed, Step::InterfaceMetric, Err(SysError::Unsupported));
+        report.record(&mut failed, Step::Routes, Ok(Outcome::Changed));
+        assert!(matches!(failed, Some(SysError::PermissionDenied)));
+        assert_eq!(report.outcome(Step::Firewall), None);
+        assert_eq!(report.outcome(Step::Routes), Some(&Outcome::Changed));
     }
 
     #[test]

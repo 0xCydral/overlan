@@ -20,21 +20,33 @@ pub(crate) fn apply(settings: &NetworkSettings) -> Result<AppliedReport, SysErro
     let index = settings.interface_index;
     check_alias(settings)?;
     let mut report = AppliedReport::default();
+    let mut failed = None;
 
-    // Rules first: by the time the metric and the routes make the overlay the
-    // preferred interface, the machine is already protected.
-    let outcome = apply_firewall(settings)?;
-    report.push(Step::Firewall, outcome);
+    // Rules first, so the machine is protected as early as possible. Without
+    // them (the firewall service is off, for example) the metric and the
+    // routes are still applied: they only choose the way out.
+    report.record(&mut failed, Step::Firewall, apply_firewall(settings));
+    let protected = failed.is_none();
 
-    let outcome = win32::set_interface_metric(index, INTERFACE_METRIC)?;
-    report.push(Step::InterfaceMetric, outcome);
+    let metric = win32::set_interface_metric(index, INTERFACE_METRIC);
+    report.record(&mut failed, Step::InterfaceMetric, metric);
 
-    let outcome = apply_routes(settings, &mut report)?;
-    report.push(Step::Routes, outcome);
+    let routes = apply_routes(settings, &mut report);
+    report.record(&mut failed, Step::Routes, routes);
 
-    let adapter = win32::interface_guid(index)?;
-    let outcome = win32::set_private_category(&adapter, settings.profile_timeout)?;
-    report.push(Step::NetworkProfile, outcome);
+    // Private is a laxer firewall profile than Public: file sharing would be
+    // open to the overlay without the block rules.
+    let category = if protected {
+        win32::interface_guid(index)
+            .and_then(|adapter| win32::set_private_category(&adapter, settings.profile_timeout))
+    } else {
+        Ok(Outcome::Skipped("the firewall rules are missing".to_owned()))
+    };
+    report.record(&mut failed, Step::NetworkProfile, category);
+
+    if let Some(error) = failed {
+        return Err(error);
+    }
 
     tracing::info!(
         interface = index,
