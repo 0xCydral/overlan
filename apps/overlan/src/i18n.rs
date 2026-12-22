@@ -1032,6 +1032,7 @@ catalog! {
     RdEncoder => ("Encoder", "Codificador"),
     RdDecoder => ("Decoder", "Decodificador"),
     RdFallbacks => ("Encoders that failed", "Codificadores que fallaron"),
+    RdStalls => ("Times the PC could not keep up", "Veces que el PC no dio abasto"),
     RdDesync => ("Desync", "Desincronizaci\u{f3}n"),
     RdDesyncValue => ("frame {frame} ({sums})", "fotograma {frame} ({sums})"),
     RdOs => ("System", "Sistema"),

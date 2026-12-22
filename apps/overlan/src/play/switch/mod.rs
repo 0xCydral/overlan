@@ -16,6 +16,7 @@ pub(crate) mod keys;
 mod nca;
 pub(crate) mod ryubing;
 mod section;
+pub(crate) mod session;
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -82,8 +82,12 @@ pub(crate) fn prepare(program: &Path, root: &Path, settings: Prepare<'_>) -> io:
 
 /// The command that starts `game`.
 pub(crate) fn command(program: &Path, root: &Path, game: &Path) -> Command {
+    with_arguments(program, arguments(root, game))
+}
+
+fn with_arguments(program: &Path, arguments: Vec<OsString>) -> Command {
     let mut command = Command::new(program);
-    command.args(arguments(root, game));
+    command.args(arguments);
     in_own_folder(&mut command, program);
     if cfg!(not(windows)) {
         // What Ryubing's own Linux launcher sets.
@@ -103,14 +107,26 @@ fn in_own_folder(command: &mut Command, program: &Path) {
     }
 }
 
+/// The option of Overlan's build that logs the speed every ten seconds.
+const STATS_OPTION: &str = "--overlan-stats";
+
 /// Ryubing's arguments to start `game` with its data in `root`.
 pub(crate) fn arguments(root: &Path, game: &Path) -> Vec<OsString> {
     vec!["--root-data-dir".into(), root.into(), game.into()]
 }
 
-/// Starts `game` (the emulator's log stays in its own `Logs` folder).
-pub(crate) fn start(program: &Path, root: &Path, game: &Path) -> io::Result<Child> {
-    command(program, root, game)
+/// Starts `game` (the emulator's log stays in its own `Logs` folder). With
+/// `stats`, Overlan's current build logs its speed for the session summary
+/// (`--overlan-stats`, see `third_party/ryubing/README.md`): never for an
+/// earlier build still in use while the current one downloads, nor for the
+/// Linux build, which is Ryubing's own; neither knows the option.
+pub(crate) fn start(program: &Path, root: &Path, game: &Path, stats: bool) -> io::Result<Child> {
+    let mut arguments = arguments(root, game);
+    if stats && cfg!(windows) {
+        // Before the game, as Ryubing reads its options.
+        arguments.insert(arguments.len() - 1, STATS_OPTION.into());
+    }
+    with_arguments(program, arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

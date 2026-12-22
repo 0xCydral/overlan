@@ -569,7 +569,8 @@ impl Console {
             Self::GameCube | Self::Wii => DOLPHIN,
             Self::Psp => PPSSPP,
             // Ryubing 1.4.0 with Overlan's patch (`third_party/ryubing`):
-            // remote controls for screen sharing. Linux keeps the archive
+            // remote controls and frames for screen sharing, and speed figures
+            // for the session summary. Linux keeps the archive
             // Ryubing publishes (no screen sharing there).
             Self::Switch => Core {
                 name: "Ryubing",
@@ -581,12 +582,13 @@ impl Console {
                         "ryujinx-1.4.0-win_x64",
                         "ryujinx-1.4.0-overlan1-win_x64",
                         "ryujinx-1.4.0-overlan2-win_x64",
+                        "ryujinx-1.4.0-overlan3-win_x64",
                     ],
                 },
                 windows: Pinned {
-                    file: "ryujinx-1.4.0-overlan3-win_x64.zip",
-                    size: 37_865_089,
-                    sha256: "726ce8b97d2f53a92a9d3e61a31c23333f4d55b636198055cec8a0e28fdd1f8e",
+                    file: "ryujinx-1.4.0-overlan4-win_x64.zip",
+                    size: 37_866_733,
+                    sha256: "9ad0ebbb14279e3da68dd907b0f1d3a8a4b7ef753d0907f960e8d645ec9e91b3",
                 },
                 linux: Pinned {
                     file: "ryujinx-1.4.0-linux_x64.tar.gz",

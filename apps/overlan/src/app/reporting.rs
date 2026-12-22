@@ -15,9 +15,10 @@ use overlan_diag::{Entry, Kind, Outbox, Report, scrub};
 use overlan_ipc::{ReportKind, ReportUpload, RequestKind, Status};
 use overlan_ui::widget::toast;
 
-use super::{App, Message};
+use super::{App, Message, playing};
 use crate::action::Purpose;
 use crate::i18n::Key;
+use crate::play::switch::session;
 
 /// How often the app looks at its queue of reports.
 pub(super) const LOOK_EVERY: Duration = Duration::from_secs(10);
@@ -30,6 +31,9 @@ const RETRY: Duration = Duration::from_secs(300);
 pub(crate) const MAX_PROBLEM_CHARS: usize = 300;
 /// How much of the player's log a report of a problem carries.
 const LOG_BYTES: u64 = 16 * 1024;
+/// A game summary older than this is left out of the report of a problem:
+/// the member speaks of a game played since.
+const FRESH: Duration = Duration::from_secs(6 * 3600);
 
 /// The queue of reports waiting for the service.
 #[derive(Debug)]
@@ -133,23 +137,36 @@ fn upload(outbox: &Outbox, entry: &Entry) -> std::io::Result<ReportUpload> {
     })
 }
 
-/// A member's report of a problem: what they wrote, the newest game
-/// summary (with the facts about the computer) and the end of the player's
-/// log. Texts are scrubbed of personal paths.
-pub(super) fn problem_report(last_session: Option<Report>, description: &str, log: Option<&str>) -> Report {
+/// A member's report of a problem: what they wrote, the facts about the
+/// computer, and the newest game summary with the end of its log, when that
+/// game was recent (an older one would describe another evening). The
+/// summary of a Switch game carries Ryubing's log; otherwise the player's
+/// `log` goes. Texts are scrubbed of personal paths.
+pub(super) fn problem_report(
+    last_session: Option<Report>,
+    description: &str,
+    log: Option<&str>,
+    now: u64,
+) -> Report {
     let mut report = Report::new(Kind::Problem);
+    let mut log = log.map(str::to_owned);
     if let Some(last) = last_session {
-        report.game = last.game;
-        report.console = last.console;
-        report.versions = last.versions;
         report.machine = last.machine;
-        report.session = last.session;
-        report.desyncs = last.desyncs;
+        if now.saturating_sub(last.created) <= FRESH.as_secs() {
+            if last.session.as_ref().is_some_and(|s| s.mode == session::MODE) {
+                log = last.log_tail;
+            }
+            report.game = last.game;
+            report.console = last.console;
+            report.versions = last.versions;
+            report.session = last.session;
+            report.desyncs = last.desyncs;
+        }
     }
     report.versions.app = Some(env!("CARGO_PKG_VERSION").to_owned());
     let description: String = description.trim().chars().take(MAX_PROBLEM_CHARS).collect();
     report.problem = Some(scrub::text(&description));
-    report.log_tail = log.map(scrub::text);
+    report.log_tail = log.as_deref().map(scrub::text);
     report
 }
 
@@ -218,19 +235,75 @@ impl App {
 
     /// The member's report of a problem goes into the queue.
     pub(super) fn report_problem(&mut self, description: &str) -> Task<Message> {
-        let log = self
-            .play_data
-            .as_deref()
-            .and_then(|data| overlan_diag::log::tail(&data.join("logs").join("overlan-play.log"), LOG_BYTES));
         let last = self.reports.outbox().and_then(Outbox::last_session);
-        let report = problem_report(last, description, log.as_deref());
-        match self.reports.push(&report) {
-            Ok(()) => self.show_toast(toast::Kind::Ok, Key::ReportQueued),
-            Err(error) => {
-                tracing::warn!(%error, "cannot queue the report of a problem");
+        // A Switch game running now: its summary so far, read off the UI
+        // (Ryubing's log can be long).
+        if let Some(recorder) = self.running.as_ref().and_then(|r| r.switch.clone()) {
+            let machine = last.map(|r| r.machine).unwrap_or_default();
+            let description = description.to_owned();
+            return Task::perform(
+                playing::blocking(move || {
+                    let session = recorder.report(recorder.read_log(), machine);
+                    problem_report(Some(session), &description, None, overlan_diag::now_unix())
+                }),
+                |report| Message::QueueReport(Box::new(report.unwrap_or_default()), true),
+            );
+        }
+        let log = self.play_data.as_deref().and_then(|data| {
+            let path = data.join("logs").join("overlan-play.log");
+            // The player's log of an older game would mislead as well.
+            let recent = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age <= FRESH));
+            recent
+                .then(|| overlan_diag::log::tail(&path, LOG_BYTES))
+                .flatten()
+        });
+        let report = problem_report(last, description, log.as_deref(), overlan_diag::now_unix());
+        self.queue_report(&report, true)
+    }
+
+    /// Puts a report into the queue; `asked`: the member asked for it, and
+    /// is told how that went.
+    pub(super) fn queue_report(&mut self, report: &Report, asked: bool) -> Task<Message> {
+        // A report the work behind it could not finish.
+        if report.id == 0 {
+            return if asked {
                 self.show_toast(toast::Kind::Err, Key::FailInternal)
+            } else {
+                Task::none()
+            };
+        }
+        match (self.reports.push(report), asked) {
+            (Ok(()), true) => self.show_toast(toast::Kind::Ok, Key::ReportQueued),
+            (Ok(()), false) => Task::none(),
+            (Err(error), asked) => {
+                tracing::warn!(%error, kind = report.kind.slug(), "cannot queue a report");
+                if asked {
+                    self.show_toast(toast::Kind::Err, Key::FailInternal)
+                } else {
+                    Task::none()
+                }
             }
         }
+    }
+
+    /// A Switch game in Ryubing ended: its summary goes into the queue, like
+    /// the ones Overlan Play writes, when the member has diagnostics on.
+    pub(super) fn keep_switch_session(&self, recorder: session::Recorder) -> Task<Message> {
+        if !self.prefs.diagnostics || self.reports.outbox().is_none() {
+            return Task::none();
+        }
+        let machine = self
+            .reports
+            .outbox()
+            .and_then(Outbox::last_session)
+            .map(|r| r.machine)
+            .unwrap_or_default();
+        Task::perform(
+            playing::blocking(move || recorder.report(recorder.read_log(), machine)),
+            |report| Message::QueueReport(Box::new(report.unwrap_or_default()), false),
+        )
     }
 
     /// The owner asked to keep a report: a folder is asked for.
@@ -296,10 +369,12 @@ mod tests {
     #[test]
     fn a_problem_report_carries_the_last_game_and_scrubs_what_was_written() {
         let last = session("Contra");
+        let now = last.created;
         let report = problem_report(
             Some(last),
             "  it froze, see C:\\Users\\Ana\\Games\\log.txt  ",
             Some("opened C:\\Users\\Ana\\AppData\\x"),
+            now,
         );
         assert_eq!(report.kind, Kind::Problem);
         assert_eq!(report.game, "Contra");
@@ -310,8 +385,39 @@ mod tests {
         assert!(!report.log_tail.unwrap_or_default().contains("Ana"));
         assert_eq!(report.versions.app.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         // Without a game before it, only the description and the version.
-        let bare = problem_report(None, &"x".repeat(1000), None);
+        let bare = problem_report(None, &"x".repeat(1000), None, now);
         assert_eq!(bare.problem.map(|p| p.chars().count()), Some(MAX_PROBLEM_CHARS));
+    }
+
+    #[test]
+    fn a_problem_report_leaves_out_a_game_of_another_evening() {
+        // Akira's case: a share watched three days earlier came along with
+        // a report about a Switch game played that night.
+        let last = session("Mario Kart 8 Deluxe");
+        let later = last.created + FRESH.as_secs() + 1;
+        let report = problem_report(Some(last), "lag", Some("an old log"), later);
+        assert_eq!((report.game.as_str(), report.session), ("", None));
+        assert_eq!(report.machine.os, "Windows 11", "the computer is the same");
+        assert_eq!(report.log_tail.as_deref(), Some("an old log"));
+    }
+
+    #[test]
+    fn a_problem_report_after_a_switch_game_carries_ryubings_log() {
+        let mut last = session("Mario Kart 8 Deluxe");
+        last.session = Some(overlan_diag::Session {
+            mode: session::MODE.to_owned(),
+            stalls: 12,
+            ..overlan_diag::Session::default()
+        });
+        last.log_tail = Some("|W| GPU processing thread is too slow".to_owned());
+        let now = last.created + 60;
+        let report = problem_report(Some(last), "lag", Some("the player's log"), now);
+        assert_eq!(report.game, "Mario Kart 8 Deluxe");
+        assert_eq!(report.session.map(|s| s.stalls), Some(12));
+        assert_eq!(
+            report.log_tail.as_deref(),
+            Some("|W| GPU processing thread is too slow")
+        );
     }
 
     #[test]
