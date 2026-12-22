@@ -255,6 +255,10 @@ catalog! {
         "Report ready for your network's owner",
         "Informe listo para el due\u{f1}o de tu red"
     ),
+    ToastReportFailed => (
+        "The report could not be saved. Try again.",
+        "No se pudo guardar el informe. Int\u{e9}ntalo de nuevo."
+    ),
     MenuWiimote => ("Wii remote", "Control Wii"),
     WiiPointer => ("Pointer", "Puntero"),
     WiiSideways => ("Sideways", "De lado"),

@@ -500,9 +500,10 @@ the core's own default mouse bindings (A, B, shake), and the cursor is hidden
 over the game while the mouse aims. Viewers aim with their right stick: the
 mouse is never sent. A viewer chooses how its own remote is held from its menu
 (a "Wii remote" row, when the host announces `CAP_REMOTE`): it asks the host
-until it answers, the host plugs that device on the viewer's port (also after
-a seat swap) and the host's own menu shows it; the host can change a viewer's
-remote too, and the viewer's menu follows. Dolphin
+until it answers (when it joins too, even for the default, since the port may
+still be held as its last player chose), the host plugs that device on the
+viewer's port (also after a seat swap) and the host's own menu shows it; the
+host can change a viewer's remote too, and the viewer's menu follows. Dolphin
 reports 119.88 fps and mixes sound for half of it; the pacing watch that
 already follows the sound for GameCube applies unchanged.
 
@@ -869,6 +870,7 @@ buttons travel, so nothing of this touches the wire format, and the order of
 the players and seats does not change. The pad being set up does not move the
 menu or press anything in the game meanwhile (its Guide button, or Select with
 Start, still reach the menu); the keyboard or another pad drives the screen.
+A button just given to a control does nothing else until it is let go.
 The silhouettes are Kenney's Input Prompts (CC0,
 `third_party/kenney-input-prompts`), compiled into the program and drawn
 anti-aliased with tiny-skia.
@@ -925,13 +927,18 @@ alone. It shows:
 The overlay works with the mouse too. A small "Menú" button appears in the
 bottom-right corner while the pointer moves and goes away after 3 s of rest,
 together with the cursor itself; hidden, it comes back with the next movement.
+Over the picture of a DS or Wii game, which the mouse plays on, it stays away
+(the bars beside the picture still show it; Esc and the controller open the
+menu as always).
 In the menu and its pages a click on a row does what Enter does, the arrows
 (‹ ›) of a row change it, the volume slider is dragged, the wheel changes the
 row under the cursor (or moves through a list), "‹ Volver" and the X leave a
 page, and a click outside the menu closes it. The waiting room and the pause
-have Start and Leave buttons. "Configurar mando" takes its own clicks and
-never closes on an outside click, so nothing half changed is lost: only
-Cancelar and Guardar leave it. With nothing of the overlay under the cursor
+have Start and Leave buttons. "Configurar mando" and the report of a problem
+never close on an outside click, so nothing half done is lost; a report that
+could not be saved keeps its page and its text, and says so. A button or key
+that acted on the menu reaches the game only once it is let go and pressed
+again. With nothing of the overlay under the cursor
 the click is the game's (the DS touch screen, a light gun, the Wii pointer).
 
 ### Stats for nerds

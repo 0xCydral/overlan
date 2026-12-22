@@ -375,7 +375,8 @@ impl ShareViewer {
     pub(crate) fn set_remote(&self, style: u8) {
         let mut inbox = lock(&self.inbox);
         let remote = &mut inbox.remote;
-        if remote.style != style || remote.pending {
+        // The first choice is told even when it is the default.
+        if remote.style != style || remote.pending || remote.seq == 0 {
             *remote = Remote {
                 style,
                 seq: remote.seq.wrapping_add(1),
@@ -717,6 +718,9 @@ impl ShareViewer {
         self.seat_lost = false;
         self.again = None;
         self.back = now;
+        // The host may have made a new place for this viewer: it learns how
+        // the Wii remote is held again.
+        lock(&self.inbox).remote.pending = true;
         // Say we are here and ask for a picture without waiting for the
         // next hello.
         self.last_hello = None;
@@ -1803,12 +1807,16 @@ mod tests {
 
     /// A viewer named "Me" in seat 3, and the host's end of its seat.
     fn third_seat() -> Result<(std::net::TcpStream, ShareViewer)> {
+        third_seat_at(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9)))
+    }
+
+    /// The same, watching the host at `host`.
+    fn third_seat_at(host: SocketAddr) -> Result<(std::net::TcpStream, ShareViewer)> {
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let seat = TcpStream::connect(listener.local_addr()?)?;
         let (host_seat, _) = listener.accept()?;
-        let host = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
         let who = Rejoiner {
             room: host,
             game: String::new(),
@@ -1820,6 +1828,38 @@ mod tests {
         };
         let guest = ShareViewer::start(host, 0, seat, who)?.with_players("Host", "Me", 3);
         Ok((host_seat, guest))
+    }
+
+    /// The port may still hold the remote as the last player there did, so
+    /// the default is a choice to tell as well.
+    #[test]
+    fn a_new_viewer_tells_the_host_how_it_holds_the_remote_even_by_default() -> Result<()> {
+        let host = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        host.set_read_timeout(Some(Duration::from_millis(20)))?;
+        let (_seat, mut guest) = third_seat_at(host.local_addr()?)?;
+        guest.set_remote(0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut buffer = [0u8; 2048];
+        loop {
+            assert!(Instant::now() < deadline, "the host never heard the style");
+            guest.step(Pad::default());
+            let Ok((len, from)) = host.recv_from(&mut buffer) else {
+                continue;
+            };
+            match Packet::decode(&buffer[..len]) {
+                Some(Packet::Hello { .. }) => {
+                    let offer = Packet::Hello {
+                        caps: wire::CAP_REMOTE,
+                    };
+                    host.send_to(&offer.encode(), from)?;
+                }
+                Some(Packet::Remote { style, .. }) => {
+                    assert_eq!(style, 0);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]
