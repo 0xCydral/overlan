@@ -323,6 +323,19 @@ enum Answer {
     Refused { reason: Refusal },
 }
 
+/// The longest cue sheet read: real ones have a line or two per track.
+const MAX_CUE: u64 = 64 * 1024;
+
+/// The text of a cue sheet. One that is not UTF-8 is read as Windows' old
+/// Western encoding, in which older ripping tools wrote the names of tracks
+/// (its accented letters are the code points of the same number).
+pub fn cue_text(cue: &Path) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    File::open(cue)?.take(MAX_CUE).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| error.as_bytes().iter().map(|&byte| char::from(byte)).collect()))
+}
+
 /// The file that holds a game's data: for a `.cue` sheet (CD images), the
 /// first file it lists; otherwise the file itself. Cue sheets are small text
 /// files whose wording varies between dumps of the same disc.
@@ -331,7 +344,7 @@ pub fn content_file(path: &Path) -> PathBuf {
     if !is_cue {
         return path.to_path_buf();
     }
-    std::fs::read_to_string(path)
+    cue_text(path)
         .ok()
         .and_then(|sheet| {
             sheet.lines().find_map(|line| {
@@ -2389,5 +2402,15 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_cue_sheet_in_an_old_encoding_names_its_data() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("overlan-lobby-latin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("Pok\u{e9}mon.bin"), b"abc")?;
+        std::fs::write(dir.join("a.cue"), b"FILE \"Pok\xE9mon.bin\" BINARY\r\n")?;
+        assert_eq!(content_file(&dir.join("a.cue")), dir.join("Pok\u{e9}mon.bin"));
+        std::fs::remove_dir_all(&dir)
     }
 }

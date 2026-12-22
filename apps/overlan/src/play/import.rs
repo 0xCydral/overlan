@@ -32,8 +32,6 @@ use super::switch::{self, Setup, SetupError};
 const MAX_DEPTH: usize = 8;
 /// The most files one drop looks at.
 const MAX_FILES: usize = 10_000;
-/// The longest cue sheet read.
-const MAX_CUE: u64 = 64 * 1024;
 /// The block copied between two looks at the cancel flag.
 const BLOCK: usize = 1024 * 1024;
 /// Added to a file's name while it is being copied.
@@ -46,6 +44,8 @@ pub(crate) enum Reason {
     NotAGame,
     /// A disc track (`.bin`) without the `.cue` sheet that lists it.
     LooseTrack,
+    /// A `.cue` sheet with a track that is not next to it.
+    MissingTrack,
     /// An archive with no game Overlan knows inside.
     ArchiveNoGame,
     /// A `title.keys` without the `prod.keys` it goes with.
@@ -205,13 +205,9 @@ fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
 
 /// The track files a cue sheet lists.
 pub(crate) fn cue_tracks(cue: &Path) -> Vec<PathBuf> {
-    let mut text = String::new();
-    if File::open(cue)
-        .and_then(|file| file.take(MAX_CUE).read_to_string(&mut text))
-        .is_err()
-    {
+    let Ok(text) = overlan_lobby::cue_text(cue) else {
         return Vec::new();
-    }
+    };
     let mut tracks: Vec<PathBuf> = Vec::new();
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix("FILE") else {
@@ -295,6 +291,12 @@ fn classify_one(file: &Path, sheets: &[(PathBuf, Vec<PathBuf>)]) -> Found {
             return Found::Bios(console, file.to_path_buf());
         }
         return Found::Skipped(file.to_path_buf(), Reason::ArchiveNoGame);
+    }
+    if ext == "cue" {
+        let tracks = cue_tracks(file);
+        if tracks.is_empty() || !tracks.iter().all(|track| track.is_file()) {
+            return Found::Skipped(file.to_path_buf(), Reason::MissingTrack);
+        }
     }
     if let Some(console) = console_of(file) {
         let mut files = sheets
@@ -826,6 +828,42 @@ mod tests {
             cue_tracks(&cue),
             vec![dir.join("Game (Track 1).bin"), dir.join("Track2.bin")]
         );
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn a_cue_in_an_old_encoding_keeps_its_tracks() -> io::Result<()> {
+        let dir = temp("latin");
+        fs::write(dir.join("Pok\u{e9}mon.bin"), b"disc")?;
+        let cue = dir.join("Pokemon.cue");
+        fs::write(&cue, b"FILE \"Pok\xE9mon.bin\" BINARY\n  TRACK 01 MODE2/2352\n")?;
+        assert_eq!(
+            classify(&gather(std::slice::from_ref(&dir))),
+            vec![Found::Game {
+                console: Console::Ps1,
+                files: vec![dir.join("Pok\u{e9}mon.bin"), cue]
+            }]
+        );
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn a_cue_without_its_tracks_is_left_out() -> io::Result<()> {
+        let dir = temp("trackless");
+        for text in [
+            "FILE \"Gone.bin\" BINARY\n",
+            "FILE \"Here.bin\" BINARY\nFILE \"Gone.bin\" BINARY\n",
+            "REM nothing\n",
+        ] {
+            fs::write(dir.join("Here.bin"), b"x")?;
+            let cue = dir.join("Disc.cue");
+            fs::write(&cue, text)?;
+            let found = classify(std::slice::from_ref(&cue));
+            assert!(
+                matches!(found.as_slice(), [Found::Skipped(path, _)] if *path == cue),
+                "{text}: {found:?}"
+            );
+        }
         fs::remove_dir_all(&dir)
     }
 }
