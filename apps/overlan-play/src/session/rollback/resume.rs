@@ -588,6 +588,7 @@ impl Rollback {
         self.local = local;
         self.players = players;
         self.reach = reach;
+        self.deadlines = vec![None; count];
         self.ahead = vec![super::Ahead::default(); count];
         self.rates = super::Rates::default();
         self.debt = super::Debt::default();
