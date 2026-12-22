@@ -695,6 +695,16 @@ async fn owner_invites_a_friend_and_traffic_flows() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    // A message no member could receive is refused, not lost: accents and
+    // emoji take more bytes than letters.
+    for text in ["\u{e1}".repeat(200) + &"a".repeat(800), "\u{1f600}".repeat(300)] {
+        let refused = owner.request(RequestKind::Chat { text }).await;
+        assert!(
+            matches!(refused, Response::Error(ref f) if f.code == FailureCode::InvalidInput),
+            "{refused:?}"
+        );
+    }
+
     // The owner renames the network; everyone sees the new name.
     let renamed = owner
         .request(RequestKind::Admin {

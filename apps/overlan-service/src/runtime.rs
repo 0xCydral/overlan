@@ -1106,7 +1106,7 @@ impl<P: Platform> Service<P> {
     fn send_chat(&mut self, text: &str, now: Instant) -> Response {
         let text = text.trim().to_owned();
         let chars = text.chars().count();
-        if chars == 0 || chars > MAX_CHAT_CHARS {
+        if chars == 0 || chars > MAX_CHAT_CHARS || !convert::fits_a_message(&text) {
             return failure(FailureCode::InvalidInput, "empty or too long message");
         }
         match self.link.as_mut() {
