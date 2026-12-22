@@ -324,7 +324,8 @@ with a new helper.
 A viewer that is not heard from for 10 s, or whose seat connection closes,
 shows "Reconnecting..." instead of "the host left" and tries to take its
 seat again every half second for 150 s (a room that refuses the connection
-three times in a row has no host any more, which ends it). When the host is
+three times in a row has no host any more, which ends it, and so does another
+game's room that refuses the viewer's game). When the host is
 heard again after 2 s or more of silence, the viewer drops what it was
 assembling and asks for a key picture at once, and its sound queue starts
 over by itself (a push after a pause of 250 ms does). A host that ends the
