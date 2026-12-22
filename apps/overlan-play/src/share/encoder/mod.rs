@@ -21,8 +21,8 @@
 //!
 //! A driver that crashes the whole program cannot be caught: while a native
 //! encoder is first opened a note is left on disk, removed once it passed its
-//! test pictures, and a note found at the next start skips that encoder with
-//! that driver version ([`probe`]). A call into a driver that never returns
+//! test pictures, and two runs in a row that died meanwhile skip that encoder
+//! with that driver version ([`probe`]). A call into a driver that never returns
 //! (NVENC and AMF are used synchronously) cannot be interrupted from here;
 //! only the first open, test pictures included, is covered by the note, and
 //! the bounded waits AMF's calls have (`QueryOutput`, `SubmitInput`).
