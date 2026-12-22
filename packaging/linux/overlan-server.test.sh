@@ -156,5 +156,65 @@ run set-address --ip 198.51.100.7
 succeeds; running
 grep -q "endpoint=198.51.100.7:443" "$T/data/state.json" || fail "invites keep the old address"
 
+vps "set-address moving the port of an empty network" 0
+run set-address --ip 203.0.113.5 --port 8443
+succeeds; running
+grep -q ":8443$" "$T/active" || fail "not listening on the new port"
+
+# ---- install and update
+
+vps "first install" none
+run install --name "Friday LAN"
+succeeds; running; says "^OVL1-NEW$"
+
+vps "update" 3
+run install
+succeeds; running
+grep -q "^build=new" "$T/bin/overlan-server" || fail "the binary was not updated"
+grep -q "unit new" "$T/conf/unit" || fail "the unit was not updated"
+cmp -s "$T/conf/defaults" "$T/before/defaults" || fail "settings changed"
+cmp -s "$T/data/state.json" "$T/before/state.json" || fail "the network changed"
+[ -z "$(find "$T" -name '*.new' -o -name '*.old')" ] || fail "left $(find "$T" -name '*.new' -o -name '*.old')"
+
+vps "update to a binary that cannot run here" 3
+fake_server "$T/release/overlan-server" cannot-run
+run install
+refuses; unchanged; never_stopped
+
+vps "update to a server that does not start" 3
+fake_server "$T/release/overlan-server" cannot-start
+run install
+refuses; unchanged
+
+# ---- restore
+
+vps "restore from a missing file" 3
+run install --restore "$T/typo.json"
+refuses; unchanged; never_stopped; says "no such file"
+
+vps "restore from a corrupt file" 3
+echo '{"trunc' > "$T/backup.json"
+run install --restore "$T/backup.json"
+refuses; unchanged; never_stopped
+
+vps "restore when the server does not start" 3
+echo "network members=9 endpoint=192.0.2.1:443" > "$T/backup.json"
+fake_server "$T/release/overlan-server" cannot-start
+run install --restore "$T/backup.json"
+refuses; unchanged
+
+vps "restore" 3
+echo "network members=9 endpoint=192.0.2.1:443" > "$T/backup.json"
+run install --restore "$T/backup.json"
+succeeds; running
+grep -q "members=9 endpoint=203.0.113.5:443" "$T/data/state.json" || fail "not restored"
+cmp -s "$T/data/state.json.old" "$T/before/state.json" || fail "the replaced network was not kept"
+
+vps "restore on a new vps" none
+echo "network members=9 endpoint=192.0.2.1:443" > "$T/backup.json"
+run install --restore "$T/backup.json" --port 8443
+succeeds; running
+grep -q "members=9 endpoint=203.0.113.5:8443" "$T/data/state.json" || fail "not restored"
+
 [ "$failures" -eq 0 ] || { echo "$failures checks failed"; exit 1; }
 echo "all checks passed"

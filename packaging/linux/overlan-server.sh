@@ -54,10 +54,10 @@ current_port() {
 # the operator put there, which an update must not lose.
 write_defaults() {
     args=$(sed -n 's/^OVERLAN_ARGS=//p' "$DEFAULTS" 2>/dev/null || true)
-    printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$1" > "$DEFAULTS"
-    if [ -n "$args" ]; then
-        printf 'OVERLAN_ARGS=%s\n' "$args" >> "$DEFAULTS"
-    fi
+    {
+        printf 'OVERLAN_LISTEN=0.0.0.0:%s\n' "$1"
+        [ -z "$args" ] || printf 'OVERLAN_ARGS=%s\n' "$args"
+    } > "$DEFAULTS.new" && mv -f "$DEFAULTS.new" "$DEFAULTS"
 }
 
 # The main port (UDP and TCP), plus the next port up on UDP: the NAT check
@@ -84,6 +84,26 @@ parse_address_args() {
             *) die "unknown option: $1" ;;
         esac
     done
+}
+
+# Runs when `install` ends, however it ends. When it failed after stopping the
+# server, the old files (kept as `.old`) and the old server come back.
+finish_install() {
+    rc=$?
+    set +e
+    trap - EXIT HUP INT TERM
+    if [ "$STAGE" = swap ] && [ -f "$BIN.old" ]; then
+        systemctl stop overlan-server
+        for file in "$BIN" "$DEFAULTS" "$UNIT"; do
+            [ ! -f "$file.old" ] || mv -f "$file.old" "$file"
+        done
+        [ "$STATE_REPLACED" -eq 0 ] || mv -f "$STATE.old" "$STATE"
+        systemctl daemon-reload
+        [ "$WAS_ACTIVE" -eq 0 ] || systemctl start overlan-server
+        echo "the previous server was put back" >&2
+    fi
+    rm -rf "$BIN.new" "$BIN.old" "$DEFAULTS.old" "$UNIT.old" "$DATA/restore.new"
+    exit "$rc"
 }
 
 cmd_install() {
@@ -119,19 +139,46 @@ cmd_install() {
         fi
     fi
 
-    if systemctl is-active --quiet overlan-server 2>/dev/null; then
-        systemctl stop overlan-server
-    fi
-    install -m 0755 "$SELF_DIR/overlan-server" "$BIN"
+    [ -z "$RESTORE" ] || [ -f "$RESTORE" ] || die "no such file: $RESTORE"
+
+    # Everything that can be prepared or checked happens while the old server
+    # still runs; after the stop, files only change places.
+    STAGE=prepare
+    WAS_ACTIVE=0
+    STATE_REPLACED=0
+    trap finish_install EXIT
+    trap 'exit 1' HUP INT TERM
+    rm -f "$BIN.old" "$DEFAULTS.old" "$UNIT.old"
+    install -m 0755 "$SELF_DIR/overlan-server" "$BIN.new"
+    "$BIN.new" --version >/dev/null || die "this overlan-server binary does not run on this machine"
     id "$USER_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USER_NAME"
     install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA"
+    if [ -n "$RESTORE" ]; then
+        install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA/restore.new"
+        install -o "$USER_NAME" -g "$USER_NAME" -m 0600 "$RESTORE" "$DATA/restore.new/state.json"
+        as_user "$BIN.new" set-endpoints --data-dir "$DATA/restore.new" --endpoint "$IP:$PORT" >/dev/null ||
+            die "cannot restore $RESTORE"
+    fi
+    for file in "$BIN" "$DEFAULTS" "$UNIT"; do
+        [ ! -f "$file" ] || cp -p "$file" "$file.old"
+    done
+
+    if systemctl is-active --quiet overlan-server 2>/dev/null; then
+        WAS_ACTIVE=1
+    fi
+    STAGE=swap
+    [ "$WAS_ACTIVE" -eq 0 ] || systemctl stop overlan-server
+    mv -f "$BIN.new" "$BIN"
     write_defaults "$PORT"
     install -m 0644 "$SELF_DIR/overlan-server.service" "$UNIT"
 
     if [ -n "$RESTORE" ]; then
-        [ -f "$RESTORE" ] || die "no such file: $RESTORE"
-        install -o "$USER_NAME" -g "$USER_NAME" -m 0600 "$RESTORE" "$STATE"
-        as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT" >/dev/null
+        if [ -f "$STATE" ]; then
+            mv -f "$STATE" "$STATE.old"
+            STATE_REPLACED=1
+            echo "the network it replaces is kept in $STATE.old"
+        fi
+        mv -f "$DATA/restore.new/state.json" "$STATE"
         echo "restored the network; new invites point to $IP:$PORT"
     elif [ -f "$STATE" ]; then
         echo "a network already exists; keeping it (binary and service updated)"
@@ -142,9 +189,11 @@ cmd_install() {
 
     systemctl daemon-reload
     systemctl enable --now overlan-server >/dev/null
-    open_firewall "$PORT"
+    # A firewall that refuses is no reason to go back to the old server.
+    open_firewall "$PORT" || echo "warning: could not open port $PORT in the firewall" >&2
     sleep 1
     systemctl is-active --quiet overlan-server || die "the server did not start; see: journalctl -u overlan-server"
+    STAGE=done
 
     if [ -f "$DATA/init.json" ]; then
         echo
