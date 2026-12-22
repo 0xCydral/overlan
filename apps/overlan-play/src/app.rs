@@ -76,6 +76,8 @@ const ICON: &[u8] = include_bytes!("../../../assets/icon/overlan-64.rgba");
 /// Falling this many frames behind (a stall, a dragged window) resets the
 /// clock instead of fast-forwarding to catch up.
 const MAX_BEHIND: u32 = 5;
+/// While watching, the controls are looked at this often between frames.
+const PRESS_EVERY: Duration = Duration::from_millis(4);
 /// The most characters of a report of a problem.
 const MAX_REPORT_CHARS: usize = 200;
 /// Initial window scale of the game's native resolution.
@@ -661,6 +663,9 @@ impl App {
             self.next_frame += slot;
             frames += 1;
         }
+        if !ran {
+            self.press_between_frames();
+        }
         self.look_for_report(now);
         if let Some(fps) = self.speed.meter.sample(now) {
             let nominal = 1.0 / self.frame_time.as_secs_f64();
@@ -698,7 +703,28 @@ impl App {
         } else {
             self.next_frame
         };
+        let wake = if matches!(self.session, Session::View(_)) {
+            wake.min(now + PRESS_EVERY)
+        } else {
+            wake
+        };
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+
+    /// Someone who watches runs no game, so a button need not wait for the
+    /// next frame to leave.
+    fn press_between_frames(&mut self) {
+        const MENU: u16 = (1 << button::SELECT) | (1 << button::START);
+        if self.menu.is_some() || self.bot.is_some() {
+            return;
+        }
+        if let Session::View(viewer) = &mut self.session {
+            let pad = self.input.poll();
+            // Both together open the menu at the next frame.
+            if pad.buttons & MENU != MENU {
+                viewer.press(pad);
+            }
+        }
     }
 
     /// Runs the extra frames of run-ahead after a real frame; true when the

@@ -246,7 +246,8 @@ Pictures are decoded on a receiving thread and handed to the window as they
 come, and the sound goes straight from that thread into the sound queue; a lost
 Opus datagram is made up by the next one, longer bursts by Opus itself, and a lost ADPCM block by repeating
 the last one quietly, then silence, so the sound queue never drains on loss. Viewers send
-their buttons every frame; the host feeds them into the game as players 2,
+their buttons every frame, and at once (looked at every 4 ms) when one is
+pressed or let go in between; the host feeds them into the game as players 2,
 3 and 4, so no virtual controller driver is involved. Bit rate follows the
 picture size (1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
 Mbit/s above) times the host's quality: High 1.8x, Medium 1x, Low 0.5x and

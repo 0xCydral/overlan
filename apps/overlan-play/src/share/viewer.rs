@@ -206,6 +206,8 @@ pub(crate) struct ShareViewer {
     last_hello: Option<Instant>,
     last_offer_retry: Option<Instant>,
     seq: u32,
+    /// The buttons sent last.
+    sent_buttons: u16,
     joining_buttons: u16,
     /// What this viewer announces it can do (see [`wire::CAP_OPUS`]).
     caps: u8,
@@ -322,6 +324,7 @@ impl ShareViewer {
             last_hello: None,
             last_offer_retry: None,
             seq: 0,
+            sent_buttons: 0,
             joining_buttons: 0,
             caps,
             rate: 0,
@@ -520,9 +523,17 @@ impl ShareViewer {
         }
     }
 
-    /// Sends this player's buttons and picks up what arrived.
-    pub(crate) fn step(&mut self, mut local: Pad) {
-        let now = Instant::now();
+    /// A look at the controls between two frames: a button pressed or let go
+    /// leaves at once, without waiting for the next [`Self::step`]. Sticks do
+    /// wait: they tremble, and would send a packet every time.
+    pub(crate) fn press(&mut self, local: Pad) {
+        if local.buttons != self.sent_buttons {
+            self.send_controls(local, Instant::now());
+        }
+    }
+
+    fn send_controls(&mut self, mut local: Pad, now: Instant) {
+        self.sent_buttons = local.buttons;
         self.seq = self.seq.wrapping_add(1);
         let (client, binding, unconfirmed) = {
             let inbox = lock(&self.inbox);
@@ -571,6 +582,12 @@ impl ShareViewer {
         } else if !unconfirmed {
             self.last_offer_retry = None;
         }
+    }
+
+    /// Sends this player's buttons and picks up what arrived.
+    pub(crate) fn step(&mut self, local: Pad) {
+        let now = Instant::now();
+        self.send_controls(local, now);
         if self
             .last_hello
             .is_none_or(|t| now.duration_since(t) >= HELLO_EVERY)
@@ -2294,6 +2311,34 @@ mod tests {
         }
         let status = hold(Duration::from_millis(300))?;
         assert!(matches!(status, Status::Unstable), "{status:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_press_between_two_frames_leaves_at_once() -> Result<()> {
+        let host = UdpSocket::bind(("127.0.0.1", 0))?;
+        host.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let (_seat, mut guest) = third_seat_at(host.local_addr()?)?;
+        let held = |buttons, x| Pad {
+            buttons,
+            sticks: [x, 0, 0, 0],
+        };
+        let next = || {
+            heard(&host, |packet| match packet {
+                Packet::Input { pad, .. } => Some(pad),
+                _ => None,
+            })
+        };
+        guest.step(held(0, 0));
+        assert_eq!(next(), Some(held(0, 0)));
+        guest.press(held(1, 0));
+        assert_eq!(next(), Some(held(1, 0)));
+        // Nothing new, or only a stick that trembles: the next frame's turn.
+        guest.press(held(1, 0));
+        guest.press(held(1, 3));
+        assert_eq!(next(), None);
+        guest.press(held(0, 3));
+        assert_eq!(next(), Some(held(0, 3)));
         Ok(())
     }
 }
