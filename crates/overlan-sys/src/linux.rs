@@ -204,7 +204,8 @@ fn apply_routes(interface: &str, ip: Option<&str>, run: Runner<'_>) -> Result<Ou
         if present {
             continue;
         }
-        let output = run(ip, &route_args("replace", prefix, interface))?;
+        // Not `replace`: it would delete the equal route of another interface.
+        let output = run(ip, &route_args("prepend", prefix, interface))?;
         if !output.status.success() {
             return Err(failure("ip", &output));
         }
@@ -291,8 +292,8 @@ mod tests {
     #[test]
     fn route_commands() {
         assert_eq!(
-            route_args("replace", BROADCAST_ROUTE, "overlan").join(" "),
-            "-4 route replace 255.255.255.255/32 dev overlan metric 0"
+            route_args("prepend", BROADCAST_ROUTE, "overlan").join(" "),
+            "-4 route prepend 255.255.255.255/32 dev overlan metric 0"
         );
         assert_eq!(
             route_args("del", MULTICAST_ROUTE, "tun0").join(" "),
@@ -451,6 +452,16 @@ mod tests {
         assert_eq!(system.devices(MULTICAST_ROUTE), ["Overlan"]);
         // Peers are never let in without every deny rule.
         assert_eq!(system.rules(), [DENY_TCP, "allow 22/tcp"]);
+    }
+
+    #[test]
+    fn the_route_of_another_interface_survives() {
+        let system = FakeSystem::default();
+        let other = (MULTICAST_ROUTE.to_string(), "eth0".to_owned());
+        system.rules.borrow_mut().push("allow 22/tcp".to_owned());
+        system.routes.borrow_mut().push(other);
+        system.apply().unwrap();
+        assert_eq!(system.devices(MULTICAST_ROUTE), ["Overlan", "eth0"]);
     }
 
     /// Changes real routes and `ufw` rules: needs root and an existing

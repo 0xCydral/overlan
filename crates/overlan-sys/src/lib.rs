@@ -31,7 +31,7 @@
 //! | | Windows | Linux |
 //! |---|---|---|
 //! | **Interface metric** | IPv4 metric of the adapter pinned to `1` | n/a |
-//! | **Routes** | on-link `255.255.255.255/32` and `224.0.0.0/4` through the adapter, route metric `0` | the same, with `ip route replace` |
+//! | **Routes** | on-link `255.255.255.255/32` and `224.0.0.0/4` through the adapter, route metric `0` | the same, with `ip route prepend` |
 //! | **Network category** | set to *Private* | n/a |
 //! | **Firewall** | Windows Defender Firewall rules, group `Overlan` | `ufw` rules, only if `ufw` is active |
 //!
