@@ -581,7 +581,7 @@ catalog! {
     RowNackKeys => ("NACK / keys", "NACK / claves"),
     RowQuality => ("Quality", "Calidad"),
     RowLatency => ("Latency", "Latencia"),
-    LatencyValue => ("{avg} \u{b7} max {max} ms", "{avg} \u{b7} m\u{e1}x {max} ms"),
+    LatencyValue => ("~{avg} \u{b7} max {max} ms", "~{avg} \u{b7} m\u{e1}x {max} ms"),
     RowDecoder => ("Decoder", "Decodificador"),
     RowDecode => ("Decode", "Decodificar"),
     GraphFrames => (

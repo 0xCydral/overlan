@@ -4,8 +4,8 @@
 //! frame adds four numbers to small fixed rings and, four times a second,
 //! [`Nerd::refresh`] turns the rings and the session's counters into the
 //! formatted [`View`] the overlay draws. Everything on the panel is a
-//! measured value: what is not known (or does not apply to the way of
-//! playing) shows as "—".
+//! measured value (a viewer's latency, marked "~", is an estimate): what is
+//! not known (or does not apply to the way of playing) shows as "—".
 //!
 //! Sessions describe themselves with an [`Insight`]: plain, cumulative
 //! counters (so this module derives rates itself, over windows of at least
@@ -148,7 +148,8 @@ pub(crate) struct Watching {
     /// What decodes the pictures ("GPU (`D3D11VA`)" or "CPU (`OpenH264`)").
     pub(crate) decoder: Option<String>,
     /// Display latency (host makes a picture, window gets it): average and
-    /// worst of the last few seconds. Meaningful when both clocks agree.
+    /// worst of the last few seconds, estimated without comparing the two
+    /// PCs' clocks (see `Spread::estimate`).
     pub(crate) latency_ms: Option<(f64, f64)>,
     /// The picture quality chosen and the stream followed.
     pub(crate) quality: Option<String>,

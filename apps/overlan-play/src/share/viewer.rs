@@ -106,6 +106,8 @@ struct Inbox {
     skipped: u32,
     /// Counters since the start, for the advanced panel.
     totals: Watching,
+    /// The quickest a picture arrived lately (see `Delays`).
+    quickest_ms: Option<i32>,
     quality: QualityView,
     /// The choice this viewer wants the host to hold, and its number.
     want: (Preference, u8),
@@ -794,11 +796,13 @@ impl ShareViewer {
     pub(crate) fn insight(&self) -> Insight {
         let (host, _, _) = &self.names;
         let quality = self.quality();
-        let (ping_ms, mut watching) = {
+        let (ping_ms, quickest_ms, mut watching) = {
             let inbox = lock(&self.inbox);
-            (inbox.ping_ms, inbox.totals.clone())
+            (inbox.ping_ms, inbox.quickest_ms, inbox.totals.clone())
         };
-        watching.latency_ms = self.latency.avg_max();
+        watching.latency_ms = quickest_ms
+            .zip(ping_ms)
+            .and_then(|(quickest, ping)| self.latency.estimate(quickest, ping));
         watching.quality = Some(quality.summary());
         Insight {
             kind: Kind::ShareView,
@@ -1002,10 +1006,15 @@ impl Delays {
         self.recent.push(delay);
     }
 
+    /// The quickest delay of the last seconds.
+    fn quickest(&self) -> Option<i32> {
+        self.windows.iter().flatten().min().copied()
+    }
+
     /// How much later than the quickest the pictures arrived since the
     /// last call, in milliseconds.
     fn queued(&mut self) -> u16 {
-        let quickest = self.windows.iter().flatten().min().copied();
+        let quickest = self.quickest();
         let recent = std::mem::take(&mut self.recent);
         let (Some(quickest), false) = (quickest, recent.is_empty()) else {
             return 0;
@@ -1706,7 +1715,9 @@ impl Receiver {
         self.totals.rebuilt = u64::from(counts.rebuilt);
         self.totals.repaired = u64::from(counts.resent);
         self.totals.lost = u64::from(counts.given_up);
-        lock(&self.inbox).totals = self.totals.clone();
+        let mut inbox = lock(&self.inbox);
+        inbox.totals = self.totals.clone();
+        inbox.quickest_ms = self.delays.quickest();
     }
 
     fn log_figures(&mut self, now: Instant) {

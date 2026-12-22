@@ -925,8 +925,11 @@ Everything on it is measured, and shows "—" where it does not apply:
   and key frames per second, each viewer's ping, loss and frames per second,
   and the repair counters (resent, NACKs, key requests); watching shows
   pictures shown per second, bitrate, lost/rebuilt/repaired/given-up
-  packets, NACKs, key requests, display latency (average and worst) and
-  decode time. A second graph shows the round trip over 12 s.
+  packets, NACKs, key requests, display latency (average and worst; "~" marks
+  an estimate that does not depend on the two PCs' clocks agreeing: the delay
+  above the quickest picture of the last 10 s plus half the ping, so the fixed
+  time to encode and send is left out) and decode time. A second graph shows
+  the round trip over 12 s.
 - **Sonido**: device rate, queue against its target, underruns and breaks
   since the start, and how much the resampling rate is bent.
 - **Overlan**: whether each peer is reached directly, through a relay or
