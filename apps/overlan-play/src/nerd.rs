@@ -49,7 +49,7 @@ pub(crate) struct AudioStats {
     pub(crate) queue_ms: f32,
     /// The queue length the sound aims for.
     pub(crate) target_ms: f32,
-    /// Device callbacks that found the queue short, since the start.
+    /// Device callbacks in which the queue ran dry, since the start.
     pub(crate) underruns: u64,
     /// Times the sound went silent to refill, since the start.
     pub(crate) breaks: u64,
