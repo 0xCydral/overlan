@@ -164,21 +164,32 @@ cmd_status() {
     fi
 }
 
+# Runs a command with the server stopped. The server comes back whether or not
+# the command worked; the command's failure is the result.
 with_server_stopped() {
     was_active=0
     if systemctl is-active --quiet overlan-server; then
         was_active=1
         systemctl stop overlan-server
     fi
-    "$@"
+    rc=0
+    "$@" || rc=$?
     if [ "$was_active" -eq 1 ]; then
-        systemctl start overlan-server
+        systemctl start overlan-server || die "the server did not start; see: journalctl -u overlan-server"
     fi
+    return "$rc"
 }
 
 cmd_owner_code() {
     need_root
-    with_server_stopped as_user "$BIN" bootstrap --data-dir "$DATA" | sed -n 's/.*"bootstrap_code": *"\([^"]*\)".*/\1/p'
+    # Not piped straight into sed: that would hide a refusal.
+    answer=$(with_server_stopped as_user "$BIN" bootstrap --data-dir "$DATA")
+    printf '%s\n' "$answer" | sed -n 's/.*"bootstrap_code": *"\([^"]*\)".*/\1/p'
+}
+
+# The settings change only once the server accepted the address.
+apply_address() {
+    as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT" && write_defaults "$PORT"
 }
 
 cmd_set_address() {
@@ -194,8 +205,7 @@ cmd_set_address() {
             die "this VPS only sees its private address $IP; pass --ip with the public IP"
         fi
     fi
-    write_defaults "$PORT"
-    with_server_stopped as_user "$BIN" set-endpoints --data-dir "$DATA" --endpoint "$IP:$PORT"
+    with_server_stopped apply_address
     open_firewall "$PORT"
 }
 
