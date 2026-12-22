@@ -510,12 +510,20 @@ pub(crate) enum UpdateError {
 }
 
 /// Checks the update the game plays with against the keys in place
-/// (`newest`, their newest generation).
+/// (`newest`, their newest generation). Those keys cannot read the version of
+/// an update that needs newer ones (it stays 0), so it is not the one
+/// [`Extras::update`] gives, and stops the start all the same.
 pub(crate) fn check(extras: &Extras, newest: Option<u8>) -> Result<(), UpdateError> {
-    match extras.update() {
-        Some(update) if Some(update.generation) > newest => Err(UpdateError::KeysTooOld),
-        _ => Ok(()),
+    let unread = extras.updates.iter().filter(|update| update.version == 0);
+    if extras
+        .update()
+        .into_iter()
+        .chain(unread)
+        .any(|update| Some(update.generation) > newest)
+    {
+        return Err(UpdateError::KeysTooOld);
     }
+    Ok(())
 }
 
 /// Tells Ryubing (data folder `root`) to load the game's update and the
@@ -886,5 +894,27 @@ mod tests {
         );
         // A title that ends inside a letter of the name is no prefix.
         assert_eq!(without_title("\u{d1}and\u{fa}", "N"), "\u{d1}and\u{fa}");
+    }
+
+    #[test]
+    fn an_update_the_keys_cannot_read_stops_the_start() {
+        // What `read` makes of an update sealed with newer keys: its
+        // generation, from the header, and no version.
+        let unread = Update {
+            path: "v4.nsp".into(),
+            version: 0,
+            version_name: None,
+            generation: 0x12,
+        };
+        let mut extras = Extras {
+            updates: vec![unread.clone()],
+            ..extras(Path::new("games"))
+        };
+        assert_eq!(check(&extras, Some(0x11)), Err(UpdateError::KeysTooOld));
+        assert_eq!(check(&extras, Some(0x12)), Ok(()));
+        // Next to an older one that can be read, too.
+        extras.updates = self::extras(Path::new("games")).updates;
+        extras.updates.push(unread);
+        assert_eq!(check(&extras, Some(0x11)), Err(UpdateError::KeysTooOld));
     }
 }

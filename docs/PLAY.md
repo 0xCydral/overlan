@@ -585,7 +585,8 @@ shows. Before every start Overlan writes both: the newest update (when it is
 newer than the game file) and every DLC the user did not switch off on the
 game's page (`disabled_dlc` in `play-settings.json`). A DLC that needs
 newer keys than those in place stays off; an update that does stops the
-start with a message.
+start with a message, even next to an older one that would open (its version
+cannot be read without those keys, so it is known by its key generation).
 
 A shared Switch room tells friends the host's version and DLCs
 (`Offer::content`, an optional field older players skip). A friend joining with
