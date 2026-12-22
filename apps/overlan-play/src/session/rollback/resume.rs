@@ -388,10 +388,12 @@ impl Rollback {
             .collect()
     }
 
-    /// Starts helpers for friends who joined by watching the host's screen.
+    /// Starts helpers for friends who joined by watching the host's screen,
+    /// and takes back the seats of those that ended on the way.
     fn follow_helpers(&mut self) {
         if let (Some(room), Some(helpers)) = (&self.room, &mut self.helpers) {
             helpers.follow(room);
+            helpers.arriving(room);
         }
     }
 

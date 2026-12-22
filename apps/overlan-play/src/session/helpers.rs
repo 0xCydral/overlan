@@ -60,6 +60,15 @@ impl Helpers {
     /// Starts a helper for every friend the room says is waiting for one.
     pub(crate) fn follow(&mut self, room: &Room) {
         while let Some(friend) = room.screen_guest() {
+            // An earlier helper of this seat has no seat to take any more.
+            self.running.retain_mut(|helper| {
+                if helper.player != friend.player {
+                    return true;
+                }
+                let _ = helper.child.kill();
+                let _ = helper.child.wait();
+                false
+            });
             match self.start(&friend) {
                 Ok(child) => {
                     #[cfg(windows)]

@@ -309,8 +309,10 @@ after 2 s of silence. The seat is kept for the player, not for an address:
 starts (older versions send none), and the room gives a returning player the
 seat kept for their token, else the one kept for their address and name, so
 friends who reach the host from one address (a shared connection, two copies
-on one PC) never take each other's seats. A viewer whose old connection the
-host has not noticed losing yet is handed its own seat again by token.
+on one PC) never take each other's seats. A viewer or a rollback player whose
+old connection the host has not noticed losing yet is handed their own seat again
+by token. The seat of a helper that ended goes back to the friend it played for,
+with a new helper.
 
 A viewer that is not heard from for 10 s, or whose seat connection closes,
 shows "Reconnecting..." instead of "the host left" and tries to take its
