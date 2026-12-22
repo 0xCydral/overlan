@@ -358,7 +358,9 @@ fn apply(reading: &Reading, stick_is_dpad: bool, pad: &mut Pad) -> bool {
     }
     for (slot, value) in [lx, ly, rx, ry].into_iter().enumerate() {
         let value = quantize(value);
-        if value != 0 {
+        // The one pushed furthest wins, so an idle pad that drifts does not
+        // hold back the one being played.
+        if value.unsigned_abs() > pad.sticks[slot].unsigned_abs() {
             pad.sticks[slot] = value;
         }
     }
@@ -547,6 +549,17 @@ mod tests {
             assert_eq!(stick_is_dpad(Some("wii"), Some(style)), dpad, "{style:?}");
         }
         assert!(stick_is_dpad(Some("wii"), None), "how it is held is not known");
+    }
+
+    #[test]
+    fn an_idle_pad_that_drifts_does_not_take_the_stick_of_the_one_in_use() {
+        let mut input = Input::none();
+        input.readings = vec![pushed(1.0, 0.0), pushed(0.2, -0.2)];
+        assert_eq!(input.poll().sticks, [127, -25, 0, 0]);
+        // Nor does it take it from the arrows.
+        input.readings.remove(0);
+        input.key(KeyCode::ArrowLeft, true);
+        assert_eq!(input.poll().sticks, [-127, -25, 0, 0]);
     }
 }
 
