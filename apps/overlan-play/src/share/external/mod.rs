@@ -108,6 +108,8 @@ mod host {
         // SAFETY: a process-wide setting made before any window exists.
         #[allow(unsafe_code)]
         let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        // The waits below end on time (1 ms ticks), not up to 15.6 ms late.
+        let _timing = crate::clock::init();
         let players = shared.players.clamp(2, LAST_PLAYER);
         let mut pads = PadBridge::open().context("cannot open the controls connection")?;
         let mut share = open_room(shared, settings, players)?;
