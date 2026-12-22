@@ -10,7 +10,7 @@
 //! archive its authors publish and unpacked once (see [`Packaging`]).
 
 /// Where the cores are published.
-const RELEASE_URL: &str = "https://github.com/Jchnc/overlan-releases/releases/download/components-1";
+const RELEASE_URL: &str = "https://github.com/Jchnc/overlan/releases/download/components-1";
 
 /// How a console's games are played together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

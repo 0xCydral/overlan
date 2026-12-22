@@ -382,10 +382,13 @@ All writes are atomic (write to temporary file, fsync, rename).
 ## Updates and distribution
 
 - Installers built in CI (Windows `Overlan-Setup.exe`, written in Rust: `apps/overlan-setup`; Linux `.deb`/AppImage, macOS later).
-- Releases are published to a **public** repository, `Jchnc/overlan-releases`
-  (the code repository is private, so clients can fetch nothing from it): the
-  installer, the Linux server tarball and `latest.json`, the signed manifest.
-  `scripts/publish-release.ps1` makes a release end to end.
+- Releases are published in this repository, `Jchnc/overlan`, which is public:
+  the installer, the Linux tarballs and `latest.json`, the signed manifest.
+  `scripts/publish-release.ps1` makes a release end to end. Until 0.21 they
+  were published in `Jchnc/overlan-releases`, back when the code was private;
+  apps of those versions still read it, so the first 0.22 release is also
+  published there (`scripts/publish-bridge.ps1`) and moves them over. The
+  emulators stay published as the `components-1` release here as well.
 - The Windows service updates itself (`apps/overlan-service/src/updater`).
   One task owns everything slow: it reads `latest.json` about two minutes
   after the service starts, then every six hours and on `CheckForUpdates`;

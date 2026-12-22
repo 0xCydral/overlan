@@ -19,7 +19,7 @@ DESKTOP="$PREFIX/share/applications/overlan.desktop"
 ICON="$PREFIX/share/icons/hicolor/256x256/apps/overlan.png"
 UNIT=/etc/systemd/system/overlan.service
 DATA=/var/lib/overlan
-RELEASES=https://github.com/Jchnc/overlan-releases/releases/latest/download
+RELEASES=https://github.com/Jchnc/overlan/releases/latest/download
 TARBALL=overlan-linux-x86_64.tar.gz
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 

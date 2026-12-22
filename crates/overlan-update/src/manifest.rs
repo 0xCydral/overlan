@@ -16,7 +16,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::url::check_installer_url;
+use crate::url::{Repository, check_installer_url};
 use crate::{Error, UpdateChannel, Version, decode_hex};
 
 /// Domain separation prefix of the signed bytes.
@@ -135,13 +135,28 @@ impl SignedManifest {
         public_key: &[u8; 32],
         channel: UpdateChannel,
     ) -> Result<VerifiedManifest, Error> {
+        self.verify_in(public_key, channel, Repository::Overlan)
+    }
+
+    /// Verifies a manifest published in `repository` (the release tool
+    /// checks the one for older apps with it; apps read only their own).
+    ///
+    /// # Errors
+    ///
+    /// Rejects a mismatched signature, release tag or invalid field.
+    pub fn verify_in(
+        &self,
+        public_key: &[u8; 32],
+        channel: UpdateChannel,
+        repository: Repository,
+    ) -> Result<VerifiedManifest, Error> {
         let key = VerifyingKey::from_bytes(public_key).map_err(|_| Error::Signature)?;
         let signature: [u8; 64] = decode_hex(&self.signature).ok_or(Error::Signature)?;
         key.verify_strict(&self.bytes_for(channel), &Signature::from_bytes(&signature))
             .map_err(|_| Error::Signature)?;
 
         let version = Version::parse(&self.version)?;
-        check_installer_url(&self.url, version, channel)?;
+        check_installer_url(&self.url, version, channel, repository)?;
         let sha256 = decode_hex::<32>(&self.sha256).ok_or(Error::HashFormat)?;
         if self.size == 0 || self.size > MAX_INSTALLER_BYTES {
             return Err(Error::Size(self.size));
@@ -253,11 +268,12 @@ mod tests {
         let expected = [
             b"overlan/update/1\0".as_slice(),
             b"\x00\x00\x00\x050.2.0",
-            b"\x00\x00\x00\x54https://github.com/Jchnc/overlan-releases/releases/download/v0.2.0/Overlan-Setup.exe",
+            b"\x00\x00\x00\x4bhttps://github.com/Jchnc/overlan/releases/download/v0.2.0/Overlan-Setup.exe",
             b"\x00\x00\x00\x40abababababababababababababababababababababababababababababababab",
             b"\x00\x00\x00\x08\x00\x00\x00\x00\x00\x0f\x42\x40",
             b"\x00\x00\x00\x0eFixes\nand more",
-        ].concat();
+        ]
+        .concat();
         assert_eq!(m.signing_bytes(), expected);
     }
 
@@ -367,8 +383,7 @@ mod tests {
     #[test]
     fn a_signed_manifest_with_a_foreign_host_is_still_refused() {
         let mut manifest = manifest("0.2.0");
-        manifest.url =
-            "https://evil.example/Jchnc/overlan-releases/releases/download/v0.2.0/Overlan-Setup.exe".into();
+        manifest.url = "https://evil.example/Jchnc/overlan/releases/download/v0.2.0/Overlan-Setup.exe".into();
         manifest.sign(&key());
         assert!(matches!(manifest.verify(&public()), Err(Error::Url(_))));
     }

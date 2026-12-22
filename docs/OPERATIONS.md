@@ -62,7 +62,7 @@ Logs: `journalctl -u overlan-server`.
 
 Owners and members install the same way: send them the link to the latest
 installer,
-<https://github.com/Jchnc/overlan-releases/releases/latest/download/Overlan-Setup.exe>
+<https://github.com/Jchnc/overlan/releases/latest/download/Overlan-Setup.exe>
 (see [`apps/overlan-setup`](../apps/overlan-setup/README.md)), and ask them to
 double-click it. The installer is not code-signed, so Windows SmartScreen may
 show "Windows protected your PC": *More info → Run anyway*. Windows asks for administrator rights, a dialog asks to
@@ -89,7 +89,7 @@ Any 64-bit x86 distribution with systemd: Ubuntu, Debian, Mint, Fedora,
 Arch, Bazzite and the like. In a terminal:
 
 ```sh
-curl -fsSL https://github.com/Jchnc/overlan-releases/releases/latest/download/overlan-linux-x86_64.tar.gz | tar -xz -C /tmp
+curl -fsSL https://github.com/Jchnc/overlan/releases/latest/download/overlan-linux-x86_64.tar.gz | tar -xz -C /tmp
 sudo sh /tmp/overlan/overlan.sh install
 ```
 
@@ -172,7 +172,8 @@ GitHub cannot be reached, nothing happens and the check is simply tried again.
 Prerequisites: the signing key at `%USERPROFILE%\.overlan\update-signing.pem`
 (see [SECURITY.md](SECURITY.md#update-signing) for what it is and how to keep
 it), `git`, `cargo` and the GitHub CLI logged in with access to both
-`Jchnc/overlan` and `Jchnc/overlan-releases`.
+`Jchnc/overlan` (and `Jchnc/overlan-releases` for the one release that
+moves older apps over, below).
 
 ```powershell
 # On a clean, pushed main:
@@ -185,12 +186,27 @@ newer; raises the version in `Cargo.toml` and `Cargo.lock`; commits
 the tag and downloads the installer and the server tarball; signs
 `latest.json` (refusing a key that is not the one built into the apps) and
 verifies it the way an app will; creates the release in
-`Jchnc/overlan-releases` as a draft with `Overlan-Setup.exe`, `latest.json`,
+`Jchnc/overlan` as a draft with `Overlan-Setup.exe`, `latest.json`,
 `overlan-server-linux-x86_64.tar.gz`, `overlan-server-linux-aarch64.tar.gz` and
 their `.sha256` files, publishes it, and
 downloads the public files once more to check them. Installed apps pick it up
 within hours. Without `-Notes` the notes are the `feat:` and `fix:` commit
 subjects since the previous tag.
+
+Apps of 0.21 and earlier look for updates in `Jchnc/overlan-releases`. Right
+after the first Stable and the first Nightly release of 0.22 or later, publish
+that same release there too, from the same `dist` folder:
+
+```powershell
+.\scripts\publish-bridge.ps1 -Version 0.22.0
+.\scripts\publish-bridge.ps1 -Version 0.22.1 -Nightly
+```
+
+It checks that the installer is the one released in `Jchnc/overlan`, signs a
+manifest that names the old repository (`overlan-sign --legacy`), publishes
+it there and verifies it the way an old app will. Once those apps have
+updated they read `Jchnc/overlan`; the old repository stays as it is so that
+an app that was off for months still finds its way.
 
 `-DryRun` rehearses everything that stays on this PC: version bump (put back
 afterwards), notes, a signed and verified `latest.json` over placeholder
