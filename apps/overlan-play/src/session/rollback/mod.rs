@@ -451,7 +451,7 @@ impl Rollback {
         self.session.poll_remote_clients();
         self.handle_events();
         self.follow_drops();
-        self.check_patience();
+        self.check_patience(core)?;
         self.measure();
         if self.over.is_some()
             || self.session.current_state() != SessionState::Running
@@ -860,18 +860,18 @@ impl Rollback {
     }
 
     /// Nobody waits forever for a player who never shows up.
-    fn check_patience(&mut self) {
+    fn check_patience(&mut self, core: &mut Core) -> Result<()> {
         if self.session.current_state() == SessionState::Running || self.started.elapsed() < CONNECT_PATIENCE
         {
-            return;
+            return Ok(());
         }
         let stuck: Vec<usize> = (0..self.reach.len())
             .filter(|&h| self.reach[h] == Reach::Connecting)
             .collect();
-        for handle in stuck {
+        for &handle in &stuck {
             tracing::warn!(player = handle + 1, "never reached: playing without them");
-            self.finish_drop(handle);
         }
+        self.go_on_without(core, &stuck)
     }
 
     pub(crate) fn status(&self) -> Status {

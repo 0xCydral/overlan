@@ -131,9 +131,12 @@ that pass play rollback without desyncs.
 When a peer stops answering, GGRS is given a long disconnect timeout (150 s)
 instead of dropping it, so every PC stalls inside its prediction window and
 the overlay says "Waiting for Akira..." with a countdown. The host decides:
-Start (or two minutes without them) goes on without the player, whose seat
-then gets neutral input (a `Left` notice, as before); otherwise the game keeps
-waiting. A room in a game that can go on from a state keeps the leaver's seat
+Start (or two minutes without them) goes on without the player; otherwise the
+game keeps waiting. With two or more players left the host sends its state and
+everyone goes on from it, as when somebody comes back: the last buttons of the
+player who left may have reached each PC up to a different frame. With one left
+the player's seat gets neutral input. The game does not wait for a helper that
+ended (see "Friends who watch the host's screen"). A room in a game that can go on from a state keeps the leaver's seat
 for five minutes for the same player (see "A viewer's connection drops" for how players are told apart) and accepts joiners while it runs.
 
 When somebody comes back (the app joins again, or their own window retries
