@@ -308,7 +308,10 @@ starts (older versions send none), and the room gives a returning player the
 seat kept for their token, else the one kept for their address and name, so
 friends who reach the host from one address (a shared connection, two copies
 on one PC) never take each other's seats. A viewer whose old connection the
-host has not noticed losing yet is handed its own seat again by token.
+host has not noticed losing yet is handed its own seat again by token. When
+the host gave the kept controller to somebody else meanwhile, the returning
+viewer gets the first free one; after the five minutes the seat's next player
+starts with the seat's own controller.
 
 A viewer that is not heard from for 10 s, or whose seat connection closes,
 shows "Reconnecting..." instead of "the host left" and tries to take its

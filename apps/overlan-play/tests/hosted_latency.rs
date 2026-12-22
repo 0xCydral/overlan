@@ -632,6 +632,21 @@ fn empty_encode_retries_key_on_a_still_external_picture() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_viewer_back_from_a_drop_never_shares_a_controller() -> Result<()> {
+    let mut d = Desk::new()?;
+    d.events[0].send(Heard::Gone).map_err(io::Error::other)?;
+    d.host.poll();
+    // The host gives the absent friend's controller to the one still here.
+    d.host.move_seat(0, true);
+    let ports = |d: &Desk| -> Vec<Option<u8>> { d.host.seat_rows().iter().map(|row| row.port).collect() };
+    assert_eq!(ports(&d), [Some(1)]);
+    d.join(0, 2)?;
+    d.host.poll();
+    assert_eq!(ports(&d), [Some(2), Some(1)]);
+    Ok(())
+}
+
 /// A picture of a full-size Switch share that takes `delay` to encode.
 fn hd(delay: Duration) -> Frame {
     Frame {
@@ -777,6 +792,7 @@ struct Guest {
     caps: u32,
 }
 const CAP_REJOIN: u32 = 1;
+const HOLD_SEAT: Duration = Duration::from_secs(300);
 const NO_PORT: u8 = u8::MAX;
 #[derive(Debug)]
 struct Room(mpsc::Receiver<Guest>, Cell<Option<u8>>);

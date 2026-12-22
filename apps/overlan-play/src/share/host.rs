@@ -10,7 +10,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use overlan_lobby::{CAP_REJOIN, FrameRate, Heard, Listener, Member, NO_PORT, Notice, Room};
+use overlan_lobby::{CAP_REJOIN, FrameRate, HOLD_SEAT, Heard, Listener, Member, NO_PORT, Notice, Room};
 
 use super::adpcm;
 use super::encoder::{Request, VideoEncoder};
@@ -182,7 +182,7 @@ pub(crate) struct ShareHost {
     name: String,
     /// The controller port of each viewer that left a moment ago, for when
     /// they come back to the seat held for them (by seat number).
-    kept: Vec<(u8, Option<u8>)>,
+    kept: Vec<Left>,
     news: Vec<News>,
     figures: Figures,
     /// The same counts since the start (the advanced panel).
@@ -209,6 +209,20 @@ pub(crate) struct ShareHost {
     /// stream had over the last [`speed::REPORT_EVERY`]: what a viewer can
     /// show at most.
     stream: (u32, Instant, Option<f64>),
+}
+
+/// A viewer that left: its seat number, its controller port and when.
+type Left = (u8, Option<u8>, Instant);
+
+/// Takes the controller port kept for seat `player` out of `kept`, if its
+/// player is the one who comes back; `otherwise` when nothing is kept for them.
+fn kept_port(kept: &mut Vec<Left>, player: u8, now: Instant, otherwise: Option<u8>) -> Option<u8> {
+    // The room gives the seat to anybody once it no longer holds it.
+    kept.retain(|(.., left)| now.duration_since(*left) < HOLD_SEAT);
+    match kept.iter().position(|(seat, ..)| *seat == player) {
+        Some(at) => kept.swap_remove(at).1,
+        None => otherwise,
+    }
 }
 
 /// What the host logs every [`stats::EVERY`].
@@ -671,10 +685,13 @@ impl ShareHost {
                 stale.left = true;
             }
             self.news.push(News::Joined(name.clone()));
-            let port = match self.kept.iter().position(|(player, _)| *player == guest.player) {
-                Some(at) => self.kept.swap_remove(at).1,
-                None => carried.unwrap_or(Some(guest.player - 1)),
-            };
+            let usual = carried.unwrap_or(Some(guest.player - 1));
+            let mut port = kept_port(&mut self.kept, guest.player, now, usual);
+            // The host may have given that controller to somebody else since.
+            let taken = |port: u8| self.viewers.iter().any(|v| !v.left && v.port == Some(port));
+            if port.is_some_and(taken) {
+                port = (1..u8::MAX).find(|&free| !taken(free));
+            }
             let rejoin = guest.caps & CAP_REJOIN != 0;
             self.viewers.push(Viewer {
                 addr: guest.udp,
@@ -744,13 +761,13 @@ impl ShareHost {
             true
         });
         for (player, port, name, addr) in left {
-            self.kept.retain(|(seat, _)| *seat != player);
+            self.kept.retain(|(seat, ..)| *seat != player);
             if self.viewers.iter().any(|v| v.addr == addr) {
                 // They are back in another seat: nobody to keep this one for.
                 self.room.release(player);
             } else {
                 self.room.release_held(player);
-                self.kept.push((player, port));
+                self.kept.push((player, port, now));
             }
             self.rates.forget(player);
             self.news.push(News::Left(name));
@@ -1992,6 +2009,19 @@ mod tests {
     fn failed_exact_probes_back_off_to_four_seconds() {
         let waits: Vec<u32> = (0..6).map(exact_cooldown).collect();
         assert_eq!(waits, [30, 60, 120, 240, 240, 240]);
+    }
+
+    #[test]
+    fn a_kept_controller_is_only_for_the_player_the_seat_is_held_for() {
+        let left = Instant::now();
+        let watching = || vec![(2, None, left), (3, Some(1), left)];
+        let mut kept = watching();
+        let back = left + Duration::from_secs(60);
+        assert_eq!(kept_port(&mut kept, 2, back, Some(1)), None);
+        assert_eq!(kept_port(&mut kept, 2, back, Some(1)), Some(1), "used once");
+        // The room gives the seat to anyone now: its next player starts afresh.
+        let mut kept = watching();
+        assert_eq!(kept_port(&mut kept, 2, left + HOLD_SEAT, Some(1)), Some(1));
     }
 
     #[test]
