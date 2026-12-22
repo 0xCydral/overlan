@@ -60,8 +60,8 @@ Uninstalling: close the app, `overlan-service.exe uninstall`, remove the
 firewall rule group `Overlan` (`overlan_sys::remove_firewall_rules`, which
 deletes exactly that group), delete the shortcut and the program files, and
 remove the registry entry. The installed copy of the installer cannot delete
-itself while it runs: it starts a hidden `cmd.exe` that waits about two seconds
-and then removes the folder.
+itself while it runs: after its last dialog it starts a hidden `cmd.exe` that
+waits about two seconds and then removes the folder.
 
 The app is opened through `explorer.exe <path>`, so it runs at the integrity
 level of the user's desktop and not elevated like the installer.
