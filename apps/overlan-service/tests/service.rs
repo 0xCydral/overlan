@@ -109,13 +109,36 @@ async fn start_server() -> Server {
 /// A server that takes diagnostic reports when `reports` (into `reports` in
 /// its folder).
 async fn start_server_with(reports: bool) -> Server {
+    start_server_on(reports, Ipv4Addr::new(10, 88, 0, 0)).await
+}
+
+/// A server whose network is `subnet`/16: a public one too, as servers from
+/// before v0.23 could be set up with.
+async fn start_server_on(reports: bool, subnet: Ipv4Addr) -> Server {
+    // The server's port goes into the invite, so it is chosen before the
+    // server opens it: another test may take it in between.
+    for _ in 0..5 {
+        let server = try_server_on(reports, subnet).await;
+        if !server.task.is_finished() {
+            return server;
+        }
+        eprintln!(
+            "the server did not start, trying another port: {:?}",
+            server.task.await
+        );
+    }
+    panic!("the server never started");
+}
+
+async fn try_server_on(reports: bool, subnet: Ipv4Addr) -> Server {
     let dir = std::env::temp_dir().join(unique("server"));
     let probe = ok(UdpSocket::bind("127.0.0.1:0").await);
     let addr = ok(probe.local_addr());
     drop(probe);
     let bootstrap = Token::generate();
-    let subnet = Ipv4Net::new(Ipv4Addr::new(10, 88, 0, 0), 16).unwrap_or_else(|| unreachable!());
-    let state = ok(State::create("Friday LAN", subnet, vec![addr], bootstrap.hash()));
+    let private = Ipv4Net::new(Ipv4Addr::new(10, 88, 0, 0), 16).unwrap_or_else(|| unreachable!());
+    let mut state = ok(State::create("Friday LAN", private, vec![addr], bootstrap.hash()));
+    state.subnet = subnet;
     let bootstrap_invite = Invite {
         server_key: state.server_key().public().0,
         token: bootstrap.0,
@@ -1139,4 +1162,30 @@ async fn a_real_queue_reaches_the_owner() {
             .unwrap_or_else(|| panic!("{} was not sent", info.id));
         assert!(dump == original.dump, "the dump comes back whole");
     }
+}
+
+/// A network on public addresses would hide the real internet hosts behind
+/// them, and gets no firewall rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_network_on_public_addresses_is_not_joined() {
+    let server = start_server_on(false, Ipv4Addr::new(25, 0, 0, 0)).await;
+    let mut device = start_device().await;
+    let answer = device
+        .request(RequestKind::Join {
+            code: server.bootstrap_code.clone(),
+            name: "Ana".into(),
+            as_owner: true,
+        })
+        .await;
+    assert!(
+        matches!(answer, Response::Error(ref f) if f.detail.contains("25.0.0.0/16")),
+        "{answer:?}"
+    );
+    let state = device
+        .wait_for("no network", |s| s.status == Status::NotJoined)
+        .await;
+    assert_eq!(state.network_name, None);
+    assert!(device.platform.take_handle().is_none(), "no adapter for it");
+    device.stop().await;
+    server.stop().await;
 }

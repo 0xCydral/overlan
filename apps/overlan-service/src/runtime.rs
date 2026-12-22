@@ -570,6 +570,12 @@ impl<P: Platform> Service<P> {
                 self.ensure_tun(&hello);
             }
             Event::Joined(hello) => {
+                // Only here: whoever is in such a network already keeps it.
+                if let Err(e) = overlan_sys::OverlayNet::new(hello.address, hello.prefix_len) {
+                    self.refuse_join(&e.to_string());
+                    self.dirty = true;
+                    return;
+                }
                 self.complete_join(&hello);
                 self.ensure_tun(&hello);
             }
@@ -1004,6 +1010,20 @@ impl<P: Platform> Service<P> {
             reachable: false,
         });
         None
+    }
+
+    /// Gives up on a network this PC cannot protect or that would hide real
+    /// internet addresses, before anything of it is saved or set up.
+    fn refuse_join(&mut self, reason: &str) {
+        warn!("the network cannot be joined: {reason}");
+        self.stop_link();
+        if let Some(join) = self.join.take() {
+            self.respond(
+                join.client,
+                join.request,
+                failure(FailureCode::Internal, format!("unusable network: {reason}")),
+            );
+        }
     }
 
     fn complete_join(&mut self, hello: &ServerHello) {

@@ -139,6 +139,8 @@ reach the server.
 
 ## Addressing
 
+- A new network must use private addresses: the server refuses to create one on
+  public ones, and a PC refuses to join it (existing networks keep working).
 - Default overlay subnet: `10.88.0.0/16`, chosen to avoid the common home
   ranges (`192.168.x.x`, `10.0.x.x`) and CGNAT (`100.64.0.0/10`). Configurable
   per network at install time.
