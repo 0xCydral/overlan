@@ -1320,6 +1320,8 @@ impl Receiver {
         let counts = std::mem::take(&mut self.repair).counts;
         self.repair.counts = counts;
         self.repair.set_recoverable(self.recovers());
+        // A host started again may read its clock differently.
+        self.delays = Delays::default();
         self.sound = Gaps::default();
         if let Some(opus) = &mut self.opus {
             opus.restart();
