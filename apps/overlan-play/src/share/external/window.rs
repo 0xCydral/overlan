@@ -4,12 +4,12 @@
 
 #![allow(unsafe_code)] // Windows APIs
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 use windows::core::BOOL;
 
@@ -60,6 +60,41 @@ pub(crate) fn find(pid: u32) -> Option<Target> {
         let _ = EnumWindows(Some(each_window), LPARAM(&raw mut search as isize));
     }
     search.found
+}
+
+/// Asks the windows of process `pid` to close, as its user would. False
+/// while it has none on screen.
+pub(crate) fn close(pid: u32) -> bool {
+    let mut ask = Ask { pid, heard: false };
+    // SAFETY: the callback only runs during the call, with `ask` alive.
+    unsafe {
+        let _ = EnumWindows(Some(ask_window), LPARAM(&raw mut ask as isize));
+    }
+    ask.heard
+}
+
+struct Ask {
+    pid: u32,
+    heard: bool,
+}
+
+unsafe extern "system" fn ask_window(hwnd: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: `data` is the `Ask` given to `EnumWindows`.
+    let ask = unsafe { &mut *(data.0 as *mut Ask) };
+    let mut pid = 0;
+    let mut class = [0u16; 64];
+    // SAFETY: plain queries of a window that exists during enumeration.
+    let (visible, len) = unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        (IsWindowVisible(hwnd).as_bool(), GetClassNameW(hwnd, &mut class))
+    };
+    let class = String::from_utf16_lossy(&class[..usize::try_from(len).unwrap_or(0)]);
+    // Not the program's console: Windows ends a program whose console closes.
+    if pid == ask.pid && visible && !class.contains("ConsoleWindow") {
+        // SAFETY: a message without parameters; the window may be gone by now.
+        ask.heard |= unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok();
+    }
+    true.into()
 }
 
 struct Search {

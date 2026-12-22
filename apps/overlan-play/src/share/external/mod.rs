@@ -10,6 +10,7 @@
 
 #[cfg(windows)]
 mod capture;
+mod ending;
 // Used by the Windows host only; tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod frames;
@@ -80,6 +81,7 @@ mod host {
 
     use super::Shared;
     use super::capture::{Capture, Captured};
+    use super::ending::{CloseRequest, Program};
     use super::frames::{COMMAND_STOP, COMMAND_USE_PIXELS, Frames, Message, Mode, Setup};
     use super::pads::{LAST_PLAYER, PadBridge};
     use super::sound::{SAMPLE_RATE, Sound};
@@ -108,6 +110,7 @@ mod host {
         // SAFETY: a process-wide setting made before any window exists.
         #[allow(unsafe_code)]
         let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let close = app_input();
         let players = shared.players.clamp(2, LAST_PLAYER);
         let mut pads = PadBridge::open().context("cannot open the controls connection")?;
         let mut share = open_room(shared, settings, players)?;
@@ -130,6 +133,12 @@ mod host {
                     return Ok(());
                 }
                 bail!("the shared program stopped unexpectedly ({status})");
+            }
+            if close.asked() {
+                tracing::info!("asked to close: the shared program closes first");
+                // Friends are told at once; `child` is closed on the way out.
+                drop(share);
+                return Ok(());
             }
             source.hear(&mut pads, &child);
             if capture
@@ -226,6 +235,28 @@ mod host {
                 tracing::info!("{report}");
             }
         }
+    }
+
+    /// What the app says over this process's input (see `ending`).
+    #[allow(unsafe_code)]
+    fn app_input() -> CloseRequest {
+        use std::os::windows::io::AsHandle as _;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+        }
+        const STD_INPUT_HANDLE: u32 = (-10_i32).cast_unsigned();
+
+        let Ok(input) = std::io::stdin().as_handle().try_clone_to_owned() else {
+            return CloseRequest::default();
+        };
+        // While a read waits on a pipe, every question about it waits too, and
+        // libraries (video drivers) ask about the standard input as they load:
+        // from here on they find none.
+        // SAFETY: a plain call; the handle itself stays open.
+        unsafe { SetStdHandle(STD_INPUT_HANDLE, std::ptr::null_mut()) };
+        CloseRequest::listen(std::fs::File::from(input))
     }
 
     /// The secret the program hands its pictures over under: random, unless
@@ -444,7 +475,7 @@ mod host {
         pads: &PadBridge,
         players: u8,
         frames: Option<&str>,
-    ) -> Result<Child> {
+    ) -> Result<Program> {
         let mut command = Command::new(shared.program);
         command
             .arg("--overlan-pads")
@@ -470,6 +501,7 @@ mod host {
         }
         let child = command
             .spawn()
+            .map(Program::new)
             .with_context(|| format!("cannot start {}", shared.program.display()))?;
         tracing::info!(pid = child.id(), "started the shared program");
         Ok(child)
