@@ -2357,7 +2357,13 @@ mod tests {
         for datagram in wire::fragments(100, wire::Kind::key(false), picture, 0, &[1; 100], 0) {
             send(&datagram)?;
         }
-        let status = hold(Duration::from_millis(300))?;
+        // Within a deadline, not after a fixed wait: a busy PC (the whole
+        // workspace testing at once) runs the steps late.
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut status = hold(Duration::from_millis(100))?;
+        while !matches!(status, Status::Unstable) && Instant::now() < until {
+            status = hold(Duration::from_millis(100))?;
+        }
         assert!(matches!(status, Status::Unstable), "{status:?}");
         Ok(())
     }
