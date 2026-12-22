@@ -25,6 +25,9 @@ const FORGET: u32 = 300;
 /// loss: repairing it would show old pictures, so a key frame is asked for
 /// at once.
 const MAX_REPAIR_SPAN: u32 = 30;
+/// A frame this far behind the newest gets no more first copies: what is
+/// missing of it then was lost, even on a network that shuffles packets.
+const SETTLED: u32 = 4;
 
 /// A complete frame, ready for the decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +57,8 @@ struct Partial {
     pieces: Vec<Option<Vec<u8>>>,
     /// Data fragments that arrived the first time (not sent again).
     arrived: usize,
+    /// Its losses are in the counts already.
+    counted: bool,
     /// When the last new piece came.
     heard: Instant,
     /// When the last request for it went out, and how many did.
@@ -77,6 +82,7 @@ impl Partial {
             size: fragment.size as usize,
             pieces: vec![None; count + parity],
             arrived: 0,
+            counted: false,
             heard: now,
             nacked: None,
             nacks: 0,
@@ -85,6 +91,11 @@ impl Partial {
 
     fn complete(&self) -> bool {
         self.count > 0 && self.pieces[..self.count].iter().all(Option::is_some)
+    }
+
+    /// Data fragments that did not arrive the first time.
+    fn lost(&self) -> u32 {
+        u32::try_from(self.count.saturating_sub(self.arrived)).unwrap_or(0)
     }
 
     /// The request for its missing pieces, when one is due.
@@ -111,8 +122,9 @@ pub(crate) struct Counts {
     /// Data fragments that arrived the first time (copies sent again
     /// excluded).
     pub(crate) received: u32,
-    /// Data fragments of frames now done that did not arrive the first
-    /// time (rebuilt or sent again).
+    /// Data fragments of frames now done or given up on that did not arrive
+    /// the first time (rebuilt, sent again or never seen). A frame of which
+    /// nothing arrived is not counted: its size is unknown.
     pub(crate) missed: u32,
     /// Fragments rebuilt from parity.
     pub(crate) rebuilt: u32,
@@ -216,7 +228,7 @@ impl Repair {
         }
         partial.pieces[index] = Some(data.to_vec());
         partial.heard = now;
-        if !fragment.resent && index < partial.count {
+        if !fragment.resent && index < partial.count && !partial.counted {
             partial.arrived += 1;
             self.counts.received += 1;
         }
@@ -242,7 +254,20 @@ impl Repair {
         if self.frames.len() > MAX_HELD
             && let Some(&oldest) = self.frames.keys().next()
         {
+            self.settle(oldest.saturating_add(1));
             self.frames.remove(&oldest);
+        }
+    }
+
+    /// Counts what was lost of the frames before `before`, which are not
+    /// waited for any more.
+    fn settle(&mut self, before: u32) {
+        for (_, partial) in self.frames.range_mut(..before) {
+            // Only copies sent again: a frame whose losses were counted.
+            if partial.arrived > 0 && !partial.counted {
+                self.counts.missed += partial.lost();
+            }
+            partial.counted = true;
         }
     }
 
@@ -270,6 +295,7 @@ impl Repair {
                 .iter()
                 .find(|(_, p)| p.complete() && (p.key || (recovery && p.recovery)))
                 .map(|(&f, _)| f)?;
+            self.settle(start);
             self.frames.retain(|&f, _| f >= start);
             self.next = Some(start);
             self.stride = if self.frames.get(&start).is_some_and(|p| p.half) {
@@ -293,6 +319,7 @@ impl Repair {
                     to = key,
                     "a key frame is here: no need to wait for the pictures before it"
                 );
+                self.settle(key);
                 self.frames.retain(|&f, _| f >= key);
                 self.stride = if self.frames.get(&key).is_some_and(|p| p.half) {
                     2
@@ -325,7 +352,9 @@ impl Repair {
         {
             self.overdue = held;
         }
-        self.counts.missed += u32::try_from(partial.count.saturating_sub(partial.arrived)).unwrap_or(0);
+        if !partial.counted {
+            self.counts.missed += partial.lost();
+        }
         if self.helped.contains(&next) {
             self.counts.resent += 1;
         }
@@ -361,6 +390,9 @@ impl Repair {
             return requests;
         };
         let Some(next) = self.next else {
+            // Said as it happens, not once pictures are back: the host picks
+            // the parity of the picture awaited by it.
+            self.settle(newest.saturating_sub(SETTLED));
             // The picture to start from is here in part: its missing pieces
             // are a round trip away, another one is a whole picture more.
             if let Some((frame, partial)) = self.awaited()
@@ -425,6 +457,7 @@ impl Repair {
                             size: 0,
                             pieces: Vec::new(),
                             arrived: 0,
+                            counted: false,
                             heard: now,
                             nacked: None,
                             nacks: 0,
@@ -476,8 +509,9 @@ impl Repair {
             .is_some_and(|(_, p)| p.nacks == 1 && p.nacked.is_some_and(|t| now.duration_since(t) < retry))
     }
 
-    /// Drops everything until the next key frame, or (`recoverable`) the next
-    /// picture that refers to a long-term reference.
+    /// Shows nothing until the next key frame, or (`recoverable`) the next
+    /// picture that refers to a long-term reference. The frames here stay
+    /// until then, so their losses are counted once (see [`Self::settle`]).
     fn give_up(&mut self, recoverable: bool) {
         self.resume = if recoverable {
             Resume::Recovery
@@ -486,9 +520,6 @@ impl Repair {
         };
         self.next = None;
         self.overdue = None;
-        let recovery = recoverable;
-        self.frames
-            .retain(|_, p| p.count > 0 && (p.key || (recovery && p.recovery)));
     }
 
     /// Forgets everything (the host started over).
@@ -513,7 +544,6 @@ impl Repair {
     /// Stops waiting for a recovery: only a key frame will do.
     pub(crate) fn give_up_to_key(&mut self) {
         self.resume = Resume::Key;
-        self.frames.retain(|_, p| p.key && p.count > 0);
     }
 
     /// The newest frame heard of.
@@ -875,5 +905,260 @@ mod tests {
         }
         assert_eq!(nacks, MAX_NACKS as usize);
         assert!(key.is_some_and(|ms| ms < 2000), "{key:?}");
+    }
+
+    #[test]
+    fn pictures_given_up_on_count_as_lost_once() {
+        let start = Instant::now();
+        let (retry, patience) = (Duration::from_millis(40), Duration::from_millis(100));
+        let mut repair = Repair::default();
+        feed(&mut repair, &frame_of(1, Kind::key(true)), start);
+        assert!(repair.pop(start).is_some());
+        // Picture 2 arrives with 3 of its 6 pieces, 3 to 8 whole.
+        let [arrived, lost] = without(frame(2, false, wire::CHUNK * 6, 1).1, 3);
+        feed(&mut repair, &arrived, start);
+        for number in 3..=8 {
+            feed(&mut repair, &frame_of(number, Kind::key(false)), start);
+        }
+        assert!(repair.pop(start).is_none());
+        let late = start + patience;
+        assert!(repair.requests(late, retry, patience).key);
+        let _ = repair.requests(late, retry, patience);
+        assert_eq!(repair.counts.missed, 3);
+        // Copies that come too late change nothing, nor does the key after.
+        feed(&mut repair, &lost, late);
+        let _ = repair.requests(late, retry, patience);
+        feed(&mut repair, &frame_of(9, Kind::key(true)), late);
+        assert_eq!(repair.pop(late).map(|a| a.frame), Some(9));
+        assert_eq!(repair.counts.missed, 3);
+        assert_eq!(repair.counts.received, 3 + 8);
+    }
+
+    #[test]
+    fn a_picture_made_moot_by_a_key_picture_counts_as_lost() {
+        let now = Instant::now();
+        let mut repair = Repair::default();
+        feed(&mut repair, &frame_of(1, Kind::key(true)), now);
+        assert!(repair.pop(now).is_some());
+        let [arrived, _] = without(frame(2, false, wire::CHUNK * 6, 1).1, 3);
+        feed(&mut repair, &arrived, now);
+        feed(&mut repair, &frame_of(9, Kind::key(true)), now);
+        assert_eq!(repair.pop(now).map(|a| a.frame), Some(9));
+        assert_eq!(repair.counts.missed, 3);
+    }
+
+    /// What a minute of watching over a lossy link came to.
+    #[derive(Debug)]
+    struct Watched {
+        /// First copies of data fragments lost on the way, per thousand, and
+        /// what the viewer reported on average.
+        lost: u32,
+        reported: u32,
+        /// The host's bitrate scale, on average.
+        scale: f64,
+        shown: u32,
+        keys: u32,
+        /// The longest time without a new picture, in milliseconds.
+        freeze: u32,
+    }
+
+    /// A host's rate control, a viewer 165 ms away and random loss without
+    /// any queue, both ways, as the two sides treat them.
+    #[allow(clippy::too_many_lines)] // both ends, side by side
+    fn watch(loss_permille: u64, seed: u64) -> Watched {
+        use crate::share::quality::{Quality, Rate, parity_group};
+        use std::collections::VecDeque;
+
+        #[derive(Clone)]
+        enum Ask {
+            Nack(u32, Vec<u16>),
+            Recover,
+            Key,
+            Report(u16),
+        }
+        const WAY: u32 = 82;
+        const LENGTH: u32 = 60_000;
+        let retry = Duration::from_millis(203);
+        let patience = Duration::from_millis(300);
+        let start = Instant::now();
+        let mut seed = seed;
+        let mut drops = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % 1000 < loss_permille
+        };
+        let (mut down, mut up) = (VecDeque::new(), VecDeque::<(u32, Ask)>::new());
+        let mut kept = VecDeque::new();
+        let mut rate = Rate::new(Quality::Auto);
+        let (mut key, mut recover, mut number, mut worst, mut last_key) = (true, false, 0, 0, None);
+        let (mut sent, mut lost, mut scale, mut keys) = (0, 0, 0.0, 0);
+        let mut repair = Repair::default();
+        repair.set_recoverable(true);
+        let mut before = Counts::default();
+        let (mut asked_key, mut recovering) = (0, None);
+        let (mut reported, mut reports) = (0, 0);
+        let (mut shown, mut last_shown, mut freeze) = (0, 0, 0);
+        for ms in (0..LENGTH).step_by(4) {
+            let now = start + Duration::from_millis(ms.into());
+            // The host.
+            while up.front().is_some_and(|&(due, _)| due <= ms) {
+                match up.pop_front().map(|(_, ask)| ask) {
+                    Some(Ask::Nack(frame, missing)) if !rate.congested(now) => {
+                        let datagrams: Option<&Vec<(Fragment, Vec<u8>)>> =
+                            kept.iter().find(|(f, _)| *f == frame).map(|(_, d)| d);
+                        for (index, piece) in datagrams.into_iter().flatten().enumerate() {
+                            let wanted =
+                                missing.is_empty() || missing.iter().any(|&m| usize::from(m) == index);
+                            if wanted && !drops() {
+                                let mut piece = piece.clone();
+                                piece.0.resent = true;
+                                down.push_back((ms + WAY, piece));
+                            }
+                        }
+                    }
+                    Some(Ask::Recover) => {
+                        recover = true;
+                        rate.loss(now);
+                    }
+                    Some(Ask::Key) if last_key.is_none_or(|at| ms - at > 300) => {
+                        key = true;
+                        if last_key.is_some() {
+                            rate.loss(now);
+                        }
+                    }
+                    Some(Ask::Report(permille)) => {
+                        worst = permille;
+                        rate.report(permille, 0, now);
+                    }
+                    _ => {}
+                }
+            }
+            if ms % 16 == 0 {
+                number += 1;
+                let kind = Kind {
+                    recovery: recover && !key,
+                    ..Kind::key(key)
+                };
+                let group = parity_group(if rate.congested(now) { 0 } else { worst });
+                let (size, group) = if key || recover {
+                    (40_000, group.div_ceil(2))
+                } else {
+                    (8_000, group)
+                };
+                let count = 1 + (size - 1) / wire::CHUNK;
+                let pieces = split(&fragments(
+                    number,
+                    kind,
+                    PICTURE,
+                    ms,
+                    &vec![1; size],
+                    wire::parity_for(count, group),
+                ));
+                if key {
+                    keys += 1;
+                    last_key = Some(ms);
+                }
+                (key, recover) = (false, false);
+                for (index, piece) in pieces.iter().enumerate() {
+                    let gone = drops();
+                    if index < count {
+                        sent += 1;
+                        lost += u32::from(gone);
+                    }
+                    if !gone {
+                        down.push_back((ms + WAY, piece.clone()));
+                    }
+                }
+                kept.push_back((number, pieces));
+                if kept.len() > 120 {
+                    kept.pop_front();
+                }
+                scale += rate.scale(now);
+            }
+            // The viewer.
+            while down.front().is_some_and(|&(due, _)| due <= ms) {
+                if let Some((_, (fragment, data))) = down.pop_front() {
+                    repair.push(&fragment, &data, now);
+                }
+            }
+            while repair.pop(now).is_some() {
+                shown += 1;
+                freeze = freeze.max(ms - last_shown);
+                last_shown = ms;
+            }
+            let mut ask = |ask| {
+                if !drops() {
+                    up.push_back((ms + WAY, ask));
+                }
+            };
+            let requests = repair.requests(now, retry, patience);
+            for (frame, missing) in requests.nacks {
+                ask(Ask::Nack(frame, missing));
+            }
+            if requests.recover.is_some() {
+                recovering = Some(ms);
+                ask(Ask::Recover);
+            }
+            if !repair.waiting_for_recovery() {
+                recovering = None;
+            }
+            if recovering.is_some_and(|at| ms - at >= 195) && !repair.copies_due(now, retry) {
+                recovering = None;
+                repair.give_up_to_key();
+            }
+            if requests.key || (repair.needs_key() && ms - asked_key >= 350 && !repair.copies_due(now, retry))
+            {
+                asked_key = ms;
+                ask(Ask::Key);
+            }
+            if ms % 500 == 0 && ms > 0 {
+                let missed = repair.counts.missed - before.missed;
+                let total = repair.counts.received - before.received + missed;
+                before = repair.counts;
+                let permille = missed * 1000 / total.max(1);
+                reported += permille;
+                reports += 1;
+                ask(Ask::Report(u16::try_from(permille).unwrap_or(1000)));
+            }
+        }
+        Watched {
+            lost: lost * 1000 / sent,
+            reported: reported / reports,
+            scale: scale / f64::from(number),
+            shown,
+            keys,
+            freeze,
+        }
+    }
+
+    #[test]
+    fn a_link_that_loses_a_little_keeps_its_picture_and_heavy_loss_is_told() {
+        const RUNS: u32 = 10;
+        // Loss, then the bitrate and the pictures shown (means of 30 runs)
+        // before given-up pictures counted: neither may be worse for it.
+        for (loss, scale, shown) in [
+            (0, 1.42, 3745.0),
+            (10, 1.01, 3740.0),
+            (20, 0.92, 3721.0),
+            (30, 0.71, 3661.0),
+            (50, 0.53, 3437.0),
+            (100, 0.43, 2090.0),
+            (150, 0.43, 464.0),
+        ] {
+            let runs: Vec<Watched> = (1..=u64::from(RUNS))
+                .map(|n| watch(loss, 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(n)))
+                .collect();
+            let mean = |of: fn(&Watched) -> f64| runs.iter().map(of).sum::<f64>() / f64::from(RUNS);
+            let (lost, reported) = (mean(|w| w.lost.into()), mean(|w| w.reported.into()));
+            assert!(mean(|w| w.scale) > scale - 0.04, "{loss}: {runs:?}");
+            assert!(mean(|w| w.shown.into()) > shown * 0.99, "{loss}: {runs:?}");
+            assert!(
+                reported >= lost * 0.9 && reported <= lost + 3.0,
+                "{loss}: {runs:?}"
+            );
+            assert!(mean(|w| w.freeze.into()) < 2000.0, "{loss}: {runs:?}");
+            assert!(loss > 20 || mean(|w| w.keys.into()) < 1.5, "{loss}: {runs:?}");
+        }
     }
 }
