@@ -27,7 +27,7 @@ DATA=/var/lib/overlan-server
 STATE="$DATA/state.json"
 # Not in DATA: root prepares it, and must not follow what the server's user
 # could have put there.
-RESTORING=/var/lib/overlan-server.restore
+RESTORING="$DATA.restore"
 DEFAULTS=/etc/default/overlan-server
 UNIT=/etc/systemd/system/overlan-server.service
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)

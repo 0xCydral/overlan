@@ -224,6 +224,7 @@ run install --restore "$T/backup.json"
 succeeds; running
 grep -q "members=9 endpoint=203.0.113.5:443" "$T/data/state.json" || fail "not restored"
 cmp -s "$T/data/state.json.old" "$T/before/state.json" || fail "the replaced network was not kept"
+[ ! -e "$T/data.restore" ] || fail "left $T/data.restore"
 
 vps "restore on a new vps" none
 echo "network members=9 endpoint=192.0.2.1:443" > "$T/backup.json"
