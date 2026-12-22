@@ -829,6 +829,7 @@ buttons travel, so nothing of this touches the wire format, and the order of
 the players and seats does not change. The pad being set up does not move the
 menu or press anything in the game meanwhile (its Guide button, or Select with
 Start, still reach the menu); the keyboard or another pad drives the screen.
+A button just given to a control does nothing else until it is let go.
 The silhouettes are Kenney's Input Prompts (CC0,
 `third_party/kenney-input-prompts`), compiled into the program and drawn
 anti-aliased with tiny-skia.

@@ -345,6 +345,9 @@ pub(crate) struct Remap {
     choosing: bool,
     focus: Option<Part>,
     asking: Option<Asking>,
+    /// The pad was not at rest yet since it was asked for something: what it
+    /// holds is the answer, not a command.
+    settling: bool,
     note: Option<(String, Instant)>,
     outcome: Option<Outcome>,
 }
@@ -372,6 +375,7 @@ impl Remap {
             choosing: false,
             focus: None,
             asking: None,
+            settling: false,
             note: None,
             outcome: None,
         }
@@ -392,7 +396,7 @@ impl Remap {
 
     /// How the controller being set up takes part in the menu.
     pub(crate) fn pad_mode(&self) -> PadMode {
-        if self.asking.is_some() {
+        if self.asking.is_some() || self.settling {
             PadMode::Asking
         } else if self.focus.is_some() {
             PadMode::Moves
@@ -508,6 +512,7 @@ impl Remap {
         };
         pad.snapshot.clone_from(snapshot);
         if let Some(asking) = &self.asking {
+            self.settling = true;
             let role = asking.control.roles()[asking.step];
             let found = pad
                 .capture
@@ -523,6 +528,7 @@ impl Remap {
             return;
         }
         pad.capture.get_or_insert_with(|| Capture::new(snapshot.clone()));
+        self.settling &= commands_held(&pad.info.mapping, snapshot);
         let mapping = &pad.mapping;
         let lit: Vec<Control> = Control::ALL
             .into_iter()
@@ -954,6 +960,22 @@ pub(crate) enum PadMode {
     Moves,
     /// Everything it presses is what is asked for.
     Asking,
+}
+
+/// Whether the pad holds a button, or anything else the menu takes as a
+/// command through `mapping` (the one in use until the screen is saved).
+fn commands_held(mapping: &Mapping, snapshot: &Snapshot) -> bool {
+    snapshot.buttons.contains(&true)
+        || [
+            Control::Dpad,
+            Control::LeftStick,
+            Control::South,
+            Control::East,
+            Control::Start,
+            Control::Back,
+        ]
+        .into_iter()
+        .any(|control| pad_live(mapping, snapshot, control).down)
 }
 
 /// What a mapping makes of the pad's reading, for one control.
@@ -1528,6 +1550,34 @@ mod tests {
         // Start alone, with nothing selected, only tests.
         remap.nav(Nav::Accept, now);
         assert!(!remap.view(now).capturing);
+    }
+
+    #[test]
+    fn a_button_just_given_does_not_move_the_menu_until_it_is_let_go() {
+        // Button 0 (the bottom one, "accept" in the menu) goes to East.
+        let (mut remap, now) = screen();
+        remap.toggle();
+        remap.click(Part::Control(Control::East), now);
+        remap.tick(&rest(), now);
+        remap.tick(&button(0), now);
+        assert_eq!(source(&remap, Role::East), Some(Source::Button(0)));
+        assert!(!remap.view(now).capturing);
+        assert_eq!(remap.pad_mode(), PadMode::Asking, "still held");
+        remap.tick(&button(0), now);
+        assert_eq!(remap.pad_mode(), PadMode::Asking);
+        remap.tick(&rest(), now);
+        assert_eq!(remap.pad_mode(), PadMode::Moves);
+        // A direction of the stick moves the menu too.
+        remap.click(Part::Control(Control::LeftTrigger), now);
+        remap.tick(&rest(), now);
+        let mut stick = rest();
+        stick.axes[1] = 32_767;
+        remap.tick(&stick, now);
+        assert!(!remap.view(now).capturing);
+        remap.tick(&stick, now);
+        assert_eq!(remap.pad_mode(), PadMode::Asking);
+        remap.tick(&rest(), now);
+        assert_eq!(remap.pad_mode(), PadMode::Moves);
     }
 
     #[test]
