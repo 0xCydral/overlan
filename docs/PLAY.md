@@ -74,7 +74,10 @@ time into a lock-free queue, and the queue is held a margin above what the
 device pulls by bending the resampling rate by at most 0.5% (2.5% for a second
 after a pile-up). For a game on this PC the margin starts at 5 ms, grows by how
 late the sound was after every break and gives back 10% for every 8 s of clean
-sound. A shared game's sound (a viewer) is sized from the jitter of its stream
+sound. The sound follows the system's default output: when that becomes another
+device (a headset connects), or the device fails, or there was none when the game
+started, the output is opened again, with a new try every 2 s until one works.
+A shared game's sound (a viewer) is sized from the jitter of its stream
 instead (`audio/jitter.rs`): each block is compared with the clock (`late =
 arrival - first arrival - sound before it`), the least lateness of the last 6 s
 is the on-time reference, and the queue is built on the 99.9th percentile of

@@ -146,10 +146,19 @@ impl Audio {
     pub(crate) fn new(in_rate: f64, _fps: f64) -> Self {
         let ring = Arc::new(Ring::new());
         tap::start(); // (a test knob: see the module)
-        let (backend, out_rate) = match open(&ring) {
+        let opened = open(&ring);
+        Self::started(in_rate, ring, opened)
+    }
+
+    /// The sound with what opening the device gave.
+    fn started(in_rate: f64, ring: Arc<Ring>, opened: anyhow::Result<(Backend, f64)>) -> Self {
+        let (backend, out_rate) = match opened {
             Ok((backend, rate)) => (Some(backend), rate),
             Err(error) => {
                 tracing::warn!(%error, "no sound output");
+                // A device may come later (a headset still connecting): the
+                // pushes look for one now and then.
+                ring.set_broken();
                 (None, 48_000.0)
             }
         };
@@ -265,8 +274,8 @@ impl Audio {
         locked(&self.feed).push(samples, false);
     }
 
-    /// The device failed (unplugged, or the default changed): tries again
-    /// now and then.
+    /// The device failed (unplugged, or the default changed), or there was none
+    /// at the start: tries again now and then.
     fn reopen(&mut self) {
         if self.last_open.elapsed() < REOPEN_AFTER {
             return;
@@ -288,7 +297,11 @@ impl Audio {
                 feed.last_push = None;
             }
             Err(error) => {
-                tracing::warn!(%error, "no sound output");
+                if feed.ready {
+                    tracing::warn!(%error, "no sound output");
+                } else {
+                    tracing::debug!(%error, "still no sound output");
+                }
                 // Stay broken: the next try comes after the pause.
                 feed.ready = false;
                 feed.ring = ring;
@@ -452,6 +465,20 @@ fn legacy() -> bool {
     *LEGACY.get_or_init(|| std::env::var_os("OVERLAN_PLAY_AUDIO_LEGACY").is_some())
 }
 
+/// Whether the sound must follow the system to another device: `opened` is the
+/// one playing, `current` the default now (`None`: there is none to move to).
+#[cfg(any(windows, test))]
+fn should_move(opened: &str, current: Option<&str>) -> bool {
+    current.is_some_and(|current| current != opened)
+}
+
+/// Whether the stream still plays after an error of this kind: a gap it
+/// recovers from by itself, or a notice.
+fn keeps_playing(error: cpal::ErrorKind) -> bool {
+    use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+    matches!(error, Xrun | DeviceChanged | RealtimeDenied)
+}
+
 /// Opens the best output there is: the low-latency one on Windows, else (or
 /// when it fails) cpal's default device.
 fn open(ring: &Arc<Ring>) -> anyhow::Result<(Backend, f64)> {
@@ -477,7 +504,16 @@ fn open(ring: &Arc<Ring>) -> anyhow::Result<(Backend, f64)> {
                 );
                 return Ok((Backend::Wasapi(stream), opened.rate));
             }
-            Err(error) => tracing::info!(%error, "no low-latency sound output, using the standard one"),
+            Err(error) => {
+                let standard = open_cpal(ring);
+                // (Without any device this comes back every two seconds.)
+                if standard.is_ok() {
+                    tracing::info!(%error, "no low-latency sound output, using the standard one");
+                } else {
+                    tracing::debug!(%error, "no low-latency sound output");
+                }
+                return standard;
+            }
         }
     }
     open_cpal(ring)
@@ -566,6 +602,10 @@ where
             ring.set_device_micros(ahead.as_micros().min(u128::from(u32::MAX)) as u32);
         },
         move |error| {
+            if keeps_playing(error.kind()) {
+                tracing::debug!(%error, "sound output notice");
+                return;
+            }
             tracing::warn!(%error, "sound output error");
             broken.set_broken();
         },
@@ -578,6 +618,47 @@ impl Drop for Audio {
     fn drop(&mut self) {
         if let Some(Backend::Cpal(stream)) = &self.backend {
             let _ = stream.pause();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_without_a_device_keeps_looking_for_one() {
+        let ring = Arc::new(Ring::new());
+        let audio = Audio::started(48_000.0, ring, Err(anyhow::anyhow!("no output device")));
+        assert!(locked(&audio.feed).ring.is_broken(), "the next push tries again");
+        // A hidden helper never plays: its sound would be heard twice.
+        let silent = Audio::silent(48_000.0);
+        assert!(!locked(&silent.feed).ring.is_broken());
+    }
+
+    #[test]
+    fn the_sound_follows_the_default_device() {
+        assert!(should_move("speakers", Some("headset")));
+        assert!(!should_move("speakers", Some("speakers")));
+        assert!(!should_move("speakers", None), "nowhere to go: stay");
+    }
+
+    #[test]
+    fn a_gap_the_stream_recovers_from_does_not_reopen_the_device() {
+        use cpal::ErrorKind;
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceChanged,
+            ErrorKind::RealtimeDenied,
+        ] {
+            assert!(keeps_playing(kind), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::BackendError,
+        ] {
+            assert!(!keeps_playing(kind), "{kind:?}");
         }
     }
 }
