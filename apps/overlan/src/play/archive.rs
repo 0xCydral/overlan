@@ -955,4 +955,38 @@ mod tests {
         assert_eq!(fs::read(again.with_extension("srm"))?, b"late save");
         fs::remove_dir_all(&root)
     }
+
+    /// A junction inside a copy leads out of it: what is behind it is never
+    /// taken for the copy's own file (it would be the kept copy's).
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_a_copy_never_reaches_the_copy_that_stays() -> io::Result<()> {
+        let root = temp("junction")?;
+        let data = root.join("data");
+        let files: &[(&str, &[u8])] = &[("Zelda.sfc", b"zelda"), ("tracks/1.pcm", b"music")];
+        let archive = root.join("Zelda.zip");
+        zip_of(&archive, files)?;
+        let game = unpack(&data, &archive, &look(&archive)?)?;
+        let linked = data.join("games").join("linked");
+        fs::create_dir_all(&linked)?;
+        fs::write(linked.join("Zelda.sfc"), b"zelda")?;
+        fs::write(linked.join(COMPLETE), b"")?;
+        let behind = game.with_file_name("tracks");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(linked.join("tracks"))
+            .arg(&behind)
+            .output()?;
+        assert!(made.status.success(), "{made:?}");
+
+        free_copies(&data, &archive, &game)?;
+        assert!(game.exists());
+        assert!(behind.join("1.pcm").exists(), "the kept copy lost its file");
+        assert!(
+            linked.join("Zelda.sfc").exists(),
+            "a copy with a junction is left alone"
+        );
+        fs::remove_dir(linked.join("tracks"))?;
+        fs::remove_dir_all(&root)
+    }
 }
