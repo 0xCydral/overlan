@@ -24,6 +24,7 @@ use overlan_proto::tcp::{FrameDecoder, encode_frame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::core::{Endpoint, Outgoing, ServerCore};
@@ -112,6 +113,10 @@ pub async fn run(
     let mut out: Vec<Outgoing> = Vec::with_capacity(64);
     let mut pruning = tokio::time::interval(PRUNE_EVERY);
     pruning.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The save under way, if any. Never two: they share a temporary file, and
+    // an older state must not land last.
+    let mut saving = JoinSet::new();
+    let mut unsaved = false;
     tokio::pin!(shutdown);
 
     loop {
@@ -137,6 +142,7 @@ pub async fn run(
                 }
                 None => break,
             },
+            Some(saved) = saving.join_next() => log_panic(saved),
         }
         if let Some((store, done)) = &reports {
             for job in core.take_report_jobs() {
@@ -148,12 +154,21 @@ pub async fn run(
             }
         }
         flush(&udp, &tcp_writers, &mut out).await;
-        if core.take_dirty() {
-            persist(&store, &core).await;
+        unsaved |= core.take_dirty();
+        // Not awaited: relayed traffic must not wait for the disk.
+        if unsaved && saving.is_empty() {
+            unsaved = false;
+            persist(&mut saving, &store, &core);
         }
     }
     info!("shutting down");
-    persist(&store, &core).await;
+    while let Some(saved) = saving.join_next().await {
+        log_panic(saved);
+    }
+    persist(&mut saving, &store, &core);
+    while let Some(saved) = saving.join_next().await {
+        log_panic(saved);
+    }
     Ok(())
 }
 
@@ -185,13 +200,20 @@ fn prune_reports(store: ReportStore) {
     });
 }
 
-async fn persist(store: &StateStore, core: &ServerCore) {
+/// Saves the current state on the blocking pool.
+fn persist(saving: &mut JoinSet<()>, store: &StateStore, core: &ServerCore) {
     let store = store.clone();
     let state = core.state().clone();
-    match tokio::task::spawn_blocking(move || store.save(&state)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => error!(%err, "failed to save state"),
-        Err(err) => error!(%err, "state writer panicked"),
+    saving.spawn_blocking(move || {
+        if let Err(err) = store.save(&state) {
+            error!(%err, "failed to save state");
+        }
+    });
+}
+
+fn log_panic(saved: Result<(), tokio::task::JoinError>) {
+    if let Err(err) = saved {
+        error!(%err, "state writer panicked");
     }
 }
 

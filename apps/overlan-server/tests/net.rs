@@ -369,3 +369,70 @@ async fn one_address_cannot_take_every_tcp_connection() {
     assert!(read_frame(&mut stream, &mut FrameDecoder::new()).await.is_some());
     server.stop().await;
 }
+
+/// The disk of the state file hangs: a pipe nobody reads stands where the
+/// next save writes, so the save waits until the test lets it go.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn relayed_traffic_does_not_wait_for_the_disk() {
+    let (ana_key, luis_key) = (StaticKey::generate(), StaticKey::generate());
+    let server = start_with(false, &[("Ana", &ana_key), ("Luis", &luis_key)]).await;
+    let mut buf = vec![0u8; 2048];
+    let ana = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let luis = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    for (socket, key, name) in [(&ana, &ana_key, "Ana"), (&luis, &luis_key, "Luis")] {
+        let (_, datagram, _) = member_init(&server, key, name);
+        socket
+            .send_to(&datagram, server.addr)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let answer = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await;
+        assert!(matches!(answer, Ok(Ok(_))), "{name} did not connect");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let pipe = server.dir.join("state.json.tmp");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.is_ok_and(|s| s.success()));
+    // A new device name is saved.
+    let (_, datagram, _) = member_init(&server, &ana_key, "Ana's laptop");
+    ana.send_to(&datagram, server.addr)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Luis (member 2) sends to Ana (member 1) through the relay.
+    let mut inner = Vec::new();
+    write_handshake_init(&mut inner, random_index(), &[0u8; 96]);
+    let mut relay = Vec::new();
+    write_relay(&mut relay, NodeId(1), &inner);
+    luis.send_to(&relay, server.addr)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let relayed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let len = ana.recv_from(&mut buf).await.map_or(0, |(len, _)| len);
+            if matches!(Datagram::parse(&buf[..len]), Ok(Datagram::Relay { .. })) {
+                return;
+            }
+        }
+    })
+    .await;
+
+    // Let the save go before judging, or the runtime waits for it forever.
+    let reader = std::fs::OpenOptions::new().read(true).write(true).open(&pipe);
+    let _ = std::fs::remove_file(&pipe);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(reader);
+    let dir = server.dir.clone();
+    let kept = std::fs::read_to_string(dir.join("state.json")).unwrap_or_default();
+    assert!(relayed.is_ok(), "the relay waited for the disk");
+    assert!(!kept.contains("laptop"), "the save was not held back");
+    server
+        .stop_and(|state| assert_eq!(state.members[&1].name, "Ana's laptop"))
+        .await;
+}
