@@ -15,6 +15,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
 use winit::window::{Fullscreen, Icon, Window as OsWindow, WindowId};
 
 use crate::audio::Audio;
@@ -26,7 +27,7 @@ use crate::gamepad::{Controller, Event as PadEvent};
 use crate::gl::GlPresenter;
 use crate::i18n::{Key, t, tf, tn};
 use crate::input::{Input, stick_is_dpad};
-use crate::keymap::KeyMap;
+use crate::keymap::{self, KeyMap};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, GameGeometry, SystemAvInfo, button, host, hw};
 use crate::nerd::{self, Nerd};
@@ -1525,6 +1526,7 @@ impl App {
         };
         let pressed = event.state == ElementState::Pressed;
         if pressed && !event.repeat {
+            keymap::learn(code, &event.key_without_modifiers());
             match code {
                 KeyCode::F11 => {
                     self.toggle_fullscreen();

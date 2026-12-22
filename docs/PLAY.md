@@ -832,7 +832,10 @@ changes away and Guardar keeps them: a controller's per model (two alike
 change together on the screen) in the player's
 settings (`pad_mappings`, SDL mapping strings, applied at every start), the
 keyboard's as `key_bindings` (action name to key names, empty while it is the
-default layout; the controls page of the menu shows the current keys). F11,
+default layout; the controls page of the menu shows the current keys). Keys go
+by their US names until they are pressed once in this run; then by what the
+player's own layout prints on them (N with a tilde on a Spanish keyboard),
+unless another key already goes by that name. F11,
 F3, F4 and Esc, and the Windows key, cannot be given to a control. Only
 buttons travel, so nothing of this touches the wire format, and the order of
 the players and seats does not change. The pad being set up does not move the
