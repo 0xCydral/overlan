@@ -886,6 +886,9 @@ alone. It shows:
 The overlay works with the mouse too. A small "Menú" button appears in the
 bottom-right corner while the pointer moves and goes away after 3 s of rest,
 together with the cursor itself; hidden, it comes back with the next movement.
+Over the picture of a DS or Wii game, which the mouse plays on, it stays away
+(the bars beside the picture still show it; Esc and the controller open the
+menu as always).
 In the menu and its pages a click on a row does what Enter does, the arrows
 (‹ ›) of a row change it, the volume slider is dragged, the wheel changes the
 row under the cursor (or moves through a list), "‹ Volver" and the X leave a

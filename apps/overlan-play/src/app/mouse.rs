@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use winit::event::MouseScrollDelta;
 use winit::event_loop::ActiveEventLoop;
 
-use super::{App, Nav};
+use super::{App, Nav, shown_aspect};
+use crate::libretro::host;
 use crate::overlay::{Item, Page, Rect, Target};
 use crate::session::Status;
 
@@ -40,6 +41,15 @@ impl App {
     pub(super) fn pointer_awake(&self, now: Instant) -> bool {
         self.pointer_moved
             .is_some_and(|moved| now.duration_since(moved) < POINTER_IDLE)
+    }
+
+    /// Whether the "Menu" button has a place in a window of `width` x
+    /// `height` pixels, with the cursor where it is.
+    pub(super) fn menu_button_fits(&self, width: u32, height: u32) -> bool {
+        let playing = self.core.is_some() && !self.interactive();
+        let console = self.console.as_deref().filter(|_| playing);
+        let aspect = host::with(|h| shown_aspect(self.av.geometry, &h.frame));
+        offers_menu_button(console, self.mouse.position(width, height, aspect).is_some())
     }
 
     /// What the cursor is over on the overlay (nothing for a plain panel).
@@ -237,6 +247,13 @@ impl App {
     }
 }
 
+/// Whether the "Menu" button is offered while the cursor is (or is not) over
+/// the picture of a game that `console` runs on this PC. The DS touch screen
+/// and the Wii pointer reach that corner: a button there would take the click.
+fn offers_menu_button(console: Option<&str>, over_picture: bool) -> bool {
+    !(over_picture && matches!(console, Some("nds" | "wii")))
+}
+
 /// Where a press of the left button goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Press {
@@ -291,6 +308,19 @@ mod tests {
             Press::Overlay(Target::MenuButton)
         );
         assert_eq!(route(Some(Target::Begin), None), Press::Overlay(Target::Begin));
+    }
+
+    #[test]
+    fn the_menu_button_keeps_off_a_picture_the_mouse_plays_on() {
+        for console in ["nds", "wii"] {
+            assert!(!offers_menu_button(Some(console), true), "{console}");
+            assert!(
+                offers_menu_button(Some(console), false),
+                "{console}: the bars beside the picture are free"
+            );
+        }
+        assert!(offers_menu_button(Some("snes"), true));
+        assert!(offers_menu_button(None, true), "a shared screen");
     }
 
     #[test]

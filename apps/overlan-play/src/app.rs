@@ -923,7 +923,9 @@ impl App {
                 },
             ),
             hover: self.hovered(),
-            menu_button: self.menu.is_none() && self.pointer_awake(now),
+            menu_button: self.menu.is_none()
+                && self.pointer_awake(now)
+                && self.menu_button_fits(size.width, size.height),
         };
         self.overlay
             .update(&facts, (size.width, size.height), window.scale_factor(), now)
