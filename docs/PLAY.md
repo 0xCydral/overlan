@@ -432,7 +432,8 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 - **Archives.** `.zip` and `.7z` files are looked into (their index only)
   and listed with the game they hold; the first time one is played it is
   unpacked into `<data>/games/<name>-<id>/`, and the game starts from there
-  and keeps its saves there. A marker file says the unpacking finished and
+  and keeps its saves there. A `<archive>.sav` beside the archive is copied in
+  then, unless the archive brings a save. A marker file says the unpacking finished and
   names the folder that holds the game: the id comes from the archive's path,
   size and date, so an archive that was moved, renamed or copied gets a new
   one, and the folder that already holds the same game (same size and CRC-32)

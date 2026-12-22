@@ -237,6 +237,13 @@ pub(crate) fn unpack(data: &Path, archive: &Path, inside: &Inside) -> io::Result
             put_back(&staging, &folder, &entry)?;
             fs::write(folder.join(COMPLETE), name_of(&folder))
         } else {
+            // A save another emulator left beside the archive: a copy of it,
+            // where the player looks for one.
+            let (theirs, game) = (archive.with_extension("sav"), staging.join(&entry));
+            let has_one = ["sav", "srm"].iter().any(|e| game.with_extension(e).exists());
+            if theirs.is_file() && !has_one {
+                fs::copy(&theirs, game.with_extension("sav"))?;
+            }
             fs::write(staging.join(COMPLETE), name_of(&folder))?;
             fs::rename(&staging, &folder)
         }
@@ -745,6 +752,30 @@ mod tests {
         fs::write(own.join(COMPLETE), b"")?;
         fs::write(own.join("Zelda.srm"), b"newer save")?;
         assert_eq!(start(&inside)?, own.join("Zelda.sfc"));
+        fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn a_save_beside_the_archive_comes_along_once() -> io::Result<()> {
+        let root = temp("beside")?;
+        let data = root.join("data");
+        let archive = root.join("Zelda (USA).zip");
+        zip_of(&archive, &[("Zelda.sfc", b"zelda")])?;
+        fs::write(root.join("Zelda (USA).sav"), b"their save")?;
+        let game = unpack(&data, &archive, &look(&archive)?)?;
+        let save = game.with_extension("sav");
+        assert_eq!(fs::read(&save)?, b"their save");
+        // From then on the unpacked game has its own.
+        fs::write(&save, b"my progress")?;
+        fs::remove_file(&game)?;
+        assert_eq!(unpack(&data, &archive, &look(&archive)?)?, game);
+        assert_eq!(fs::read(&save)?, b"my progress");
+        // A save the archive brings is the one meant for it.
+        let own = root.join("Kart.zip");
+        zip_of(&own, &[("Kart.sfc", b"kart"), ("Kart.srm", b"shipped")])?;
+        fs::write(root.join("Kart.sav"), b"their save")?;
+        let game = unpack(&data, &own, &look(&own)?)?;
+        assert!(!game.with_extension("sav").exists());
         fs::remove_dir_all(&root)
     }
 
