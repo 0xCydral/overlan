@@ -262,8 +262,8 @@ pub(crate) fn blank_dump_folders(dump: &mut [u8]) {
         let start = [unit(dump, at), unit(dump, at + 2), unit(dump, at + 4)];
         let is_root = match start {
             [Some(drive), Some(':'), Some(after)] => drive.is_ascii_alphabetic() && separator(after),
-            // Not `\\?\` or `\\.\`: a drive or a pipe follows those.
-            [Some('\\'), Some('\\'), Some(server)] => server.is_alphanumeric(),
+            // `\\server\` or the long form `\\?\`; a pipe or a device (`\\.\`) is no folder.
+            [Some('\\'), Some('\\'), Some(server)] => server.is_alphanumeric() || server == '?',
             _ => false,
         };
         if !is_root {
@@ -451,7 +451,7 @@ mod tests {
         // One byte in front: a string may start at any position.
         let mut dump = vec![7];
         dump.extend(utf16(
-            "C:\\Users\\Ana\\cores\\mgba.DLL\0D:\\Juegos Ana\0E:/ana/Zelda.gb\0ntdll.dll\0a:b\0\\\\nas\\ana\\x.ax\0\\\\?\\C:\\ana\\y.dll\0C:\\",
+            "C:\\Users\\Ana\\cores\\mgba.DLL\0D:\\Juegos Ana\0E:/ana/Zelda.gb\0ntdll.dll\0a:b\0\\\\nas\\ana\\x.ax\0\\\\?\\C:\\ana\\y.dll\0\\\\?\\UNC\\nas\\ana\\z.gb\0\\\\.\\pipe\\x\0C:\\",
         ));
         let len = dump.len();
         blank_dump_folders(&mut dump);
@@ -465,10 +465,11 @@ mod tests {
         assert_eq!(
             String::from_utf16_lossy(&units),
             format!(
-                "{}\\mgba.DLL\0{}\0{}\0ntdll.dll\0a:b\0?????????\\x.ax\0\\\\?\\??????\\y.dll\0???",
+                "{}\\mgba.DLL\0{}\0{}\0ntdll.dll\0a:b\0?????????\\x.ax\0??????????\\y.dll\0{}\0\\\\.\\pipe\\x\0???",
                 "?".repeat(r"C:\Users\Ana\cores".len()),
                 "?".repeat(r"D:\Juegos Ana".len()),
-                "?".repeat("E:/ana/Zelda.gb".len())
+                "?".repeat("E:/ana/Zelda.gb".len()),
+                "?".repeat(r"\\?\UNC\nas\ana\z.gb".len())
             )
         );
     }
