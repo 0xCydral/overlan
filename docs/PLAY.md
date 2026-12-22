@@ -472,9 +472,10 @@ the core's own default mouse bindings (A, B, shake), and the cursor is hidden
 over the game while the mouse aims. Viewers aim with their right stick: the
 mouse is never sent. A viewer chooses how its own remote is held from its menu
 (a "Wii remote" row, when the host announces `CAP_REMOTE`): it asks the host
-until it answers, the host plugs that device on the viewer's port (also after
-a seat swap) and the host's own menu shows it; the host can change a viewer's
-remote too, and the viewer's menu follows. Dolphin
+until it answers (when it joins too, even for the default, since the port may
+still be held as its last player chose), the host plugs that device on the
+viewer's port (also after a seat swap) and the host's own menu shows it; the
+host can change a viewer's remote too, and the viewer's menu follows. Dolphin
 reports 119.88 fps and mixes sound for half of it; the pacing watch that
 already follows the sound for GameCube applies unchanged.
 

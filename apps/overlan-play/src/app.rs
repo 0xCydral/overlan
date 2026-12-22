@@ -371,10 +371,9 @@ impl App {
         }
         if let Some(viewer) = session.share_viewer() {
             viewer.set_preference(window.settings.watch_quality);
-            // Asked of the host once it says it plays Wii remotes.
-            if window.settings.wiimote_style != Style::default() {
-                viewer.set_remote(window.settings.wiimote_style.byte());
-            }
+            // Asked of the host once it says it plays Wii remotes; the default
+            // too, since the port may still be held as its last player chose.
+            viewer.set_remote(window.settings.wiimote_style.byte());
         }
         if window.console.as_deref() == Some("wii")
             && let Some(share) = session.share_host()
