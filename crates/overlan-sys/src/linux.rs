@@ -25,16 +25,31 @@ const UFW_PATHS: [&str; 2] = ["/usr/sbin/ufw", "/sbin/ufw"];
 /// The longest stretch of a tool's error output kept in an error message.
 const MAX_MESSAGE_LEN: usize = 300;
 
+/// Starts a tool and returns what it printed: [`run`], or a fake in tests.
+type Runner<'a> = &'a dyn Fn(&str, &[String]) -> Result<Output, SysError>;
+
 /// Applies the Linux configuration. See the crate documentation.
 pub(crate) fn apply(settings: &NetworkSettings) -> Result<AppliedReport, SysError> {
     let interface = check_interface(settings)?;
+    configure(settings, interface, find(&UFW_PATHS), find(&IP_PATHS), &run)
+}
+
+/// [`apply`] once the interface is known to exist, with the tools found on
+/// this system.
+fn configure(
+    settings: &NetworkSettings,
+    interface: &str,
+    ufw: Option<&str>,
+    ip: Option<&str>,
+    run: Runner<'_>,
+) -> Result<AppliedReport, SysError> {
     let mut report = AppliedReport::default();
 
     // Rules first, for the same reason as on Windows.
-    let outcome = apply_firewall(settings)?;
+    let outcome = apply_firewall(settings, ufw, run)?;
     report.push(Step::Firewall, outcome);
 
-    let outcome = apply_routes(interface)?;
+    let outcome = apply_routes(interface, ip, run)?;
     report.push(Step::Routes, outcome);
 
     tracing::info!(
@@ -116,8 +131,12 @@ fn name_of_index(index: u32) -> Option<String> {
     })
 }
 
-fn apply_firewall(settings: &NetworkSettings) -> Result<Outcome, SysError> {
-    let Some(ufw) = find(&UFW_PATHS) else {
+fn apply_firewall(
+    settings: &NetworkSettings,
+    ufw: Option<&str>,
+    run: Runner<'_>,
+) -> Result<Outcome, SysError> {
+    let Some(ufw) = ufw else {
         return Ok(Outcome::Skipped("ufw is not installed".to_owned()));
     };
     let status = run(ufw, &["status".to_owned()])?;
@@ -129,7 +148,7 @@ fn apply_firewall(settings: &NetworkSettings) -> Result<Outcome, SysError> {
     }
     let mut changed = false;
     for rule in ufw_rules(settings) {
-        changed |= add_ufw_rule(ufw, &rule)?;
+        changed |= add_ufw_rule(ufw, &rule, run)?;
     }
     Ok(if changed {
         Outcome::Changed
@@ -139,8 +158,13 @@ fn apply_firewall(settings: &NetworkSettings) -> Result<Outcome, SysError> {
 }
 
 /// Adds one `ufw` rule. Returns whether the rule was new.
-fn add_ufw_rule(ufw: &str, rule: &UfwRule) -> Result<bool, SysError> {
-    let output = run(ufw, &rule.add_args())?;
+fn add_ufw_rule(ufw: &str, rule: &UfwRule, run: Runner<'_>) -> Result<bool, SysError> {
+    let mut output = run(ufw, &rule.add_args())?;
+    if !output.status.success() && text_of(&output).contains("Invalid position") {
+        // There is no rule to go before. `ufw prepend` covers both cases, but
+        // only since ufw 0.36.
+        output = run(ufw, &rule.words())?;
+    }
     if !output.status.success() {
         return Err(failure("ufw", &output));
     }
@@ -149,8 +173,8 @@ fn add_ufw_rule(ufw: &str, rule: &UfwRule) -> Result<bool, SysError> {
     )))
 }
 
-fn apply_routes(interface: &str) -> Result<Outcome, SysError> {
-    let ip = find(&IP_PATHS).ok_or_else(|| SysError::Spawn {
+fn apply_routes(interface: &str, ip: Option<&str>, run: Runner<'_>) -> Result<Outcome, SysError> {
+    let ip = ip.ok_or_else(|| SysError::Spawn {
         program: "ip".to_owned(),
         source: io::Error::new(io::ErrorKind::NotFound, "iproute2 is not installed"),
     })?;
@@ -253,7 +277,10 @@ fn failure(context: &'static str, output: &Output) -> SysError {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // panicking is how tests fail
 mod tests {
+    use std::cell::RefCell;
     use std::net::Ipv4Addr;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
 
     use super::*;
     use crate::plan::{BROADCAST_ROUTE, MULTICAST_ROUTE};
@@ -296,6 +323,114 @@ mod tests {
         ));
         let right = NetworkSettings::new(1, "lo", overlay).unwrap();
         assert_eq!(check_interface(&right).unwrap(), "lo");
+    }
+
+    /// `ufw` and `ip` as `ufw` 0.36.2 and Linux 6.8 behave, on lists in memory.
+    #[derive(Default)]
+    struct FakeSystem {
+        /// The `ufw` rules, first match first.
+        rules: RefCell<Vec<String>>,
+        /// The routes as `(prefix, device)`, best first; all have metric 0.
+        routes: RefCell<Vec<(String, String)>>,
+        /// `ufw` commands containing this text fail.
+        broken_ufw: Option<&'static str>,
+    }
+
+    impl FakeSystem {
+        fn apply(&self) -> Result<AppliedReport, SysError> {
+            let overlay = OverlayNet::new(Ipv4Addr::new(10, 88, 0, 23), 16).unwrap();
+            let settings = NetworkSettings::new(9, "Overlan", overlay).unwrap();
+            configure(&settings, "Overlan", Some("ufw"), Some("ip"), &|program, args| {
+                let (code, text) = match program {
+                    "ufw" => self.ufw(args),
+                    "ip" => self.ip(args),
+                    other => panic!("unexpected program {other}"),
+                };
+                let (stdout, stderr) = if code == 0 { (text, "") } else { ("", text) };
+                Ok(Output {
+                    status: ExitStatus::from_raw(code << 8),
+                    stdout: stdout.into(),
+                    stderr: stderr.into(),
+                })
+            })
+        }
+
+        fn ufw(&self, args: &[String]) -> (i32, &'static str) {
+            let command = args.join(" ");
+            let mut rules = self.rules.borrow_mut();
+            if command == "status" {
+                return (0, "Status: active");
+            }
+            if self.broken_ufw.is_some_and(|text| command.contains(text)) {
+                return (1, "ERROR: problem running ufw-init");
+            }
+            let (rule, at) = match command.strip_prefix("insert 1 ") {
+                Some(_) if rules.is_empty() => return (1, "ERROR: Invalid position '1'"),
+                Some(rule) => (rule.to_owned(), 0),
+                None => (command, rules.len()),
+            };
+            if rules.contains(&rule) {
+                return (0, "Skipping adding existing rule");
+            }
+            rules.insert(at, rule);
+            (0, "Rule added")
+        }
+
+        fn ip(&self, args: &[String]) -> (i32, &'static str) {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let mut routes = self.routes.borrow_mut();
+            match args[..] {
+                ["-4", "route", "show", "to", "exact", prefix, "dev", device] => {
+                    let present = routes.iter().any(|(p, d)| p == prefix && d == device);
+                    (0, if present { "route scope link" } else { "" })
+                }
+                ["-4", "route", verb, prefix, "dev", device, "metric", "0"] => {
+                    let first = routes.iter().position(|(p, _)| p == prefix);
+                    if let ("replace", Some(first)) = (verb, first) {
+                        routes.remove(first);
+                    } else {
+                        assert!(matches!(verb, "replace" | "prepend"), "{verb}");
+                    }
+                    routes.insert(first.unwrap_or(0), (prefix.to_owned(), device.to_owned()));
+                    (0, "")
+                }
+                _ => panic!("unexpected ip command {args:?}"),
+            }
+        }
+
+        fn rules(&self) -> Vec<String> {
+            self.rules.borrow().clone()
+        }
+
+        fn devices(&self, prefix: Subnet) -> Vec<String> {
+            let routes = self.routes.borrow();
+            let same = routes.iter().filter(|(p, _)| *p == prefix.to_string());
+            same.map(|(_, device)| device.clone()).collect()
+        }
+    }
+
+    const DENY_TCP: &str =
+        "deny in on Overlan proto tcp from 10.88.0.0/16 to any port 22,135,139,445,3389,5985,5986";
+    const DENY_UDP: &str = "deny in on Overlan proto udp from 10.88.0.0/16 to any port 137,138,3389";
+    const ALLOW: &str = "allow in on Overlan from 10.88.0.0/16";
+
+    #[test]
+    fn ufw_without_any_rule_is_configured() {
+        let system = FakeSystem::default();
+        assert!(system.apply().unwrap().changed());
+        assert_eq!(system.rules(), [DENY_UDP, DENY_TCP, ALLOW]);
+        assert_eq!(system.devices(BROADCAST_ROUTE), ["Overlan"]);
+        assert_eq!(system.devices(MULTICAST_ROUTE), ["Overlan"]);
+        assert!(!system.apply().unwrap().changed());
+        assert_eq!(system.rules().len(), 3);
+    }
+
+    #[test]
+    fn denies_go_before_the_rules_the_user_already_has() {
+        let system = FakeSystem::default();
+        system.rules.borrow_mut().push("allow 22/tcp".to_owned());
+        assert!(system.apply().unwrap().changed());
+        assert_eq!(system.rules(), [DENY_UDP, DENY_TCP, "allow 22/tcp", ALLOW]);
     }
 
     /// Changes real routes and `ufw` rules: needs root and an existing
