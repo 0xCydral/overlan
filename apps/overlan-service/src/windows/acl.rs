@@ -118,23 +118,25 @@ pub(crate) fn protect_directory(dir: &Path) -> io::Result<()> {
 /// it before the parent was protected still owns it, and an owner can always
 /// give themselves access back.
 pub(crate) fn claim_folder(dir: &Path) -> io::Result<()> {
-    match open_itself(dir) {
-        Ok(found) => {
-            // A link (a junction too) does not count as a folder here.
-            let is_dir = found.metadata()?.is_dir();
-            if is_dir && owned_by_the_system(&found)? {
-                return Ok(());
-            }
-            drop(found);
-            tracing::warn!(dir = %dir.display(), is_dir, "not a folder of the system's: replacing it");
-            if is_dir {
+    let ours = match open_itself(dir) {
+        // A link (a junction too) does not count as a folder here.
+        Ok(found) => Some(found.metadata()?.is_dir() && owned_by_the_system(&found)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        // Whoever made it does not even let the system look at it.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(false),
+        Err(e) => return Err(e),
+    };
+    match ours {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            tracing::warn!(dir = %dir.display(), "not a folder of the system's: replacing it");
+            if fs::symlink_metadata(dir)?.is_dir() {
                 fs::remove_dir_all(dir)?;
             } else {
                 fs::remove_dir(dir).or_else(|_| fs::remove_file(dir))?;
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        None => {}
     }
     fs::create_dir(dir)?;
     protect_directory(dir)
