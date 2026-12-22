@@ -311,7 +311,7 @@ fn joining(lang: Lang, console: &str, mode: Mode, screens: bool, copy: bool) -> 
     app.choosing = Some(Choice::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 88, 0, 2)),
         &offer,
-        found,
+        found.ok_or(crate::play::join::Unavailable::NoCopy),
         &std::collections::BTreeSet::new(),
     ));
     app
@@ -401,7 +401,7 @@ fn joining_other_version(lang: Lang) -> App {
     app.choosing = Some(Choice::new(
         std::net::IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2)),
         &offer,
-        Some(mine),
+        Ok(mine),
         &off,
     ));
     app

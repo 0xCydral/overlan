@@ -195,14 +195,19 @@ pub(crate) fn clean_title(stem: &str) -> String {
 /// The local copy of a game a friend offers: same console and size, then
 /// the same fingerprint (blocking: it reads the candidates, and unpacks an
 /// archived one into `data` to look inside).
+///
+/// # Errors
+///
+/// None was found, but one that could be it cannot be unpacked.
 pub(crate) fn find_copy<'a>(
     games: &'a [Game],
     console: Option<Console>,
     size: u64,
     fingerprint: &str,
     data: &Path,
-) -> Option<&'a Game> {
-    games
+) -> std::io::Result<Option<&'a Game>> {
+    let mut failed = None;
+    let found = games
         .iter()
         .filter(|g| g.size == size && console.is_none_or(|c| c == g.console))
         .find(|g| {
@@ -211,11 +216,16 @@ pub(crate) fn find_copy<'a>(
                 Some(inside) => archive::unpack(data, &g.path, inside)
                     .map_err(|error| {
                         tracing::warn!(%error, archive = %g.path.display(), "cannot unpack to compare");
+                        failed = Some(error);
                     })
                     .ok(),
             };
             file.is_some_and(|file| overlan_lobby::fingerprint(&file).is_ok_and(|f| f == fingerprint))
-        })
+        });
+    match failed {
+        Some(error) if found.is_none() => Err(error),
+        _ => Ok(found),
+    }
 }
 
 #[cfg(test)]
@@ -283,11 +293,25 @@ mod tests {
 
         let print = overlan_lobby::fingerprint(&root.join("Emerald.gba"))?;
         assert_eq!(
-            find_copy(&games, Some(Console::Gba), 7, &print, &root).map(|g| g.title.as_str()),
+            find_copy(&games, Some(Console::Gba), 7, &print, &root)?.map(|g| g.title.as_str()),
             Some("Emerald")
         );
-        assert!(find_copy(&games, Some(Console::Gba), 8, &print, &root).is_none());
-        assert!(find_copy(&games, Some(Console::Snes), 7, &print, &root).is_none());
+        assert!(find_copy(&games, Some(Console::Gba), 8, &print, &root)?.is_none());
+        assert!(find_copy(&games, Some(Console::Snes), 7, &print, &root)?.is_none());
+        // A copy that cannot be looked at is not "you do not have it".
+        let broken = Game {
+            path: root.join("Broken.zip"),
+            archive: Some(archive::Inside {
+                console: Console::Snes,
+                entry: "Kart.sfc".into(),
+                size: 7,
+            }),
+            console: Console::Snes,
+            size: 7,
+            ..games[0].clone()
+        };
+        fs::write(&broken.path, b"not a zip")?;
+        assert!(find_copy(&[broken], Some(Console::Snes), 7, &print, &root).is_err());
         fs::remove_dir_all(&root)
     }
 }

@@ -193,6 +193,7 @@ fn why_off(lang: Lang, why: Unavailable, game: &str) -> String {
         Unavailable::NoCopy => lang.tf(Key::JoinNoCopy, &[("game", game)]),
         Unavailable::FriendOld => lang.t(Key::JoinFriendOld).to_owned(),
         Unavailable::EachPc => lang.t(Key::JoinEachPc).to_owned(),
+        Unavailable::Unpack => lang.tf(Key::ProblemUnpackTitle, &[("game", game)]),
     }
 }
 

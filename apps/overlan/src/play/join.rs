@@ -26,6 +26,8 @@ pub(crate) enum Unavailable {
     FriendOld,
     /// The console plays on each PC, with no screen to watch.
     EachPc,
+    /// The copy may be in an archive that cannot be unpacked.
+    Unpack,
 }
 
 /// How a copy of one's own plays.
@@ -76,12 +78,12 @@ pub(crate) struct Choice {
 
 impl Choice {
     /// The ways to join the room that made `offer`; `found` is the local copy
-    /// of its game, when there is one (see [`find_local_copy`]), and
+    /// of its game, or why there is none (see [`find_local_copy`]), and
     /// `disabled` the DLCs the user switched off.
     pub(crate) fn new(
         address: IpAddr,
         offer: &Offer,
-        found: Option<Game>,
+        found: Result<Game, Unavailable>,
         disabled: &BTreeSet<String>,
     ) -> Self {
         let console = offer.console.as_deref().and_then(Console::from_id);
@@ -108,12 +110,12 @@ impl Choice {
             helper: offer.mode != Mode::Share,
             copy: copy.map(|(kind, found)| {
                 let mismatch = offer.content.as_ref().and_then(|theirs| {
-                    let mine = found.as_ref()?.extras.as_ref()?.content(disabled);
+                    let mine = found.as_ref().ok()?.extras.as_ref()?.content(disabled);
                     Mismatch::between(theirs, &mine)
                 });
                 CopyWay {
                     kind,
-                    game: found.ok_or(Unavailable::NoCopy),
+                    game: found,
                     mismatch,
                 }
             }),
@@ -149,18 +151,22 @@ impl Choice {
 /// game, whose room names it without a fingerprint, the same size (and, when
 /// several have it, the same file name); for the rest, the same bytes
 /// (blocking: it reads the candidates).
-pub(crate) fn find_local_copy(offer: &Offer, games: &[Game], data: &Path) -> Option<Game> {
+pub(crate) fn find_local_copy(offer: &Offer, games: &[Game], data: &Path) -> Result<Game, Unavailable> {
     let console = offer.console.as_deref().and_then(Console::from_id);
     if offer.mode == Mode::Share {
         return (console == Some(Console::Switch))
             .then(|| switch_copy(games, &offer.game, offer.size))
             .flatten()
-            .cloned();
+            .cloned()
+            .ok_or(Unavailable::NoCopy);
     }
     if !offer.mode.needs_game() {
-        return None;
+        return Err(Unavailable::NoCopy);
     }
-    library::find_copy(games, console, offer.size, &offer.game, data).cloned()
+    match library::find_copy(games, console, offer.size, &offer.game, data) {
+        Ok(found) => found.cloned().ok_or(Unavailable::NoCopy),
+        Err(_) => Err(Unavailable::Unpack),
+    }
 }
 
 /// The Switch game a shared room names (`<file name>:<size>`): the library's
@@ -215,7 +221,7 @@ mod tests {
     }
 
     fn choice(offer: &Offer, found: Option<Game>) -> Choice {
-        Choice::new(ADDRESS, offer, found, &BTreeSet::new())
+        Choice::new(ADDRESS, offer, found.ok_or(Unavailable::NoCopy), &BTreeSet::new())
     }
 
     fn game(console: Console, file: &str, size: u64) -> Game {
@@ -350,7 +356,7 @@ mod tests {
 
         // A DLC switched off: told, but the copy still finds the host.
         let off = BTreeSet::from([addon_key(0x0100_1520_0002_3002)]);
-        let without_wave = Choice::new(ADDRESS, &offer, Some(mine.clone()), &off);
+        let without_wave = Choice::new(ADDRESS, &offer, Ok(mine.clone()), &off);
         let mismatch = without_wave
             .copy
             .as_ref()
@@ -408,8 +414,11 @@ mod tests {
         let mut share = offer(Mode::Share, "switch", false);
         share.game = "Kart.nsp:4".into();
         let found = find_local_copy(&share, &games, Path::new("data"));
-        assert_eq!(found.map(|g| g.console), Some(Console::Switch));
+        assert_eq!(found.map(|g| g.console), Ok(Console::Switch));
         share.console = Some("n64".into());
-        assert_eq!(find_local_copy(&share, &games, Path::new("data")), None);
+        assert_eq!(
+            find_local_copy(&share, &games, Path::new("data")),
+            Err(Unavailable::NoCopy)
+        );
     }
 }
