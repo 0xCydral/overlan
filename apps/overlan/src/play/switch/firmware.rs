@@ -120,7 +120,14 @@ fn version_in(name: &str) -> Option<String> {
 }
 
 /// Checks the firmware in `source` against `keys` and installs it (blocking).
-pub(crate) fn install(root: &Path, source: &Path, keys: &Keys) -> Result<Firmware, FirmwareError> {
+/// Unless `older` allows it, one made for an older generation than the one in
+/// place leaves that one there (and returns it).
+pub(crate) fn install(
+    root: &Path,
+    source: &Path,
+    keys: &Keys,
+    older: bool,
+) -> Result<Firmware, FirmwareError> {
     let header_key = keys.header_key().ok_or(FirmwareError::WrongKeys)?;
     let have = keys.newest().unwrap_or(0);
     let size = fs::metadata(source)
@@ -159,8 +166,10 @@ pub(crate) fn install(root: &Path, source: &Path, keys: &Keys) -> Result<Firmwar
         source: name,
         size,
     };
-    if installed(root).is_some_and(|current| current == firmware) {
-        return Ok(firmware);
+    if let Some(current) = installed(root)
+        && (current == firmware || (!older && current.generation > firmware.generation))
+    {
+        return Ok(current);
     }
     let contents = contents(root);
     let staging = contents.join("temp");
@@ -256,7 +265,7 @@ mod tests {
         firmware_zip(&newer, 0x16)?;
         assert!(is_firmware(&newer));
         assert_eq!(
-            install(&root, &newer, &keys),
+            install(&root, &newer, &keys, true),
             Err(FirmwareError::KeysTooOld {
                 needed: 0x16,
                 have: 0x13
@@ -266,7 +275,7 @@ mod tests {
 
         let fitting = dir.join("Firmware 19.0.1.zip");
         firmware_zip(&fitting, 0x12)?;
-        let firmware = install(&root, &fitting, &keys);
+        let firmware = install(&root, &fitting, &keys, true);
         assert_eq!(
             firmware.as_ref().ok().and_then(|f| f.version.as_deref()),
             Some("19.0.1")
@@ -279,7 +288,10 @@ mod tests {
         assert!(copied.is_file());
 
         let other = Keys::parse(SAMPLE);
-        assert_eq!(install(&root, &fitting, &other), Err(FirmwareError::WrongKeys));
+        assert_eq!(
+            install(&root, &fitting, &other, true),
+            Err(FirmwareError::WrongKeys)
+        );
         fs::remove_dir_all(&dir)
     }
 }

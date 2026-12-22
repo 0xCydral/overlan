@@ -84,6 +84,12 @@ pub(crate) fn load(root: &Path) -> Option<Keys> {
     keys.usable().then_some(keys)
 }
 
+/// The newest key generation of the keys file at `path`, if it is usable.
+pub(crate) fn newest_in(path: &Path) -> Option<u8> {
+    let keys = Keys::parse(&read_limited(path)?);
+    keys.newest().filter(|_| keys.usable())
+}
+
 /// The title keys in place (`rights id = encrypted title key`), if any.
 pub(crate) fn load_titles(root: &Path) -> Keys {
     read_limited(&dir(root).join("title.keys"))

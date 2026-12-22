@@ -530,7 +530,10 @@ last says the unpacking finished).
 `title.keys`) and its system software (the firmware, a `.zip` of NCAs),
 both dumped from the user's own Switch. "Set up Switch" (game page,
 Settings > Consoles) looks for them in the games folder and asks with a
-file dialog only for what it does not find. Before installing anything it
+file dialog only for what it does not find. Of several `prod.keys` there it
+takes the one that opens the newest files, and what it finds there never
+replaces newer keys or firmware already in place (a file the user picks or
+drops always does). Before installing anything it
 reads every firmware NCA header (AES-XTS, the `header_key`) and refuses a
 firmware that needs a newer key generation than the keys have, saying
 which: Ryubing itself would only fail later with "Unable to decrypt NCA
