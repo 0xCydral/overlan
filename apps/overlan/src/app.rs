@@ -791,11 +791,6 @@ impl App {
                 self.set_language(lang);
                 Task::none()
             }
-            Action::SetAdvanced(on) => {
-                self.prefs.advanced = on;
-                self.save_prefs();
-                Task::none()
-            }
             Action::Play(requests) => {
                 let tasks: Vec<_> = requests.into_iter().map(|r| self.play_request(r)).collect();
                 Task::batch(tasks)
@@ -1163,7 +1158,6 @@ impl App {
         Ctx {
             lang: self.lang,
             seconds: self.clock.seconds(),
-            advanced: self.prefs.advanced,
             pending: &self.pending,
             window: self.window,
         }

@@ -290,8 +290,6 @@ catalog! {
     TheirApp => ("Their version", "Su versi\u{f3}n"),
     AppOlderTip => ("The version of Overlan they run.\n+ **Green**: the same as yours.\n! **Amber**: a different one; games together need the same version.\n> Overlan updates itself; it is enough to keep it open.", "La versi\u{f3}n de Overlan que usa.\n+ **Verde**: la misma que la tuya.\n! **\u{c1}mbar**: otra distinta; para jugar juntos hace falta la misma.\n> Overlan se actualiza solo; basta con tenerlo abierto."),
     Seconds => ("{n} s", "{n} s"),
-    AdvancedTitle => ("Show technical details", "Mostrar detalles t\u{e9}cnicos"),
-    AdvancedText => ("Adds loss, ping variation, route scores and addresses to the member details, to diagnose problems.", "A\u{f1}ade p\u{e9}rdida, variaci\u{f3}n del ping, puntajes de las rutas y direcciones a los detalles de cada miembro, para diagnosticar problemas."),
     DiagnosticsSection => ("Diagnostics", "Diagn\u{f3}stico"),
     DiagnosticsText => ("A plain-text summary of this device, the server and every path. Paste it when something goes wrong.", "Un resumen en texto de este equipo, el servidor y cada camino. P\u{e9}galo cuando algo falle."),
     DiagnosticsCopy => ("Copy report", "Copiar informe"),

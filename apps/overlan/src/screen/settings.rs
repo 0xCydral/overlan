@@ -145,7 +145,6 @@ pub(crate) enum Msg {
     CheckUpdates,
     Channel(UpdateChannel),
     InstallUpdate(RequestKind),
-    Advanced(bool),
     CopyReport,
     ChooseFolder,
     Component(Console, bool),
@@ -243,7 +242,6 @@ impl State {
                 .and_then(Snapshot::install_request)
                 .filter(|current| *current == request)
                 .map(|current| Action::Send(current, Purpose::ApplyUpdate)),
-            Msg::Advanced(on) => Some(Action::SetAdvanced(on)),
             Msg::CopyReport => snapshot.map(|s| Action::Copy(crate::report::build(s, APP_VERSION))),
             Msg::ChooseFolder => Some(Action::Play(vec![Request::PickFolder])),
             Msg::Component(console, true) => Some(Action::Play(vec![Request::Install(console)])),
@@ -682,20 +680,13 @@ fn general_page<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let languages: Vec<LangChoice> = Lang::ALL.into_iter().map(LangChoice).collect();
     page_blocks(vec![
         section_head(lang.t(Key::SettingsGeneral), lang.t(Key::SettingsGeneralText)),
-        overlan_ui::widget::property::settings_group(vec![
-            setting(
-                lang.t(Key::LanguageLabel),
-                lang.t(Key::LanguageHelp),
-                select(languages, Some(LangChoice(lang)), |choice: LangChoice| {
-                    Msg::Language(choice.0)
-                }),
-            ),
-            setting(
-                lang.t(Key::AdvancedTitle),
-                lang.t(Key::AdvancedText),
-                toggle(ctx.advanced, Msg::Advanced),
-            ),
-        ]),
+        overlan_ui::widget::property::settings_group(vec![setting(
+            lang.t(Key::LanguageLabel),
+            lang.t(Key::LanguageHelp),
+            select(languages, Some(LangChoice(lang)), |choice: LangChoice| {
+                Msg::Language(choice.0)
+            }),
+        )]),
     ])
 }
 

@@ -42,8 +42,6 @@ pub(crate) struct Ctx<'a> {
     pub(crate) lang: Lang,
     /// Animation time in seconds, see [`overlan_ui::anim`].
     pub(crate) seconds: f32,
-    /// Show the advanced connection details.
-    pub(crate) advanced: bool,
     /// Requests in flight.
     pub(crate) pending: &'a Tracker<Purpose>,
     /// The size of the window.

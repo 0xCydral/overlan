@@ -529,10 +529,12 @@ fn scenes() -> Vec<Scene> {
             app.members.select(Some(10));
             app
         }),
-        scene("members-detail-advanced", || {
-            let mut app = main_app(Lang::Es, 7);
-            app.prefs.advanced = true;
-            app.members.select(Some(10));
+        scene("members-empty-offline", || {
+            let mut app = main_app(Lang::Es, 0);
+            if let Some(s) = &mut app.snapshot {
+                s.status = Status::Disconnected;
+                s.transport = None;
+            }
             app
         }),
         scene("members-detail-forced-path", || {
