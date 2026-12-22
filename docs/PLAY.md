@@ -246,7 +246,8 @@ Mbit/s above) times the host's quality: High 1.8x, Medium 1x, Low 0.5x and
 30 pictures a second, or Automatic, which backs off 25% when a viewer
 loses a picture (repairs not counted), when its smoothed packet loss
 passes 8% or when its packets queue up more than 40 ms twice in a row, and
-climbs 15% after 10 s without loss (0.4x to 1.8x). Viewers report loss and
+climbs 15% after 10 s of calm (0.4x to 1.8x; smoothed loss under 2% and a
+single late report are calm, a queue of 15 ms in two reports within 750 ms is not). Viewers report loss and
 queueing (from the host's send stamps) every 500 ms.
 **Repairing a loss without a key frame.** Hosts and viewers that announce the
 recover capability (hello caps bit 2; v0.14.x ones ignore it, and a host

@@ -24,6 +24,9 @@ const SIGN_OF_QUEUE_MS: u16 = 30;
 /// Loss (per thousand) and queueing that together mean a full connection.
 const FULL_LOSS: u16 = 20;
 const FULL_QUEUE_MS: u16 = 20;
+/// Queueing (ms) in two reports in a row that is not a calm connection (once
+/// is jitter).
+const UNSETTLED_QUEUE_MS: u16 = 15;
 /// Pictures given up on within [`TROUBLE_WINDOW`] that mean the same.
 const TROUBLES: usize = 4;
 const TROUBLE_WINDOW: Duration = Duration::from_secs(10);
@@ -45,6 +48,8 @@ pub(crate) struct Health {
     /// Loss per thousand, smoothed.
     loss_average: f64,
     queued_reports: u32,
+    /// The last report showed [`UNSETTLED_QUEUE_MS`].
+    late: bool,
     /// The last time a report showed a full connection.
     last_full: Option<Instant>,
     /// The last time a report showed pictures queuing up on the way (a link
@@ -61,6 +66,7 @@ impl Health {
         Self {
             loss_average: 0.0,
             queued_reports: 0,
+            late: false,
             last_full: None,
             last_queued: None,
             last_unsettled: now,
@@ -83,7 +89,10 @@ impl Health {
         if queued_ms >= SIGN_OF_QUEUE_MS {
             self.last_queued = Some(now);
         }
-        if self.loss_average >= 10.0 || queued_ms >= 15 {
+        let late = queued_ms >= UNSETTLED_QUEUE_MS;
+        let stays_late = late && self.late;
+        self.late = late;
+        if self.loss_average >= f64::from(FULL_LOSS) || stays_late {
             self.last_unsettled = now;
         }
     }

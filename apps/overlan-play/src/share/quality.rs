@@ -59,6 +59,11 @@ const CONGESTION_HOLD: Duration = Duration::from_secs(3);
 /// dropping what does not fit.
 const FULL_LOSS: u16 = 20;
 const FULL_QUEUE_MS: u16 = 20;
+/// Queueing that holds the bitrate where it is, when a second report shows it
+/// this soon after the first (a viewer reports every half second; one late
+/// report by itself is jitter).
+const LATE_QUEUE_MS: u16 = 15;
+const LATE_AGAIN: Duration = Duration::from_millis(750);
 
 /// About how many data fragments share one parity fragment, for the loss a
 /// viewer reports (per thousand): more loss, more parity.
@@ -84,6 +89,8 @@ pub(crate) struct Rate {
     loss_average: f64,
     /// Reports in a row that saw pictures queue up.
     queued_reports: u32,
+    /// When a report last showed [`LATE_QUEUE_MS`].
+    last_late: Option<Instant>,
     /// Until when the connection counts as full.
     congested_until: Option<Instant>,
 }
@@ -97,6 +104,7 @@ impl Rate {
             last_change: Instant::now(),
             loss_average: 0.0,
             queued_reports: 0,
+            last_late: None,
             congested_until: None,
         }
     }
@@ -135,9 +143,18 @@ impl Rate {
         if dropping || queued_ms >= CONGESTED_QUEUE_MS {
             self.congested_until = Some(now + CONGESTION_HOLD);
         }
+        // By time and not in a row: the reports of several viewers mix here.
+        let late = queued_ms >= LATE_QUEUE_MS;
+        let stays_late = late
+            && self
+                .last_late
+                .is_some_and(|t| now.duration_since(t) <= LATE_AGAIN);
+        if late {
+            self.last_late = Some(now);
+        }
         if dropping || self.loss_average >= CONGESTED_LOSS || self.queued_reports >= 2 {
             self.loss(now);
-        } else if self.loss_average >= 10.0 || queued_ms >= 15 {
+        } else if self.loss_average >= f64::from(FULL_LOSS) || stays_late {
             // Not calm: no climbing for now.
             self.last_change = now;
         }
@@ -213,9 +230,37 @@ mod tests {
         // Some loss keeps it from climbing back.
         let later = start + CALM + Duration::from_secs(1);
         rate.report(60, 0, later);
+        rate.report(60, 0, later);
         assert!(rate.scale(later) < 0.8);
         assert!(parity_group(0) > parity_group(20));
         assert!(parity_group(20) > parity_group(200));
+    }
+
+    /// The scale after two minutes of `reports` (loss, queue; one for each
+    /// viewer) every half second, on a rate that had dropped to its lowest.
+    fn after_two_minutes<const N: usize>(reports: impl Fn(u64) -> [(u16, u16); N]) -> f64 {
+        let start = Instant::now();
+        let mut rate = Rate::new(Quality::Auto);
+        rate.auto = AUTO_RANGE.0;
+        for half in 0..240 {
+            let now = start + Duration::from_millis(500 * half);
+            for (loss, queued) in reports(half) {
+                rate.report(loss, queued, now);
+            }
+            rate.scale(now);
+        }
+        rate.current()
+    }
+
+    #[test]
+    fn a_jittery_or_slightly_lossy_link_still_climbs_back() {
+        let jittery = after_two_minutes(|half| [(0, if half % 18 == 0 { 16 } else { 5 })]);
+        assert!(jittery > 0.8, "one late report in nine seconds: {jittery}");
+        let lossy = after_two_minutes(|_| [(12, 5)]);
+        assert!(lossy > 0.8, "steady 1.2% loss: {lossy}");
+        // A queue that stays holds it, also when another viewer has none.
+        let queue = after_two_minutes(|_| [(0, 20), (0, 0)]);
+        assert!(queue < 0.5, "a lasting queue: {queue}");
     }
 
     #[test]
