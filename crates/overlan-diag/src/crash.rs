@@ -31,6 +31,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW,
 };
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, SetEvent, WaitForSingleObject,
 };
@@ -283,7 +284,75 @@ fn minidump(exception: *mut EXCEPTION_POINTERS) -> Option<Vec<u8>> {
     drop(file);
     let bytes = (written != 0).then(|| std::fs::read(&path).ok()).flatten();
     let _ = std::fs::remove_file(&path);
-    bytes
+    bytes.and_then(|mut dump| keep_only_pointers(&mut dump).then_some(dump))
+}
+
+/// `MINIDUMP_THREAD` has the stack's descriptor at this offset, and is this long.
+const THREAD_STACK: usize = 24;
+const THREAD_LEN: usize = 48;
+/// `ThreadListStream`.
+const THREAD_LIST: u32 = 3;
+
+/// Zeroes what the stacks of `dump` hold but pointers (a stack trace needs
+/// nothing else). `MiniDumpFilterMemory` is meant to do this, but Windows
+/// leaves strings it finds there: a local path holds the user's name. False
+/// for a dump that cannot be understood: it is not sent.
+fn keep_only_pointers(dump: &mut [u8]) -> bool {
+    let number = |dump: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(dump.get(at..at + 4)?.try_into().ok()?))
+    };
+    let stacks = || -> Option<Vec<(usize, usize)>> {
+        let streams = usize::try_from(number(dump, 8)?).ok()?;
+        let directory = usize::try_from(number(dump, 12)?).ok()?;
+        let mut stacks = Vec::new();
+        for stream in (0..streams).map(|n| directory + n * 12) {
+            if number(dump, stream)? != THREAD_LIST {
+                continue;
+            }
+            let list = usize::try_from(number(dump, stream + 8)?).ok()?;
+            for thread in 0..usize::try_from(number(dump, list)?).ok()? {
+                let stack = list + 4 + thread * THREAD_LEN + THREAD_STACK;
+                let size = usize::try_from(number(dump, stack + 8)?).ok()?;
+                let at = usize::try_from(number(dump, stack + 12)?).ok()?;
+                stacks.push((at, size));
+            }
+        }
+        Some(stacks)
+    };
+    let Some(stacks) = stacks() else {
+        return false;
+    };
+    for (at, size) in stacks {
+        let Some(stack) = dump.get_mut(at..).and_then(|rest| rest.get_mut(..size)) else {
+            continue;
+        };
+        for word in stack.as_chunks_mut::<8>().0 {
+            if !is_pointer(u64::from_le_bytes(*word)) {
+                *word = [0; 8];
+            }
+        }
+    }
+    true
+}
+
+/// Whether `value` points into memory of this process.
+fn is_pointer(value: u64) -> bool {
+    let Ok(address) = usize::try_from(value).map(|a| a as *const std::ffi::c_void) else {
+        return false;
+    };
+    if !(0x1_0000..=0x7FFF_FFFF_FFFF).contains(&value) {
+        return false;
+    }
+    // SAFETY: only asks about an address; the structure is ours.
+    unsafe {
+        let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(
+            address,
+            &raw mut region,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        ) != 0
+            && region.State == MEM_COMMIT
+    }
 }
 
 #[cfg(test)]
