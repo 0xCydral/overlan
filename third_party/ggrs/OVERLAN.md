@@ -39,3 +39,14 @@ another PC) asks GGRS to rewind to the frame after the player's last input.
 With `with_never_rewind(true)` the session never does: Overlan Play's DS link
 decides itself from which frame a dropped player's buttons are neutral
 (`apps/overlan-play/src/session/rollback/drops.rs`), the same on every PC.
+
+# Fifth change: only the handshake counts while synchronizing
+
+`UdpProtocol::handle_message` ignores everything but sync requests and replies
+until the handshake ends. A session that starts again on the same socket (see
+the third change) still gets what the other players' earlier session sends, and
+the magic number that tells the two apart is only known once the handshake is
+over. An old input packet, say for frame 3000, was taken as the first one of the
+new game: the input queue filled the gap from frame 0, went over its 128 entries
+and failed an assert, which ended the game. A peer whose handshake ends first
+sends its inputs again until they are answered, so nothing is lost.

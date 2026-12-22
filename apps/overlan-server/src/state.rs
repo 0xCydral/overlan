@@ -21,6 +21,21 @@ use serde::{Deserialize, Serialize};
 /// Current state file format version.
 pub const STATE_VERSION: u32 = 1;
 
+/// Where a new overlay may live: the ranges members' PCs accept (see
+/// `overlan-sys`). Anywhere else it would hide real internet hosts.
+const PRIVATE_RANGES: [(Ipv4Addr, u8); 4] = [
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+];
+
+fn is_private(net: Ipv4Net) -> bool {
+    PRIVATE_RANGES.iter().any(|&(base, len)| {
+        net.prefix_len() >= len && Ipv4Net::new(base, len).is_some_and(|range| range.contains(net.network()))
+    })
+}
+
 /// A registered member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
@@ -120,6 +135,12 @@ impl State {
         }
         if !(8..=24).contains(&net.prefix_len()) {
             return Err(StateError::Invalid("prefix length must be between 8 and 24"));
+        }
+        // Only here: a network that already runs elsewhere must still load.
+        if !is_private(net) {
+            return Err(StateError::Invalid(
+                "the subnet must be private (inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10)",
+            ));
         }
         if endpoints.is_empty() || endpoints.len() > overlan_proto::limits::MAX_SERVER_ENDPOINTS {
             return Err(StateError::Invalid("endpoint count"));
@@ -371,6 +392,38 @@ mod tests {
         let net = Ipv4Net::new(Ipv4Addr::new(10, 88, 0, 0), 30).unwrap_or_else(|| unreachable!());
         let ep = vec!["198.51.100.1:443".parse().unwrap_or_else(|_| unreachable!())];
         assert!(State::create("x", net, ep, Token::generate().hash()).is_err());
+    }
+
+    #[test]
+    fn new_networks_only_use_private_addresses() {
+        let create = |addr: [u8; 4], prefix_len| {
+            let net = Ipv4Net::new(Ipv4Addr::from(addr), prefix_len).unwrap_or_else(|| unreachable!());
+            let ep = vec!["198.51.100.1:443".parse().unwrap_or_else(|_| unreachable!())];
+            State::create("x", net, ep, Token::generate().hash())
+        };
+        for (addr, prefix_len) in [
+            ([25, 0, 0, 0], 8),
+            ([172, 32, 0, 0], 16),
+            // Wider than the private range it starts in.
+            ([192, 168, 0, 0], 15),
+            ([172, 16, 0, 0], 11),
+            ([100, 64, 0, 0], 9),
+        ] {
+            assert!(create(addr, prefix_len).is_err(), "{addr:?}/{prefix_len}");
+        }
+        for (addr, prefix_len) in [
+            ([10, 0, 0, 0], 8),
+            ([172, 31, 0, 0], 16),
+            ([192, 168, 7, 0], 24),
+            ([100, 127, 0, 0], 16),
+        ] {
+            assert!(create(addr, prefix_len).is_ok(), "{addr:?}/{prefix_len}");
+        }
+        // A network that already runs on a public range still loads.
+        let mut old = fresh();
+        old.subnet = Ipv4Addr::new(25, 0, 0, 0);
+        old.prefix_len = 8;
+        assert!(old.validate().is_ok());
     }
 
     #[test]

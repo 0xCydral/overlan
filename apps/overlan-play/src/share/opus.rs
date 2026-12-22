@@ -169,6 +169,13 @@ impl Receiver {
         })
     }
 
+    /// Goes on from whatever datagram comes next, whatever its number.
+    pub(crate) fn restart(&mut self) {
+        self.next = None;
+        // The old state would only colour the new sound.
+        let _ = self.decoder.reset_state();
+    }
+
     /// Decodes a datagram: appends the sound (interleaved stereo at
     /// [`RATE`]) to `out`, including that of frames missing before it.
     pub(crate) fn receive(&mut self, seq: u32, frames: &[&[u8]], out: &mut Vec<i16>) -> Outcome {

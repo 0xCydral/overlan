@@ -12,13 +12,14 @@
 //!   complete, so a half-copied game never shows up in the library; a
 //!   cue sheet is written after its tracks.
 //! - Copying can be cancelled between two blocks of a file; what was not
-//!   finished is removed.
+//!   finished is removed (at the next copy, when the app was closed).
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use super::archive;
 use super::bios::{self, BiosError};
@@ -32,12 +33,12 @@ use super::switch::{self, Setup, SetupError};
 const MAX_DEPTH: usize = 8;
 /// The most files one drop looks at.
 const MAX_FILES: usize = 10_000;
-/// The longest cue sheet read.
-const MAX_CUE: u64 = 64 * 1024;
 /// The block copied between two looks at the cancel flag.
 const BLOCK: usize = 1024 * 1024;
 /// Added to a file's name while it is being copied.
 const PARTIAL: &str = ".overlan-part";
+/// A temporary file untouched for this long is no copy in progress.
+const STALE: Duration = Duration::from_secs(60);
 
 /// Why a dropped file was not added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,8 @@ pub(crate) enum Reason {
     NotAGame,
     /// A disc track (`.bin`) without the `.cue` sheet that lists it.
     LooseTrack,
+    /// A `.cue` sheet with a track that is not next to it.
+    MissingTrack,
     /// An archive with no game Overlan knows inside.
     ArchiveNoGame,
     /// A `title.keys` without the `prod.keys` it goes with.
@@ -205,13 +208,9 @@ fn walk(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
 
 /// The track files a cue sheet lists.
 pub(crate) fn cue_tracks(cue: &Path) -> Vec<PathBuf> {
-    let mut text = String::new();
-    if File::open(cue)
-        .and_then(|file| file.take(MAX_CUE).read_to_string(&mut text))
-        .is_err()
-    {
+    let Ok(text) = overlan_lobby::cue_text(cue) else {
         return Vec::new();
-    }
+    };
     let mut tracks: Vec<PathBuf> = Vec::new();
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix("FILE") else {
@@ -296,6 +295,12 @@ fn classify_one(file: &Path, sheets: &[(PathBuf, Vec<PathBuf>)]) -> Found {
         }
         return Found::Skipped(file.to_path_buf(), Reason::ArchiveNoGame);
     }
+    if ext == "cue" {
+        let tracks = cue_tracks(file);
+        if tracks.is_empty() || !tracks.iter().all(|track| track.is_file()) {
+            return Found::Skipped(file.to_path_buf(), Reason::MissingTrack);
+        }
+    }
     if let Some(console) = console_of(file) {
         let mut files = sheets
             .iter()
@@ -314,6 +319,24 @@ fn classify_one(file: &Path, sheets: &[(PathBuf, Vec<PathBuf>)]) -> Found {
         Reason::NotAGame
     };
     Found::Skipped(file.to_path_buf(), reason)
+}
+
+/// Removes what a copy left under its temporary name when the app was closed
+/// (or the PC turned off) before it ended.
+fn remove_stale(root: &Path) {
+    let mut files = Vec::new();
+    walk(root, 0, &mut files);
+    for path in files.iter().filter(|path| file_name(path).ends_with(PARTIAL)) {
+        let age = fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > STALE)
+            && let Err(error) = fs::remove_file(path)
+        {
+            tracing::warn!(%error, path = %path.display(), "cannot remove an unfinished copy");
+        }
+    }
 }
 
 /// The games already in the folder: file name (lowercase) and size.
@@ -579,6 +602,7 @@ pub(crate) fn run(
     progress: &mut dyn FnMut(&Progress),
 ) -> Report {
     let found = classify(&gather(dropped));
+    remove_stale(root);
     let known = existing(root);
     let plan = plan(found, root, &known, &|p: &Path| p.exists() || partial(p).exists());
     let mut report = Report {
@@ -826,6 +850,73 @@ mod tests {
             cue_tracks(&cue),
             vec![dir.join("Game (Track 1).bin"), dir.join("Track2.bin")]
         );
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn a_cue_in_an_old_encoding_keeps_its_tracks() -> io::Result<()> {
+        let dir = temp("latin");
+        fs::write(dir.join("Pok\u{e9}mon.bin"), b"disc")?;
+        let cue = dir.join("Pokemon.cue");
+        fs::write(&cue, b"FILE \"Pok\xE9mon.bin\" BINARY\n  TRACK 01 MODE2/2352\n")?;
+        assert_eq!(
+            classify(&gather(std::slice::from_ref(&dir))),
+            vec![Found::Game {
+                console: Console::Ps1,
+                files: vec![dir.join("Pok\u{e9}mon.bin"), cue]
+            }]
+        );
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn a_cue_without_its_tracks_is_left_out() -> io::Result<()> {
+        let dir = temp("trackless");
+        for text in [
+            "FILE \"Gone.bin\" BINARY\n",
+            "FILE \"Here.bin\" BINARY\nFILE \"Gone.bin\" BINARY\n",
+            "REM nothing\n",
+        ] {
+            fs::write(dir.join("Here.bin"), b"x")?;
+            let cue = dir.join("Disc.cue");
+            fs::write(&cue, text)?;
+            let found = classify(std::slice::from_ref(&cue));
+            assert!(
+                matches!(found.as_slice(), [Found::Skipped(path, _)] if *path == cue),
+                "{text}: {found:?}"
+            );
+        }
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn a_copy_cut_short_by_closing_the_app_is_cleaned_up() -> io::Result<()> {
+        let dir = temp("stale");
+        let snes = dir.join("games").join("SNES");
+        fs::create_dir_all(&snes)?;
+        fs::write(dir.join("Zelda.sfc"), b"zelda")?;
+        fs::write(dir.join("Kart.sfc"), b"kart")?;
+        let stale = partial(&snes.join("Zelda.sfc"));
+        fs::write(&stale, b"ze")?;
+        File::options()
+            .write(true)
+            .open(&stale)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))?;
+        // Another copy of the app may be writing this one now.
+        let busy = partial(&snes.join("Kart.sfc"));
+        fs::write(&busy, b"ka")?;
+        let report = run(
+            &[dir.join("Zelda.sfc"), dir.join("Kart.sfc")],
+            &dir.join("games"),
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(report.added.len(), 2);
+        assert!(!stale.exists());
+        assert_eq!(fs::read(snes.join("Zelda.sfc"))?, b"zelda");
+        assert!(busy.exists());
+        assert!(snes.join("Kart (2).sfc").exists());
         fs::remove_dir_all(&dir)
     }
 }

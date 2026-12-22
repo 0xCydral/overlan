@@ -5,6 +5,13 @@ on:
   push:
     tags: ["v*"]
 
+# Every action is pinned to a commit, with its tag beside it: a tag can be
+# moved to other code. For dtolnay/rust-toolchain take a commit of its master
+# branch; the ones on `stable` are deleted over time.
+
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # See apps/overlan-play/build.rs.
@@ -14,7 +21,7 @@ jobs:
   release-tag:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: The tag matches the workspace version
         shell: bash
         run: |
@@ -31,14 +38,16 @@ jobs:
     # The oldest supported runner keeps the glibc requirement low.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # third_party/mgba: Overlan Play's built-in GBAs.
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       - name: Dependencies
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev pkg-config nasm
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Builds from before nasm was required hold a plain-C OpenH264.
           prefix-key: v1-nasm
@@ -58,15 +67,15 @@ jobs:
           # The app's files sit in an overlan/ folder, so extracting into
           # /tmp never touches /tmp itself.
           tar -czf dist/tarball/overlan-linux-x86_64.tar.gz -C dist overlan
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: overlan-server-linux-x86_64
           path: dist/server
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: overlan-server-tarball
           path: dist/tarball/overlan-server-linux-x86_64.tar.gz
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: overlan-linux-tarball
           path: dist/tarball/overlan-linux-x86_64.tar.gz
@@ -76,9 +85,11 @@ jobs:
     needs: release-tag
     runs-on: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --release --locked -p overlan-server
       - name: Package
         run: |
@@ -86,7 +97,7 @@ jobs:
           cp target/release/overlan-server packaging/linux/overlan-server.sh packaging/linux/overlan-server.service dist/server/
           chmod +x dist/server/overlan-server.sh
           tar -czf dist/tarball/overlan-server-linux-aarch64.tar.gz -C dist/server .
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: overlan-server-tarball-aarch64
           path: dist/tarball/overlan-server-linux-aarch64.tar.gz
@@ -106,17 +117,19 @@ jobs:
       WINTUN_ZIP_SHA256: 07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51
       WINTUN_DLL_SHA256: E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # third_party/mgba: Overlan Play's built-in GBAs.
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       - name: nasm (OpenH264's fast paths)
         shell: pwsh
         run: |
-          choco install nasm -y --no-progress
+          choco install nasm --version 3.2.0 -y --no-progress
           Add-Content $env:GITHUB_PATH "C:\Program Files\NASM"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: v1-nasm
       - run: cargo build --release --locked -p overlan-service -p overlan -p overlan-play
@@ -148,18 +161,18 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/overlan-setup.exe dist/Overlan-Setup.exe
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: overlan-client-windows-x86_64
           path: |
             target/release/overlan.exe
             target/release/overlan-service.exe
             target/release/overlan-play.exe
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Overlan-Setup
           path: dist/Overlan-Setup.exe
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: overlan-symbols-windows-x86_64
           path: |

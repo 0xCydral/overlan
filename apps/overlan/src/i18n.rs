@@ -290,8 +290,6 @@ catalog! {
     TheirApp => ("Their version", "Su versi\u{f3}n"),
     AppOlderTip => ("The version of Overlan they run.\n+ **Green**: the same as yours.\n! **Amber**: a different one; games together need the same version.\n> Overlan updates itself; it is enough to keep it open.", "La versi\u{f3}n de Overlan que usa.\n+ **Verde**: la misma que la tuya.\n! **\u{c1}mbar**: otra distinta; para jugar juntos hace falta la misma.\n> Overlan se actualiza solo; basta con tenerlo abierto."),
     Seconds => ("{n} s", "{n} s"),
-    AdvancedTitle => ("Show technical details", "Mostrar detalles t\u{e9}cnicos"),
-    AdvancedText => ("Adds loss, ping variation, route scores and addresses to the member details, to diagnose problems.", "A\u{f1}ade p\u{e9}rdida, variaci\u{f3}n del ping, puntajes de las rutas y direcciones a los detalles de cada miembro, para diagnosticar problemas."),
     DiagnosticsSection => ("Diagnostics", "Diagn\u{f3}stico"),
     DiagnosticsText => ("A plain-text summary of this device, the server and every path. Paste it when something goes wrong.", "Un resumen en texto de este equipo, el servidor y cada camino. P\u{e9}galo cuando algo falle."),
     DiagnosticsCopy => ("Copy report", "Copiar informe"),
@@ -306,8 +304,8 @@ catalog! {
     ),
     EmptyOfflineTitle => ("You are offline", "Est\u{e1}s desconectado"),
     EmptyOfflineText => (
-        "Press the power button to join the network.",
-        "Pulsa el bot\u{f3}n de encendido para entrar a la red."
+        "Press Connect to join the network.",
+        "Pulsa Conectar para entrar a la red."
     ),
 
     // Hosting
@@ -420,6 +418,7 @@ catalog! {
     ImportTitlesAdded => ("Switch title.keys added.", "title.keys de Switch a\u{f1}adido."),
     ReasonNotAGame => ("not a game of a console Overlan plays", "no es un juego de una consola que Overlan juegue"),
     ReasonLooseTrack => ("a disc track: drop its .cue file with it", "es una pista de disco: arrastra tambi\u{e9}n su archivo .cue"),
+    ReasonMissingTrack => ("a track it lists is missing: drop its .bin files with it", "falta una pista de las que indica: arrastra tambi\u{e9}n sus archivos .bin"),
     ReasonArchiveNoGame => ("no game inside", "no tiene ning\u{fa}n juego dentro"),
     ReasonTitleKeysAlone => ("drop it together with prod.keys", "arr\u{e1}stralo junto con prod.keys"),
     ReasonUnreadable => ("could not be read", "no se pudo leer"),
@@ -537,8 +536,8 @@ catalog! {
         "Lo ven todos los miembros y aparece en las invitaciones nuevas."
     ),
     NetworkNameRule => (
-        "Between 1 and 32 characters.",
-        "Entre 1 y 32 caracteres."
+        "Up to 32 letters. Accents and emoji take more room.",
+        "Hasta 32 letras. Los acentos y los emoji ocupan m\u{e1}s."
     ),
     NetworkRenamed => ("Network renamed", "Red renombrada"),
     SettingsGeneral => ("General", "General"),
@@ -627,8 +626,8 @@ catalog! {
         "Este equipo todav\u{ed}a no forma parte de ninguna red."
     ),
     FailOffline => (
-        "You're not connected. Press the power button first.",
-        "No est\u{e1}s conectado. Pulsa antes el bot\u{f3}n de encendido."
+        "You're not connected. Open the menu with your network's name and choose Connect.",
+        "No est\u{e1}s conectado. Abre el men\u{fa} con el nombre de tu red y elige Conectar."
     ),
     FailForbidden => (
         "Only the network owner can do that.",
@@ -1159,5 +1158,14 @@ mod tests {
     fn language_is_stored_as_a_short_code() {
         let json = serde_json::to_string(&Lang::Es).unwrap_or_default();
         assert_eq!(json, r#""es""#);
+    }
+
+    #[test]
+    fn being_offline_names_the_menu_entry_that_connects() {
+        for lang in Lang::ALL {
+            for key in [Key::FailOffline, Key::EmptyOfflineText] {
+                assert!(lang.t(key).contains(lang.t(Key::PowerConnect)), "{}", lang.t(key));
+            }
+        }
     }
 }

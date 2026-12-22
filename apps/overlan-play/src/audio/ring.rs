@@ -32,7 +32,8 @@ pub(crate) struct Ring {
     skip: AtomicUsize,
     /// Samples to gather after running dry before playing again.
     refill: AtomicUsize,
-    /// Callbacks that found the queue short.
+    /// Callbacks in which the queue ran dry (the silence that follows, a pause
+    /// of the game for one, is not counted again).
     underruns: AtomicU64,
     /// Times the sound broke off (each one gap, however long).
     breaks: AtomicU64,
@@ -277,7 +278,7 @@ impl Player {
             };
             frame.copy_from_slice(&sound);
         }
-        if short || (self.phase == Phase::Starved && queued < frames) {
+        if short {
             ring.underruns.fetch_add(1, Ordering::Relaxed);
         }
         ring.read.store(read, Ordering::Release);
@@ -379,6 +380,18 @@ mod tests {
         ramp(&ring, 300, 0.3);
         player.render(&ring, &mut out);
         assert!(out[2 * 63] > 0.0, "playing again, fading in");
+    }
+
+    #[test]
+    fn a_pause_counts_as_one_break_however_long() {
+        let ring = Ring::new();
+        let mut player = Player::default();
+        ramp(&ring, 300, 0.5);
+        let mut out = vec![0.0; 2 * 256];
+        for _ in 0..102 {
+            player.render(&ring, &mut out);
+        }
+        assert_eq!(ring.take_trouble(), (1, 1));
     }
 
     #[test]

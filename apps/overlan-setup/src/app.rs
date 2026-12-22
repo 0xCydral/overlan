@@ -146,7 +146,7 @@ fn run_uninstall(ui: &Ui, cli: &Cli, layout: &Layout, payload: Option<&Payload>,
     }
     // Deleting the data cannot be undone: only on request, never by default.
     let purge = cli.purge || ui.confirm_default_no(ui.lang.confirm_purge(), false);
-    match uninstall::run(layout, payload, log, purge) {
+    let code = match uninstall::run(layout, payload, log, purge) {
         Ok(()) => {
             if !purge {
                 // After a purge the log directory is gone; do not recreate it.
@@ -161,7 +161,11 @@ fn run_uninstall(ui: &Ui, cli: &Cli, layout: &Layout, payload: Option<&Payload>,
             ui.error(&ui.lang.uninstall_failed(&reason, &log_path(layout)));
             EXIT_FAILED
         }
-    }
+    };
+    // A log line after a purge would create the data directory again.
+    let log = if purge { &Log::disabled() } else { log };
+    uninstall::remove_own_folder(layout, log);
+    code
 }
 
 fn log_path(layout: &Layout) -> PathBuf {

@@ -26,6 +26,8 @@ pub(crate) enum Unavailable {
     FriendOld,
     /// The console plays on each PC, with no screen to watch.
     EachPc,
+    /// The copy may be in an archive that cannot be unpacked.
+    Unpack,
 }
 
 /// How a copy of one's own plays.
@@ -76,12 +78,12 @@ pub(crate) struct Choice {
 
 impl Choice {
     /// The ways to join the room that made `offer`; `found` is the local copy
-    /// of its game, when there is one (see [`find_local_copy`]), and
+    /// of its game, or why there is none (see [`find_local_copy`]), and
     /// `disabled` the DLCs the user switched off.
     pub(crate) fn new(
         address: IpAddr,
         offer: &Offer,
-        found: Option<Game>,
+        found: Result<Game, Unavailable>,
         disabled: &BTreeSet<String>,
     ) -> Self {
         let console = offer.console.as_deref().and_then(Console::from_id);
@@ -108,28 +110,27 @@ impl Choice {
             helper: offer.mode != Mode::Share,
             copy: copy.map(|(kind, found)| {
                 let mismatch = offer.content.as_ref().and_then(|theirs| {
-                    let mine = found.as_ref()?.extras.as_ref()?.content(disabled);
+                    let mine = found.as_ref().ok()?.extras.as_ref()?.content(disabled);
                     Mismatch::between(theirs, &mine)
                 });
                 CopyWay {
                     kind,
-                    game: found.ok_or(Unavailable::NoCopy),
+                    game: found,
                     mismatch,
                 }
             }),
         }
     }
 
-    /// The way that suits best: the copy of one's own when there is one (the
-    /// game runs here, so it answers sooner), else the screen. A copy of
-    /// another version than the host's would not find the host's game: the
-    /// screen suits better then.
+    /// The way that suits best: the copy of one's own when it plays in the
+    /// friend's room (the game runs here, so it answers sooner), else the
+    /// screen. One's own Ryubing is not in the room: the friends only meet
+    /// once both enter the game's local wireless mode.
     pub(crate) fn recommended(&self) -> Option<Pick> {
-        let other_version = |copy: &CopyWay| copy.mismatch.as_ref().is_some_and(|m| m.versions.is_some());
         if self
             .copy
             .as_ref()
-            .is_some_and(|copy| copy.game.is_ok() && !(other_version(copy) && self.screen.is_ok()))
+            .is_some_and(|copy| copy.kind == CopyKind::Emulator && copy.game.is_ok())
         {
             Some(Pick::Copy)
         } else if self.screen.is_ok() {
@@ -148,19 +149,24 @@ impl Choice {
 /// Looks for the copy of the room's game in `games`: for a shared Switch
 /// game, whose room names it without a fingerprint, the same size (and, when
 /// several have it, the same file name); for the rest, the same bytes
-/// (blocking: it reads the candidates).
-pub(crate) fn find_local_copy(offer: &Offer, games: &[Game], data: &Path) -> Option<Game> {
+/// (blocking: it reads the candidates). [`Unavailable::Unpack`] when one that
+/// could be it is in an archive that cannot be unpacked.
+pub(crate) fn find_local_copy(offer: &Offer, games: &[Game], data: &Path) -> Result<Game, Unavailable> {
     let console = offer.console.as_deref().and_then(Console::from_id);
     if offer.mode == Mode::Share {
         return (console == Some(Console::Switch))
             .then(|| switch_copy(games, &offer.game, offer.size))
             .flatten()
-            .cloned();
+            .cloned()
+            .ok_or(Unavailable::NoCopy);
     }
     if !offer.mode.needs_game() {
-        return None;
+        return Err(Unavailable::NoCopy);
     }
-    library::find_copy(games, console, offer.size, &offer.game, data).cloned()
+    match library::find_copy(games, console, offer.size, &offer.game, data) {
+        Ok(found) => found.cloned().ok_or(Unavailable::NoCopy),
+        Err(_) => Err(Unavailable::Unpack),
+    }
 }
 
 /// The Switch game a shared room names (`<file name>:<size>`): the library's
@@ -215,7 +221,7 @@ mod tests {
     }
 
     fn choice(offer: &Offer, found: Option<Game>) -> Choice {
-        Choice::new(ADDRESS, offer, found, &BTreeSet::new())
+        Choice::new(ADDRESS, offer, found.ok_or(Unavailable::NoCopy), &BTreeSet::new())
     }
 
     fn game(console: Console, file: &str, size: u64) -> Game {
@@ -297,12 +303,14 @@ mod tests {
         );
         assert_eq!(without.recommended(), Some(Pick::Screen));
         let with = choice(&offer, Some(game(Console::Switch, "Kart.nsp", 4)));
-        assert_eq!(with.recommended(), Some(Pick::Copy));
+        // One's own Ryubing takes no seat in the room: friends would not see
+        // each other until both enter the game's local wireless mode.
+        assert_eq!(with.recommended(), Some(Pick::Screen));
         assert_eq!(with.copy.map(|c| c.kind), Some(CopyKind::Ryubing));
     }
 
     #[test]
-    fn a_switch_copy_of_another_version_is_told_and_the_screen_suggested() {
+    fn how_a_switch_copy_differs_is_told() {
         use overlan_lobby::{Addon, Content};
 
         use crate::play::switch::content::{Extras, Update, addon_key};
@@ -343,14 +351,13 @@ mod tests {
             ..Extras::default()
         });
 
-        // The same copy: nothing to tell, and the own copy suits best.
+        // The same copy: nothing to tell.
         let same = choice(&offer, Some(mine.clone()));
         assert_eq!(same.copy.as_ref().and_then(|c| c.mismatch.clone()), None);
-        assert_eq!(same.recommended(), Some(Pick::Copy));
 
         // A DLC switched off: told, but the copy still finds the host.
         let off = BTreeSet::from([addon_key(0x0100_1520_0002_3002)]);
-        let without_wave = Choice::new(ADDRESS, &offer, Some(mine.clone()), &off);
+        let without_wave = Choice::new(ADDRESS, &offer, Ok(mine.clone()), &off);
         let mismatch = without_wave
             .copy
             .as_ref()
@@ -358,9 +365,8 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(mismatch.missing, ["Wave 2"]);
         assert_eq!(mismatch.versions, None);
-        assert_eq!(without_wave.recommended(), Some(Pick::Copy));
 
-        // Another version: told, and the screen suggested.
+        // Another version: told.
         if let Some(extras) = &mut mine.extras {
             extras.updates.clear();
             extras.version_name = Some("1.0.0".into());
@@ -372,7 +378,6 @@ mod tests {
             .and_then(|c| c.mismatch.clone())
             .unwrap_or_default();
         assert_eq!(mismatch.versions, Some(("3.0.3".into(), "1.0.0".into())));
-        assert_eq!(older.recommended(), Some(Pick::Screen));
     }
 
     #[test]
@@ -408,8 +413,11 @@ mod tests {
         let mut share = offer(Mode::Share, "switch", false);
         share.game = "Kart.nsp:4".into();
         let found = find_local_copy(&share, &games, Path::new("data"));
-        assert_eq!(found.map(|g| g.console), Some(Console::Switch));
+        assert_eq!(found.map(|g| g.console), Ok(Console::Switch));
         share.console = Some("n64".into());
-        assert_eq!(find_local_copy(&share, &games, Path::new("data")), None);
+        assert_eq!(
+            find_local_copy(&share, &games, Path::new("data")),
+            Err(Unavailable::NoCopy)
+        );
     }
 }

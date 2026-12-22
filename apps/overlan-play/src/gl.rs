@@ -68,6 +68,8 @@ pub(crate) struct GlPresenter {
     /// The core draws with OpenGL's usual bottom-left origin.
     bottom_left: bool,
     readback: Vec<u8>,
+    /// The number (`Host::serial`) of the last picture read back.
+    read_back: Option<u64>,
     /// The overlay's own framebuffer, its size and the layer version in it.
     overlay: Option<(glow::Framebuffer, glow::Texture, (i32, i32), u64)>,
     /// The picture's texture grows with the pictures (a viewer's, or a core
@@ -184,6 +186,7 @@ impl GlPresenter {
                 size,
                 bottom_left: request.bottom_left_origin,
                 readback: Vec::new(),
+                read_back: None,
                 overlay: None,
                 grows: false,
                 filter: Filter::Original,
@@ -243,18 +246,17 @@ impl GlPresenter {
 
     /// Shows the core's last picture at `aspect`: the framebuffer, or the
     /// plain pixels in `frame` when the core handed over a software picture.
+    /// `serial` is the picture's number (`Host::serial`).
     pub(crate) fn present(
         &mut self,
         window: &Window,
         frame: &Frame,
+        serial: u64,
         surface: Option<&GpuPicture>,
         aspect: f32,
         layer: &Layer,
     ) -> Result<()> {
-        let software = !frame.pixels.is_empty();
-        if software {
-            self.upload(frame);
-        }
+        let software = plain_picture(frame, serial, self.read_back);
         let size = window.inner_size();
         let (out_w, out_h) = (
             i32::try_from(size.width).unwrap_or(0),
@@ -278,10 +280,17 @@ impl GlPresenter {
             let _ = surface;
             None::<(glow::Framebuffer, glow::Texture, (i32, i32))>
         };
+        if software && self.grows {
+            // Before the state is noted: this may delete the texture bound now.
+            self.grow(frame.width, frame.height);
+        }
+        let saved = Saved::capture(&self.gl);
+        if software {
+            self.upload(frame);
+        }
         let (src_w, src_h) = card.map_or_else(|| self.picture_size(frame), |(_, _, size)| size);
         let read_from = card.map_or(self.framebuffer, |(framebuffer, _, _)| framebuffer);
         let gl = &self.gl;
-        let saved = Saved::capture(gl);
         // SAFETY: the context is current; names are this module's own.
         unsafe {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
@@ -510,10 +519,7 @@ impl GlPresenter {
     }
 
     /// Puts a software picture (top row first) into the texture.
-    fn upload(&mut self, frame: &Frame) {
-        if self.grows {
-            self.grow(frame.width, frame.height);
-        }
+    fn upload(&self, frame: &Frame) {
         let (w, h) = self.picture_size(frame);
         let row = frame.width as usize;
         let (wu, hu) = (usize::try_from(w).unwrap_or(0), usize::try_from(h).unwrap_or(0));
@@ -572,8 +578,8 @@ impl GlPresenter {
 
     /// Copies the core's last picture into `frame.pixels` (`0x00RRGGBB`,
     /// top row first), for sharing the screen. A software picture is
-    /// already there.
-    pub(crate) fn read_back(&mut self, frame: &mut Frame) {
+    /// already there. `serial` is the picture's number (`Host::serial`).
+    pub(crate) fn read_back(&mut self, frame: &mut Frame, serial: u64) {
         if !frame.pixels.is_empty() {
             return;
         }
@@ -600,6 +606,7 @@ impl GlPresenter {
             );
         }
         saved.restore(gl);
+        self.read_back = Some(serial);
         frame.pixels.clear();
         frame.pixels.reserve(wu * hu);
         let rows = self.readback.chunks_exact(wu * 4);
@@ -781,6 +788,13 @@ fn core_versions(major: u32, minor: u32) -> Vec<(u8, u8)> {
     versions
 }
 
+/// Whether `frame` holds a picture the core drew in memory, to be uploaded:
+/// one that [`GlPresenter::read_back`] copied from the card (picture number
+/// `read_back`) is in the framebuffer already.
+fn plain_picture(frame: &Frame, serial: u64, read_back: Option<u64>) -> bool {
+    !frame.pixels.is_empty() && read_back != Some(serial)
+}
+
 /// The largest centered rectangle with `aspect` inside the window.
 fn fit(out_w: i32, out_h: i32, aspect: f32) -> (i32, i32, i32, i32) {
     let aspect = if aspect.is_finite() && aspect > 0.0 {
@@ -815,6 +829,20 @@ mod tests {
     fn the_picture_is_centred_with_its_aspect() {
         assert_eq!(fit(1920, 1080, 4.0 / 3.0), (240, 0, 1440, 1080));
         assert_eq!(fit(640, 960, 4.0 / 3.0), (0, 240, 640, 480));
+    }
+
+    #[test]
+    fn a_picture_read_back_for_sharing_is_not_uploaded_again() {
+        let empty = Frame::default();
+        let filled = Frame {
+            width: 1,
+            height: 1,
+            pixels: vec![0],
+        };
+        assert!(!plain_picture(&empty, 7, None), "drawn by the card");
+        assert!(plain_picture(&filled, 7, None), "drawn in memory");
+        assert!(!plain_picture(&filled, 7, Some(7)), "read back from the card");
+        assert!(plain_picture(&filled, 8, Some(7)), "a later one, drawn in memory");
     }
 
     #[test]

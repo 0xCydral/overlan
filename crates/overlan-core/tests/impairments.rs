@@ -7,6 +7,11 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use overlan_core::{Command, Preferences, TransportPreference};
+use overlan_crypto::{Initiator, PublicKey, StaticKey};
+use overlan_proto::datagram::write_handshake_init;
+use overlan_proto::handshake::PeerHello;
+use overlan_proto::{NodeId, SessionIndex};
 use support::{FlowReport, Impairment, NatKind, Net, Path, Site};
 
 /// A typical real-time game: 60 packets per second of 200 bytes.
@@ -523,4 +528,175 @@ fn relayed_traffic_over_the_tcp_fallback_survives_loss() {
         assert_eq!(r.received, r.sent, "TCP loses nothing");
     }
     assert_eq!(net.disconnects(1), 0);
+}
+
+/// Members 0 and 1 without a direct path: relay only.
+fn relayed_members(seed: u64) -> Net {
+    let mut net = two_members(seed);
+    net.link(Site::Host(0), Site::Host(1), Impairment::delay_ms(15).loss(1.0));
+    let settled = net.run_until(secs(30), |n| {
+        n.path(0, 1) == Some(Path::Relay) && n.path(1, 0) == Some(Path::Relay)
+    });
+    assert!(settled.is_some(), "no relay path");
+    net.run(secs(10));
+    net
+}
+
+#[test]
+fn a_tcp_connection_that_never_answers_does_not_stop_relayed_traffic() {
+    let mut net = relayed_members(30);
+    net.hosts[0].tcp_silent = true;
+    let (x, y) = game(&mut net, 0, 1, secs(30));
+    net.run(secs(5));
+    let now = net.now;
+    let prefs = Preferences {
+        transport: TransportPreference::Tcp,
+        ..Preferences::default()
+    };
+    net.hosts[0].engine.command(Command::SetPreferences(prefs), now);
+    net.pump(0);
+    net.run(secs(26));
+    for f in [x, y] {
+        let r = net.report(f);
+        show("silent TCP", &r);
+        assert!(r.max_gap < ms(500), "gap {:?}", r.max_gap);
+        assert_eq!(r.received, r.sent);
+    }
+    assert_eq!(net.disconnects(0), 0);
+}
+
+#[test]
+fn a_new_network_under_a_live_link_checks_the_nat_again() {
+    let mut net = two_members(31);
+    net.set_locals(0, vec![([192, 168, 1, 20], 5000).into()]);
+    net.run(secs(5));
+    assert_eq!(net.hosts[0].engine.nat_hard(), Some(false));
+    // From the cable to a phone hotspot: a strict NAT, another public
+    // address, and the server keeps answering.
+    net.hosts[0].nat.kind = NatKind::Hard;
+    net.change_ip(0, [198, 51, 100, 77]);
+    net.set_locals(0, vec![([172, 20, 10, 2], 5000).into()]);
+    net.run(secs(8));
+    assert_eq!(net.hosts[0].engine.nat_hard(), Some(true));
+    let seen = net.hosts[0].engine.server().reflexive.map(|a| a.ip());
+    assert_eq!(seen, Some([198, 51, 100, 77].into()), "old public address");
+    assert_eq!(net.disconnects(0), 0);
+}
+
+#[test]
+fn a_shortcut_outlives_a_long_server_outage() {
+    let mut net = Net::new(32);
+    net.join("Ana", NatKind::Hard, [198, 51, 100, 10]);
+    net.join("Ben", NatKind::Hard, [203, 0, 113, 20]);
+    net.join("Cleo", NatKind::Open, [203, 0, 113, 30]);
+    // Far from the server, both close to Cleo.
+    for host in 0..3 {
+        net.link(Site::Host(host), Site::Server, Impairment::delay_ms(80));
+    }
+    let via = Some(Path::Shortcut(net.node(2)));
+    let settled = net.run_until(secs(120), |n| n.path(0, 1) == via && n.path(1, 0) == via);
+    assert!(settled.is_some(), "never took the shortcut");
+    net.run(secs(15));
+    let (x, y) = game(&mut net, 0, 1, secs(400));
+    net.run(secs(5));
+    net.server_down(secs(400));
+    net.run(secs(396));
+    for f in [x, y] {
+        let r = net.report(f);
+        show("shortcut without server", &r);
+        assert!(r.max_outage < ms(1500), "outage {:?}", r.max_outage);
+        assert!(r.loss_pct() < 1.0, "lost {:.2}%", r.loss_pct());
+    }
+}
+
+/// A handshake of member `from` to member `to` stamped `stamp`, as sent or
+/// as captured on the wire.
+fn handshake(net: &Net, from: usize, to: usize, stamp: u64) -> Vec<u8> {
+    let key = StaticKey::from_bytes(&net.hosts[from].config.device_key).unwrap_or_else(|e| panic!("{e}"));
+    let node = NodeId(net.node(to));
+    let remote = net.hosts[from]
+        .engine
+        .peers()
+        .into_iter()
+        .find(|p| p.info.node_id == node)
+        .map_or_else(|| panic!("unknown member"), |p| PublicKey(p.info.public_key));
+    let hello = PeerHello {
+        node_id: NodeId(net.node(from)),
+        stamp,
+    };
+    let mut noise = Vec::new();
+    Initiator::start(&key, &remote, &hello.encode(), &mut noise).unwrap_or_else(|e| panic!("{e}"));
+    let mut datagram = Vec::new();
+    let index = SessionIndex::new(77).unwrap_or_else(|| unreachable!());
+    write_handshake_init(&mut datagram, index, &noise);
+    datagram
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn inject(net: &mut Net, to: usize, datagram: &[u8]) {
+    let now = net.now;
+    let from = ([198, 51, 100, 66], 6666).into();
+    net.hosts[to].engine.handle_udp(from, datagram, now);
+    net.pump(to);
+}
+
+#[test]
+fn a_member_whose_clock_was_set_back_is_reachable_again_quickly() {
+    for restarted in [0, 1] {
+        for relayed in [false, true] {
+            let mut net = if relayed {
+                relayed_members(33)
+            } else {
+                two_members(33)
+            };
+            let other = 1 - restarted;
+            // Its clock ran five hours ahead when it last shook hands...
+            let ahead = handshake(&net, restarted, other, unix_ms() + 5 * 3600 * 1000);
+            inject(&mut net, other, &ahead);
+            net.run(secs(1));
+            // ...and was right again when its service restarted.
+            net.restart_host(restarted);
+            net.run(secs(12));
+            let (x, y) = game(&mut net, 0, 1, secs(5));
+            net.run(secs(6));
+            for f in [x, y] {
+                let r = net.report(f);
+                show(&format!("clock set back, {restarted}, relayed {relayed}"), &r);
+                assert_eq!(r.received, r.sent);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_captured_handshake_never_becomes_the_session_of_a_waiting_member() {
+    let mut net = relayed_members(34);
+    // Ben is gone while Ana restarts and waits for him.
+    net.sleep(1, secs(20));
+    net.restart_host(0);
+    net.run(secs(12));
+    assert_eq!(net.path(0, 1), None);
+    // An attacker replays, oldest first, what Ben sent long ago.
+    for age in [30u64, 20, 10] {
+        let old = handshake(&net, 1, 0, unix_ms() - age * 60_000);
+        for _ in 0..2 {
+            inject(&mut net, 0, &old);
+            net.run(ms(500));
+            assert_eq!(net.path(0, 1), None, "a replay set up a session");
+        }
+    }
+    // Ben is back: the real handshake still works.
+    net.run(secs(16));
+    let (x, y) = game(&mut net, 0, 1, secs(5));
+    net.run(secs(6));
+    for f in [x, y] {
+        let r = net.report(f);
+        show("after replays", &r);
+        assert_eq!(r.received, r.sent);
+    }
 }

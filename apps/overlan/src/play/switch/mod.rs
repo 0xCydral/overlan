@@ -82,18 +82,26 @@ struct Found {
     firmware: Option<PathBuf>,
 }
 
+/// A file and when it was last changed.
+type Dated = (std::time::SystemTime, PathBuf);
+
 /// Looks for `prod.keys` and a firmware `.zip` in the games folder (and
-/// its sub-folders). With several firmwares, the newest file wins.
+/// its sub-folders). With several keys, those that open the newest files
+/// win; with several firmwares, the newest file.
 fn find(folder: &Path) -> Found {
-    let mut found = Found::default();
-    let mut firmwares: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    visit(folder, 0, &mut found, &mut firmwares);
-    firmwares.sort();
-    found.firmware = firmwares.pop().map(|(_, path)| path);
-    found
+    let (mut keys, mut firmwares) = (Vec::new(), Vec::new());
+    visit(folder, 0, &mut keys, &mut firmwares);
+    let latest = |files: Vec<Dated>| files.into_iter().max().map(|(_, path)| path);
+    Found {
+        keys: keys
+            .into_iter()
+            .max_by_key(|(modified, path)| (keys::newest_in(path), *modified))
+            .map(|(_, path)| path),
+        firmware: latest(firmwares),
+    }
 }
 
-fn visit(dir: &Path, depth: usize, found: &mut Found, firmwares: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+fn visit(dir: &Path, depth: usize, keys: &mut Vec<Dated>, firmwares: &mut Vec<Dated>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -103,17 +111,19 @@ fn visit(dir: &Path, depth: usize, found: &mut Found, firmwares: &mut Vec<(std::
         let name = entry.file_name().to_string_lossy().to_lowercase();
         if kind.is_dir() {
             if depth < MAX_DEPTH && !name.starts_with('.') {
-                visit(&path, depth + 1, found, firmwares);
+                visit(&path, depth + 1, keys, firmwares);
             }
-        } else if name == "prod.keys" {
-            found.keys.get_or_insert(path);
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if name == "prod.keys" {
+            keys.push((modified, path));
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
             && firmware::is_firmware(&path)
         {
-            let modified = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
             firmwares.push((modified, path));
         }
     }
@@ -138,7 +148,9 @@ pub(crate) enum SetupError {
 }
 
 /// Puts the keys and firmware in place (blocking): the files given, or
-/// else those found in the games folder, or else what is already there.
+/// else those found in the games folder, or else what is already there. The
+/// folder may still hold the files of an earlier set-up: those never replace
+/// newer ones, while a file given always counts.
 pub(crate) fn set_up(
     data: &Path,
     games: Option<&Path>,
@@ -146,7 +158,11 @@ pub(crate) fn set_up(
     firmware_file: Option<PathBuf>,
 ) -> Result<Setup, SetupError> {
     let root = root(data);
-    let found = games.map(find).unwrap_or_default();
+    let mut found = games.map(find).unwrap_or_default();
+    let in_place = keys::load(&root).and_then(|keys| keys.newest());
+    found
+        .keys
+        .take_if(|file| in_place.is_some() && keys::newest_in(file) < in_place);
     let keys = match keys_file.or(found.keys) {
         Some(file) => keys::import(&root, &file).map_err(SetupError::Keys)?,
         None => match keys::load(&root) {
@@ -154,9 +170,10 @@ pub(crate) fn set_up(
             None => return Ok(Setup::NeedKeys),
         },
     };
+    let given = firmware_file.is_some();
     match firmware_file.or(found.firmware) {
         Some(file) => {
-            firmware::install(&root, &file, &keys).map_err(SetupError::Firmware)?;
+            firmware::install(&root, &file, &keys, given).map_err(SetupError::Firmware)?;
         }
         None if firmware::installed(&root).is_none() => return Ok(Setup::NeedFirmware),
         None => {}
@@ -249,7 +266,7 @@ mod tests {
         }
         println!(
             "firmware: {:?}",
-            firmware::install(&root, &firmware_file, &keys).map(|f| f.generation)
+            firmware::install(&root, &firmware_file, &keys, true).map(|f| f.generation)
         );
         let titles = keys::load_titles(&root);
         let icon = icon::read(&game, &keys, &titles);
@@ -303,6 +320,59 @@ mod tests {
                 have: 0x13
             }))
         );
+        fs::remove_dir_all(&dir)
+    }
+
+    /// Test keys whose newest generation is `newest`.
+    fn keys_up_to(newest: &str) -> String {
+        test_keys().replace("application_13", &format!("application_{newest}"))
+    }
+
+    #[test]
+    fn setting_up_again_never_puts_older_files_back() -> std::io::Result<()> {
+        let dir = temp("older");
+        let games = dir.join("games");
+        let data = dir.join("data");
+        fs::create_dir_all(&games)?;
+        // The first set-up's files, still in the games folder.
+        fs::write(games.join("prod.keys"), keys_up_to("10"))?;
+        firmware_zip(&games.join("Firmware 17.0.0.zip"), 0x10)?;
+        assert!(matches!(
+            set_up(&data, Some(&games), None, None),
+            Ok(Setup::Done(_))
+        ));
+        // Newer ones, dropped on the window.
+        let dropped = dir.join("dropped");
+        fs::create_dir_all(&dropped)?;
+        fs::write(dropped.join("prod.keys"), keys_up_to("13"))?;
+        let firmware = dropped.join("Firmware 19.0.1.zip");
+        firmware_zip(&firmware, 0x12)?;
+        let newer = set_up(&data, None, Some(dropped.join("prod.keys")), Some(firmware));
+        assert!(matches!(newer, Ok(Setup::Done(_))));
+
+        let again = set_up(&data, Some(&games), None, None);
+        let Ok(Setup::Done(status)) = again else {
+            panic!("not set up: {again:?}");
+        };
+        assert_eq!(status.keys, Some(0x13));
+        assert_eq!(status.version(), Some("19.0.1"));
+        // The user's own pick is always taken.
+        let picked = set_up(&data, None, Some(games.join("prod.keys")), None);
+        assert!(picked.is_ok());
+        assert_eq!(super::status(&data).keys, Some(0x10));
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn the_newest_keys_in_the_games_folder_are_used() -> std::io::Result<()> {
+        let dir = temp("several");
+        for (folder, newest) in [("a", "10"), ("b", "13"), ("c", "11")] {
+            fs::create_dir_all(dir.join(folder))?;
+            fs::write(dir.join(folder).join("prod.keys"), keys_up_to(newest))?;
+        }
+        let data = dir.join("data");
+        assert_eq!(set_up(&data, Some(&dir), None, None), Ok(Setup::NeedFirmware));
+        assert_eq!(status(&data).keys, Some(0x13));
         fs::remove_dir_all(&dir)
     }
 }

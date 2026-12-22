@@ -32,7 +32,9 @@ game's number of players (`--players`, see "Players per game" below), every gues
 connection open, and the host's game shows who is in. The host presses
 Start (Enter) to begin, or the game begins by itself once the room is full.
 Nobody has run a frame until then, so every PC starts the same. A guest who
-leaves frees the seat; a host who leaves closes the room (guests are told).
+leaves frees the seat; a host who leaves closes the room (guests are told, with
+`End`). In a game that can go on from a state, a guest whose connection only
+drops takes a seat again by itself, as during the game, and sends its save again.
 
 Seat connections carry `overlan_lobby::Notice`s as JSON lines: `alive`
 (both ways, every 2 s; 10 s of silence means gone), `roster`, `save` (a
@@ -74,7 +76,10 @@ time into a lock-free queue, and the queue is held a margin above what the
 device pulls by bending the resampling rate by at most 0.5% (2.5% for a second
 after a pile-up). For a game on this PC the margin starts at 5 ms, grows by how
 late the sound was after every break and gives back 10% for every 8 s of clean
-sound. A shared game's sound (a viewer) is sized from the jitter of its stream
+sound. The sound follows the system's default output: when that becomes another
+device (a headset connects), or the device fails, or there was none when the game
+started, the output is opened again, with a new try every 2 s until one works.
+A shared game's sound (a viewer) is sized from the jitter of its stream
 instead (`audio/jitter.rs`): each block is compared with the clock (`late =
 arrival - first arrival - sound before it`), the least lateness of the last 6 s
 is the on-time reference, and the queue is built on the 99.9th percentile of
@@ -129,13 +134,19 @@ that pass play rollback without desyncs.
 When a peer stops answering, GGRS is given a long disconnect timeout (150 s)
 instead of dropping it, so every PC stalls inside its prediction window and
 the overlay says "Waiting for Akira..." with a countdown. The host decides:
-Start (or two minutes without them) goes on without the player, whose seat
-then gets neutral input (a `Left` notice, as before); otherwise the game keeps
-waiting. A room in a game that can go on from a state keeps the leaver's seat
+Start (or two minutes without them) goes on without the player; otherwise the
+game keeps waiting. With two or more players left the host sends its state and
+everyone goes on from it, as when somebody comes back: the last buttons of the
+player who left may have reached each PC up to a different frame. With one left
+the player's seat gets neutral input. The game does not wait for a helper that
+ended (see "Friends who watch the host's screen"). A room in a game that can go on from a state keeps the leaver's seat
 for five minutes for the same player (see "A viewer's connection drops" for how players are told apart) and accepts joiners while it runs.
 
 When somebody comes back (the app joins again, or their own window retries
-every 2 s for 150 s after losing the game) the host saves a state, zlib
+every 2 s for 150 s after losing the game, and then says the host left; it
+says so earlier when the host sent `End`, when the room refuses the connection
+three times in a row, or when another game's room or a waiting room answers in
+its place) the host saves a state, zlib
 (fastest level) packs it on a thread of its own, and it travels in the seats'
 TCP connections as hex `state` notices of at most 128 KB of packed data after
 a `resume` notice (epoch, roster, controller of each player, frame, sizes).
@@ -143,7 +154,9 @@ TCP gives the reliability and order; the other seats get the pieces in the
 same connection the game is paused on, so nothing stalls longer than the
 transfer. Every PC (host included) loads the same bytes and starts a fresh
 GGRS session at frame 0 on the same UDP socket, with the new roster. A
-newcomer fills a free seat, so this also lets a friend arrive late. Rollback
+newcomer fills a free seat, so this also lets a friend arrive late. A newcomer
+whose game never answered twice in a row (the room is reached over TCP, the game
+over UDP) is turned away, so the others are not stopped again. Rollback
 games only; not in lockstep or linked-GBA games.
 
 Old versions would read a notice they do not know as a broken connection, so
@@ -165,10 +178,14 @@ The host's menu has a page that moves each player to another controller or
 to watching. In rollback the change is a `seats` notice with the frame it
 takes effect at (twice the slowest ping, plus 30 frames, ahead); every PC
 keeps the history of controller assignments (`Ports`), maps the inputs through
-it, and rewinds it with the game on a rollback. In screen share the host maps
+it, and rewinds it with the game on a rollback. Nothing moves while a player is
+still taking in a state. In screen share the host maps
 each viewer's pad to the port it was given (a viewer is only told, with
 `seats` at frame 0, if it announced `CAP_REJOIN`). A viewer that leaves has
-its seat and controller kept for five minutes for that player.
+its seat and controller kept for five minutes for that player. When it said
+goodbye (its window was closed), a friend who finds no other free seat may take
+that one, with the seat's own controller; a dropped connection keeps its seat
+from everybody else.
 
 Measured on one PC (release build, zlib fast level, state half random bytes):
 1 MB packs in 5 ms (to 312 KB), 4 MB in 18 ms, 16 MB in 73 ms, 64 MB in 280 ms;
@@ -234,20 +251,30 @@ viewer's reported loss). A piece still missing is asked for again (NACK,
 up to 4 times, from the host's last 120 frames) until roughly two and a half
 round trips have passed; only then does the viewer skip to a key frame
 (at once after more than 30 frames missing in a row, a dropped connection,
-whose old pictures are not worth showing).
+whose old pictures are not worth showing). A key or recovery frame that the
+viewer waits for is asked for piece by piece too, and another key frame only if
+the copies do not come within a round trip. The last frame before the screen
+stands still has nothing after it to show a loss: its pieces are asked for once
+none came for 40 ms.
+A viewer whose decoder stays more than 15 pictures behind for a second skips
+to the newest key frame it has, or asks for a recovery or key frame, at most
+every 5 s.
 Pictures are decoded on a receiving thread and handed to the window as they
 come, and the sound goes straight from that thread into the sound queue; a lost
 Opus datagram is made up by the next one, longer bursts by Opus itself, and a lost ADPCM block by repeating
 the last one quietly, then silence, so the sound queue never drains on loss. Viewers send
-their buttons every frame; the host feeds them into the game as players 2,
+their buttons every frame, and at once (looked at every 4 ms) when one is
+pressed or let go in between; the host feeds them into the game as players 2,
 3 and 4, so no virtual controller driver is involved. Bit rate follows the
 picture size (1.2 Mbit/s up to ~256x240, 2.5 Mbit/s up to 640x480, 4.5
 Mbit/s above) times the host's quality: High 1.8x, Medium 1x, Low 0.5x and
 30 pictures a second, or Automatic, which backs off 25% when a viewer
 loses a picture (repairs not counted), when its smoothed packet loss
 passes 8% or when its packets queue up more than 40 ms twice in a row, and
-climbs 15% after 10 s without loss (0.4x to 1.8x). Viewers report loss and
-queueing (from the host's send stamps) every 500 ms.
+climbs 15% after 10 s of calm (0.4x to 1.8x; smoothed loss under 2% and a
+single late report are calm, a queue of 15 ms in two reports within 750 ms is
+not). Viewers report loss (the frames they gave up on included) and queueing
+(from the host's send stamps) every 500 ms.
 **Repairing a loss without a key frame.** Hosts and viewers that announce the
 recover capability (hello caps bit 2; v0.14.x ones ignore it, and a host
 that does not announce it is answered with key requests as before) repair
@@ -265,7 +292,7 @@ other takes the next mark; the sequence set is patched to allow `frame_num`
 gaps). Each viewer’s decoder reports which picture it marked and the viewer
 tells the host (`LtrMark`, three copies); the host only refers to a mark that
 every recover-capable viewer of the stream confirmed (an unconfirmed one is
-given up after 1.5 s). A viewer that gave up a frame (after 1.8 round trips, at most 0.3 s) asks `Recover` once and, when none arrived within a round trip and 30 ms, asks for a key frame (waiting longer would only lengthen the freeze); a gap of more than 30 pictures is a key frame at once; decoder errors and drivers without long-term
+given up after 1.5 s, or, with a hardware encoder, after 120 pictures when no viewer reported it at all). A viewer that gave up a frame (after 1.8 round trips, at most 0.3 s) asks `Recover` once and, when none arrived within a round trip and 30 ms, asks for a key frame (waiting longer would only lengthen the freeze); a gap of more than 30 pictures is a key frame at once; decoder errors and drivers without long-term
 references (a hardware encoder that refuses the control, or
 `OVERLAN_PLAY_HW_LTR=0`) still use key frames. `OVERLAN_PLAY_SHARE_KEYS_ONLY=1` turns the
 whole thing off (for A/B tests).
@@ -274,14 +301,14 @@ Hardware LTR was measured on this PC's AMD encoder (CBR, N64): 2.99 Mbit/s again
 
 **Viewer decoding.** On Windows a viewer can decode with the graphics card (NVIDIA, AMD or Intel alike) instead of OpenH264: Media Foundation's H.264 decoder in low-latency mode (`MF_LOW_LATENCY`, Direct3D 11 with a shared device, one picture out for each picture in, no wait to reorder: the streams have no B-frames, and recovery frames with long-term references and `frame_num` gaps decode like any other). Pictures stay in the card's memory: a video processor converts the NV12 texture to BGRA (BT.601, limited range, as the CPU path does) and the window, now OpenGL, shows it through `WGL_NV_DX_interop2` without a copy through memory. If the driver refuses the interop the picture is read back and uploaded (still decoded by the card), and any error of the card's decoder (a failed call, no picture for 5 in a row, a size change it cannot follow) hands the stream to OpenH264 at once; the viewer asks for a key picture and shows the stream again within a round trip. The long-term reference marks the host needs are read from the picture's own slice header (`dec_ref_pic_marking`), which a test checks against OpenH264's on a real stream with losses and repairs. `OVERLAN_PLAY_DECODER=cpu|hardware|auto` (default `auto`) picks the decoder: `auto` decodes the first 36 pictures with both, shows the CPU's, and keeps the card's decoder only if it made a picture for every picture, at the same size and the same colours (mean difference of a channel under 6 of 255), faster than the CPU did (a modest CPU or a big picture; at 640x480 on a fast CPU OpenH264 takes 0.6 ms against 1.7 ms for the card, which has to wake up for each picture). `cpu` keeps the plain window of before. `compare` is a test knob that shows the CPU's pictures while checking the card's against them all run long. The advanced panel shows which decoder is at work (`Decodificador`), and the viewer's log line `share viewer figures` has `decoder=`.
 
-**Video encoders.** Whatever encodes, the stream is the same: H.264 Constrained Baseline, one slice, no B-pictures, constant bit rate with a video buffer of about 1.5 pictures, key pictures on request and every 1800 pictures, so 0.14.x viewers decode it as before. The host tries, in order, the maker's own runtime for each graphics card it finds (biggest card first): NVIDIA NVENC (`nvEncodeAPI64.dll`, P3 preset with the ultra low latency tuning), AMD AMF (`amfrt64.dll`, ultra low latency usage), Intel oneVPL / Quick Sync (`libvpl.dll`, or the driver's `libmfxhw64.dll`; fastest target usage, `AsyncDepth` 1, low power when the hardware has it), then Media Foundation's hardware encoder, then OpenH264 on the CPU. All of those runtimes come with the graphics driver and are loaded when needed: nothing of theirs is shipped or linked. NVIDIA and AMD take the picture as an NV12 Direct3D 11 texture converted on the GPU (BT.601 limited range, byte for byte what the CPU conversion gives, a test checks it), so the picture is uploaded once and never read back; Intel gets NV12 in system memory from the CPU conversion. Every encoder has to pass two test pictures (a key picture, Baseline, which OpenH264 decodes) and a long-term reference check (marks, a loss, a repair that must be as clean as the picture before the loss) before it is believed to keep references; one that fails the second goes on without them (key pictures repair). Then the usual 2 s trial (budget 12 ms a picture, never slower than the CPU by the old rule) and the watch afterwards apply to the first choice; any failure, at the start or in the middle of a share, hands over to the next encoder in the list and finally the CPU, with a key picture, without stopping the share, and a failed encoder is not tried again in that run. `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` forces one (`hardware` skips the CPU comparison, a named one uses only that encoder and the CPU if it fails). The host log and the nerd panel show the encoder in use (`encoder=`, e.g. `AMD AMF (AMD Radeon RX 7800 XT)`) and the encode time. Setting an encoder up (a few hundred milliseconds with the tests) never holds the game up: it is built on a worker thread, one at a time, while OpenH264, which starts in milliseconds, sends the first pictures; the hardware encoder takes over from a key picture once it is ready (a viewer's first picture comes sooner, not later). The same goes for a new picture size, a refused bitrate (the old encoder keeps going until the new one is ready) and the next encoder after a failure. `OVERLAN_PLAY_HW_LTR=0` still turns off the long-term references of every hardware encoder.
+**Video encoders.** Whatever encodes, the stream is the same: H.264 Constrained Baseline, one slice, no B-pictures, constant bit rate with a video buffer of about 1.5 pictures, key pictures on request and every 1800 pictures, so 0.14.x viewers decode it as before. The host tries, in order, the maker's own runtime for each graphics card it finds (biggest card first): NVIDIA NVENC (`nvEncodeAPI64.dll`, P3 preset with the ultra low latency tuning), AMD AMF (`amfrt64.dll`, ultra low latency usage), Intel oneVPL / Quick Sync (`libvpl.dll`, or the driver's `libmfxhw64.dll`; fastest target usage, `AsyncDepth` 1, low power when the hardware has it), then Media Foundation's hardware encoder, then OpenH264 on the CPU. All of those runtimes come with the graphics driver and are loaded when needed: nothing of theirs is shipped or linked. NVIDIA and AMD take the picture as an NV12 Direct3D 11 texture converted on the GPU (BT.601 limited range, byte for byte what the CPU conversion gives, a test checks it), so the picture is uploaded once and never read back; Intel gets NV12 in system memory from the CPU conversion. Every encoder has to pass two test pictures (a key picture, Baseline, which OpenH264 decodes) and a long-term reference check (marks, a loss, a repair that must be as clean as the picture before the loss) before it is believed to keep references; one that fails the second goes on without them (key pictures repair). Then the usual 2 s trial (budget 12 ms a picture, never slower than the CPU by the old rule) and the watch afterwards apply to the first choice; any failure, at the start or in the middle of a share, hands over to the next encoder in the list and finally the CPU, with a key picture, without stopping the share, and a failed encoder is not tried again in that run, unless the reason was a passing one (no memory just now, the encoder busy): then the CPU encodes and the hardware is tried again after 30 s. A driver that takes the whole program down is skipped until its next version, after two runs in a row ended while the encoder was being set up (one may be just a window closed at that moment). Emulator windows are shared above 720p only while a hardware encoder keeps up with that size. `OVERLAN_PLAY_ENCODER=cpu|hardware|auto|nvenc|amf|vpl|mf` forces one (`hardware` skips the CPU comparison, a named one uses only that encoder and the CPU if it fails). The host log and the nerd panel show the encoder in use (`encoder=`, e.g. `AMD AMF (AMD Radeon RX 7800 XT)`) and the encode time. Setting an encoder up (a few hundred milliseconds with the tests) never holds the game up: it is built on a worker thread, one at a time, while OpenH264, which starts in milliseconds, sends the first pictures; the hardware encoder takes over from a key picture once it is ready (a viewer's first picture comes sooner, not later). The same goes for a new picture size, a refused bitrate (the old encoder keeps going until the new one is ready) and the next encoder after a failure. `OVERLAN_PLAY_HW_LTR=0` still turns off the long-term references of every hardware encoder.
 
-**Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps sends one picture out of every 2 (`thin_by`): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
+**Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps sends one picture out of every 2 (`thin_by`; a core says its speed, a shared program's pictures are counted every second): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
 
 **One struggling viewer.** The host normally encodes once for everybody and
 its bit rate follows the worst viewer. When one viewer keeps losing
 pictures (pictures queuing up on the way, alone or with smoothed loss over 8% or repeated troubles: a link that is full; random loss with a flat delay does not count, a lighter stream would not lose fewer pictures and parity and repairs are for it) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
-frame; it is measured, never assumed), the host starts a second, lighter
+frame; until 30 pictures measured it, a guess only rules out what cannot fit in a whole frame), the host starts a second, lighter
 OpenH264 stream (every picture, at most 0.5x the bit rate, with a rate of its
 own that follows only the viewers on it) for the struggling viewer and the
 others keep their quality. The viewer follows without being told (both
@@ -289,7 +316,8 @@ streams share the picture numbers), returns to
 the main stream after 20 s without trouble (the hold doubles after each
 return, up to 4 minutes) and the lighter stream stops 5 s after nobody uses
 it. A PC that cannot keep up is never asked to: the lower stream is banned
-for 60 s. Viewers that did not announce the capability (v0.14.x) never move.
+for 60 s, twice as long after each failed try (8 minutes at most), and
+meanwhile the main stream follows the struggling viewer down. Viewers that did not announce the capability (v0.14.x) never move.
 
 Controller ports follow the highest seat taken (multitaps plug in when a
 third player joins). Viewers leave as soon as their seat connection
@@ -305,16 +333,24 @@ after 2 s of silence. The seat is kept for the player, not for an address:
 starts (older versions send none), and the room gives a returning player the
 seat kept for their token, else the one kept for their address and name, so
 friends who reach the host from one address (a shared connection, two copies
-on one PC) never take each other's seats. A viewer whose old connection the
-host has not noticed losing yet is handed its own seat again by token.
+on one PC) never take each other's seats. A viewer or a rollback player whose
+old connection the host has not noticed losing yet is handed their own seat again
+by token. When the host gave the kept controller to somebody else meanwhile, the
+returning viewer gets the first free one; after the five minutes the seat's next
+player starts with the seat's own controller. The seat of a helper that ended goes
+back to the friend it played for, with a new helper.
 
-A viewer that is not heard from for 10 s, or whose seat connection closes,
+A viewer shows "Unstable connection" after 2 s without a packet, or without a
+picture while it waits for one to start from; a shared screen that merely stands
+still is not unstable. A viewer that is not heard from for 10 s, or whose seat connection closes,
 shows "Reconnecting..." instead of "the host left" and tries to take its
 seat again every half second for 150 s (a room that refuses the connection
-three times in a row has no host any more, which ends it). When the host is
+three times in a row has no host any more, which ends it, and so does another
+game's room, by refusing the viewer's game or by sharing another game's screen). When the host is
 heard again after 2 s or more of silence, the viewer drops what it was
-assembling and asks for a key picture at once, and its sound queue starts
-over by itself (a push after a pause of 250 ms does). A host that ends the
+assembling and asks for a key picture at once, follows the sound's numbers
+afresh (a host started again counts from the beginning), and its sound queue
+starts over by itself (a push after a pause of 250 ms does). A host that ends the
 game sends `End` over every seat before closing it, which a viewer reads as
 the real end; a viewer that closes its window says `Bye` and closes its
 seat, which the host takes as leaving at once. Older viewers read `End` as
@@ -353,9 +389,29 @@ gpSP's `gpsp_serial` option picks the cable protocol: `mul_poke` (Pokémon
 generation 3 cable), `rfu` (wireless adapter), `mul_aw1`/`mul_aw2` (Advance
 Wars), or `auto`.
 
-The first time a save file is used, a copy is kept next to it
-(`<save>.overlan-backup`), and saves are written through a temporary file, so
-a session can never cost anyone their save.
+### Cartridge saves
+
+A session can never cost anyone their save (`save.rs`):
+
+- The first time a save file is used, a copy is kept next to it
+  (`<save>.overlan-backup`). Files are written under a temporary name, down to
+  the disk, then renamed.
+- While playing, the save memory is looked at every 5 s. Once it changed and
+  two looks agree (the game finished saving; or 30 s after the change, for a
+  memory that never holds still) it is written, on a thread of its own. A
+  crash loses seconds, not the session.
+- It is written once more when the game ends, before anything else is taken
+  down: the window closed, "Quit", or on Linux SIGTERM or Ctrl+C (`quit.rs`).
+- A save that is there but could not be loaded is never written over: the
+  session saves to `<save>.overlan-<n>` next to it, and a notice says so.
+- A save that cannot be written shows a notice and is tried again. At the end
+  it goes to `rescued-saves` beside the player's settings, and the player ends
+  with exit code 1.
+- The file is `<game name>.srm`. Versions up to 0.21 cut that name at its last
+  dot (`Game v2.0.gba` used `Game v2.srm`): such a save is read when the full
+  name has none yet, and left as it is.
+- A cartridge clock the core keeps apart from the save (Game Boy, Pokémon
+  Gold) goes to `<save>.rtc`.
 
 ## In the app
 
@@ -375,16 +431,40 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   Install/Remove, the games folder and the credits.
 - **Archives.** `.zip` and `.7z` files are looked into (their index only)
   and listed with the game they hold; the first time one is played it is
-  unpacked into `<data>/games/<name>-<id>/` (a marker file says it
-  finished), and the game starts from there. A friend's copy is matched by
-  the size of the game inside, then unpacked and fingerprinted.
+  unpacked into `<data>/games/<name>-<id>/`, and the game starts from there
+  and keeps its saves there. A `.sav` beside the archive with its name (`Zelda.sav`
+  for `Zelda.zip`) is copied in then, unless the archive brings a save. A marker file says the unpacking finished and
+  names the folder that holds the game: the id comes from the archive's path,
+  size and date, so an archive that was moved, renamed or copied gets a new
+  one, and the folder that already holds the same game (same size and CRC-32)
+  is used again, saves included. With several, the archive's own folder wins
+  when it has saves, else the one saved last. Starting an archived game takes
+  the game's files out of the other folders that hold it, to free the space:
+  only from a copy without a save, only files with the archive's
+  size and CRC-32, and never the folder or anything else in it (that archive
+  uses the shared folder next time). A folder whose archive is gone and that
+  is the only copy stays as it is. Files named to leave the folder (`..`, a drive) are not unpacked. A
+  friend's copy is matched by the size of the game inside, then unpacked and
+  fingerprinted.
 - **Create game** starts the player with `--host` and announces the room as
   this member "hosting" the game on port 7312 (the existing presence; no
-  protocol change). The announcement is withdrawn when the player closes (or,
-  after a crash of the app, at its next start).
+  protocol change). The announcement is withdrawn when the player closes. A
+  room announced while the app runs no game (the app was closed and opened
+  again, or the service was away when the game ended) is asked every second
+  whether it still answers: while it does, it stays announced and no second
+  game starts; after three silences it is withdrawn. With no app open, the
+  service looks at port 7312 every 30 s and withdraws after three misses.
+- **Close game** asks first, because the player saves as it closes: `WM_CLOSE`
+  to its windows on Windows, `SIGTERM` elsewhere. The process is ended only
+  if it is still there after 5 s. A player that shares Ryubing's screen has no
+  window: the app writes `close` to its input, and it closes Ryubing's window,
+  waits up to 4 s and ends with it. Whatever else ends that player takes
+  Ryubing along (a job object), so Ryubing is never left running alone.
 - **Join** (Play tab, or the member's details) looks into the room, finds the
   local copy by size and fingerprint, installs the console if needed and
-  starts the player with `--join`. Problems become plain messages: no copy of
+  starts the player with `--join`. A room that does not answer is asked again
+  for 8 s while the member still announces it: the announcement comes a little
+  before the room opens. Problems become plain messages: no copy of
   that game, room full, game already started, game gone, different version.
   The player's exit code says why it stopped (10 full, 11 different game,
   12 different core, 13 different version, 14 started, 15 unreachable).
@@ -472,9 +552,10 @@ the core's own default mouse bindings (A, B, shake), and the cursor is hidden
 over the game while the mouse aims. Viewers aim with their right stick: the
 mouse is never sent. A viewer chooses how its own remote is held from its menu
 (a "Wii remote" row, when the host announces `CAP_REMOTE`): it asks the host
-until it answers, the host plugs that device on the viewer's port (also after
-a seat swap) and the host's own menu shows it; the host can change a viewer's
-remote too, and the viewer's menu follows. Dolphin
+until it answers (when it joins too, even for the default, since the port may
+still be held as its last player chose), the host plugs that device on the
+viewer's port (also after a seat swap) and the host's own menu shows it; the
+host can change a viewer's remote too, and the viewer's menu follows. Dolphin
 reports 119.88 fps and mixes sound for half of it; the pacing watch that
 already follows the sound for GameCube applies unchanged.
 
@@ -530,7 +611,10 @@ last says the unpacking finished).
 `title.keys`) and its system software (the firmware, a `.zip` of NCAs),
 both dumped from the user's own Switch. "Set up Switch" (game page,
 Settings > Consoles) looks for them in the games folder and asks with a
-file dialog only for what it does not find. Before installing anything it
+file dialog only for what it does not find. Of several `prod.keys` there it
+takes the one that opens the newest files, and what it finds there never
+replaces newer keys or firmware already in place (a file the user picks or
+drops always does). Before installing anything it
 reads every firmware NCA header (AES-XTS, the `header_key`) and refuses a
 firmware that needs a newer key generation than the keys have, saying
 which: Ryubing itself would only fail later with "Unable to decrypt NCA
@@ -571,9 +655,9 @@ DLCs the game's plus `0x1000` and up. Updates and DLCs are taken out of the
 games and joined to theirs; with no keys yet, the title id in the file name
 (`[0100152000023001]`) is enough to keep them out. The version comes from
 the meta NCA's `.cnmt` and, as the game shows it, from `control.nacp`. What
-a file is stays known until its size or time changes, so a new scan reads
-only new files. An update or DLC inside a `.zip`/`.7z` is not used (Ryubing
-needs the file).
+a file is stays known until its size or time, or the user's keys, change, so
+a new scan reads only new files. An update or DLC inside a `.zip`/`.7z` is not
+used (Ryubing needs the file); one packed with its game does not hide it.
 
 Ryubing, started with a game, loads what `games/<id>/updates.json` and
 `dlc.json` in its folder say (the files its own manager writes); its own
@@ -582,13 +666,16 @@ shows. Before every start Overlan writes both: the newest update (when it is
 newer than the game file) and every DLC the user did not switch off on the
 game's page (`disabled_dlc` in `play-settings.json`). A DLC that needs
 newer keys than those in place stays off; an update that does stops the
-start with a message.
+start with a message, even next to an older one that would open (its version
+cannot be read without those keys, so it is known by its key generation).
 
 A shared Switch room tells friends the host's version and DLCs
 (`Offer::content`, an optional field older players skip). A friend joining with
 their own Ryubing sees, before joining, whether their version or DLCs
-differ, and the screen is suggested when the version does: the game's
-local wireless play does not find copies of another version.
+differ: the game's local wireless play does not find copies of another
+version. The screen is the way suggested in any case: it takes a seat in the
+room, while an own Ryubing only meets the host's once both enter the game's
+local wireless mode.
 
 ## Linked GBAs
 
@@ -630,8 +717,8 @@ Two to four GBAs are linked, one per player in the game. Each player's own
 save goes into their GBA: guests send it to the host when they take their
 seat (that also marks them ready), and the host hands every save out with
 the start, so every PC starts the same GBAs. When the game closes, each PC
-writes back only its own GBA's save (through the usual one-time backup and
-temporary file). Cartridge clocks (Pokémon's RTC) start at the host's time
+writes back only its own GBA's save (see "Cartridge saves"; the clock mGBA
+adds after a 128 KiB save is left out). Cartridge clocks (Pokémon's RTC) start at the host's time
 and then follow emulated time, so they match everywhere.
 
 ## Linked DSs
@@ -755,7 +842,15 @@ logged as its format string.
 
 Each player's controls are a `Pad`: the 16 joypad buttons plus both analog
 sticks (-127..127 per axis), served to cores as `RETRO_DEVICE_ANALOG`. Keys:
-arrows also move the left stick; I/J/K/L move the right stick.
+arrows also move the left stick; I/J/K/L move the right stick. A gamepad's
+left stick also presses the d-pad on consoles whose controller has no stick
+(NES, SNES, Genesis, Game Boy, GBA, DS, the PS1 with the digital controller it
+is given, a Wii remote alone), and only there: on the N64, GameCube, PS2, PSP,
+Switch and a Wii remote with a Nunchuk or as a Classic Controller the two are
+different controls. It always moves around the menu. Each player's PC decides
+this for its own gamepads before anything is sent (a viewer asks the room which
+console it is), so every PC plays the same buttons. A viewer older than this
+still sends both, as the host cannot tell its gamepad from its arrow keys.
 
 ## Game rooms
 
@@ -820,15 +915,20 @@ detected) and the optional click; a d-pad for its four directions, hats and
 buttons alike. What another control already used is swapped with it (a short
 line says so). Pads nobody mapped are mapped from scratch the same way.
 Restablecer goes back to the defaults of that device, Cancelar throws the
-changes away and Guardar keeps them: a controller's per model in the player's
+changes away and Guardar keeps them: a controller's per model (two alike
+change together on the screen) in the player's
 settings (`pad_mappings`, SDL mapping strings, applied at every start), the
 keyboard's as `key_bindings` (action name to key names, empty while it is the
-default layout; the controls page of the menu shows the current keys). F11,
+default layout; the controls page of the menu shows the current keys). Keys go
+by their US names until they are pressed once in this run; then by what the
+player's own layout prints on them (N with a tilde on a Spanish keyboard),
+unless another key already goes by that name. F11,
 F3, F4 and Esc, and the Windows key, cannot be given to a control. Only
 buttons travel, so nothing of this touches the wire format, and the order of
 the players and seats does not change. The pad being set up does not move the
 menu or press anything in the game meanwhile (its Guide button, or Select with
 Start, still reach the menu); the keyboard or another pad drives the screen.
+A button just given to a control does nothing else until it is let go.
 The silhouettes are Kenney's Input Prompts (CC0,
 `third_party/kenney-input-prompts`), compiled into the program and drawn
 anti-aliased with tiny-skia.
@@ -885,13 +985,18 @@ alone. It shows:
 The overlay works with the mouse too. A small "Menú" button appears in the
 bottom-right corner while the pointer moves and goes away after 3 s of rest,
 together with the cursor itself; hidden, it comes back with the next movement.
+Over the picture of a DS or Wii game, which the mouse plays on, it stays away
+(the bars beside the picture still show it; Esc and the controller open the
+menu as always).
 In the menu and its pages a click on a row does what Enter does, the arrows
 (‹ ›) of a row change it, the volume slider is dragged, the wheel changes the
 row under the cursor (or moves through a list), "‹ Volver" and the X leave a
 page, and a click outside the menu closes it. The waiting room and the pause
-have Start and Leave buttons. "Configurar mando" takes its own clicks and
-never closes on an outside click, so nothing half changed is lost: only
-Cancelar and Guardar leave it. With nothing of the overlay under the cursor
+have Start and Leave buttons. "Configurar mando" and the report of a problem
+never close on an outside click, so nothing half done is lost; a report that
+could not be saved keeps its page and its text, and says so. A button or key
+that acted on the menu reaches the game only once it is let go and pressed
+again. With nothing of the overlay under the cursor
 the click is the game's (the DS touch screen, a light gun, the Wii pointer).
 
 ### Stats for nerds
@@ -905,8 +1010,9 @@ start without saving, for tests.
 
 Everything on it is measured, and shows "—" where it does not apply:
 
-- **Juego**: game, console and core name and version, resolution, frames
-  per second against the core's target, the time between frame starts
+- **Juego**: game, console and core name and version, resolution, frames of
+  the game per second against the core's target (0 while it waits for another
+  player; a viewer's are the pictures it shows), the time between frame starts
   (average and p99), the work a frame took (step, sound, picture and sharing),
   how late frames start (p50/p99, from the precise clock of `clock.rs`), how
   old the buttons were at the start, run-ahead (frames, or why it is off),
@@ -921,8 +1027,11 @@ Everything on it is measured, and shows "—" where it does not apply:
   and key frames per second, each viewer's ping, loss and frames per second,
   and the repair counters (resent, NACKs, key requests); watching shows
   pictures shown per second, bitrate, lost/rebuilt/repaired/given-up
-  packets, NACKs, key requests, display latency (average and worst) and
-  decode time. A second graph shows the round trip over 12 s.
+  packets, NACKs, key requests, display latency (average and worst; "~" marks
+  an estimate that does not depend on the two PCs' clocks agreeing: the delay
+  above the quickest picture of the last 10 s plus half the ping, so the fixed
+  time to encode and send is left out) and decode time. A second graph shows
+  the round trip over 12 s.
 - **Sonido**: device rate, queue against its target, underruns and breaks
   since the start, and how much the resampling rate is bent.
 - **Overlan**: whether each peer is reached directly, through a relay or
@@ -1004,7 +1113,8 @@ Overlan itself will start the player with full arguments.
 | `gamepad` | SDL3 gamepads (statically linked, joystick subsystems only): hot-plug, names, readings, guessed mappings for unknown pads (`mapping`), the compiled-in controller database (`database`), "Configurar mando": the capture of a pressed control (`capture`) |
 | `remap` | The logic of "Configurar mando" (testing, asking, swapping, saving), without SDL or a window |
 | `keymap` | The keyboard's layout (what each key does, the defaults, what is saved) |
-| `save` | Cartridge saves with a one-time backup |
+| `save` | Cartridge saves: loading, writing during play, the one-time backup |
+| `quit` | The signals that ask the player to end (Linux) |
 | `guide` | The guided console start for testers |
 
 ## License

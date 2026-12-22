@@ -22,7 +22,8 @@ use overlan_proto::limits::MTU;
 const LADDER: [u16; 9] = [MTU, 1300, 1232, 1180, 1100, 1000, 900, 750, FLOOR];
 /// The smallest limit (the IPv4 minimum every link must carry).
 pub(crate) const FLOOR: u16 = 576;
-/// A probe unanswered this long counts as lost.
+/// A probe unanswered this long is followed by the next one (its answer
+/// still counts when it comes later, on a path with a long round trip).
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 /// Tries per size before concluding that it does not pass (burst loss must
 /// not lower the limit).
@@ -37,7 +38,6 @@ const RECHECK_SILENT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy)]
 struct Probe {
-    id: u32,
     rung: usize,
     tries: u8,
     sent: Instant,
@@ -48,6 +48,9 @@ struct Probe {
 pub(crate) struct PathMtu {
     limit: u16,
     probe: Option<Probe>,
+    /// Ids and sizes (rungs) of the latest search whose answer would still
+    /// tell something: every size until one passed, then the larger ones.
+    sent: Vec<(u32, usize)>,
     /// When the next search starts; `None` is as soon as possible.
     next: Option<Instant>,
 }
@@ -57,6 +60,7 @@ impl PathMtu {
         Self {
             limit: MTU,
             probe: None,
+            sent: Vec::new(),
             next: None,
         }
     }
@@ -68,11 +72,12 @@ impl PathMtu {
 
     /// The probe `id` was answered. Returns whether it was this path's.
     pub(crate) fn answered(&mut self, id: u32, now: Instant) -> bool {
-        let Some(probe) = self.probe.filter(|p| p.id == id) else {
+        let Some(&(_, rung)) = self.sent.iter().find(|(sent, _)| *sent == id) else {
             return false;
         };
+        self.sent.retain(|(_, r)| *r < rung);
         self.probe = None;
-        self.limit = LADDER[probe.rung];
+        self.limit = LADDER[rung];
         self.next = Some(
             now + if self.limit == MTU {
                 RECHECK_FULL
@@ -106,15 +111,16 @@ impl PathMtu {
                     self.next = Some(now + RECHECK_SILENT);
                     return None;
                 }
-                probe.id = fresh_id();
+                let id = fresh_id();
                 probe.sent = now;
                 self.probe = Some(probe);
-                Some((probe.id, LADDER[probe.rung]))
+                self.sent.push((id, probe.rung));
+                Some((id, LADDER[probe.rung]))
             }
             None if self.next.is_none_or(|next| now >= next) => {
                 let id = fresh_id();
+                self.sent = vec![(id, 0)];
                 self.probe = Some(Probe {
-                    id,
                     rung: 0,
                     tries: 1,
                     sent: now,
@@ -133,12 +139,23 @@ mod tests {
     /// Runs the search against a path that carries at most `capacity` bytes
     /// and returns the limit it settles on and the probes sent.
     fn settle(capacity: u16) -> (u16, u32) {
+        settle_after(capacity, Duration::from_millis(30))
+    }
+
+    /// The same with answers that take `rtt`.
+    fn settle_after(capacity: u16, rtt: Duration) -> (u16, u32) {
         let start = Instant::now();
         let mut mtu = PathMtu::new();
         let mut now = start;
         let mut next_id = 0;
         let mut sent = 0;
+        let mut answers = std::collections::VecDeque::new();
         for _ in 0..200 {
+            while answers.front().is_some_and(|(at, _)| *at <= now) {
+                if let Some((at, id)) = answers.pop_front() {
+                    mtu.answered(id, at);
+                }
+            }
             let probe = mtu.poll(now, || {
                 next_id += 1;
                 next_id
@@ -146,7 +163,7 @@ mod tests {
             if let Some((id, size)) = probe {
                 sent += 1;
                 if size <= capacity {
-                    mtu.answered(id, now + Duration::from_millis(30));
+                    answers.push_back((now + rtt, id));
                 }
             }
             now += Duration::from_millis(100);
@@ -168,6 +185,38 @@ mod tests {
         assert_eq!(settle(1280).0, 1232);
         assert_eq!(settle(1100).0, 1100);
         assert_eq!(settle(700).0, FLOOR);
+    }
+
+    #[test]
+    fn answers_slower_than_the_pace_of_the_probes_count() {
+        for rtt in [450, 700, 1300, 1900] {
+            let rtt = Duration::from_millis(rtt);
+            assert_eq!(settle_after(1400, rtt).0, MTU, "{rtt:?}");
+            assert_eq!(settle_after(1280, rtt).0, 1232, "{rtt:?}");
+            assert_eq!(settle_after(FLOOR, rtt).0, FLOOR, "{rtt:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_answer_to_a_larger_size_raises_the_limit() {
+        let now = Instant::now();
+        let mut mtu = PathMtu::new();
+        let mut id = 0;
+        for step in 0..4u32 {
+            mtu.poll(now + PROBE_TIMEOUT * step, || {
+                id += 1;
+                id
+            });
+        }
+        // Probe 4 is the first of 1300 bytes; its answer overtook the
+        // answer to the third full-size one.
+        assert!(mtu.answered(4, now + Duration::from_millis(1300)));
+        assert_eq!(mtu.limit(), 1300);
+        assert!(mtu.answered(3, now + Duration::from_millis(1310)));
+        assert_eq!(mtu.limit(), MTU);
+        // Never the other way round.
+        mtu.answered(4, now + Duration::from_millis(1320));
+        assert_eq!(mtu.limit(), MTU);
     }
 
     #[test]

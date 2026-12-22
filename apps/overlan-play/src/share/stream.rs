@@ -17,6 +17,10 @@ use super::stats::Timing;
 /// Frames kept to send again when a viewer asks (about two seconds).
 pub(super) const KEEP_FRAMES: usize = 120;
 
+/// Pictures encoded before the average time says what a stream costs (half a
+/// second: the first is a key picture, which takes longer).
+const MEASURED_AFTER: u32 = 30;
+
 /// Which stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Which {
@@ -75,6 +79,8 @@ pub(super) struct Stream {
     pub(super) encode: Timing,
     /// A running average of the time a picture takes to encode (ms).
     average_ms: f64,
+    /// Pictures in that average.
+    timed: u32,
 }
 
 impl Stream {
@@ -91,11 +97,13 @@ impl Stream {
             sent: VecDeque::new(),
             encode: Timing::default(),
             average_ms: 0.0,
+            timed: 0,
         }
     }
 
     /// A picture took `took` to encode.
     pub(super) fn note_encode_time(&mut self, took: std::time::Duration) {
+        self.timed = self.timed.saturating_add(1);
         let ms = took.as_secs_f64() * 1000.0;
         self.average_ms = if self.average_ms == 0.0 {
             ms
@@ -107,6 +115,11 @@ impl Stream {
     /// What a picture takes to encode, on average lately (ms; 0: not known).
     pub(super) fn encode_ms(&self) -> f64 {
         self.average_ms
+    }
+
+    /// [`Self::encode_ms`] once enough pictures were encoded to tell.
+    pub(super) fn measured_ms(&self) -> Option<f64> {
+        (self.timed >= MEASURED_AFTER).then_some(self.average_ms)
     }
 
     /// Remembers the datagrams of a picture.

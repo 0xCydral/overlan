@@ -17,12 +17,12 @@ use overlan_crypto::token::Token;
 use overlan_crypto::{Responder, Session, StaticKey};
 use overlan_proto::control::{
     AdminError, AdminRequest, AdminResponse, ChatEntry, ClientMessage, InviteSummary, PeerInfo,
-    ServerMessage, ServerStats,
+    ServerMessage, ServerStats, encode,
 };
 use overlan_proto::datagram::{NAT_PROBE_TOKEN_LEN, parse_nat_probe, write_handshake_response, write_relay};
 use overlan_proto::handshake::{ClientHello, ServerHello};
 use overlan_proto::invite::Invite;
-use overlan_proto::limits::{MAX_CANDIDATES, MAX_CHAT_HISTORY, MAX_DATAGRAM_LEN};
+use overlan_proto::limits::{MAX_CANDIDATES, MAX_CHAT_HISTORY, MAX_CONTROL_LEN, MAX_DATAGRAM_LEN};
 use overlan_proto::payload::{KIND_CONTROL, Payload};
 use overlan_proto::report::{MAX_REPORT_BYTES, ReportReply, ReportRequest};
 use overlan_proto::types::{Hosting, Role};
@@ -41,6 +41,21 @@ pub const SESSION_GRACE: Duration = Duration::from_secs(10);
 pub const INVITE_TTL_MIN_SECS: u32 = 10 * 60;
 /// Maximum invite lifetime.
 pub const INVITE_TTL_MAX_SECS: u32 = 30 * 24 * 3600;
+
+/// Encoded bytes the entries of a list message may take: a control message
+/// minus room for what surrounds them (message kinds, ids, the entry count).
+const LIST_BUDGET: usize = MAX_CONTROL_LEN - 16;
+
+/// How many of `items`, from the first on, fit one control message.
+fn fitting<'a, T: serde::Serialize + 'a>(items: impl Iterator<Item = &'a T>) -> usize {
+    let mut used = 0;
+    items
+        .take_while(|item| {
+            used += encode(*item).len();
+            used <= LIST_BUDGET
+        })
+        .count()
+}
 
 /// Where a datagram came from or goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -647,33 +662,42 @@ impl ServerCore {
                 self.send(node, &ServerMessage::ProbePort { port, token }, now, out);
             }
         }
-        let peers = self
+        let mut peers: Vec<PeerInfo> = self
             .state
             .members
             .values()
-            .map(|m| self.peer_info(m.node_id))
-            .collect::<Vec<_>>();
-        self.send(
-            node,
-            &ServerMessage::Peers(peers.into_iter().flatten().collect()),
-            now,
-            out,
-        );
-        if !self.chat.is_empty() {
-            let history = self.chat.iter().cloned().collect();
+            .filter_map(|m| self.peer_info(m.node_id))
+            .collect();
+        // A client replaces its list with every `Peers` (and closes the
+        // sessions of whoever is missing), so there is only one, with the
+        // members that are online first. The rest are added one by one.
+        peers.sort_by_key(|p| !p.online);
+        let rest = peers.split_off(fitting(peers.iter()));
+        self.send(node, &ServerMessage::Peers(peers), now, out);
+        for peer in rest {
+            self.send(node, &ServerMessage::PeerChanged(peer), now, out);
+        }
+        // Clients replace their chat with every `ChatHistory`, and count a
+        // repeated `Chat` as unread: they get the newest that fit one message.
+        let newest = fitting(self.chat.iter().rev());
+        if newest > 0 {
+            let history = self.chat.range(self.chat.len() - newest..).cloned().collect();
             self.send(node, &ServerMessage::ChatHistory(history), now, out);
         }
         if let Some(notice) = self.state.last_move.clone() {
             self.send(node, &ServerMessage::Move(notice), now, out);
         }
-        let versions: Vec<(NodeId, String)> = self
+        let mut versions: Vec<(NodeId, String)> = self
             .state
             .members
             .values()
             .filter_map(|m| m.app_version.clone().map(|v| (m.node_id, v)))
             .collect();
-        if !versions.is_empty() {
+        // Clients add each list to what they know.
+        while !versions.is_empty() {
+            let rest = versions.split_off(fitting(versions.iter()).max(1));
             self.send(node, &ServerMessage::Versions(versions), now, out);
+            versions = rest;
         }
         self.broadcast_peer(node, now, out);
         // Its version may be new since the others last heard.
@@ -755,7 +779,10 @@ impl ServerCore {
             text,
             at: (self.clock)(),
         };
-        self.chat.push_back(entry.clone());
+        // One that fills a message by itself would hide the history before it.
+        if fitting(std::iter::once(&entry)) == 1 {
+            self.chat.push_back(entry.clone());
+        }
         while self.chat.len() > MAX_CHAT_HISTORY {
             self.chat.pop_front();
         }
@@ -816,8 +843,9 @@ impl ServerCore {
                 self.dirty = true;
                 AdminResponse::Done
             }
-            AdminRequest::ListInvites => AdminResponse::Invites(
-                self.state
+            AdminRequest::ListInvites => {
+                let mut list: Vec<InviteSummary> = self
+                    .state
                     .invites
                     .iter()
                     .filter(|i| i.expires_at > unix)
@@ -826,8 +854,12 @@ impl ServerCore {
                         label: i.label.clone(),
                         expires_at: i.expires_at,
                     })
-                    .collect(),
-            ),
+                    .collect();
+                // The answer is one message: the newest that fit. Older ones
+                // show up as those are used or revoked.
+                list.drain(..list.len() - fitting(list.iter().rev()));
+                AdminResponse::Invites(list)
+            }
             AdminRequest::RemoveMember { node_id } => {
                 if node_id == node {
                     return AdminResponse::Error(AdminError::Invalid);
@@ -1000,9 +1032,14 @@ impl ServerCore {
         let Some((_, session)) = self.sessions.get(&index) else {
             return;
         };
-        let mut plaintext = Vec::with_capacity(256);
+        let encoded = message.encode();
+        if encoded.len() > MAX_CONTROL_LEN {
+            debug!(%node, len = encoded.len(), "message too long for any client, not sent");
+            return;
+        }
+        let mut plaintext = Vec::with_capacity(encoded.len() + 1);
         plaintext.push(KIND_CONTROL);
-        plaintext.extend_from_slice(&message.encode());
+        plaintext.extend_from_slice(&encoded);
         let mut datagram = Vec::with_capacity(plaintext.len() + 32);
         if session.encrypt(&plaintext, now, &mut datagram).is_ok() {
             out.push(Outgoing {

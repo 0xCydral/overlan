@@ -35,9 +35,10 @@ member's PC at risk. This document states what we protect against and how.
 | Removed member reconnecting | Removal deletes the device key from the registry and closes its sessions; the device cannot complete a new handshake. Peers drop sessions with removed nodes on the next peer list update. |
 | Malicious or compromised relay server | Peer traffic is end-to-end encrypted; the server sees only metadata (who talks to whom, volume). A compromised server could admit rogue members, so the server must be kept as secure as the owner's own account (see hardening). |
 | Forged server move | Move notices must be signed by the owner's Ed25519 key and carry a higher sequence number. |
-| Stolen owner PC / admin backup | Admin backups are encrypted with Argon2id + XChaCha20-Poly1305 and a user password. Device and owner keys at rest live in a directory readable only by SYSTEM and administrators (protected DACL, owner reset to Administrators so a folder pre-created by another user cannot keep access) or by root (`0700`/`0600`). |
+| Stolen owner PC / admin backup | Device and owner keys at rest live in a directory readable only by SYSTEM and administrators (protected DACL, owner reset to Administrators) or by root (`0700`/`0600`). Password-encrypted owner backups are planned, not available yet: a copy of that folder, or a file made by `overlan-server.sh backup`, holds private keys in the clear and must be kept private. |
+| Local user who creates the data folder before Overlan is installed (Windows) | The folder is taken over at every start (owner and DACL, inherited by what is inside). `updates`, where installers are started from as the system, is deleted and created again when it is a link or its owner is not SYSTEM or Administrators; if that fails, automatic updates stay off. Not covered: `Overlan` itself being a junction, and other files or folders planted inside it, whose owner stays that user. Install Overlan before giving others an account on the PC, or delete an unknown `%ProgramData%\Overlan` first. |
 | Malicious local user talking to the service | On Windows the named pipe rejects remote clients and its DACL grants interactive users only read/write data (not `FILE_CREATE_PIPE_INSTANCE`), so they cannot add a rogue server instance; the service creates the first instance at boot. On Linux the socket lives in a root-owned runtime directory. The protocol exposes no secrets and cannot export keys. |
-| Tampered or forged update | The release manifest is signed with Ed25519 and pins the installer by SHA-256 and size; the service verifies both against a public key compiled into it before it starts anything (see "Update signing"). |
+| Tampered or forged update (Windows) | The release manifest is signed with Ed25519 and pins the installer by SHA-256 and size; the service verifies both against a public key compiled into it before it starts anything (see "Update signing"). |
 | Denial of service against the server | Rate limits on handshakes and relay bandwidth per member; bounded queues; malformed input never panics. |
 
 ## Update signing
@@ -107,18 +108,29 @@ A key that is merely lost (not leaked) needs the same manual reinstall.
 distinguished from "no new release". The signature attests that the maintainer
 released that installer; the installer comes from CI and builds are not yet
 reproducible, so a compromised CI could get a bad build signed unless the
-maintainer notices. Authenticode signing of the installer is still on the
+maintainer notices. The workflows pin third-party actions to commits and give
+them a read-only token, which narrows that risk but does not remove it. Only
+the Windows installer is signed: `overlan-linux update` and
+`overlan-server.sh update` check a SHA-256 file published beside the download,
+which catches a broken download but not a replaced one, and then run it as
+root. Authenticode signing of the installer is still on the
 roadmap; it is independent of this scheme. The update check tells GitHub the
 PC's IP address and nothing else (the user agent is the generic
 `overlan-updater`); there is no telemetry.
 
 ## Server hardening (applied by the installer)
 
-- Dedicated `overlan` system user; systemd sandboxing (`NoNewPrivileges`,
+- Dedicated `overlan-server` system user; systemd sandboxing (`NoNewPrivileges`,
   `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, restricted address
   families, `AmbientCapabilities=CAP_NET_BIND_SERVICE` only for port 443).
-- SSH: key-only authentication, `fail2ban`, automatic security updates.
-- Only the Overlan ports (UDP and TCP 443 by default) and SSH are exposed.
+- When `ufw` is already active, it opens the Overlan ports there (UDP and TCP
+  443, and UDP 444 for the NAT check, by default). It never turns a firewall on.
+
+The installer does not touch the rest of the VPS. **Do this yourself:**
+
+- SSH: key-only authentication and `fail2ban`.
+- Automatic security updates.
+- A firewall that exposes only the Overlan ports and SSH.
 
 ## Out of scope
 

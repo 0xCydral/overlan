@@ -98,9 +98,22 @@ cmd_update() {
     echo "Close and reopen the Overlan app to use the new version."
 }
 
+# The service opens the overlay in ufw, once for every network it joined. A rule
+# with a comment is not one of its own.
+remove_ufw_rules() {
+    command -v ufw >/dev/null 2>&1 || return 0
+    ufw show added 2>/dev/null | grep -E '^ufw (allow|deny) in on Overlan from ' | grep -v ' comment ' |
+        while read -r _ rule; do
+            # shellcheck disable=SC2086 # one argument for each word
+            ufw --force delete $rule >/dev/null </dev/null ||
+                echo "firewall: could not delete this ufw rule: $rule" >&2
+        done
+}
+
 cmd_uninstall() {
     need_root
     systemctl disable --now overlan 2>/dev/null || true
+    remove_ufw_rules || true
     rm -f "$UNIT" "$DESKTOP" "$ICON" "$BIN/overlan" "$BIN/overlan-service" "$BIN/overlan-play"
     systemctl daemon-reload
     if [ "${1:-}" = "--purge" ]; then

@@ -362,7 +362,7 @@ pub struct UfwRule {
 
 impl UfwRule {
     /// The rule in `ufw`'s grammar, without the leading `insert N`.
-    fn words(&self) -> Vec<String> {
+    pub(crate) fn words(&self) -> Vec<String> {
         let mut words = vec![
             match self.action {
                 UfwAction::Allow => "allow",
@@ -399,6 +399,9 @@ impl UfwRule {
     /// Arguments of `ufw` that add the rule. Deny rules are inserted at the
     /// top of the rule list so that they take precedence over an allow rule
     /// that already exists; `ufw` skips a rule that is already present.
+    ///
+    /// `ufw` refuses `insert 1` while it has no IPv4 rule at all. The plain
+    /// rule ([`words`](Self::words)) is then the first one anyway.
     pub fn add_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         if self.action == UfwAction::Deny {

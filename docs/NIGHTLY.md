@@ -86,14 +86,25 @@ cargo run --locked -p overlan-sign -- --nightly verify latest.json --installer O
 ```
 
 The publisher waits for the tag build at the release commit (or takes
-`-ArtifactsDir` after a CI failure) and requires an exact installer version. It creates the
+files built elsewhere for a new version, with `-ArtifactsDir`) and requires an
+exact installer version. It creates the
 versioned prerelease `v0.16.1-nightly`, verifies its assets, then creates
 or updates only `latest.json` on the separate `nightly` prerelease. The
 release repository must allow asset updates on that rolling prerelease.
 If the tag build fails for a reason outside the code (a network timeout),
 run it again with `gh run rerun <id> --failed` and finish with the same
-command plus `-Resume`. Never reuse a versioned tag. If pointer verification fails, inspect both
+command plus `-Resume`. If the code has to change, fix it and release the
+next version number. Never reuse a versioned tag. If pointer verification fails, inspect both
 public assets before retrying; do not redirect Latest or replace an installer.
+
+`-Resume` cannot finish a release that is already public. If the script
+stopped after publishing `v0.16.1-nightly` but before updating the `nightly`
+prerelease, verify the signed manifest and upload that same file by hand:
+
+```powershell
+cargo run --locked -p overlan-sign -- --nightly verify dist\release-0.16.1-nightly\latest.json --installer dist\release-0.16.1-nightly\Overlan-Setup.exe
+gh release upload nightly --repo Jchnc/overlan-releases dist\release-0.16.1-nightly\latest.json --clobber
+```
 
 The fixed Nightly manifest path in `Jchnc/overlan-releases` is
 `releases/download/nightly/latest.json`. The signed installer path is

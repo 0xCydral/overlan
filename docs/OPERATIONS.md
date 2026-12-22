@@ -49,10 +49,10 @@ Other commands:
 |---|---|
 | `overlan-server.sh status` | Service state and a JSON summary of the network |
 | `overlan-server.sh owner-code` | A new owner code, while no owner has joined yet |
-| `overlan-server.sh set-address [--ip IP] [--port P]` | Change the address written into new invites |
+| `overlan-server.sh set-address [--ip IP] [--port P]` | Change the address written into new invites. `--port` also moves the port the server listens on: see [Change the port](#change-the-port) first |
 | `overlan-server.sh backup FILE` | Copy of the network state (contains the server's private key) |
 | `overlan-server.sh update` | Install the latest public release (checksum verified; keeps the network) |
-| `overlan-server.sh uninstall [--purge]` | Remove the server (`--purge` also deletes the network) |
+| `overlan-server.sh uninstall [--purge]` | Remove the server and the `ufw` rules it added (`--purge` also deletes the network) |
 
 Logs: `journalctl -u overlan-server`.
 
@@ -100,7 +100,7 @@ network membership lives in `/var/lib/overlan`.
 - **Update:** `sudo overlan-linux update` (checks the published SHA-256 and
   keeps the membership). Linux installs do not update themselves.
 - **Uninstall:** `sudo overlan-linux uninstall`, or `--purge` to also delete
-  the membership.
+  the membership. It also deletes the `ufw` rules the service added.
 - **Status and log:** `overlan-linux status`, `journalctl -u overlan`.
 
 There is no AppImage or Flatpak on purpose: both run as the user, and
@@ -144,15 +144,18 @@ Installed apps update themselves; members do nothing.
   looks right away.
 - A newer release is downloaded and checked in the background (signature of
   the release list, then the installer's size and SHA-256; see
-  [SECURITY.md](SECURITY.md)). The app then shows *"Overlan X is ready — Update
+  [SECURITY.md](SECURITY.md)); while a game is open the download waits, unless
+  the member asked for the check. The app then shows *"Overlan X is ready — Update
   now"*.
 - It is installed when the member presses **Update now**, or by itself when the
   service starts with a downloaded update waiting (typically after a reboot),
   or when the virtual adapter has carried no real traffic for 30 minutes and
-  no other member is online (nobody is playing). A join in progress is never
-  interrupted.
+  no game is open on this PC. Other members being online does not hold it back.
+  A join in progress is never interrupted.
 - Installing closes the app, replaces the service (the connection drops for a
-  few seconds) and opens the app again. Membership and settings are kept.
+  few seconds) and opens the app again. Membership and settings are kept. If
+  the installer fails before that, the app opens again within five minutes and
+  the reason is in `setup.log`.
 - The log shows every step: `%ProgramData%\Overlan\logs\service.log` (lines
   about "update" and "installer") and, for the installer itself,
   `setup.log` next to it. Downloads wait in `%ProgramData%\Overlan\updates`
@@ -194,9 +197,14 @@ afterwards), notes, a signed and verified `latest.json` over placeholder
 files (or real ones with `-ArtifactsDir`), and prints what it would release.
 Nothing is committed, tagged, pushed or released.
 
-If the Build workflow fails, the tag is already pushed; the script says how to
-delete it (`git push origin :refs/tags/vX.Y.Z; git tag -d vX.Y.Z`), then fix
-main and run it again.
+If the Build workflow fails, the version commit and the tag are already pushed:
+
+- **For a reason outside the code** (a network timeout): run it again with
+  `gh run rerun <id> --failed` and finish with the same command plus `-Resume`.
+- **Because of the code:** delete the tag
+  (`git push origin :refs/tags/vX.Y.Z; git tag -d vX.Y.Z`), fix main and release
+  the **next** version number. The script refuses the same one, which main
+  already carries.
 
 ### Server
 
@@ -208,7 +216,8 @@ the folder that holds `overlan-server.sh`:
 ```
 
 It downloads the latest release, checks it against the published
-`.sha256`, and reinstalls the binary keeping the network, port and members.
+`.sha256`, and reinstalls the binary keeping the network, port and members. If
+the new server does not start, the previous one is put back.
 
 ### Diagnostic reports
 
@@ -268,7 +277,9 @@ Members keep working without new invites. The order matters:
    to the new VPS (for example with `scp`, straight between the two servers).
 2. **Restore** on the new VPS with the release files next to the script:
    `./overlan-server.sh install --restore overlan-backup.json [--port 443]`.
-   New invites now point to the new address.
+   New invites now point to the new address. If that VPS already had a network,
+   it is kept in `/var/lib/overlan-server/state.json.old` (it contains that
+   network's private key: delete it when you no longer need it).
 3. **Announce** the move from the owner's app: Owner tools → *Server address*
    → enter `NEW_IP:PORT` → *Announce*. The notice is signed with the owner key;
    every online member reconnects to the new server within seconds.
@@ -288,6 +299,23 @@ Things to know:
   running at step 3. If the old VPS disappeared first, restore the backup on
   the new one and send every member a new invite (they choose *Leave network*
   in Settings and join again).
+
+### Change the port
+
+The server listens on one port, and members only try the one they know, so the
+order matters here too:
+
+1. **Announce** `SAME_IP:NEW_PORT` from the owner's app (Owner tools →
+   *Server address*). Online members, the owner included, switch to the new
+   port and wait there.
+2. **Move the server** at once:
+   `./overlan-server.sh set-address --ip SAME_IP --port NEW_PORT --announced`,
+   and open the new port (UDP and TCP, plus the next one up on UDP) in the
+   provider's firewall panel. Everyone is back within a minute or so.
+
+Members who were offline during the announcement keep trying the old port and
+need a new invite. Without `--announced` the script refuses to move the port
+of a network that has members.
 
 ## 8. Troubleshooting
 

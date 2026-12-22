@@ -8,6 +8,9 @@
 //! What parity cannot repair the viewer asks for again ([`Packet::Nack`]);
 //! only when that fails too does it need a new key frame.
 
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use crate::pad::Pad;
 
 /// Largest payload of one datagram: stays under the Overlan tunnel's MTU.
@@ -615,12 +618,16 @@ fn decode_video(body: &[u8], exact: bool) -> Option<Packet<'_>> {
 /// Milliseconds of the wall clock (wrapping): stamps that both ends can
 /// compare. Between two PCs the clocks differ by a constant, so only changes
 /// in the difference mean something; on one PC (tests) it is the delay.
+/// The clock is read once and counted on from there: the system setting it
+/// right in the middle of a game would read as a queue on the way.
 pub(crate) fn wall_ms() -> u32 {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
+    static START: OnceLock<(Duration, Instant)> = OnceLock::new();
+    let (wall, at) = START.get_or_init(|| {
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH);
+        (wall.unwrap_or_default(), Instant::now())
+    });
     #[allow(clippy::cast_possible_truncation)] // wraps on purpose
-    let ms = ms as u32;
+    let ms = (*wall + at.elapsed()).as_millis() as u32;
     ms
 }
 

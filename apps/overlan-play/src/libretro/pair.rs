@@ -460,6 +460,7 @@ impl DsPair {
             (2..=MAX_CONSOLES).contains(&consoles),
             "a DS link takes two to {MAX_CONSOLES} consoles"
         );
+        super::shadow::sweep_leftovers();
         let copies = std::env::temp_dir().join(format!("overlan-play-{}", std::process::id()));
         std::fs::create_dir_all(&copies).with_context(|| format!("cannot create {}", copies.display()))?;
         let shared = Arc::new(Shared {

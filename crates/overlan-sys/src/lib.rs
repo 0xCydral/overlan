@@ -31,7 +31,7 @@
 //! | | Windows | Linux |
 //! |---|---|---|
 //! | **Interface metric** | IPv4 metric of the adapter pinned to `1` | n/a |
-//! | **Routes** | on-link `255.255.255.255/32` and `224.0.0.0/4` through the adapter, route metric `0` | the same, with `ip route replace` |
+//! | **Routes** | on-link `255.255.255.255/32` and `224.0.0.0/4` through the adapter, route metric `0` | the same, with `ip route prepend` |
 //! | **Network category** | set to *Private* | n/a |
 //! | **Firewall** | Windows Defender Firewall rules, group `Overlan` | `ufw` rules, only if `ufw` is active |
 //!
@@ -195,6 +195,11 @@ pub use settings::{
 
 /// Configures the operating system for the overlay interface described by
 /// `settings`. Idempotent: repeating the call changes nothing more.
+///
+/// A step that fails is logged and does not stop the others, so an error can
+/// mean that part of the configuration is in place. The first error is
+/// returned. On Windows the network category stays as it is when the firewall
+/// rules could not be installed.
 ///
 /// Blocking, and needs administrator/root rights: call it from the privileged
 /// service, on a blocking thread when inside an async runtime.

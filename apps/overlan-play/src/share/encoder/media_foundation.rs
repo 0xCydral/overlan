@@ -12,7 +12,9 @@
 //!
 //! Before the encoder is used it encodes two test pictures, which must come
 //! out one each, start with a Baseline sequence header, and decode with
-//! `OpenH264`; otherwise the next encoder (or the CPU) is tried.
+//! `OpenH264`; otherwise the next encoder (or the CPU) is tried. One that
+//! takes long-term references must also repair a loss with them, or it goes on
+//! without.
 
 #![allow(unsafe_code)] // Media Foundation
 
@@ -115,7 +117,10 @@ impl Hardware {
         let mut refused = Vec::new();
         for activate in candidates {
             let name = friendly_name(&activate);
-            match Self::open(&activate, name.clone(), size, bps).and_then(Self::tested) {
+            match Self::open(&activate, name.clone(), size, bps)
+                .and_then(Self::tested)
+                .and_then(Self::checked)
+            {
                 Ok(encoder) => return Ok(encoder),
                 Err(error) => {
                     tracing::info!(encoder = %name, "hardware encoder unsuitable: {error:#}");
@@ -282,6 +287,25 @@ impl Hardware {
             }
         }
         self.key_next = true;
+        Ok(self)
+    }
+
+    /// Keeps the long-term references only if they repair a loss. The encoder
+    /// is not opened again without them, as the native ones are: its
+    /// activation object hands out the same one until that is shut down, and
+    /// an encoder nobody asks for a reference sends an ordinary stream.
+    fn checked(mut self) -> Result<Self> {
+        if self.ltr {
+            // An encoder that errors here would do so at its first mark.
+            self.ltr = super::selftest::ltr_repairs(&mut self).context("long-term reference check")?;
+            if !self.ltr {
+                tracing::warn!(
+                    encoder = %self.name,
+                    "long-term references do not repair a loss: key pictures instead"
+                );
+            }
+            self.key_next = true;
+        }
         Ok(self)
     }
 

@@ -222,6 +222,7 @@ const fn reason_key(reason: Reason) -> Key {
     match reason {
         Reason::NotAGame => Key::ReasonNotAGame,
         Reason::LooseTrack => Key::ReasonLooseTrack,
+        Reason::MissingTrack => Key::ReasonMissingTrack,
         Reason::ArchiveNoGame => Key::ReasonArchiveNoGame,
         Reason::TitleKeysAlone => Key::ReasonTitleKeysAlone,
         Reason::Unreadable => Key::ReasonUnreadable,

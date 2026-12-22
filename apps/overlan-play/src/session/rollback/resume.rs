@@ -20,12 +20,27 @@ use super::{Player, Ports, Reach, Rollback, WAIT_LIMIT};
 use crate::i18n::{Key, tn};
 use crate::libretro::{Core, button};
 use crate::pad::Pad;
-use crate::session::rejoin::{Incoming, RECONNECT_EVERY, Reconnect, Rejoiner, send_state};
+use crate::session::rejoin::{Incoming, RECONNECT_EVERY, RECONNECT_FOR, Reconnect, Rejoiner, send_state};
 use crate::session::{News, SeatRow, Status};
 
 /// A returning PC that has its seat again waits this long for the state
 /// before it asks again.
 const STATE_PATIENCE: Duration = Duration::from_secs(20);
+
+/// A player let in this often without their game ever answering is turned
+/// away: every try stops the others for as long as the host waits.
+const MAX_MISSES: u8 = 2;
+
+/// Somebody the host let into the running game who has not played yet.
+#[derive(Debug)]
+struct Visitor {
+    /// The seat they were given last.
+    seat: u8,
+    /// Which running Overlan Play they are.
+    token: u64,
+    /// Times their game was never reached.
+    misses: u8,
+}
 
 /// What a game that can go on from a saved state keeps besides its session.
 #[derive(Debug)]
@@ -40,6 +55,8 @@ pub(super) struct Rejoin {
     host: Option<SocketAddr>,
     /// The host: the port each player who left had, by room seat.
     memory: Vec<(u8, Option<u8>)>,
+    /// The host: newcomers whose game may turn out to be out of reach.
+    visitors: Vec<Visitor>,
     /// Since when somebody is away (see [`Rollback::away`]).
     away_since: Option<Instant>,
     /// Start was held on the previous frame (a press decides once).
@@ -69,6 +86,7 @@ impl Rejoin {
             epoch: 0,
             host,
             memory: Vec::new(),
+            visitors: Vec::new(),
             away_since: None,
             start_held: true,
             incoming: None,
@@ -77,6 +95,11 @@ impl Rejoin {
             reconnected: None,
             resuming: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn epoch(&self) -> u32 {
+        self.epoch
     }
 }
 
@@ -191,13 +214,17 @@ impl Rollback {
         if self.hosting {
             self.follow_helpers();
             self.admit(core)?;
-            self.decide(local);
+            self.decide(core, local)?;
         }
         let running = self.session.current_state() == ggrs::SessionState::Running;
         let away = !self.away().is_empty();
         if let Some(rejoin) = &mut self.rejoin {
             if running {
                 rejoin.resuming = false;
+                // Everyone in the game was reached.
+                rejoin
+                    .visitors
+                    .retain(|v| !self.players.iter().any(|p| p.seat == v.seat));
             }
             rejoin.away_since = match (away, rejoin.away_since) {
                 (true, None) => Some(Instant::now()),
@@ -209,26 +236,64 @@ impl Rollback {
     }
 
     /// The host decides about players who stopped answering: Start goes on
-    /// without them, and so does waiting for [`WAIT_LIMIT`].
-    fn decide(&mut self, local: Pad) {
+    /// without them, and so does waiting for [`WAIT_LIMIT`]. Nobody comes
+    /// back behind a helper that ended: the game does not wait for it.
+    fn decide(&mut self, core: &mut Core, local: Pad) -> Result<()> {
         let pressed = local.buttons & (1 << button::START) != 0;
-        let Some(rejoin) = &mut self.rejoin else { return };
+        let mut gone = self.away();
+        let Some(rejoin) = &mut self.rejoin else {
+            return Ok(());
+        };
         let start = pressed && !rejoin.start_held;
         rejoin.start_held = pressed;
-        let Some(since) = rejoin.away_since else {
-            return;
-        };
-        if start || since.elapsed() >= WAIT_LIMIT {
-            self.continue_without();
+        let waited = rejoin.away_since.map(|since| since.elapsed());
+        if !waited.is_some_and(|waited| start || waited >= WAIT_LIMIT) {
+            gone.retain(|&h| self.players[h].screen && self.reach[h] == Reach::Away);
         }
+        self.go_on_without(core, &gone)
     }
 
-    /// Goes on without the players who stopped answering: their characters
-    /// stand still. They can still come back to a free seat later.
-    pub(crate) fn continue_without(&mut self) {
-        for handle in self.away() {
-            tracing::info!(player = handle + 1, "going on without a player");
-            self.finish_drop(handle);
+    /// Goes on without the players in `gone`; they can still come back to a
+    /// free seat later. Each PC may have got a different last frame of their
+    /// buttons, further back than another one can rewind, so when several
+    /// players are left the host sends its state and everyone goes on from
+    /// it. Alone (or without a state to send) their characters stand still.
+    pub(super) fn go_on_without(&mut self, core: &mut Core, gone: &[usize]) -> Result<()> {
+        if gone.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(?gone, "going on without players");
+        let left = (0..self.players.len())
+            .filter(|h| !gone.contains(h) && !matches!(self.reach[*h], Reach::Left | Reach::Away))
+            .count();
+        let mut state = Vec::new();
+        let resumes = self.hosting
+            && self.rejoin.is_some()
+            && left > 1
+            && !self.desynced
+            && core.save_state_into(&mut state);
+        if !resumes {
+            for &handle in gone {
+                self.finish_drop(handle);
+            }
+            return Ok(());
+        }
+        for &handle in gone {
+            // The others are not told `Left`: they would end this player at
+            // a frame of their own.
+            self.mark_left(handle);
+        }
+        let members = self.members_but(&[]);
+        self.go_on_with(core, &state, &members)
+    }
+
+    /// The host never reached player `handle` (see [`MAX_MISSES`]).
+    pub(super) fn note_unreached(&mut self, handle: usize) {
+        let seat = self.players[handle].seat;
+        if let Some(rejoin) = &mut self.rejoin
+            && let Some(visitor) = rejoin.visitors.iter_mut().find(|v| v.seat == seat)
+        {
+            visitor.misses += 1;
         }
     }
 
@@ -268,7 +333,7 @@ impl Rollback {
     /// own.
     pub(super) fn lost_the_game(&mut self) {
         let Some(rejoin) = &mut self.rejoin else { return };
-        if rejoin.again.is_some() {
+        if rejoin.again.is_some() || self.over.is_some() {
             return;
         }
         let Some(who) = rejoin.who.clone() else {
@@ -285,7 +350,8 @@ impl Rollback {
         self.seats.clear();
     }
 
-    /// Takes the seat the host gave back and waits for its state.
+    /// Takes the seat the host gave back and waits for its state, or gives
+    /// up when the host is not there any more.
     fn follow_reconnect(&mut self) {
         let Some(rejoin) = &mut self.rejoin else { return };
         if let Some(since) = rejoin.reconnected
@@ -297,9 +363,16 @@ impl Rollback {
             self.lost_the_game();
             return;
         }
-        let Some((seat, stream)) = rejoin.again.as_ref().and_then(Reconnect::seat) else {
+        let Some(again) = &rejoin.again else { return };
+        let found = again.seat();
+        let gone = again.room_closed() || again.waited() > RECONNECT_FOR;
+        // A room that has not started is the next game's, not this one.
+        if found.as_ref().map_or(gone, |(seat, _)| !seat.late) {
+            rejoin.again = None;
+            self.host_gone();
             return;
-        };
+        }
+        let Some((seat, stream)) = found else { return };
         match overlan_lobby::Listener::new(stream) {
             Ok(listener) => {
                 tracing::info!(seat = seat.player, "back in the room: waiting for the state");
@@ -317,7 +390,15 @@ impl Rollback {
         let hosting = self.hosting;
         let Some(rejoin) = &mut self.rejoin else { return };
         match notice {
-            Notice::Resume(resume) if !hosting && resume.epoch > rejoin.epoch => {
+            // Two can be on their way at once, in any order: the newest counts.
+            Notice::Resume(resume)
+                if !hosting
+                    && resume.epoch
+                        > rejoin
+                            .incoming
+                            .as_ref()
+                            .map_or(rejoin.epoch, |i| i.epoch().max(rejoin.epoch)) =>
+            {
                 tracing::info!(
                     epoch = resume.epoch,
                     players = resume.players.len(),
@@ -380,10 +461,12 @@ impl Rollback {
             .collect()
     }
 
-    /// Starts helpers for friends who joined by watching the host's screen.
+    /// Starts helpers for friends who joined by watching the host's screen,
+    /// and takes back the seats of those that ended on the way.
     fn follow_helpers(&mut self) {
         if let (Some(room), Some(helpers)) = (&self.room, &mut self.helpers) {
             helpers.follow(room);
+            helpers.arriving(room);
         }
     }
 
@@ -396,6 +479,17 @@ impl Rollback {
         };
         let mut newcomers = Vec::new();
         while let Some(guest) = room.guest() {
+            let misses = self
+                .rejoin
+                .iter()
+                .flat_map(|r| &r.visitors)
+                .find(|v| v.token == guest.token && v.token != 0)
+                .map_or(0, |v| v.misses);
+            if misses >= MAX_MISSES {
+                tracing::warn!(player = guest.player, "their game is out of reach: turned away");
+                room.release(guest.player);
+                continue;
+            }
             newcomers.push(guest);
         }
         if newcomers.is_empty() {
@@ -427,7 +521,12 @@ impl Rollback {
                 .memory
                 .iter()
                 .find(|(seat, _)| *seat == guest.player)
-                .map(|(_, port)| *port);
+                .map(|(_, port)| *port)
+                // Back before the host missed them: they still play there.
+                .or_else(|| {
+                    let handle = self.players.iter().position(|p| p.seat == guest.player)?;
+                    self.ports.latest().get(handle).copied()
+                });
             let taken = used(&members);
             let port = match remembered {
                 Some(None) => None,
@@ -436,6 +535,8 @@ impl Rollback {
                     .filter_map(|p| u8::try_from(p).ok())
                     .find(|p| !taken.contains(p)),
             };
+            // Their old connection closing is no news any more.
+            self.seats.retain(|(seat, _)| *seat != guest.player);
             match overlan_lobby::Listener::new(guest.stream) {
                 Ok(seat) => self.seats.push((guest.player, seat)),
                 Err(error) => {
@@ -445,6 +546,19 @@ impl Rollback {
                 }
             }
             rejoin.memory.retain(|(seat, _)| *seat != guest.player);
+            let misses = rejoin
+                .visitors
+                .iter()
+                .find(|v| v.token == guest.token)
+                .map_or(0, |v| v.misses);
+            rejoin
+                .visitors
+                .retain(|v| v.token != guest.token && v.seat != guest.player);
+            rejoin.visitors.push(Visitor {
+                seat: guest.player,
+                token: guest.token,
+                misses,
+            });
             tracing::info!(player = guest.player, %name, ?port, late = guest.late, "a player joins the game");
             self.news.push(News::Joined(name.clone()));
             members.push(Admitted {
@@ -456,6 +570,15 @@ impl Rollback {
             });
         }
         members.sort_by_key(|m| m.seat);
+        self.go_on_with(core, &state, &members)
+    }
+
+    /// Sends everyone the host's `state` and goes on from it with `members`
+    /// (in the order of their seats).
+    fn go_on_with(&mut self, core: &mut Core, state: &[u8], members: &[Admitted]) -> Result<()> {
+        let Some(rejoin) = &self.rejoin else {
+            bail!("this game cannot go on from a state");
+        };
         let resume = Resume {
             epoch: rejoin.epoch + 1,
             players: members
@@ -487,8 +610,8 @@ impl Rollback {
             .filter(|(seat, _)| members.iter().any(|m| m.seat == *seat))
             .map(|(_, listener)| listener.outbox())
             .collect();
-        send_state(state.clone(), resume.clone(), outboxes);
-        self.restart(core, &state, &resume)
+        send_state(state.to_vec(), resume.clone(), outboxes);
+        self.restart(core, state, &resume)
     }
 
     /// Starts a fresh session from `state` with the players of `resume`
@@ -541,6 +664,12 @@ impl Rollback {
                 self.news.push(News::Joined(player.name.clone()));
             }
         }
+        // And who left (the host said so when it decided).
+        for (player, reach) in self.players.iter().zip(&self.reach) {
+            if !self.hosting && *reach != Reach::Left && !players.iter().any(|p| p.seat == player.seat) {
+                self.news.push(News::Left(player.name.clone()));
+            }
+        }
         let reach = players
             .iter()
             .map(|p| {
@@ -571,6 +700,7 @@ impl Rollback {
         self.local = local;
         self.players = players;
         self.reach = reach;
+        self.deadlines = vec![None; count];
         self.ahead = vec![super::Ahead::default(); count];
         self.rates = super::Rates::default();
         self.debt = super::Debt::default();
@@ -603,8 +733,13 @@ impl Rollback {
     /// The host moves the `row`th player of [`seat_rows`](Self::seat_rows)
     /// to the next (or previous) port, watching being the one after the
     /// last port. A player already there takes the port that was left.
+    /// Nothing moves while players are still taking in a state: they would
+    /// count the change in the game before it, or not hear it.
     pub(crate) fn move_seat(&mut self, row: usize, forward: bool) {
-        if !self.hosting || self.rejoin.is_none() {
+        if !self.hosting
+            || self.rejoin.is_none()
+            || self.session.current_state() != ggrs::SessionState::Running
+        {
             return;
         }
         let handles: Vec<usize> = (0..self.players.len())

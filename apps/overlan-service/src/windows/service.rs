@@ -79,9 +79,12 @@ fn run_service() -> Result<()> {
         .build()
         .context("starting the async runtime")
         .and_then(|runtime| {
-            runtime.block_on(crate::run(Native, options, async {
-                let _ = stop_rx.await;
-            }))
+            crate::run_to_end(
+                runtime,
+                crate::run(Native, options, async {
+                    let _ = stop_rx.await;
+                }),
+            )
         });
 
     let code = u32::from(result.is_err());
@@ -146,6 +149,9 @@ pub fn install() -> Result<()> {
         command: None,
         actions: Some(vec![restart.clone(), restart.clone(), restart]),
     })?;
+    // `run_service` reports a failed start as a stop with an error code,
+    // which Windows does not count as a failure unless told to.
+    service.set_failure_actions_on_non_crash_failures(true)?;
     service.start::<&str>(&[]).context("starting the service")?;
     Ok(())
 }

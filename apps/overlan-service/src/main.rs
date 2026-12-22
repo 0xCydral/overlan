@@ -77,10 +77,8 @@ fn main() -> Result<()> {
             if let Some(path) = ipc {
                 options.endpoint = Endpoint::at(path);
             }
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(overlan_service::run(Native, options, shutdown_signal()))
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            overlan_service::run_to_end(runtime, overlan_service::run(Native, options, shutdown_signal()))
         }
         Command::Ctl { ipc, action } => {
             let endpoint = ipc.map_or_else(Endpoint::service, Endpoint::at);

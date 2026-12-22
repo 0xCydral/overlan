@@ -1,14 +1,18 @@
 //! A note left on disk while a native encoder is first opened, because a
 //! driver that crashes the process cannot be caught as an error. If the
 //! program dies inside the driver, the note is still there at the next
-//! start, and that encoder (with that driver version) is skipped; a new
-//! driver version has a new note name, so it is tried again by itself.
+//! start. After two such deaths in a row that encoder (with that driver
+//! version) is skipped; a new driver version has a new note name, so it is
+//! tried again by itself.
 //!
 //! The note exists only during the risky window: from before the first call
 //! into the driver until the encoder passed its test pictures (and the
-//! long-term reference check). Every orderly way out of the window (success,
-//! an error, a panic unwinding) removes it, so only a death inside the
-//! driver leaves one behind.
+//! long-term reference check). Success and errors remove it. A program that
+//! ends meanwhile leaves it behind, and not only in a crash: the encoder is
+//! set up on a thread of its own, which closing the window, stopping the game
+//! or turning the PC off cuts short. The two look the same afterwards, so
+//! one death is no proof: the encoder gets a second chance, and passing it
+//! removes the note.
 //!
 //! The notes live in `<data folder>/play/encoder-probe/<encoder>-<driver>.trying`.
 
@@ -23,6 +27,9 @@ use super::backend::Kind;
 /// A note of another live program younger than this is that program
 /// probing right now, not a crash.
 const IN_FLIGHT: Duration = Duration::from_secs(120);
+
+/// Deaths in a row that make the driver the culprit.
+const DEATHS: u32 = 2;
 
 static DATA: OnceLock<PathBuf> = OnceLock::new();
 
@@ -76,6 +83,24 @@ fn parse(text: &str) -> (Option<u32>, Option<u64>) {
     )
 }
 
+/// How many runs in a row ended during the probe `text` is the note of
+/// (this program's own and one going on elsewhere do not count).
+fn deaths(text: &str, alive: impl Fn(u32) -> bool) -> u32 {
+    // Deaths before that probe. Versions before this count did not write it.
+    let before = text
+        .lines()
+        .find_map(|line| line.strip_prefix("deaths="))
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let (pid, since) = parse(text);
+    let young = since.is_some_and(|since| now_secs().saturating_sub(since) < IN_FLIGHT.as_secs());
+    if pid.is_some_and(|pid| pid == std::process::id() || (young && alive(pid))) {
+        before
+    } else {
+        before.saturating_add(1)
+    }
+}
+
 /// The notes in `dir`: the file name (without `.trying`) of each and the
 /// program that left it. For a diagnostic report: a note of another
 /// program means an encoder that took it down, and a note of this one is
@@ -95,8 +120,8 @@ pub(super) fn notes(dir: &Path) -> Vec<(String, Option<u32>)> {
         .collect()
 }
 
-/// Why `kind` with `driver` is not to be tried, if an earlier run died
-/// while opening it. `alive` tells whether a program is still running.
+/// Why `kind` with `driver` is not to be tried, if the last runs that opened
+/// it died meanwhile. `alive` tells whether a program is still running.
 pub(super) fn crashed_in(
     dir: &Path,
     kind: Kind,
@@ -104,16 +129,11 @@ pub(super) fn crashed_in(
     alive: impl Fn(u32) -> bool,
 ) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(file_name(kind, driver))).ok()?;
-    let (pid, since) = parse(&text);
-    if let Some(pid) = pid {
-        let young = since.is_some_and(|since| now_secs().saturating_sub(since) < IN_FLIGHT.as_secs());
-        // This program's own note, or another one probing at this moment.
-        if pid == std::process::id() || (young && alive(pid)) {
-            return None;
-        }
+    if deaths(&text, alive) < DEATHS {
+        return None;
     }
     Some(format!(
-        "an earlier run died while opening it with this driver ({driver}); it is tried again after a driver update, or when {} is deleted",
+        "the last {DEATHS} runs died while opening it with this driver ({driver}); it is tried again after a driver update, or when {} is deleted",
         dir.join(file_name(kind, driver)).display()
     ))
 }
@@ -130,10 +150,17 @@ impl Probe {
     /// cost the user the encoder.
     pub(super) fn begin(dir: &Path, kind: Kind, driver: &str) -> Self {
         let path = dir.join(file_name(kind, driver));
+        // What an unfinished probe left counts on until one is finished.
+        let deaths =
+            std::fs::read(&path).map_or(0, |text| deaths(&String::from_utf8_lossy(&text), process_alive));
         let written = std::fs::create_dir_all(dir).and_then(|()| {
             std::fs::write(
                 &path,
-                format!("pid={}\nsince={}\n", std::process::id(), now_secs()),
+                format!(
+                    "pid={}\nsince={}\ndeaths={deaths}\n",
+                    std::process::id(),
+                    now_secs()
+                ),
             )
         });
         match written {
@@ -175,6 +202,12 @@ pub(super) fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// No encoder is probed off Windows.
+#[cfg(not(windows))]
+fn process_alive(_: u32) -> bool {
+    false
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // scratch files in tests
 mod tests {
@@ -211,7 +244,7 @@ mod tests {
     fn a_note_of_a_dead_program_skips_that_encoder_and_driver_only() {
         let dir = scratch("dead");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(file_name(Kind::Amf, "d1")), "pid=1\nsince=1\n").unwrap();
+        std::fs::write(dir.join(file_name(Kind::Amf, "d1")), "pid=1\nsince=1\ndeaths=1\n").unwrap();
         let never = |_| false;
         assert!(crashed_in(&dir, Kind::Amf, "d1", never).is_some());
         // A new driver, another encoder, or no note: tried.
@@ -219,8 +252,41 @@ mod tests {
         assert!(crashed_in(&dir, Kind::Vpl, "d1", never).is_none());
         assert!(crashed_in(&scratch("none"), Kind::Amf, "d1", never).is_none());
         // An unreadable note counts too: something died while writing it.
-        std::fs::write(dir.join(file_name(Kind::Vpl, "d1")), "garbage").unwrap();
+        std::fs::write(dir.join(file_name(Kind::Vpl, "d1")), "garbage\ndeaths=1\n").unwrap();
         assert!(crashed_in(&dir, Kind::Vpl, "d1", never).is_some());
+    }
+
+    /// A probe that ends with its program, as when the window is closed or
+    /// the program is killed meanwhile: nothing runs that removes the note.
+    fn die_probing(dir: &Path, kind: Kind) {
+        std::mem::forget(Probe::begin(dir, kind, "d1"));
+        let note = dir.join(file_name(kind, "d1"));
+        let text = std::fs::read_to_string(&note).unwrap();
+        let mine = format!("pid={}", std::process::id());
+        std::fs::write(&note, text.replace(&mine, "pid=0")).unwrap();
+    }
+
+    #[test]
+    fn a_program_closed_once_during_the_probe_costs_no_encoder() {
+        let never = |_| false;
+        let dir = scratch("closed");
+        die_probing(&dir, Kind::Amf);
+        assert!(crashed_in(&dir, Kind::Amf, "d1", never).is_none());
+        // The next run gets through: all is forgotten.
+        drop(Probe::begin(&dir, Kind::Amf, "d1"));
+        assert_eq!(files(&dir), 0);
+        die_probing(&dir, Kind::Amf);
+        assert!(crashed_in(&dir, Kind::Amf, "d1", never).is_none());
+        // Two in a row are the driver's doing, and stay so.
+        die_probing(&dir, Kind::Amf);
+        assert!(crashed_in(&dir, Kind::Amf, "d1", never).is_some());
+        // The note an earlier version left is one death; so is a broken one.
+        for text in ["pid=0\nsince=1\n", "garbage"] {
+            std::fs::write(dir.join(file_name(Kind::Vpl, "d1")), text).unwrap();
+            assert!(crashed_in(&dir, Kind::Vpl, "d1", never).is_none(), "{text}");
+            die_probing(&dir, Kind::Vpl);
+            assert!(crashed_in(&dir, Kind::Vpl, "d1", never).is_some(), "{text}");
+        }
     }
 
     #[test]
@@ -229,10 +295,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let note = dir.join(file_name(Kind::Amf, "d1"));
         // Another program, alive, a moment ago.
-        std::fs::write(&note, format!("pid=7\nsince={}\n", now_secs())).unwrap();
+        std::fs::write(&note, format!("pid=7\nsince={}\ndeaths=1\n", now_secs())).unwrap();
         assert!(crashed_in(&dir, Kind::Amf, "d1", |pid| pid == 7).is_none());
         // The same program, long ago, is gone: a crash.
-        std::fs::write(&note, "pid=7\nsince=1\n").unwrap();
+        std::fs::write(&note, "pid=7\nsince=1\ndeaths=1\n").unwrap();
         assert!(crashed_in(&dir, Kind::Amf, "d1", |pid| pid == 7).is_some());
         // This very program's note is a probe of its own.
         std::fs::write(&note, format!("pid={}\nsince=1\n", std::process::id())).unwrap();

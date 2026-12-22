@@ -197,14 +197,15 @@ struct State {
 #[derive(Debug, PartialEq, Eq)]
 enum Heard {
     Hello(u64),
-    State(Routes),
+    /// The answer to the request with this id (`None`: not a state).
+    Answer(u64, Option<Routes>),
     Other,
 }
 
 /// Reads one line of the service: the greeting (`{"kind":"hello",…}`), a
-/// response (`{"kind":"response","response":{"type":"state",…}}`) or a
-/// pushed event (`{"kind":"event","type":"state",…}`). The snapshot's
-/// fields sit next to the tag in both.
+/// response (`{"kind":"response","id":1,"response":{"type":"state",…}}`, with
+/// the snapshot's fields next to the tag) or a pushed event, which this
+/// client has no use for.
 fn hear(line: &str) -> Option<Heard> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|k| k.as_str()).map(str::to_owned);
@@ -213,13 +214,11 @@ fn hear(line: &str) -> Option<Heard> {
         "hello" => Heard::Hello(value.get("version")?.as_u64()?),
         "response" => {
             let response = value.get("response")?;
-            match text(response, "type").as_deref() {
-                Some("state") => state(response).map_or(Heard::Other, Heard::State),
-                _ => Heard::Other,
-            }
-        }
-        "event" if text(&value, "type").as_deref() == Some("state") => {
-            state(&value).map_or(Heard::Other, Heard::State)
+            let routes = match text(response, "type").as_deref() {
+                Some("state") => state(response),
+                _ => None,
+            };
+            Heard::Answer(value.get("id")?.as_u64()?, routes)
         }
         _ => Heard::Other,
     })
@@ -260,8 +259,9 @@ impl Client {
         Ok(line)
     }
 
-    /// Asks for the current state and waits for an answer (pushed state
-    /// events that arrive first are as good).
+    /// Asks for the current state and waits for the answer to that very
+    /// request: the service also pushes the state after each one, and what it
+    /// pushed since the last poll is skipped here instead of piling up.
     fn routes(&mut self) -> io::Result<Routes> {
         let id = self.next_id;
         self.next_id += 1;
@@ -269,8 +269,10 @@ impl Client {
         self.writer.flush()?;
         loop {
             let line = self.read_line()?;
-            if let Some(Heard::State(routes)) = hear(&line) {
-                return Ok(routes);
+            if let Some(Heard::Answer(answered, routes)) = hear(&line)
+                && answered == id
+            {
+                return routes.ok_or_else(|| io::ErrorKind::InvalidData.into());
             }
         }
     }
@@ -513,7 +515,7 @@ mod tests {
         })
         .unwrap_or_else(|e| panic!("{e}"));
         match hear(&line) {
-            Some(Heard::State(routes)) => routes,
+            Some(Heard::Answer(1, Some(routes))) => routes,
             other => panic!("not a state: {other:?}"),
         }
     }
@@ -562,10 +564,64 @@ mod tests {
             Some("vía otro jugador · 50 ms")
         );
         // A future path kind and extra fields are ignored, not an error.
-        let line = r#"{"kind":"event","type":"state","members":[{"name":"Z","address":"10.77.0.9","online":true,"path":"teleport","novelty":1}],"future":true}"#;
-        assert_eq!(hear(line), Some(Heard::State(Routes::default())));
+        let line = r#"{"kind":"response","id":4,"response":{"type":"state","members":[{"name":"Z","address":"10.77.0.9","online":true,"path":"teleport","novelty":1}],"future":true}}"#;
+        assert_eq!(hear(line), Some(Heard::Answer(4, Some(Routes::default()))));
         assert_eq!(hear("not json"), None);
         assert_eq!(hear(r#"{"kind":"hello","version":1}"#), Some(Heard::Hello(1)));
+    }
+
+    /// A client that reads what a service already wrote.
+    fn client_of(lines: &[String]) -> Client {
+        let text = lines.join("\n");
+        Client {
+            reader: BufReader::new(Box::new(io::Cursor::new(text.into_bytes()))),
+            writer: Box::new(io::sink()),
+            next_id: 1,
+        }
+    }
+
+    fn state_line(id: Option<u64>, rtt: u32) -> String {
+        let mut guest = member(2, "Guest", 2, Some(ipc::PathKind::Direct));
+        guest.quality = quality(Some(rtt));
+        let state = Box::new(snapshot(ipc::Transport::Udp, vec![guest]));
+        let message = match id {
+            Some(id) => ipc::ServiceMessage::Response {
+                id,
+                response: ipc::Response::State(state),
+            },
+            None => ipc::ServiceMessage::Event(ipc::Event::State(state)),
+        };
+        serde_json::to_string(&message).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn each_poll_reads_up_to_its_own_answer() {
+        // The service pushes the state on connecting and again after every
+        // request: read one line a poll, they would pile up.
+        let mut client = client_of(&[
+            state_line(None, 0),
+            state_line(Some(1), 1),
+            state_line(None, 1),
+            state_line(Some(2), 2),
+            state_line(None, 2),
+            state_line(Some(3), 3),
+        ]);
+        for poll in 1..=3 {
+            let routes = client.routes().unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                routes.find(at(2)).and_then(|r| r.rtt_ms),
+                Some(poll),
+                "poll {poll}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_state_is_an_error() {
+        let refused = r#"{"kind":"response","id":1,"response":{"type":"novelty"}}"#.to_owned();
+        let mut client = client_of(&[refused, state_line(None, 9)]);
+        let error = client.routes().err().map(|e| e.kind());
+        assert_eq!(error, Some(io::ErrorKind::InvalidData));
     }
 
     /// The service as a test double on a private pipe or socket: greets,

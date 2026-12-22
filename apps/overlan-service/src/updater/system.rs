@@ -27,6 +27,7 @@ pub(super) fn production() -> Option<UpdateSetup> {
         check_every: Duration::from_secs(6 * 3600),
         retry_after: Duration::from_secs(15 * 60),
         reopen_delay: Duration::from_secs(3),
+        installer_limit: Duration::from_secs(5 * 60),
     })
 }
 

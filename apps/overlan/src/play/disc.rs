@@ -300,7 +300,10 @@ impl Cso {
             self.file.read_exact(&mut packed)?;
             let data = if first & STORED == 0 {
                 let mut data = Vec::with_capacity(usize::try_from(self.block_size).unwrap_or_default());
-                DeflateDecoder::new(packed.as_slice()).read_to_end(&mut data)?;
+                // Never more than a block, whatever the file inflates to.
+                DeflateDecoder::new(packed.as_slice())
+                    .take(self.block_size)
+                    .read_to_end(&mut data)?;
                 data
             } else {
                 packed

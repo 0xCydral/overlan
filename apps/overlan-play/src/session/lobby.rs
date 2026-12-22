@@ -11,7 +11,7 @@ use overlan_lobby::{CAP_REJOIN, Heard, Listener, Member, Notice, Peer, Room};
 use serde::{Deserialize, Serialize};
 
 use super::helpers::Helpers;
-use super::rejoin::{Incoming, Rejoiner};
+use super::rejoin::{Incoming, RECONNECT_EVERY, RECONNECT_FOR, Reconnect, Rejoiner};
 use super::rollback::{Player, Rollback};
 use super::{News, PlayerView, Signal, Status, shown_name};
 use crate::libretro::button;
@@ -82,7 +82,8 @@ pub(crate) struct Lobby {
     start_held: bool,
     /// The host closed the room before the game started.
     closed: bool,
-    /// This player's game save, for games that start with everyone's.
+    /// This player's game save, for games that start with everyone's (a
+    /// guest sends it with every seat it takes).
     save: Option<Vec<u8>>,
     /// The game runs in lockstep (it cannot rewind).
     lockstep: bool,
@@ -90,6 +91,8 @@ pub(crate) struct Lobby {
     rejoin: bool,
     /// A guest: how to take a seat again after losing the game.
     who: Option<Rejoiner>,
+    /// A guest whose connection dropped, trying to take a seat again.
+    again: Option<Reconnect>,
     /// A guest who joined a game that already runs: the state comes instead
     /// of the start.
     late: bool,
@@ -153,6 +156,7 @@ impl Lobby {
             lockstep: false,
             rejoin: false,
             who: None,
+            again: None,
             late: false,
             incoming: None,
             helpers: None,
@@ -170,11 +174,7 @@ impl Lobby {
         delay: usize,
         save: Option<&[u8]>,
     ) -> Self {
-        // Ready: the host starts once every guest has sent its save.
-        let data = save.map(overlan_lobby::to_hex).unwrap_or_default();
-        if let Err(error) = seat.send(&Notice::Save { data }) {
-            tracing::warn!(%error, "cannot send the save to the host");
-        }
+        send_save(&mut seat, save);
         Self {
             role: Some(Role::Guest { seat, host, number }),
             socket: Some(socket),
@@ -183,10 +183,11 @@ impl Lobby {
             max_players: 0,
             start_held: true,
             closed: false,
-            save: None,
+            save: save.map(<[u8]>::to_vec),
             lockstep: false,
             rejoin: false,
             who: None,
+            again: None,
             late: false,
             incoming: None,
             helpers: None,
@@ -246,10 +247,17 @@ impl Lobby {
             if let Some(helpers) = &mut self.helpers {
                 helpers.took_seat(&guest);
             }
+            // Back before their old connection was missed: it goes, unheard.
+            let before = guests.len();
+            guests.retain(|g| g.member.player != guest.player);
+            let back = guests.len() < before;
+            changed |= back;
             match Listener::new(guest.stream) {
                 Ok(seat) => {
-                    tracing::info!(player = guest.player, %name, "a friend joined the room");
-                    self.news.push(News::Joined(name.clone()));
+                    tracing::info!(player = guest.player, %name, back, "a friend joined the room");
+                    if !back {
+                        self.news.push(News::Joined(name.clone()));
+                    }
                     guests.push(Seated {
                         member: Member {
                             player: guest.player,
@@ -414,18 +422,67 @@ impl Lobby {
         })
     }
 
+    /// The host closed the room before the game started.
+    fn host_closed(&mut self) {
+        if !self.closed {
+            tracing::info!("the host closed the room");
+            self.closed = true;
+            self.news.push(News::HostClosed);
+        }
+    }
+
+    /// Takes the seat the host gave back after the connection dropped, or
+    /// gives up when the room is not there any more.
+    fn follow_reconnect(&mut self) {
+        let Some(again) = &self.again else { return };
+        if again.room_closed() || again.waited() > RECONNECT_FOR {
+            self.again = None;
+            self.host_closed();
+            return;
+        }
+        let Some((given, stream)) = again.seat() else {
+            return;
+        };
+        // Without a new seat the old one is heard closing again.
+        self.again = None;
+        let Some(Role::Guest { seat, number, .. }) = &mut self.role else {
+            return;
+        };
+        match Listener::new(stream) {
+            Ok(mut listener) => {
+                tracing::info!(player = given.player, late = given.late, "back in the room");
+                send_save(&mut listener, self.save.as_deref());
+                *seat = listener;
+                *number = given.player;
+                self.late = given.late;
+                self.incoming = None;
+            }
+            Err(error) => tracing::warn!(%error, "cannot keep the new seat"),
+        }
+    }
+
     fn guest_step(&mut self, fps: f64) -> Result<Option<Started>> {
+        self.follow_reconnect();
+        if self.closed || self.again.is_some() {
+            return Ok(None);
+        }
         let heard: Vec<Heard> = match &self.role {
             Some(Role::Guest { seat, .. }) => std::iter::from_fn(|| seat.next()).take(64).collect(),
             _ => return Ok(None),
         };
         for heard in heard {
             match heard {
+                Heard::Notice(Notice::End) => {
+                    self.host_closed();
+                    return Ok(None);
+                }
                 Heard::Gone => {
-                    if !self.closed {
-                        tracing::info!("the host closed the room");
-                        self.closed = true;
-                        self.news.push(News::HostClosed);
+                    match self.who.clone() {
+                        Some(who) => {
+                            tracing::warn!("the room is out of reach: trying to come back");
+                            self.again = Some(Reconnect::start(who, RECONNECT_EVERY));
+                        }
+                        None => self.host_closed(),
                     }
                     return Ok(None);
                 }
@@ -607,6 +664,11 @@ impl Lobby {
         if self.closed {
             return Status::Closed;
         }
+        if let Some(again) = &self.again {
+            return Status::Reconnecting {
+                secs: u32::try_from(again.waited().as_secs()).unwrap_or(u32::MAX),
+            };
+        }
         if self.late {
             return Status::Resuming;
         }
@@ -646,5 +708,156 @@ impl Lobby {
 
     pub(crate) fn take_news(&mut self) -> Vec<News> {
         std::mem::take(&mut self.news)
+    }
+}
+
+/// Tells the host this guest is ready: it starts once every guest has sent
+/// its save.
+fn send_save(seat: &mut Listener, save: Option<&[u8]>) {
+    let data = save.map(overlan_lobby::to_hex).unwrap_or_default();
+    if let Err(error) = seat.send(&Notice::Save { data }) {
+        tracing::warn!(%error, "cannot send the save to the host");
+    }
+}
+
+/// A host that closes its waiting room says so: a connection that only
+/// closes is one to come back from.
+impl Drop for Lobby {
+    fn drop(&mut self) {
+        if let Some(Role::Host { guests, .. }) = &mut self.role {
+            for guest in guests.iter_mut().filter(|g| g.caps & CAP_REJOIN != 0) {
+                let _ = guest.seat.send(&Notice::End);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::net::{Shutdown, TcpStream};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{bail, ensure};
+    use overlan_lobby::{JoinWay, Joiner, Mode, Table};
+
+    use super::*;
+
+    /// A host and a guest in a waiting room for three, and the guest's
+    /// connection.
+    fn waiting_room() -> Result<(Lobby, Lobby, TcpStream)> {
+        let room = Room::open(
+            0,
+            Table {
+                title: "test".into(),
+                console: None,
+                game: "aa".into(),
+                size: 0,
+                core: "cc".into(),
+                mode: Mode::Rollback,
+                udp_port: 0,
+                delay: 2,
+                options: BTreeMap::new(),
+                seats: 2,
+                host_name: "P1".into(),
+                screens: false,
+                content: None,
+            },
+        )?;
+        let who = Rejoiner {
+            room: SocketAddr::from(([127, 0, 0, 1], room.port())),
+            game: "aa".into(),
+            core: "cc".into(),
+            name: "P2".into(),
+            udp_port: 1,
+            token: 7,
+            way: JoinWay::Play,
+            watched: None,
+        };
+        let joiner = Joiner {
+            game: &who.game,
+            core: &who.core,
+            udp_port: who.udp_port,
+            name: &who.name,
+            caps: CAP_REJOIN,
+            token: who.token,
+            way: who.way,
+        };
+        let (seat, stream) = overlan_lobby::join(who.room, joiner, Duration::ZERO)?;
+        let wire = stream.try_clone()?;
+        let host = Lobby::host(room, Rollback::bind(0)?, 2, "P1", None).with_rejoin(None, false);
+        let guest = Lobby::guest(
+            Listener::new(stream)?,
+            who.room,
+            seat.player,
+            Rollback::bind(0)?,
+            2,
+            Some(b"save"),
+        )
+        .with_rejoin(Some(who), false);
+        Ok((host, guest, wire))
+    }
+
+    fn until(lobbies: &mut [&mut Lobby], what: &str, done: impl Fn(&[&mut Lobby]) -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !done(lobbies) {
+            let state: Vec<Status> = lobbies.iter().map(|l| l.status()).collect();
+            ensure!(Instant::now() < deadline, "{what}: {state:?}");
+            for lobby in lobbies.iter_mut() {
+                ensure!(
+                    lobby.step(Pad::default(), 60.0)?.is_none(),
+                    "nobody pressed Start"
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// The host has its one guest, and the guest's save.
+    fn ready(host: &Lobby) -> bool {
+        matches!(&host.role, Some(Role::Host { guests, .. })
+            if guests.len() == 1 && guests[0].save.as_deref() == Some(b"save"))
+    }
+
+    fn both_in(lobby: &Lobby) -> bool {
+        matches!(lobby.status(), Status::Lobby { players: 2, .. })
+    }
+
+    #[test]
+    fn a_guest_whose_connection_drops_in_the_waiting_room_comes_back() -> Result<()> {
+        let (mut host, mut guest, wire) = waiting_room()?;
+        until(&mut [&mut host, &mut guest], "never met", |l| {
+            ready(l[0]) && both_in(l[1])
+        })?;
+        wire.shutdown(Shutdown::Both)?;
+        until(&mut [&mut guest], "the guest gave up", |l| {
+            matches!(l[0].status(), Status::Reconnecting { .. })
+        })?;
+        until(&mut [&mut host, &mut guest], "the guest never came back", |l| {
+            ready(l[0]) && both_in(l[0]) && both_in(l[1])
+        })?;
+        let Some(Role::Host { room, .. }) = &host.role else {
+            bail!("the host hosts");
+        };
+        assert_eq!(room.players(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_guest_is_told_at_once_when_the_host_closes_the_waiting_room() -> Result<()> {
+        let (mut host, mut guest, _wire) = waiting_room()?;
+        until(&mut [&mut host, &mut guest], "never met", |l| {
+            ready(l[0]) && both_in(l[1])
+        })?;
+        drop(host);
+        let closed = Instant::now();
+        until(&mut [&mut guest], "the guest still waits", |l| {
+            l[0].status() == Status::Closed
+        })?;
+        assert!(closed.elapsed() < Duration::from_secs(1));
+        assert!(guest.take_news().contains(&News::HostClosed));
+        Ok(())
     }
 }

@@ -24,13 +24,14 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpNormal, MiniDumpWithThreadInfo,
-    MiniDumpWriteDump, SetUnhandledExceptionFilter,
+    EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpFilterMemory, MiniDumpFilterModulePaths,
+    MiniDumpNormal, MiniDumpWithThreadInfo, MiniDumpWriteDump, SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
     GetModuleHandleExW,
 };
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, SetEvent, WaitForSingleObject,
 };
@@ -261,7 +262,9 @@ fn minidump(exception: *mut EXCEPTION_POINTERS) -> Option<Vec<u8>> {
         // The exception is in this same process.
         ClientPointers: 0,
     };
-    let kind = MiniDumpNormal | MiniDumpWithThreadInfo;
+    // Modules by name, without their folders (the user's name is in them),
+    // and of the stacks only the pointers a stack trace needs.
+    let kind = MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpFilterModulePaths | MiniDumpFilterMemory;
     // SAFETY: writes to a file this function owns; `info` outlives the call.
     let written = unsafe {
         MiniDumpWriteDump(
@@ -281,7 +284,75 @@ fn minidump(exception: *mut EXCEPTION_POINTERS) -> Option<Vec<u8>> {
     drop(file);
     let bytes = (written != 0).then(|| std::fs::read(&path).ok()).flatten();
     let _ = std::fs::remove_file(&path);
-    bytes
+    bytes.and_then(|mut dump| keep_only_pointers(&mut dump).then_some(dump))
+}
+
+/// `MINIDUMP_THREAD` has the stack's descriptor at this offset, and is this long.
+const THREAD_STACK: usize = 24;
+const THREAD_LEN: usize = 48;
+/// `ThreadListStream`.
+const THREAD_LIST: u32 = 3;
+
+/// Zeroes what the stacks of `dump` hold but pointers (a stack trace needs
+/// nothing else). `MiniDumpFilterMemory` is meant to do this, but Windows
+/// leaves strings it finds there: a local path holds the user's name. False
+/// for a dump that cannot be understood: it is not sent.
+fn keep_only_pointers(dump: &mut [u8]) -> bool {
+    let number = |dump: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(dump.get(at..at + 4)?.try_into().ok()?))
+    };
+    let stacks = || -> Option<Vec<(usize, usize)>> {
+        let streams = usize::try_from(number(dump, 8)?).ok()?;
+        let directory = usize::try_from(number(dump, 12)?).ok()?;
+        let mut stacks = Vec::new();
+        for stream in (0..streams).map(|n| directory + n * 12) {
+            if number(dump, stream)? != THREAD_LIST {
+                continue;
+            }
+            let list = usize::try_from(number(dump, stream + 8)?).ok()?;
+            for thread in 0..usize::try_from(number(dump, list)?).ok()? {
+                let stack = list + 4 + thread * THREAD_LEN + THREAD_STACK;
+                let size = usize::try_from(number(dump, stack + 8)?).ok()?;
+                let at = usize::try_from(number(dump, stack + 12)?).ok()?;
+                stacks.push((at, size));
+            }
+        }
+        Some(stacks)
+    };
+    let Some(stacks) = stacks() else {
+        return false;
+    };
+    for (at, size) in stacks {
+        let Some(stack) = dump.get_mut(at..).and_then(|rest| rest.get_mut(..size)) else {
+            continue;
+        };
+        for word in stack.as_chunks_mut::<8>().0 {
+            if !is_pointer(u64::from_le_bytes(*word)) {
+                *word = [0; 8];
+            }
+        }
+    }
+    true
+}
+
+/// Whether `value` points into memory of this process.
+fn is_pointer(value: u64) -> bool {
+    let Ok(address) = usize::try_from(value).map(|a| a as *const std::ffi::c_void) else {
+        return false;
+    };
+    if !(0x1_0000..=0x7FFF_FFFF_FFFF).contains(&value) {
+        return false;
+    }
+    // SAFETY: only asks about an address; the structure is ours.
+    unsafe {
+        let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(
+            address,
+            &raw mut region,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        ) != 0
+            && region.State == MEM_COMMIT
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +364,55 @@ mod tests {
         assert!(module_offset(1).starts_with("0x"));
         let here = module_offset(describe as fn(*mut EXCEPTION_POINTERS, &mut Crash) as usize);
         assert!(here.contains("+0x"), "{here}");
+    }
+
+    #[test]
+    fn a_dump_names_the_modules_but_not_their_folders() {
+        // Windows suspends every other thread while it writes the dump: a
+        // test thread that holds the heap's lock then hangs the dump. The
+        // dump is written in a copy of this program running this test alone.
+        const ALONE: &str = "OVERLAN_DIAG_DUMP_TEST_ALONE";
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        if std::env::var_os(ALONE).is_none() {
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "crash::tests::a_dump_names_the_modules_but_not_their_folders",
+                ])
+                .args(["--test-threads", "1"])
+                .env(ALONE, "1")
+                .status()
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(status.success(), "the dump test failed on its own: {status}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("overlan-dump-{}", std::process::id()));
+        let _ = SETUP.set(Setup {
+            outbox: Outbox::in_data_dir(&dir),
+            log: None,
+            context: || Report::new(Kind::Crash),
+            in_driver: || None,
+        });
+        let utf16 = |text: Option<&std::ffi::OsStr>| -> Vec<u8> {
+            text.unwrap_or_default()
+                .to_string_lossy()
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let folder = utf16(exe.parent().map(std::path::Path::as_os_str));
+        let name = utf16(exe.file_name());
+        // The same folder on this thread's stack.
+        let mut on_stack = [0u8; 1024];
+        let len = folder.len().min(on_stack.len());
+        on_stack[..len].copy_from_slice(&folder[..len]);
+        std::hint::black_box(&on_stack);
+
+        let dump = minidump(std::ptr::null_mut()).unwrap_or_else(|| panic!("no dump"));
+        std::hint::black_box(&on_stack);
+        let _ = std::fs::remove_dir_all(&dir);
+        let holds = |what: &[u8]| dump.windows(what.len()).any(|w| w == what);
+        assert!(holds(&name), "the module is named");
+        assert!(!holds(&folder), "its folder is not");
     }
 }

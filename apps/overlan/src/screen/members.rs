@@ -69,6 +69,8 @@ pub(crate) enum Msg {
     /// Start a chat message to them.
     Mention(String),
     Invite,
+    /// Connect this device to the network.
+    Connect,
     Noop,
 }
 
@@ -123,6 +125,7 @@ impl State {
             Msg::Join(address) => Some(Action::Play(vec![super::play::Request::Join { address }])),
             Msg::Mention(name) => Some(Action::Mention(name)),
             Msg::Invite => Some(Action::Navigate(Tab::Manage)),
+            Msg::Connect => Some(Action::Send(RequestKind::Connect, Purpose::Connect)),
             Msg::Noop => None,
         }
     }
@@ -447,12 +450,22 @@ fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     }
     let members = roster::sorted(&snapshot.members);
     if members.is_empty() {
-        let (title, body) = if snapshot.status == Status::Connected {
-            (Key::EmptyAloneTitle, Key::EmptyAloneText)
+        let (title, body, action) = if snapshot.status == Status::Connected {
+            (Key::EmptyAloneTitle, Key::EmptyAloneText, None)
         } else {
-            (Key::EmptyOfflineTitle, Key::EmptyOfflineText)
+            let connecting = ctx.loading(|p| *p == Purpose::Connect);
+            let connect = ui_button(lang.t(Key::PowerConnect))
+                .icon(Icon::Power)
+                .variant(Variant::Primary)
+                .loading_maybe(connecting)
+                .on_press_maybe(connecting.is_none().then_some(Msg::Connect));
+            (
+                Key::EmptyOfflineTitle,
+                Key::EmptyOfflineText,
+                Some(connect.into()),
+            )
         };
-        return bordered(empty_state(Icon::Users, lang.t(title), lang.t(body), None)).into();
+        return bordered(empty_state(Icon::Users, lang.t(title), lang.t(body), action)).into();
     }
 
     let mut head = row![
@@ -1348,5 +1361,13 @@ mod tests {
             })))
         );
         assert!(!state.form_open);
+    }
+
+    #[test]
+    fn the_empty_list_offers_to_connect() {
+        assert_eq!(
+            State::default().update(Msg::Connect),
+            Some(Action::Send(RequestKind::Connect, Purpose::Connect))
+        );
     }
 }

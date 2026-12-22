@@ -7,6 +7,8 @@
 //! turn, and `OpenH264` (what the viewers decode with) showing a picture as
 //! clean as the one before the loss.
 
+#![cfg_attr(not(windows), allow(dead_code))] // only the tests use it off Windows
+
 use anyhow::Result;
 
 use super::native::HardwareEncoder;
@@ -73,8 +75,9 @@ pub(super) fn ltr_repairs(encoder: &mut dyn HardwareEncoder) -> Result<bool> {
         if LOSSES.iter().any(|(lost, _)| lost.contains(&i)) {
             continue;
         }
-        if !decoder.decode(&stream, &mut shown)? {
-            // A picture the decoder will not show, outside a loss.
+        // A picture the decoder will not show, outside a loss: it refers to
+        // a lost one.
+        if !decoder.decode(&stream, &mut shown).unwrap_or(false) {
             return Ok(false);
         }
         let quality = psnr(&source, &shown.pixels);
@@ -124,7 +127,47 @@ pub(super) fn repairs_or_say(encoder: &mut dyn HardwareEncoder) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::backend::Kind;
+    use super::super::cpu::Cpu;
     use super::*;
+
+    /// An encoder that takes every request about references and ignores it.
+    struct Deaf {
+        cpu: Cpu,
+        /// Only key pictures, which need no reference.
+        all_keys: bool,
+    }
+
+    impl HardwareEncoder for Deaf {
+        fn kind(&self) -> Kind {
+            Kind::MediaFoundation
+        }
+        fn name(&self) -> &'static str {
+            "deaf"
+        }
+        fn size(&self) -> (u32, u32) {
+            (320, 240)
+        }
+        fn has_ltr(&self) -> bool {
+            true
+        }
+        fn set_bitrate(&mut self, _: u32) -> bool {
+            true
+        }
+        fn encode_with(&mut self, pixels: &[u32], key: bool, _: Step) -> Result<(Vec<u8>, bool)> {
+            self.cpu.encode(pixels, key || self.all_keys)
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_ignores_its_references_fails_the_check() -> Result<()> {
+        for all_keys in [false, true] {
+            let cpu = Cpu::new((320, 240), 2_500_000)?;
+            // A verdict, not an error: the encoder did encode.
+            assert_eq!(ltr_repairs(&mut Deaf { cpu, all_keys })?, all_keys);
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_scene_moves_and_psnr_sees_it() {

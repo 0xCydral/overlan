@@ -193,6 +193,19 @@ fn a_path_that_cannot_carry_full_size_does_not_black_hole() {
 }
 
 #[test]
+fn a_slow_narrow_path_does_not_black_hole() {
+    // The same with round trips of 500 ms and more.
+    let narrow = Impairment::delay_ms(250).max_size(1300);
+    let mut net = two_members(24, narrow.clone(), &narrow);
+    net.run(secs(110));
+    let before = net.hosts[1].tun.len();
+    let packet = big_packet(&net, 1380, false);
+    send(&mut net, &packet);
+    let data = delivered_data(&net, before);
+    assert_eq!(data, 1380 - 20, "all the data of the packet arrived in fragments");
+}
+
+#[test]
 fn big_packets_take_the_path_that_carries_them() {
     // The direct path is narrow; the relay is not.
     let direct = Impairment::delay_ms(10).max_size(1200);

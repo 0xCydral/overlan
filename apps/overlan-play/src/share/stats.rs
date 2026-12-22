@@ -38,14 +38,27 @@ pub(crate) struct Spread {
 
 impl Spread {
     pub(crate) fn add(&mut self, value: f64) {
+        // (Delays between two clocks can all be below zero.)
+        self.worst = if self.count == 0 {
+            value
+        } else {
+            self.worst.max(value)
+        };
         self.count += 1;
         self.total += value;
-        self.worst = self.worst.max(value);
     }
 
     /// Average and worst so far (`None` when empty).
     pub(crate) fn avg_max(&self) -> Option<(f64, f64)> {
         (self.count > 0).then(|| (self.total / f64::from(self.count), self.worst))
+    }
+
+    /// Average and worst of delays measured between two clocks that need not
+    /// agree, as an estimate: what they are above the `quickest` one of the
+    /// last seconds, plus half the round trip.
+    pub(crate) fn estimate(&self, quickest: i32, ping_ms: u32) -> Option<(f64, f64)> {
+        let above = |delay: f64| (delay - f64::from(quickest)).max(0.0) + f64::from(ping_ms) / 2.0;
+        self.avg_max().map(|(avg, max)| (above(avg), above(max)))
     }
 
     pub(crate) fn show(&self) -> String {
@@ -81,6 +94,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_latency_shown_does_not_depend_on_the_clocks() {
+        for shift in [-2000, 0, 2000] {
+            let mut delays = Spread::default();
+            for delay in [70, 80, 120] {
+                delays.add(f64::from(delay + shift));
+            }
+            // The quickest took 60 ms by these clocks, and half a ping is 20.
+            assert_eq!(delays.estimate(60 + shift, 40), Some((50.0, 80.0)), "{shift}");
+        }
+        assert_eq!(Spread::default().estimate(0, 40), None);
+    }
+
+    #[test]
     fn figures_add_up() {
         let mut timing = Timing::default();
         timing.add(Duration::from_millis(2));
@@ -91,6 +117,10 @@ mod tests {
         spread.add(10.0);
         spread.add(30.0);
         assert_eq!(spread.show(), "20/30");
+        let mut below = Spread::default();
+        below.add(-300.0);
+        below.add(-280.0);
+        assert_eq!(below.avg_max(), Some((-290.0, -280.0)));
         let start = Instant::now();
         assert_eq!(kbps(1000, start, start + Duration::from_secs(1)), 8);
     }

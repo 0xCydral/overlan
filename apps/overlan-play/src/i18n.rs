@@ -255,6 +255,10 @@ catalog! {
         "Report ready for your network's owner",
         "Informe listo para el due\u{f1}o de tu red"
     ),
+    ToastReportFailed => (
+        "The report could not be saved. Try again.",
+        "No se pudo guardar el informe. Int\u{e9}ntalo de nuevo."
+    ),
     MenuWiimote => ("Wii remote", "Control Wii"),
     WiiPointer => ("Pointer", "Puntero"),
     WiiSideways => ("Sideways", "De lado"),
@@ -483,6 +487,14 @@ catalog! {
         "Esc cancela \u{b7} Intro omite este paso"
     ),
     SetupHintAskKeys => ("Esc cancels", "Esc cancela"),
+    ToastSaveAside => (
+        "Your save could not be loaded and stays as it is. This game saves to {file}",
+        "No se pudo cargar tu partida guardada y queda como est\u{e1}. Este juego guarda en {file}"
+    ),
+    ToastSaveFails => (
+        "The save cannot be written: check the disk. Trying again",
+        "No se puede escribir la partida guardada: revisa el disco. Se intentar\u{e1} de nuevo"
+    ),
     ToastKeysSaved => ("Keyboard keys saved", "Teclas del teclado guardadas"),
     PadView => ("View", "Ver"),
     PadMenu => ("Menu", "Men\u{fa}"),
@@ -581,7 +593,7 @@ catalog! {
     RowNackKeys => ("NACK / keys", "NACK / claves"),
     RowQuality => ("Quality", "Calidad"),
     RowLatency => ("Latency", "Latencia"),
-    LatencyValue => ("{avg} \u{b7} max {max} ms", "{avg} \u{b7} m\u{e1}x {max} ms"),
+    LatencyValue => ("~{avg} \u{b7} max {max} ms", "~{avg} \u{b7} m\u{e1}x {max} ms"),
     RowDecoder => ("Decoder", "Decodificador"),
     RowDecode => ("Decode", "Decodificar"),
     GraphFrames => (

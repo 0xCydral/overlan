@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::time::{Duration, Instant};
 
 use iced::Task;
 use overlan_ipc::{Hosting, RequestKind};
-use overlan_lobby::Refusal;
+use overlan_lobby::{Offer, Refusal};
 use overlan_ui::widget::toast;
 
 use super::{App, Message};
@@ -19,6 +20,7 @@ use crate::action::Purpose;
 use crate::i18n::{Key, Lang};
 use crate::play::bios::{self, BiosError};
 use crate::play::catalog::Console;
+use crate::play::close;
 use crate::play::components::{self, InstallError};
 use crate::play::covers;
 use crate::play::join::{self, Choice, Pick};
@@ -38,10 +40,10 @@ pub(crate) struct Running {
     pub(crate) title: String,
     /// Its room is announced to the network.
     pub(crate) hosting: bool,
-    /// What this device announced before (restored afterwards).
-    previous: Option<Hosting>,
-    /// The user closed it from the app.
-    stopped: bool,
+    /// Since when the user wants it closed (from the app).
+    stopping: Option<Instant>,
+    /// It heard that it should close.
+    asked: bool,
     /// Who is in the room, the host included (from the local room query).
     pub(crate) players: Vec<overlan_lobby::Member>,
     /// A room query is in flight.
@@ -53,6 +55,30 @@ pub(crate) struct Running {
 /// Unanswered room queries after which the list of players is dropped.
 const ROOM_MISSES: u8 = 3;
 
+/// How long a friend's room that does not answer is asked again: it is
+/// announced a little before it opens.
+const JOIN_PATIENCE: Duration = Duration::from_secs(8);
+/// The wait before it is asked again.
+const JOIN_AGAIN: Duration = Duration::from_secs(1);
+
+/// The room this device announces while no game of this app runs: its game
+/// may still be open, started by an earlier run of the app, or be gone.
+#[derive(Debug, Default)]
+pub(crate) struct RoomWatch {
+    /// What this device announced before the last game (put back after it).
+    before: Option<Hosting>,
+    querying: bool,
+    /// Queries in a row without an answer.
+    misses: u8,
+    /// The room answered the last query.
+    open: bool,
+}
+
+/// Whether it is a room of Overlan Play's, not something the user typed.
+fn is_play_room(hosting: &Hosting) -> bool {
+    hosting.port == Some(overlan_lobby::ROOM_PORT)
+}
+
 impl Running {
     /// A game played without a room of Overlan's.
     pub(super) const fn new(child: Child, title: String) -> Self {
@@ -60,11 +86,23 @@ impl Running {
             child,
             title,
             hosting: false,
-            previous: None,
-            stopped: false,
+            stopping: None,
+            asked: false,
             players: Vec::new(),
             querying: false,
             misses: 0,
+        }
+    }
+
+    /// Closes the game politely, so that it saves; it is ended only when it
+    /// is still there after [`close::GRACE`]. Called again until it is gone.
+    fn close(&mut self, now: Instant) {
+        let since = *self.stopping.get_or_insert(now);
+        if now.duration_since(since) >= close::GRACE {
+            tracing::warn!(game = %self.title, "the game did not close: ending it");
+            let _ = self.child.kill();
+        } else if !self.asked {
+            self.asked = close::ask(&mut self.child);
         }
     }
 
@@ -211,8 +249,7 @@ impl App {
             Request::Join { address } => self.join(address),
             Request::Stop => {
                 if let Some(running) = &mut self.running {
-                    running.stopped = true;
-                    let _ = running.child.kill();
+                    running.close(Instant::now());
                 }
                 Task::none()
             }
@@ -281,17 +318,23 @@ impl App {
         let Some(folder) = self.prefs.games_dir.clone() else {
             return Task::none();
         };
+        self.scan += 1;
+        let scan = self.scan;
         self.play.update(screen::Msg::Event(Event::Scanning));
         let choices = self.play_settings.game_players.clone();
         let data = self.play_data.clone();
         Task::perform(
             blocking(move || library::scan(&folder, data.as_deref(), &choices)),
-            |games| Message::LibraryScanned(games.unwrap_or_default()),
+            move |games| Message::LibraryScanned(scan, games.unwrap_or_default()),
         )
     }
 
-    /// Shows the scanned library and its covers.
-    pub(super) fn library_scanned(&mut self, games: Vec<Game>) -> Task<Message> {
+    /// Shows the scanned library and its covers. A scan that a later one
+    /// overtook (another folder was picked) is ignored.
+    pub(super) fn library_scanned(&mut self, scan: u64, games: Vec<Game>) -> Task<Message> {
+        if scan != self.scan {
+            return Task::none();
+        }
         self.play.update(screen::Msg::Event(Event::Scanned(games)));
         self.load_covers()
     }
@@ -467,11 +510,20 @@ impl App {
     fn join(&mut self, address: IpAddr) -> Task<Message> {
         self.play
             .update(screen::Msg::Event(Event::Joining(Some(address))));
+        self.join_until = Some(Instant::now() + JOIN_PATIENCE);
+        self.look_into(address, Duration::ZERO)
+    }
+
+    /// Asks the room at `address`, after `wait`.
+    fn look_into(&self, address: IpAddr, wait: Duration) -> Task<Message> {
         let games = self.play.games.clone();
         let data = self.play_data.clone().unwrap_or_default();
         let disabled = self.play_settings.disabled_dlc.clone();
         Task::perform(
-            blocking(move || find_game(address, &games, &data, &disabled)),
+            async move {
+                tokio::time::sleep(wait).await;
+                blocking(move || find_game(address, &games, &data, &disabled)).await
+            },
             move |result| Message::JoinResolved(address, result.unwrap_or(Err(JoinError::Gone))),
         )
     }
@@ -479,9 +531,17 @@ impl App {
     /// The friend's room answered: ask how to join it, or say why not.
     pub(super) fn join_resolved(
         &mut self,
-        _address: IpAddr,
+        address: IpAddr,
         result: Result<Box<Choice>, JoinError>,
     ) -> Task<Message> {
+        // A room that has just been announced may not be open yet.
+        if matches!(result, Err(JoinError::Gone))
+            && self.join_until.is_some_and(|until| Instant::now() < until)
+            && self.announces_room(address)
+        {
+            return self.look_into(address, JOIN_AGAIN);
+        }
+        self.join_until = None;
         self.play.update(screen::Msg::Event(Event::Joining(None)));
         match result {
             Ok(choice) => {
@@ -500,6 +560,15 @@ impl App {
                 self.show_toast(toast::Kind::Err, key)
             }
         }
+    }
+
+    /// Whether the member at `address` still announces a room.
+    fn announces_room(&self, address: IpAddr) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| {
+            s.members
+                .iter()
+                .any(|m| IpAddr::V4(m.address) == address && screen::has_room(m))
+        })
     }
 
     /// The user answered the box that asks how to join.
@@ -532,8 +601,14 @@ impl App {
         }
     }
 
+    /// Whether a game is open: this app's, or one an earlier run of the app
+    /// started, whose room still answers.
+    pub(super) fn game_open(&self) -> bool {
+        self.running.is_some() || (self.lone_room() && self.room.open)
+    }
+
     pub(super) fn start_game(&mut self, game: &Game, way: Way) -> Task<Message> {
-        if self.running.is_some() {
+        if self.game_open() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
         // A console not installed yet is installed first, then the game
@@ -564,6 +639,12 @@ impl App {
         let unpacked;
         let game = match game.playable(&data) {
             Some(path) if game.archive.is_some() => {
+                let (data, archive, file) = (data.clone(), game.path.clone(), path.clone());
+                std::thread::spawn(move || {
+                    if let Err(error) = crate::play::archive::free_copies(&data, &archive, &file) {
+                        tracing::warn!(%error, "cannot free the space of a second copy");
+                    }
+                });
                 unpacked = Game {
                     path,
                     archive: None,
@@ -611,14 +692,13 @@ impl App {
     /// Keeps `child` as the running game, whose room (on Overlan Play's
     /// usual port) is announced to the network while it runs.
     pub(super) fn run_hosted(&mut self, child: Child, title: &str) -> Task<Message> {
-        let previous = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.hosting.clone())
-            .filter(|h| h.port != Some(overlan_lobby::ROOM_PORT));
+        let announced = self.snapshot.as_ref().and_then(|s| s.hosting.clone());
+        // (An earlier game's room, not withdrawn yet, is not put back.)
+        if !announced.as_ref().is_some_and(is_play_room) {
+            self.room.before = announced;
+        }
         self.running = Some(Running {
             hosting: true,
-            previous,
             ..Running::new(child, title.to_owned())
         });
         let room = Hosting {
@@ -634,7 +714,7 @@ impl App {
     /// Starts the player to watch the screen of the room at `address`; with
     /// `helper`, a helper on the host's PC plays the seat.
     fn start_watching(&mut self, address: IpAddr, title: String, helper: bool) -> Task<Message> {
-        if self.running.is_some() {
+        if self.game_open() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
@@ -678,10 +758,13 @@ impl App {
     /// Notices when the game has closed.
     pub(super) fn play_tick(&mut self) -> Task<Message> {
         let Some(running) = &mut self.running else {
-            return Task::none();
+            return self.watch_room();
         };
         let stopped = match running.child.try_wait() {
             Ok(None) => {
+                if running.stopping.is_some() {
+                    running.close(Instant::now());
+                }
                 // While a room is open, ask it who has taken a seat.
                 if running.hosting && !running.querying {
                     running.querying = true;
@@ -696,7 +779,15 @@ impl App {
                 }
                 return Task::none();
             }
-            Ok(Some(_)) if running.stopped => Stopped::Done,
+            // Closed from the app. The player's 1 still counts: it could not
+            // write the save (ending it gives 1 as well, on Windows).
+            Ok(Some(status))
+                if running
+                    .stopping
+                    .is_some_and(|since| status.code() != Some(1) || since.elapsed() >= close::GRACE) =>
+            {
+                Stopped::Done
+            }
             Ok(Some(status)) => Stopped::from_code(status.code()),
             Err(_) => Stopped::Done,
         };
@@ -705,10 +796,11 @@ impl App {
         };
         tracing::info!(game = %running.title, ?stopped, "Overlan Play closed");
         let mut tasks = Vec::new();
-        if running.hosting {
+        // (With the service away, `watch_room` withdraws it once it is back.)
+        if running.hosting && self.handle.is_some() {
             tasks.push(self.send(
                 RequestKind::SetHosting {
-                    hosting: running.previous,
+                    hosting: self.room.before.clone(),
                 },
                 Purpose::SetHosting,
             ));
@@ -735,19 +827,52 @@ impl App {
         Task::none()
     }
 
-    /// A room announced by an earlier run of the app whose game is gone.
-    pub(super) fn clear_stale_room(&mut self) -> Task<Message> {
-        let stale = self.running.is_none()
+    /// Whether this device announces a room of Overlan Play's while this app
+    /// runs no game: an earlier run of the app started it, or it ended while
+    /// the service was away.
+    pub(super) fn lone_room(&self) -> bool {
+        self.running.is_none()
+            && self.handle.is_some()
             && self
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.hosting.as_ref())
-                .is_some_and(|h| h.port == Some(overlan_lobby::ROOM_PORT));
-        if stale {
-            self.send(RequestKind::SetHosting { hosting: None }, Purpose::SetHosting)
-        } else {
-            Task::none()
+                .is_some_and(is_play_room)
+    }
+
+    /// Asks a room announced without a game of this app whether it is still
+    /// open ([`Self::room_checked`]).
+    pub(super) fn watch_room(&mut self) -> Task<Message> {
+        if self.room.querying || !self.lone_room() {
+            return Task::none();
         }
+        self.room.querying = true;
+        Task::perform(
+            blocking(|| {
+                let room = overlan_lobby::room_address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                !matches!(overlan_lobby::query(room), Err(overlan_lobby::Error::Io(_)))
+            }),
+            |open| Message::RoomChecked(open.unwrap_or(false)),
+        )
+    }
+
+    /// The announced room answered, or did not: after a few times without an
+    /// answer its game is gone, and the announcement is withdrawn.
+    pub(super) fn room_checked(&mut self, open: bool) -> Task<Message> {
+        self.room.querying = false;
+        self.room.open = open;
+        if open || !self.lone_room() {
+            self.room.misses = 0;
+            return Task::none();
+        }
+        self.room.misses += 1;
+        if self.room.misses < ROOM_MISSES || self.pending.any(|p| *p == Purpose::SetHosting) {
+            return Task::none();
+        }
+        self.room.misses = 0;
+        tracing::info!("the announced room is gone: withdrawing it");
+        let hosting = self.room.before.clone();
+        self.send(RequestKind::SetHosting { hosting }, Purpose::SetHosting)
     }
 
     /// Unpacks an archived game (once), then starts it.
@@ -874,15 +999,21 @@ fn find_game(
             friend_newer: Some(offer.version > overlan_lobby::VERSION),
         });
     }
-    // A started game that goes on from a saved state takes players back.
-    if offer.started && !offer.rejoin {
-        return Err(JoinError::Started);
-    }
-    if !offer.open {
-        return Err(JoinError::Full);
+    if let Some(error) = no_seat(&offer) {
+        return Err(error);
     }
     let found = join::find_local_copy(&offer, games, data);
     Ok(Box::new(Choice::new(address, &offer, found, disabled)))
+}
+
+/// Why the room has no seat for this player, if it has none.
+fn no_seat(offer: &Offer) -> Option<JoinError> {
+    // A started game that goes on from a saved state takes players back, but
+    // only as many as it started with: with players missing, it is not full.
+    if offer.started && (!offer.rejoin || (!offer.open && offer.players < offer.max_players)) {
+        return Some(JoinError::Started);
+    }
+    (!offer.open).then_some(JoinError::Full)
 }
 
 /// A friend's room that refuses, when there is something to do about it.
@@ -1153,5 +1284,262 @@ mod tests {
         assert!(matches!(&lacking, Ok(c) if c.game().is_none() && c.title == "Super Mario Kart"));
         drop(room);
         std::fs::remove_dir_all(&dir)
+    }
+
+    // ---- the announced room, closing and joining, through the app ----
+
+    use overlan_ipc::{Request as ServiceRequest, Status};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use crate::app::snapshots::{app_with, member, snapshot};
+    use crate::ipc::{self, Handle};
+
+    fn play_room() -> Hosting {
+        Hosting {
+            game: "Kart".into(),
+            port: Some(overlan_lobby::ROOM_PORT),
+        }
+    }
+
+    /// An app whose device announces `hosting`, and what it asks the service.
+    fn announcing(hosting: Option<Hosting>) -> (App, UnboundedReceiver<ServiceRequest>) {
+        let mut state = snapshot(Status::Connected);
+        state.hosting = hosting;
+        let mut app = app_with(Lang::En, Some(state));
+        let (handle, service) = Handle::detached();
+        app.handle = Some(handle);
+        (app, service)
+    }
+
+    /// The rooms the service was told to announce.
+    fn announced(service: &mut UnboundedReceiver<ServiceRequest>) -> Vec<Option<Hosting>> {
+        std::iter::from_fn(|| service.try_recv().ok())
+            .filter_map(|request| match request.command {
+                RequestKind::SetHosting { hosting } => Some(hosting),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn toast_text(app: &App) -> Option<&str> {
+        app.toast.as_ref().map(|t| t.text.as_str())
+    }
+
+    fn ended_child() -> Child {
+        let mut child = std::env::current_exe()
+            .and_then(|exe| {
+                std::process::Command::new(exe)
+                    .arg("--list")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+            })
+            .unwrap_or_else(|error| panic!("a child process: {error}"));
+        let _ = child.wait();
+        child
+    }
+
+    #[tokio::test]
+    async fn a_room_that_still_answers_stays_announced_and_blocks_a_second_game() {
+        // The app was closed and opened again while its game went on.
+        let (mut app, mut service) = announcing(None);
+        let mut state = snapshot(Status::Connected);
+        state.hosting = Some(play_room());
+        app.snapshot = None;
+        drop(app.apply_snapshot(state));
+        for _ in 0..5 {
+            drop(app.update(Message::RoomChecked(true)));
+        }
+        assert_eq!(announced(&mut service), [], "friends still see the room");
+        drop(app.start_game(&game(), Way::Host));
+        assert_eq!(toast_text(&app), Some(Lang::En.t(Key::PlayBusy)));
+        // The game ends: its room goes, and another game may start.
+        for _ in 0..ROOM_MISSES {
+            assert_eq!(announced(&mut service), [], "a short silence keeps it");
+            drop(app.update(Message::RoomChecked(false)));
+        }
+        assert_eq!(announced(&mut service), [None]);
+        assert!(!app.game_open());
+    }
+
+    #[tokio::test]
+    async fn a_game_that_ended_while_the_service_was_away_is_withdrawn_afterwards() {
+        let typed = Hosting {
+            game: "Minecraft".into(),
+            port: Some(25_565),
+        };
+        let (mut app, mut service) = announcing(Some(typed.clone()));
+        drop(app.run_hosted(ended_child(), "Kart"));
+        assert_eq!(announced(&mut service), [Some(play_room())]);
+        if let Some(state) = &mut app.snapshot {
+            state.hosting = Some(play_room());
+        }
+        drop(app.update(Message::Ipc(ipc::Event::Disconnected(ipc::LinkIssue::NotRunning))));
+        drop(app.update(Message::PlayTick));
+        assert!(app.running.is_none(), "the game closed");
+        let (handle, mut service) = Handle::detached();
+        drop(app.update(Message::Ipc(ipc::Event::Connected(handle))));
+        for _ in 0..ROOM_MISSES {
+            drop(app.update(Message::PlayTick));
+            drop(app.update(Message::RoomChecked(false)));
+        }
+        assert_eq!(
+            announced(&mut service),
+            [Some(typed)],
+            "what was announced before is back"
+        );
+    }
+
+    #[test]
+    fn an_earlier_scan_does_not_replace_the_latest_one() {
+        let mut app = app_with(Lang::En, None);
+        app.prefs.games_dir = Some(PathBuf::from("a"));
+        drop(app.scan_games());
+        let first = app.scan;
+        app.prefs.games_dir = Some(PathBuf::from("b"));
+        drop(app.scan_games());
+        let latest = Game {
+            title: "Latest".into(),
+            ..game()
+        };
+        drop(app.update(Message::LibraryScanned(app.scan, vec![latest])));
+        drop(app.update(Message::LibraryScanned(first, vec![game()])));
+        let titles: Vec<&str> = app.play.games.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, ["Latest"]);
+    }
+
+    #[tokio::test]
+    async fn a_friends_room_is_asked_again_while_it_is_still_announced() {
+        let address = Ipv4Addr::new(10, 77, 0, 9);
+        let (mut app, _service) = announcing(None);
+        if let Some(state) = &mut app.snapshot {
+            state.members = vec![overlan_ipc::Member {
+                address,
+                hosting: Some(play_room()),
+                ..member(0, "Lena", true)
+            }];
+        }
+        let address = IpAddr::V4(address);
+        drop(app.play_request(Request::Join { address }));
+        drop(app.update(Message::JoinResolved(address, Err(JoinError::Gone))));
+        assert_eq!(toast_text(&app), None, "still trying");
+        assert!(app.play.busy(), "the button still turns");
+        if let Some(state) = &mut app.snapshot {
+            state.members[0].hosting = None;
+        }
+        drop(app.update(Message::JoinResolved(address, Err(JoinError::Gone))));
+        assert_eq!(toast_text(&app), Some(Lang::En.t(Key::PlayJoinGone)));
+        assert!(!app.play.busy());
+    }
+
+    #[test]
+    fn a_game_that_started_with_players_missing_is_not_called_full() {
+        let offer = |players, started, rejoin, open| Offer {
+            title: "Kart".into(),
+            console: None,
+            game: String::new(),
+            size: 0,
+            core: String::new(),
+            mode: Mode::Rollback,
+            open,
+            version: overlan_lobby::VERSION,
+            players,
+            max_players: 5,
+            started,
+            members: Vec::new(),
+            rejoin,
+            screens: false,
+            content: None,
+        };
+        assert_eq!(no_seat(&offer(2, true, true, false)), Some(JoinError::Started));
+        assert_eq!(no_seat(&offer(5, true, true, false)), Some(JoinError::Full));
+        assert_eq!(no_seat(&offer(5, false, false, false)), Some(JoinError::Full));
+        assert_eq!(no_seat(&offer(2, true, false, false)), Some(JoinError::Started));
+        assert_eq!(no_seat(&offer(2, true, true, true)), None);
+        assert_eq!(no_seat(&offer(2, false, false, true)), None);
+    }
+
+    /// A game that runs `script`, once it says it is ready.
+    #[cfg(unix)]
+    fn scripted(name: &str, script: &str, input: std::process::Stdio) -> (Running, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("overlan-close-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&dir)
+            .stdin(input)
+            .spawn()
+            .unwrap_or_else(|e| panic!("sh: {e}"));
+        wait_until("the game to open", || dir.join("ready").exists());
+        (Running::new(child, "Kart".into()), dir)
+    }
+
+    #[cfg(unix)]
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_game_lets_the_game_save_first() {
+        use std::process::Stdio;
+        let by_signal = "trap 'echo x > saved; exit 0' TERM; : > ready; while :; do sleep 0.02; done";
+        // One that shares another program's window has none of its own: it
+        // reads its input.
+        let by_line = ": > ready; read line; [ \"$line\" = close ] && echo x > saved";
+        for (name, script, input) in [
+            ("signal", by_signal, Stdio::null()),
+            ("line", by_line, Stdio::piped()),
+        ] {
+            let (running, dir) = scripted(name, script, input);
+            let mut app = app_with(Lang::En, None);
+            app.running = Some(running);
+            drop(app.play_request(Request::Stop));
+            wait_until("the game to close", || {
+                drop(app.play_tick());
+                app.running.is_none()
+            });
+            assert!(dir.join("saved").exists(), "{name}: ended before it saved");
+            assert_eq!(app.problem, None, "{name}: closing it is no crash");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_that_could_not_save_as_it_closed_says_so() {
+        // The player ends with 1 when it could not write the save.
+        let script = "trap 'exit 1' TERM; : > ready; while :; do sleep 0.02; done";
+        let (running, dir) = scripted("unsaved", script, std::process::Stdio::null());
+        let mut app = app_with(Lang::En, None);
+        app.running = Some(running);
+        drop(app.play_request(Request::Stop));
+        wait_until("the game to close", || {
+            drop(app.play_tick());
+            app.running.is_none()
+        });
+        assert!(app.problem.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_that_does_not_close_is_ended_after_the_grace() {
+        let script = "trap '' TERM; : > ready; while :; do sleep 0.02; done";
+        let (mut running, dir) = scripted("deaf", script, std::process::Stdio::null());
+        let now = Instant::now();
+        running.close(now);
+        running.close(now + close::GRACE.saturating_sub(Duration::from_millis(1)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(running.child.try_wait(), Ok(None)), "it has its time");
+        running.close(now + close::GRACE);
+        wait_until("the game to end", || {
+            !matches!(running.child.try_wait(), Ok(None))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

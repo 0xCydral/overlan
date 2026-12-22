@@ -6,7 +6,8 @@ use overlan_core::{
 };
 use overlan_ipc as ipc;
 use overlan_proto::NodeId;
-use overlan_proto::control::{AdminError, AdminResponse, ChatEntry};
+use overlan_proto::control::{AdminError, AdminResponse, ChatEntry, ServerMessage};
+use overlan_proto::limits::MAX_CONTROL_LEN;
 use overlan_proto::types::{Hosting, Role};
 
 pub(crate) fn role(role: Role) -> ipc::Role {
@@ -162,6 +163,19 @@ pub(crate) fn chat(entry: &ChatEntry, name_of: impl Fn(NodeId) -> Option<String>
         text: entry.text.clone(),
         at: entry.at,
     }
+}
+
+/// Whether the server can pass the chat message `text` on: members drop what
+/// is over [`MAX_CONTROL_LEN`] bytes, unseen, however few characters it has.
+pub(crate) fn fits_a_message(text: &str) -> bool {
+    // The numbers the server adds, at their longest.
+    let sent = ServerMessage::Chat(ChatEntry {
+        id: u64::MAX,
+        from: NodeId(u32::MAX),
+        text: text.to_owned(),
+        at: u64::MAX,
+    });
+    sent.encode().len() <= MAX_CONTROL_LEN
 }
 
 pub(crate) fn failure(code: ipc::FailureCode, detail: impl Into<String>) -> ipc::Response {
