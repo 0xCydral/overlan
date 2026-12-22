@@ -187,11 +187,13 @@ if ($NotesFile) {
     $text = $Notes
 } else {
     $pattern = if ($Nightly) { '^v[0-9]+\.[0-9]+\.[0-9]+-nightly$' } else { '^v[0-9]+\.[0-9]+\.[0-9]+$' }
-    $merged = Invoke-Git tag --merged HEAD --list 'v*' --sort=-v:refname
+    # A resumed release is already tagged: its notes end at that tag.
+    $end = if ($Resume) { $Tag } else { 'HEAD' }
+    $merged = Invoke-Git tag --merged $end --list 'v*' --sort=-v:refname | Where-Object { $_ -cne $Tag }
     $previous = $merged | Where-Object { $_ -cmatch $pattern } | Select-Object -First 1
     # The first Nightly lists what changed since the newest Stable.
     if (-not $previous) { $previous = $merged | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1 }
-    $range = if ($previous) { "$previous..HEAD" } else { 'HEAD' }
+    $range = if ($previous) { "$previous..$end" } else { $end }
     $subjects = (Invoke-Git log $range --no-merges '--pretty=format:%s') | Where-Object { $_ -match '^(feat|fix)(\([^)]*\))?!?: ' }
     $text = ($subjects | ForEach-Object { '- ' + ($_ -replace '^[a-z]+(\([^)]*\))?!?: ', '') }) -join "`n"
 }
