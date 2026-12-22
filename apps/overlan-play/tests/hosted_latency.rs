@@ -662,6 +662,29 @@ fn a_program_faster_than_the_screen_is_thinned_out() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn one_viewer_cannot_ask_for_the_same_picture_without_end() -> Result<()> {
+    let mut d = Desk::new()?;
+    send(&mut d.host, picture(1))?;
+    let nack = Packet::Nack {
+        frame: 1,
+        missing: Vec::new(),
+    }
+    .encode();
+    for _ in 0..100 {
+        d.guests[0].send(&nack)?;
+    }
+    d.host.poll();
+    let resent = d.host.insight().hosting.map_or(0, |h| h.resent);
+    // The picture is two datagrams; a real viewer asks up to four times.
+    assert_eq!(resent, 8);
+    // The other viewer's repairs are its own.
+    d.guests[1].send(&nack)?;
+    d.host.poll();
+    assert_eq!(d.host.insight().hosting.map_or(0, |h| h.resent), 10);
+    Ok(())
+}
+
 /// A picture of a full-size Switch share that takes `delay` to encode.
 fn hd(delay: Duration) -> Frame {
     Frame {

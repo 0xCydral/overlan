@@ -45,6 +45,9 @@ const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// How often the host measures each viewer's ping.
 const PING_EVERY: Duration = Duration::from_secs(1);
+/// A viewer asks for a missing picture at most this many times: what it may be
+/// sent again in a second is never less than that.
+const RESEND_TRIES: usize = 4;
 /// A viewer's report older than this no longer counts.
 const REPORT_FRESH: Duration = Duration::from_secs(3);
 /// The lighter stream's bitrate scale at most.
@@ -103,6 +106,8 @@ struct Viewer {
     ping_ms: Option<u32>,
     /// Their last report: fragments lost per thousand, and when.
     loss: Option<(u16, Instant)>,
+    /// Datagrams sent to them again, and since when (counted by the second).
+    resent: (usize, Instant),
     /// When the first key frame since they sat down went out: before it
     /// they cannot show anything, and asking for it is no sign of loss.
     keyed: Option<Instant>,
@@ -724,6 +729,7 @@ impl ShareHost {
                 seen: now,
                 ping_ms: None,
                 loss: None,
+                resent: (0, now),
                 keyed: None,
                 seat,
                 opus: false,
@@ -1112,11 +1118,8 @@ impl ShareHost {
                     self.totals.nacks += 1;
                     // On a full connection copies only add to the queue;
                     // the viewer skips to a key frame instead.
-                    let which = viewer.stream;
-                    let bound = matches!(viewer.binding, Some(Binding::Bound { .. }));
-                    let seat = viewer.challenge;
-                    if !self.streams[which.index()].rate.congested(now) {
-                        self.resend(which, frame, &missing, from, bound, seat);
+                    if !self.streams[viewer.stream.index()].rate.congested(now) {
+                        self.resend(index, frame, &missing, now);
                     }
                 }
                 Some(Packet::Report {
@@ -1316,13 +1319,17 @@ impl ShareHost {
         viewer.input.receive(seq, pad, stamp);
     }
 
-    /// Sends fragments of a recent frame of stream `which` again to one
-    /// viewer (`missing` empty: all of it).
+    /// Sends fragments of a recent frame again to viewer `index` (`missing`
+    /// empty: all of it), up to what its stream sent it lately every second:
+    /// a request is a few bytes, and must not cost the host more than that.
     /// Only to the seat it went out to, and raw RGB only to a viewer that
     /// confirmed its seat (`bound`).
-    fn resend(&mut self, which: Which, frame: u32, missing: &[u16], to: SocketAddr, bound: bool, seat: u64) {
-        let Some(Kept { datagrams, .. }) = self.streams[which.index()]
-            .sent
+    fn resend(&mut self, index: usize, frame: u32, missing: &[u16], now: Instant) {
+        let viewer = &mut self.viewers[index];
+        let bound = matches!(viewer.binding, Some(Binding::Bound { .. }));
+        let seat = viewer.challenge;
+        let history = &self.streams[viewer.stream.index()].sent;
+        let Some(Kept { datagrams, .. }) = history
             .iter()
             .find(|kept| kept.frame == frame && (!kept.exact || bound) && kept.seats.contains(&seat))
         else {
@@ -1333,6 +1340,19 @@ impl ShareHost {
         } else {
             missing.iter().map(|&i| usize::from(i)).collect()
         };
+        let lately: usize = history
+            .iter()
+            .filter(|kept| kept.seats.contains(&seat))
+            .map(|kept| kept.datagrams.len())
+            .sum();
+        if now.duration_since(viewer.resent.1) >= Duration::from_secs(1) {
+            viewer.resent = (0, now);
+        }
+        if viewer.resent.0 + indices.len() > lately.max(datagrams.len() * RESEND_TRIES) {
+            return;
+        }
+        viewer.resent.0 += indices.len();
+        let to = viewer.addr;
         let mut resent = 0;
         let mut bytes = 0;
         for index in indices {
