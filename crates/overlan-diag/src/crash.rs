@@ -285,7 +285,7 @@ fn minidump(exception: *mut EXCEPTION_POINTERS) -> Option<Vec<u8>> {
     let _ = std::fs::remove_file(&path);
     // Windows leaves some paths in, whatever `kind` asks for.
     if let Some(bytes) = &mut bytes {
-        scrub::dump_folders(bytes);
+        scrub::blank_dump_folders(bytes);
     }
     bytes
 }
