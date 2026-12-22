@@ -318,8 +318,9 @@ shows "Reconnecting..." instead of "the host left" and tries to take its
 seat again every half second for 150 s (a room that refuses the connection
 three times in a row has no host any more, which ends it). When the host is
 heard again after 2 s or more of silence, the viewer drops what it was
-assembling and asks for a key picture at once, and its sound queue starts
-over by itself (a push after a pause of 250 ms does). A host that ends the
+assembling and asks for a key picture at once, follows the sound's numbers
+afresh (a host started again counts from the beginning), and its sound queue
+starts over by itself (a push after a pause of 250 ms does). A host that ends the
 game sends `End` over every seat before closing it, which a viewer reads as
 the real end; a viewer that closes its window says `Bye` and closes its
 seat, which the host takes as leaving at once. Older viewers read `End` as

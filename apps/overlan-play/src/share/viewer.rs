@@ -1224,7 +1224,9 @@ impl Receiver {
 
     /// The host is heard again after `quiet` of nothing: what was in flight
     /// before is gone, so pictures start over from a key picture asked for
-    /// right now (the sound queue restarts by itself after such a pause).
+    /// right now. The host may be a new one that numbers its sound from the
+    /// start again, so the sound is followed afresh too (its queue restarts by
+    /// itself after such a pause).
     fn start_over(&mut self, quiet: Duration, now: Instant) {
         tracing::info!(
             quiet_ms = quiet.as_millis(),
@@ -1234,6 +1236,10 @@ impl Receiver {
         let counts = std::mem::take(&mut self.repair).counts;
         self.repair.counts = counts;
         self.repair.set_recoverable(self.recovers());
+        self.sound = Gaps::default();
+        if let Some(opus) = &mut self.opus {
+            opus.restart();
+        }
         self.broken = false;
         // Deltas refer to pictures that never arrived: wait for the new key.
         self.need_h264_key = true;
@@ -2053,6 +2059,47 @@ mod tests {
             _ => None,
         });
         assert_eq!(loss, Some(0));
+        Ok(())
+    }
+
+    /// The host has not been heard for `quiet`.
+    fn silence(receiver: &Receiver, quiet: Duration) {
+        let mut inbox = lock(&receiver.inbox);
+        inbox.last_packet = inbox.last_packet.and_then(|at| at.checked_sub(quiet));
+    }
+
+    #[test]
+    fn a_host_that_starts_over_is_heard_at_once() -> Result<()> {
+        // Its sound is numbered from the start again.
+        let datagrams = opus::Sender::new()?.push(opus::RATE, &[1000; opus::FRAME * 2]);
+        let frames: Vec<&[u8]> = datagrams[0].frames.iter().map(Vec::as_slice).collect();
+        let opus = |seq| {
+            Packet::AudioOpus {
+                seq,
+                stamp: 0,
+                frames: frames.clone(),
+            }
+            .encode()
+        };
+        let block = adpcm::Encoder::default().encode(&[1000; 200]);
+        let old = |seq| {
+            Packet::Audio {
+                seq,
+                rate: 48_000,
+                data: &block,
+            }
+            .encode()
+        };
+        let packets: [&dyn Fn(u32) -> Vec<u8>; 2] = [&opus, &old];
+        for packet in packets {
+            let (mut receiver, _host) = receiver()?;
+            receiver.handle(&packet(240_000));
+            let before = lock(&receiver.inbox).sound.len();
+            assert!(before > 0);
+            silence(&receiver, Duration::from_secs(3));
+            receiver.handle(&packet(1));
+            assert_eq!(lock(&receiver.inbox).sound.len(), before * 2);
+        }
         Ok(())
     }
 }
