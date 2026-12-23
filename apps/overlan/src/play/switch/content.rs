@@ -320,7 +320,9 @@ fn read(path: &Path, reader: &Reader) -> Option<Kind> {
     if let Some(id) = update_meta.or(update) {
         let generation = ncas
             .iter()
-            .filter(|(_, _, f)| base_of(f.title_id) == base_of(id))
+            // The update's own files, whatever id they carry; not DLCs packed
+            // along, which may need newer keys than the update does.
+            .filter(|(_, _, f)| base_of(f.title_id) == base_of(id) && low(f.title_id) & DLC_BIT == 0)
             .map(|(_, _, f)| f.generation)
             .max()
             .unwrap_or_default();
@@ -690,6 +692,24 @@ mod tests {
             ],
         )?;
         assert!(matches!(read(&both, &reader), Some(Kind::Game { id: GAME, .. })));
+        // A DLC packed with the update says nothing of the update's keys.
+        let with_dlc = dir.join("update-with-a-dlc.nsp");
+        nsp(
+            &with_dlc,
+            &[
+                ("p.nca", PROGRAM, GAME, 7),
+                ("m.nca", META, GAME | 0x800, 7),
+                ("d.nca", PUBLIC_DATA, GAME | 0x1001, 0x11),
+            ],
+        )?;
+        assert!(matches!(
+            read(&with_dlc, &reader),
+            Some(Kind::Update {
+                base: GAME,
+                generation: 7,
+                ..
+            })
+        ));
         let dlc = dir.join("dlc.nsp");
         nsp(
             &dlc,
