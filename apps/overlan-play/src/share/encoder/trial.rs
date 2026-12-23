@@ -9,6 +9,9 @@
 //! the hardware encoder's time is spent waiting for the GPU, which leaves
 //! the CPU free, so a tie goes to the hardware. After the trial, [`Watch`]
 //! keeps an eye on it.
+//!
+//! An HEVC encoder is timed against the budget alone ([`Trial::alone`]): the
+//! CPU has no HEVC encoder to compare it with.
 use std::time::{Duration, Instant};
 
 /// How long the hardware encoder is timed.
@@ -47,9 +50,19 @@ pub(super) struct Trial {
     hardware: Vec<f64>,
     cpu: Vec<f64>,
     comparing: bool,
+    /// There is nothing to compare it with.
+    alone: bool,
 }
 
 impl Trial {
+    /// A trial against the budget only.
+    pub(super) fn alone() -> Self {
+        Self {
+            alone: true,
+            ..Self::default()
+        }
+    }
+
     /// One hardware picture took `took` (conversion, upload, encoding and
     /// readback).
     pub(super) fn hardware(&mut self, took: Duration, now: Instant) -> Verdict {
@@ -66,7 +79,7 @@ impl Trial {
             Verdict::TooSlow {
                 reason: format!("{hardware_ms:.1} ms per picture is over the {BUDGET_MS} ms budget"),
             }
-        } else if hardware_ms <= QUICK_MS {
+        } else if hardware_ms <= QUICK_MS || self.alone {
             Verdict::Keep { hardware_ms }
         } else {
             self.comparing = true;
@@ -166,6 +179,12 @@ mod tests {
     #[test]
     fn an_encoder_over_budget_is_dropped() {
         assert!(matches!(run(&mut Trial::default(), 20), Verdict::TooSlow { .. }));
+    }
+
+    #[test]
+    fn an_encoder_without_a_rival_only_has_the_budget_to_keep() {
+        assert!(matches!(run(&mut Trial::alone(), 11), Verdict::Keep { .. }));
+        assert!(matches!(run(&mut Trial::alone(), 13), Verdict::TooSlow { .. }));
     }
 
     #[test]

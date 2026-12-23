@@ -250,6 +250,7 @@ mod tests {
         // A new driver, another encoder, or no note: tried.
         assert!(crashed_in(&dir, Kind::Amf, "d2", never).is_none());
         assert!(crashed_in(&dir, Kind::Vpl, "d1", never).is_none());
+        assert!(crashed_in(&dir, Kind::AmfHevc, "d1", never).is_none());
         assert!(crashed_in(&scratch("none"), Kind::Amf, "d1", never).is_none());
         // An unreadable note counts too: something died while writing it.
         std::fs::write(dir.join(file_name(Kind::Vpl, "d1")), "garbage\ndeaths=1\n").unwrap();

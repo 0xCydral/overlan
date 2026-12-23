@@ -1,7 +1,13 @@
-//! H.264 encoding of the shared screen: on the GPU where the PC has a
-//! hardware encoder that suits, else `OpenH264` on the CPU ([`cpu`]). Either
-//! way the stream is Constrained Baseline, so every viewer's `OpenH264`
-//! decoder takes it.
+//! Encoding of the shared screen: on the GPU where the PC has a hardware
+//! encoder that suits, else `OpenH264` on the CPU ([`cpu`]). The stream is
+//! H.264 Constrained Baseline, which every viewer's `OpenH264` decoder takes,
+//! or HEVC when the host says that every viewer takes that.
+//!
+//! HEVC ([`Codec::Hevc`]) comes from NVENC and AMF only. Those encoders are
+//! tried before all the H.264 ones and stand on their own: one that fails, is
+//! too slow or took the program down says nothing about H.264 on the same card.
+//! While one is set up, or when the viewers change, H.264 goes on without a
+//! gap; each change of codec is at a key picture.
 //!
 //! The hardware encoders, best first (see [`backend`]): the graphics card
 //! maker's own runtime (NVIDIA NVENC in [`nvenc`], AMD AMF in [`amf`],
@@ -40,7 +46,9 @@
 //! picks the encoder for tests; everything but `auto` skips the speed
 //! check, and a named encoder is the only hardware one tried. For fallback
 //! drills, `OVERLAN_PLAY_ENCODER_FAIL_AFTER=N` makes the hardware encoder
-//! fail after N pictures.
+//! fail after N pictures. `OVERLAN_PLAY_CODEC=auto|h264|hevc` (default `auto`)
+//! picks the codec: `h264` never sends HEVC, `hevc` skips the HEVC encoder's
+//! speed check (viewers that cannot take HEVC still get H.264).
 
 #[cfg(windows)]
 mod amf;
@@ -50,6 +58,10 @@ mod cpu;
 mod gpu;
 #[cfg(any(windows, test))]
 mod h264;
+#[cfg(any(windows, test))]
+mod hevc;
+#[cfg(all(test, windows))]
+mod hevc_tests;
 #[cfg(windows)]
 mod media_foundation;
 #[cfg(any(windows, test))]
@@ -75,7 +87,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use self::backend::Choice;
+use self::backend::{Choice, CodecChoice};
 use self::cpu::Cpu;
 use self::policy::Refused;
 use super::quality::MAX_SCALE;
@@ -108,7 +120,7 @@ pub(crate) enum Codec {
     #[default]
     H264,
     /// Main profile, 8 bit: only viewers that said so take it.
-    #[allow(dead_code)] // until an encoder makes it
+    #[cfg_attr(not(windows), allow(dead_code))] // no encoder makes it there
     Hevc,
 }
 
@@ -142,10 +154,26 @@ impl Choice {
     }
 }
 
+impl CodecChoice {
+    /// `OVERLAN_PLAY_CODEC`, read once.
+    fn get() -> Self {
+        static CHOICE: OnceLock<CodecChoice> = OnceLock::new();
+        *CHOICE.get_or_init(|| {
+            let text = std::env::var("OVERLAN_PLAY_CODEC").unwrap_or_default();
+            Self::parse(&text).unwrap_or_else(|| {
+                tracing::warn!(%text, "unknown OVERLAN_PLAY_CODEC (auto, h264 or hevc): auto");
+                Self::Auto
+            })
+        })
+    }
+}
+
 /// Encodes the host's pictures.
 pub(crate) struct VideoEncoder {
     backend: Backend,
     size: (u32, u32),
+    /// The pictures may be HEVC.
+    hevc: bool,
     /// The scale of the usual bitrate in use.
     scale: f64,
     cropped: Vec<u32>,
@@ -233,7 +261,7 @@ impl std::fmt::Debug for VideoEncoder {
 }
 
 impl VideoEncoder {
-    fn new(size: (u32, u32), scale: f64, low: bool) -> Result<Self> {
+    fn new(size: (u32, u32), scale: f64, low: bool, hevc: bool) -> Result<Self> {
         let bps = bits_per_second(size, scale);
         // The lighter stream is always on the CPU: the hardware encoder is
         // the main stream's, and this one costs little at a low bit rate.
@@ -251,7 +279,7 @@ impl VideoEncoder {
             // OpenH264, which starts at once, sends the first pictures.
             #[cfg(windows)]
             Choice::Auto | Choice::Hardware | Choice::Only(_) => {
-                pending = hardware::build_later(size, scale, choice, None);
+                pending = hardware::build_later(size, scale, hardware::Search::all(choice, hevc));
             }
             #[cfg(not(windows))]
             Choice::Auto | Choice::Hardware | Choice::Only(_) => tracing::info!(
@@ -263,6 +291,7 @@ impl VideoEncoder {
         Ok(Self {
             backend: Backend::Cpu(Box::new(Cpu::at(size, bps, 60.0)?)),
             size,
+            hevc,
             scale,
             cropped: Vec::new(),
             key_next: false,
@@ -285,17 +314,24 @@ impl VideoEncoder {
     }
 
     /// As [`Self::for_frame`], for the lighter stream (`low`): always on the
-    /// CPU. `hevc`: every viewer of the stream takes HEVC.
+    /// CPU. `hevc`: every viewer of the stream takes HEVC. When that changes the
+    /// stream goes on at once with an encoder that suits (H.264 on the CPU, if
+    /// HEVC is no longer taken) while the best one is set up.
     pub(crate) fn for_stream(
         current: Option<Self>,
         frame: &Frame,
         scale: f64,
         low: bool,
-        _hevc: bool,
+        hevc: bool,
     ) -> Result<Option<Self>> {
         let size = (frame.width & !1, frame.height & !1);
         if size.0 == 0 || size.1 == 0 {
             return Ok(None);
+        }
+        let hevc = hevc && !low && CodecChoice::get() != CodecChoice::H264;
+        let mut current = current;
+        if let Some(encoder) = current.as_mut().filter(|encoder| encoder.size == size) {
+            encoder.allow_hevc(hevc, Choice::get())?;
         }
         match current {
             Some(encoder) if encoder.size == size && (encoder.scale - scale).abs() < 0.01 => {
@@ -326,11 +362,12 @@ impl VideoEncoder {
                             // one goes on until it is ready.
                             encoder.rebuilds = policy::Rebuilds::after_rebuild(now);
                             if encoder.pending.is_none() {
-                                encoder.pending = hardware::build_later(size, scale, Choice::get(), None);
+                                let search = hardware::Search::all(Choice::get(), hevc);
+                                encoder.pending = hardware::build_later(size, scale, search);
                             }
                             return Ok(Some(encoder));
                         }
-                        let mut fresh = Self::new(size, scale, low)?;
+                        let mut fresh = Self::new(size, scale, low, hevc)?;
                         fresh.rebuilds = policy::Rebuilds::after_rebuild(now);
                         Ok(Some(fresh))
                     }
@@ -343,8 +380,58 @@ impl VideoEncoder {
                     }
                 }
             }
-            _ => Self::new(size, scale, low).map(Some),
+            _ => Self::new(size, scale, low, hevc).map(Some),
         }
+    }
+
+    /// The viewers take HEVC from now on, or no longer do.
+    #[cfg_attr(not(windows), allow(unused_variables, clippy::unnecessary_wraps))]
+    fn allow_hevc(&mut self, hevc: bool, choice: Choice) -> Result<()> {
+        if self.hevc == hevc {
+            return Ok(());
+        }
+        self.hevc = hevc;
+        #[cfg(windows)]
+        {
+            tracing::info!(
+                hevc,
+                encoder = self.label(),
+                "video encoder: the viewers' codecs changed"
+            );
+            if let Backend::Hardware(run) = &self.backend {
+                if hevc {
+                    // The H.264 encoder goes on until an HEVC one is ready,
+                    // or for good if there is none.
+                    self.pending =
+                        hardware::build_later(self.size, self.scale, hardware::Search::hevc_only(choice));
+                    return Ok(());
+                }
+                if run.codec() == Codec::H264 {
+                    // An HEVC encoder may be on its way: not any more.
+                    self.pending = None;
+                    return Ok(());
+                }
+                let cpu = Cpu::new(self.size, bits_per_second(self.size, self.scale))?;
+                self.replace(Backend::Cpu(Box::new(cpu)));
+            }
+            self.retry_at = None;
+            self.pending = if choice == Choice::Cpu {
+                None
+            } else {
+                hardware::build_later(self.size, self.scale, hardware::Search::all(choice, hevc))
+            };
+        }
+        Ok(())
+    }
+
+    /// Another encoder takes the pictures from the next one on, which is a
+    /// key picture.
+    #[cfg(windows)]
+    fn replace(&mut self, next: Backend) {
+        self.backend = next;
+        self.key_next = true;
+        self.confirmed = None;
+        self.confirm_pending = None;
     }
 
     /// Which encoder is at work, for the logs.
@@ -391,9 +478,9 @@ impl VideoEncoder {
             if repair {
                 self.recover_from_reference();
             }
-            let (bitstream, is_key) =
+            let mut encoded =
                 self.encode_pixels(pixels, key || (request == Request::Recover && !repair), step)?;
-            if is_key {
+            if encoded.key {
                 // A key picture starts the references over.
                 self.confirmed = None;
                 self.confirm_pending = None;
@@ -401,13 +488,8 @@ impl VideoEncoder {
             } else if let Some(confirmed) = self.confirm_pending.take() {
                 self.confirmed = Some(confirmed);
             }
-            Ok(Encoded {
-                bitstream,
-                codec: Codec::H264,
-                marked: false,
-                key: is_key,
-                recovery: repair && !is_key,
-            })
+            encoded.recovery = repair && !encoded.key;
+            Ok(encoded)
         });
         self.cropped = cropped;
         result
@@ -420,7 +502,8 @@ impl VideoEncoder {
         let Some(pending) = &self.pending else {
             if self.retry_at.is_some_and(|at| Instant::now() >= at) {
                 self.retry_at = None;
-                self.pending = hardware::build_later(self.size, self.scale, Choice::get(), None);
+                let search = hardware::Search::all(Choice::get(), self.hevc);
+                self.pending = hardware::build_later(self.size, self.scale, search);
             }
             return;
         };
@@ -438,11 +521,8 @@ impl VideoEncoder {
                     encoder = run.name(),
                     "video encoder: the hardware encoder takes over"
                 );
-                self.backend = Backend::Hardware(run);
+                self.replace(Backend::Hardware(run));
                 self.scale = scale;
-                self.key_next = true;
-                self.confirmed = None;
-                self.confirm_pending = None;
             }
         }
     }
@@ -453,7 +533,13 @@ impl VideoEncoder {
         match &self.backend {
             Backend::Cpu(_) => slots::Step::Nothing,
             #[cfg(windows)]
-            Backend::Hardware(run) if run.has_ltr() && !key => self.slots.plan(false, repair, number),
+            Backend::Hardware(run) if run.has_ltr() && !key => {
+                let step = self.slots.plan(false, repair, number);
+                if run.codec() == Codec::Hevc && matches!(step, slots::Step::Refer(_)) {
+                    self.slots.forget_mark();
+                }
+                step
+            }
             #[cfg(windows)]
             Backend::Hardware(_) => slots::Step::Nothing,
         }
@@ -510,28 +596,35 @@ impl VideoEncoder {
     }
 
     #[cfg_attr(not(windows), allow(unused_variables))]
-    fn encode_pixels(&mut self, pixels: &[u32], key: bool, step: slots::Step) -> Result<(Vec<u8>, bool)> {
+    fn encode_pixels(&mut self, pixels: &[u32], key: bool, step: slots::Step) -> Result<Encoded> {
+        let of = |codec, (bitstream, key): (Vec<u8>, bool)| Encoded {
+            marked: codec == Codec::Hevc && !key && matches!(step, slots::Step::Mark(_)),
+            bitstream,
+            codec,
+            key,
+            recovery: false,
+        };
         match &mut self.backend {
-            Backend::Cpu(cpu) => cpu.encode(pixels, key),
+            Backend::Cpu(cpu) => cpu.encode(pixels, key).map(|coded| of(Codec::H264, coded)),
             #[cfg(windows)]
             Backend::Hardware(run) => match run.encode(pixels, key, self.scale, step) {
-                hardware::Outcome::Encoded(encoded) => Ok(encoded),
-                hardware::Outcome::SwitchAfter(encoded, next) => {
-                    self.backend = next;
-                    self.key_next = true;
-                    self.confirmed = None;
-                    self.confirm_pending = None;
+                hardware::Outcome::Encoded(coded) => Ok(of(run.codec(), coded)),
+                hardware::Outcome::SwitchAfter(coded, next, search) => {
+                    let encoded = of(run.codec(), coded);
+                    self.replace(next);
+                    if let Some(search) = search {
+                        self.pending = hardware::build_later(self.size, self.scale, search);
+                    }
                     Ok(encoded)
                 }
-                hardware::Outcome::Failed(next, retry) => {
+                hardware::Outcome::Failed(next, search) => {
                     // The next encoder starts with this picture, as a key picture.
                     self.backend = next;
-                    if let Some(retry) = retry {
+                    if let Some(search) = search {
                         // The next hardware encoder of the plan is set up on
                         // a worker thread; the CPU one takes the pictures
                         // meanwhile.
-                        self.pending =
-                            hardware::build_later(self.size, self.scale, retry.choice, Some(retry.after));
+                        self.pending = hardware::build_later(self.size, self.scale, search);
                     }
                     self.confirmed = None;
                     self.confirm_pending = None;
@@ -583,17 +676,18 @@ mod hardware {
     use anyhow::{Result, anyhow, bail};
 
     use super::amf::Amf;
-    use super::backend::{Choice, Kind};
+    use super::backend::{Choice, CodecChoice, Codecs, Kind};
     use super::cpu::Cpu;
     use super::media_foundation::Hardware;
-    use super::native::HardwareEncoder;
+    use super::native::{HardwareEncoder, bits_for};
     use super::nvenc::Nvenc;
     use super::policy::{Backoff, Large, RuledOut};
     use super::probe;
     use super::slots::Step;
     use super::trial::{Trial, Verdict, Watch};
     use super::vpl::Vpl;
-    use super::{Backend, bits_per_second, gpu};
+    use super::{Backend, Codec, bits_per_second, gpu};
+    use crate::share::decoder::d3d11_hevc::HevcDecoder;
 
     /// The encoders that failed, and why: not tried again while the program
     /// runs, unless the failure was a passing one (see [`super::policy`]).
@@ -656,8 +750,8 @@ mod hardware {
     /// What names the graphics driver `kind` runs on, for the crash note.
     fn driver_of(kind: Kind) -> String {
         let vendor = match kind {
-            Kind::Nvenc => Some(super::backend::Vendor::Nvidia),
-            Kind::Amf => Some(super::backend::Vendor::Amd),
+            Kind::Nvenc | Kind::NvencHevc => Some(super::backend::Vendor::Nvidia),
+            Kind::Amf | Kind::AmfHevc => Some(super::backend::Vendor::Amd),
             Kind::Vpl => Some(super::backend::Vendor::Intel),
             Kind::MediaFoundation => None,
         };
@@ -671,6 +765,9 @@ mod hardware {
     /// is left on disk while the driver is first used, so that a driver that
     /// takes the whole program down is not used again (see [`probe`]).
     pub(super) fn open(kind: Kind, size: (u32, u32), bps: u32) -> Result<Box<dyn HardwareEncoder>> {
+        if kind.codec() == Codec::Hevc && !HevcDecoder::supported() {
+            bail!("this PC's graphics card cannot decode HEVC, so its HEVC cannot be checked");
+        }
         let driver = driver_of(kind);
         let dir = probe::dir();
         if let Some(reason) = probe::crashed_in(&dir, kind, &driver, probe::process_alive) {
@@ -681,7 +778,9 @@ mod hardware {
         let _note = probe::Probe::begin(&dir, kind, &driver);
         Ok(match kind {
             Kind::Nvenc => Box::new(Nvenc::new(size, bps)?),
+            Kind::NvencHevc => Box::new(Nvenc::hevc(size, bps)?),
             Kind::Amf => Box::new(Amf::new(size, bps)?),
+            Kind::AmfHevc => Box::new(Amf::hevc(size, bps)?),
             Kind::Vpl => Box::new(Vpl::new(size, bps)?),
             Kind::MediaFoundation => Box::new(Hardware::new(size, bps)?),
         })
@@ -700,26 +799,63 @@ mod hardware {
         *large = change(*large);
     }
 
-    /// The hardware encoders `choice` would try on this PC, best first.
-    fn plan(choice: Choice) -> Vec<Kind> {
-        let cards: Vec<_> = gpu::cards().iter().map(|card| card.vendor).collect();
-        choice.plan(&cards)
+    /// Which hardware encoders to look for one among.
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct Search {
+        choice: Choice,
+        codecs: Codecs,
+        /// Only those after this one, which just failed.
+        after: Option<Kind>,
     }
 
-    /// The first hardware encoder of `choice`'s plan for `size` pictures at
-    /// `bps` that opens (those after `after` only, when an encoder just
-    /// failed); none when `cancelled` is set meanwhile. With none comes when
-    /// to try again, if one failed for a passing reason.
-    fn start_after(
+    impl Search {
+        /// All that `choice` allows, HEVC ones too if the viewers take `hevc`.
+        pub(super) fn all(choice: Choice, hevc: bool) -> Self {
+            Self {
+                choice,
+                codecs: if hevc { Codecs::HevcFirst } else { Codecs::H264 },
+                after: None,
+            }
+        }
+
+        /// The HEVC ones only.
+        pub(super) fn hevc_only(choice: Choice) -> Self {
+            Self {
+                choice,
+                codecs: Codecs::HevcOnly,
+                after: None,
+            }
+        }
+
+        /// Those after `kind`, which failed.
+        fn after(choice: Choice, kind: Kind) -> Self {
+            Self {
+                after: Some(kind),
+                ..Self::all(choice, kind.codec() == Codec::Hevc)
+            }
+        }
+
+        /// The hardware encoders to try on this PC, best first.
+        fn plan(self) -> Vec<Kind> {
+            let cards: Vec<_> = gpu::cards().iter().map(|card| card.vendor).collect();
+            self.choice.plan_for(self.codecs, &cards)
+        }
+    }
+
+    /// The first hardware encoder of `search`'s plan for `size` pictures that
+    /// opens, at the bit rate that suits where H.264 gets `bps`; none when
+    /// `cancelled` is set meanwhile. With none comes when to try again, if one
+    /// failed for a passing reason.
+    fn start(
         size: (u32, u32),
         bps: u32,
-        choice: Choice,
-        after: Option<Kind>,
+        search: Search,
         cancelled: &AtomicBool,
     ) -> Result<Run, Option<Instant>> {
         let (width, height) = size;
-        let plan = plan(choice);
-        let skip = after
+        let plan = search.plan();
+        let skip = search
+            .after
             .and_then(|kind| plan.iter().position(|k| *k == kind))
             .map_or(0, |at| at + 1);
         for kind in plan.iter().copied().skip(skip) {
@@ -731,6 +867,7 @@ mod hardware {
                 continue;
             }
             let begun = Instant::now();
+            let bps = bits_for(kind.codec(), bps);
             match open(kind, size, bps) {
                 Ok(encoder) => {
                     tracing::info!(
@@ -743,7 +880,7 @@ mod hardware {
                         "video encoder: hardware"
                     );
                     note_large(Large::opened);
-                    return Ok(Run::new(encoder, choice));
+                    return Ok(Run::new(encoder, search.choice));
                 }
                 Err(error) => {
                     let reason = format!("{error:#}");
@@ -752,6 +889,14 @@ mod hardware {
                     rule_out(kind, &reason);
                 }
             }
+        }
+        if search.codecs == Codecs::HevcOnly {
+            tracing::info!(
+                width,
+                height,
+                "video encoder: no suitable HEVC encoder, H.264 goes on"
+            );
+            return Err(None);
         }
         tracing::info!(
             width,
@@ -771,7 +916,7 @@ mod hardware {
     static BUILDING: Mutex<()> = Mutex::new(());
 
     /// A [`Run`] on its way from the worker that built it, or when to try
-    /// again (see [`start_after`]).
+    /// again (see [`start`]).
     struct Handoff(Result<Run, Option<Instant>>);
 
     // SAFETY: the encoder was built and tested by one thread, which hands
@@ -820,15 +965,10 @@ mod hardware {
         }
     }
 
-    /// Starts setting up the first hardware encoder of `choice`'s plan (after
-    /// `after`) for `size` pictures at `scale` times the usual bitrate on a
-    /// thread of its own, so that the game's thread never waits for the driver.
-    pub(super) fn build_later(
-        size: (u32, u32),
-        scale: f64,
-        choice: Choice,
-        after: Option<Kind>,
-    ) -> Option<Pending> {
+    /// Starts setting up the first hardware encoder of `search`'s plan for
+    /// `size` pictures at `scale` times the usual bitrate on a thread of its
+    /// own, so that the game's thread never waits for the driver.
+    pub(super) fn build_later(size: (u32, u32), scale: f64, search: Search) -> Option<Pending> {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -839,7 +979,7 @@ mod hardware {
                 let run = if stop.load(Ordering::Relaxed) {
                     Err(None)
                 } else {
-                    start_after(size, bits_per_second(size, scale), choice, after, &stop)
+                    start(size, bits_per_second(size, scale), search, &stop)
                 };
                 // (Nobody listening: the encoder is dropped here.)
                 let _ = sender.send(Handoff(run));
@@ -860,12 +1000,6 @@ mod hardware {
     /// COM on the calling thread, for Media Foundation's encoder.
     pub(super) fn start_com() {
         super::media_foundation::start_com();
-    }
-
-    /// What takes the next hardware encoder's place when this one fails.
-    pub(super) struct Retry {
-        pub(super) choice: Choice,
-        pub(super) after: Kind,
     }
 
     /// A hardware encoder at work.
@@ -901,18 +1035,24 @@ mod hardware {
     /// How a picture went.
     pub(super) enum Outcome {
         Encoded((Vec<u8>, bool)),
-        /// Encoded, but another encoder takes over from the next picture.
-        SwitchAfter((Vec<u8>, bool), Backend),
-        /// Not encoded: another encoder takes over with this picture.
-        Failed(Backend, Option<Retry>),
+        /// Encoded, but another encoder takes over from the next picture, until
+        /// a hardware one of the search is ready.
+        SwitchAfter((Vec<u8>, bool), Backend, Option<Search>),
+        /// Not encoded: another encoder takes over with this picture (and
+        /// until a hardware one, as above).
+        Failed(Backend, Option<Search>),
     }
 
     impl Run {
         pub(super) fn new(encoder: Box<dyn HardwareEncoder>, choice: Choice) -> Self {
+            let trial = match encoder.kind().codec() {
+                Codec::H264 => choice.timed().then(Trial::default),
+                Codec::Hevc => (choice.timed() && CodecChoice::get() != CodecChoice::Hevc).then(Trial::alone),
+            };
             Self {
                 encoder,
                 choice,
-                trial: choice.timed().then(Trial::default),
+                trial,
                 rival: None,
                 watch: None,
                 pictures: 0,
@@ -926,11 +1066,17 @@ mod hardware {
             self.encoder.name()
         }
 
+        /// What it makes.
+        pub(super) fn codec(&self) -> Codec {
+            self.encoder.kind().codec()
+        }
+
         /// Whether it keeps long-term references.
         pub(super) fn has_ltr(&self) -> bool {
             self.encoder.has_ltr()
         }
 
+        /// Changes the bit rate to what suits where H.264 gets `bps`.
         pub(super) fn set_bitrate(&mut self, bps: u32, most: u32) -> bool {
             if let Some(rival) = &mut self.rival {
                 rival.set_bitrate(bps, most);
@@ -939,6 +1085,7 @@ mod hardware {
                 tracing::warn!("a drill refusal of the bitrate (OVERLAN_PLAY_ENCODER_BITRATE_FAIL)");
                 return false;
             }
+            let bps = bits_for(self.codec(), bps);
             self.encoder.set_bitrate(bps)
         }
 
@@ -968,7 +1115,12 @@ mod hardware {
                         tracing::info!(encoder = self.name(), "the hardware encoder works again");
                     }
                     match self.judge(pixels, took, scale) {
-                        Some(cpu) => Outcome::SwitchAfter(encoded, Backend::Cpu(Box::new(cpu))),
+                        Some(cpu) => {
+                            // H.264 on the same card may well keep up.
+                            let search =
+                                (self.codec() == Codec::Hevc).then(|| Search::all(self.choice, false));
+                            Outcome::SwitchAfter(encoded, Backend::Cpu(Box::new(cpu)), search)
+                        }
                         None => Outcome::Encoded(encoded),
                     }
                 }
@@ -985,17 +1137,14 @@ mod hardware {
                     let bps = bits_per_second(size, scale);
                     // The CPU takes the pictures at once; the next encoder of
                     // the plan is set up meanwhile on a worker thread.
-                    let retry = Retry {
-                        choice: self.choice,
-                        after: self.encoder.kind(),
-                    };
+                    let search = Search::after(self.choice, self.encoder.kind());
                     match self.cpu(scale) {
-                        Ok(cpu) => Outcome::Failed(Backend::Cpu(Box::new(cpu)), Some(retry)),
+                        Ok(cpu) => Outcome::Failed(Backend::Cpu(Box::new(cpu)), Some(search)),
                         Err(error) => {
                             // Not even the CPU starts: the next hardware
                             // encoder, awaited (nothing else to encode with).
                             let never = AtomicBool::new(false);
-                            if let Ok(run) = start_after(size, bps, self.choice, Some(retry.after), &never) {
+                            if let Ok(run) = start(size, bps, search, &never) {
                                 return Outcome::Failed(Backend::Hardware(Box::new(run)), None);
                             }
                             // Nothing else to do: no picture until the next
@@ -1077,7 +1226,10 @@ mod hardware {
                     );
                     let size = self.encoder.size();
                     too_slow(self.encoder.kind(), size, &reason);
-                    note_large(|large| large.too_slow(size));
+                    // (After HEVC come the H.264 encoders, which decide.)
+                    if self.codec() == Codec::H264 {
+                        note_large(|large| large.too_slow(size));
+                    }
                     self.trial = None;
                     self.watch = None;
                     self.cpu(scale)
@@ -1130,11 +1282,12 @@ mod tests {
             .collect())
     }
 
-    fn cpu_encoder(frame: &Frame, scale: f64) -> Result<VideoEncoder> {
+    pub(super) fn cpu_encoder(frame: &Frame, scale: f64) -> Result<VideoEncoder> {
         let size = (frame.width & !1, frame.height & !1);
         Ok(VideoEncoder {
             backend: Backend::Cpu(Box::new(Cpu::new(size, bits_per_second(size, scale))?)),
             size,
+            hevc: false,
             scale,
             cropped: Vec::new(),
             key_next: false,
@@ -1167,7 +1320,7 @@ mod tests {
 
     /// The hardware encoder of `kind`, untimed, if this PC has it.
     #[cfg(windows)]
-    fn hardware_encoder(kind: backend::Kind, frame: &Frame, scale: f64) -> Option<VideoEncoder> {
+    pub(super) fn hardware_encoder(kind: backend::Kind, frame: &Frame, scale: f64) -> Option<VideoEncoder> {
         let size = (frame.width & !1, frame.height & !1);
         // Straight to the encoder: a drill elsewhere may have ruled the
         // hardware out for the rest of the program.
@@ -1177,6 +1330,7 @@ mod tests {
         Some(VideoEncoder {
             backend: Backend::Hardware(Box::new(hardware::Run::new(encoder, Choice::Only(kind)))),
             size,
+            hevc: false,
             scale,
             cropped: Vec::new(),
             key_next: false,

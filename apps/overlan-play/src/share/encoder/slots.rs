@@ -20,7 +20,9 @@ pub(super) enum Step {
     Nothing,
     /// It becomes the long-term reference in this slot.
     Mark(u32),
-    /// It is predicted from this slot alone.
+    /// It is predicted from this slot alone. An HEVC encoder must also let go of
+    /// every picture since: HEVC pictures list the references that are kept,
+    /// and a viewer that lost one of those cannot decode them.
     Refer(u32),
 }
 
@@ -56,6 +58,13 @@ impl Slots {
             }
             _ => Step::Nothing,
         }
+    }
+
+    /// The encoder let go of a marked picture nobody confirmed yet: late news
+    /// about it says nothing any more.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn forget_mark(&mut self) {
+        self.marked = None;
     }
 
     /// Whether a repair can refer to something every viewer holds.
@@ -130,6 +139,21 @@ mod tests {
         slots.fail(8);
         // Tried again at the usual pace, in the same slot.
         assert_eq!(run(&mut slots, 9, 40), vec![(38, Step::Mark(0))]);
+    }
+
+    #[test]
+    fn a_mark_the_encoder_let_go_of_cannot_be_confirmed() {
+        let mut slots = Slots::default();
+        slots.plan(true, false, 0);
+        run(&mut slots, 1, 9);
+        slots.confirm(8);
+        assert_eq!(run(&mut slots, 9, 40), vec![(38, Step::Mark(1))]);
+        assert_eq!(slots.plan(false, true, 40), Step::Refer(0));
+        slots.forget_mark();
+        slots.confirm(38);
+        assert_eq!(slots.plan(false, true, 41), Step::Refer(0));
+        // The free slot is marked again at the usual pace.
+        assert_eq!(run(&mut slots, 42, 80), vec![(68, Step::Mark(1))]);
     }
 
     #[test]

@@ -4,10 +4,11 @@
 
 #![cfg_attr(not(windows), allow(dead_code))] // only the tests use it off Windows
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use super::backend::Kind;
 use super::slots::Step;
+use super::{Codec, h264, hevc};
 
 /// Pictures a second the encoders are told to expect (their rate control
 /// spreads the bits over them).
@@ -27,7 +28,7 @@ pub(super) fn wait_for(number: u64) -> std::time::Duration {
     if number < FIRST_PICTURES { FIRST_WAIT } else { WAIT }
 }
 
-/// A hardware H.264 encoder at one picture size.
+/// A hardware encoder at one picture size.
 pub(super) trait HardwareEncoder {
     fn kind(&self) -> Kind;
     /// The encoder's name (vendor and model, as the driver tells).
@@ -48,7 +49,24 @@ pub(super) trait HardwareEncoder {
 /// picture after it, so it is small.
 pub(super) const VBV_FRAMES: f64 = 1.5;
 
-/// The lowest quantizer (H.264 QP, 0 to 51: lower is finer) the hardware
+/// The part of H.264's bits HEVC gets for the same quality setting. The cards'
+/// HEVC encoders need 25 to 45 % fewer bits for the same picture, so with a
+/// quarter fewer the picture is still a little better, and every picture
+/// takes a quarter less time on the way to the viewers: lower latency is
+/// what HEVC is here for.
+const HEVC_BITS: f64 = 0.75;
+
+/// The bits per second an encoder of `codec` gets where H.264 gets `h264`.
+pub(super) fn bits_for(codec: Codec, h264: u32) -> u32 {
+    match codec {
+        Codec::H264 => h264,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // less than it was
+        Codec::Hevc => (f64::from(h264) * HEVC_BITS).round() as u32,
+    }
+}
+
+/// The lowest quantizer (H.264's or HEVC's QP, whose steps are the same size,
+/// 0 to 51: lower is finer) the hardware
 /// encoders may use. Under a constant bit rate they spend the whole budget on
 /// easy pictures too, at a finer quality than a screen needs, and the
 /// bigger pictures arrive and decode later (measured: 5 Mbit/s against
@@ -88,6 +106,52 @@ pub(super) fn output_len(null: bool, size: u64, capacity: Option<u64>) -> Option
         return None;
     }
     usize::try_from(size).ok()
+}
+
+/// What a native encoder gave for a picture, ready to send, and whether it is
+/// a key picture (`said_key`: the encoder says so): without filler, a key
+/// picture if one was `asked` for, and with its parameter sets, which come
+/// from `header` when the encoder left them out.
+pub(super) fn ready(
+    codec: Codec,
+    bytes: Vec<u8>,
+    asked: bool,
+    said_key: bool,
+    header: &[u8],
+) -> Result<(Vec<u8>, bool)> {
+    let (mut stream, found_key) = match codec {
+        Codec::H264 => {
+            let stream = h264::without_filler(bytes);
+            let key = h264::is_key(&stream);
+            (stream, key)
+        }
+        Codec::Hevc => {
+            let stream = hevc::without_filler(bytes);
+            let key = hevc::is_key(&stream);
+            (stream, key)
+        }
+    };
+    let key = found_key || said_key;
+    if asked && !key {
+        bail!("the encoder ignores key picture requests");
+    }
+    if !key {
+        return Ok((stream, false));
+    }
+    let has_header = match codec {
+        Codec::H264 => h264::kinds(&stream).any(|kind| kind == h264::SPS),
+        Codec::Hevc => hevc::kinds(&stream).any(|kind| kind == hevc::SPS),
+    };
+    if !has_header {
+        if header.is_empty() {
+            bail!("a key picture comes without its sequence header");
+        }
+        stream.splice(0..0, header.iter().copied());
+    }
+    if codec == Codec::H264 {
+        stream = h264::allow_frame_num_gaps(stream);
+    }
+    Ok((stream, true))
 }
 
 /// A runtime of the graphics driver, loaded from the system folder only
@@ -151,6 +215,31 @@ mod tests {
         assert!((55_000..70_000).contains(&bits), "{bits}");
         // Never so small that a key picture of a still screen cannot fit.
         assert_eq!(vbv_bits(100_000), 8_000);
+    }
+
+    #[test]
+    fn hevc_gets_three_quarters_of_the_bits() {
+        assert_eq!(bits_for(Codec::H264, 8_000_000), 8_000_000);
+        assert_eq!(bits_for(Codec::Hevc, 8_000_000), 6_000_000);
+    }
+
+    #[test]
+    fn a_key_picture_gets_its_header_and_a_refused_one_is_an_error() -> Result<()> {
+        let sps = [0, 0, 0, 1, 0x42, 1, 1, 1, 0x60];
+        let idr = vec![0, 0, 0, 1, 0x26, 1, 0xaf];
+        let predicted = vec![0, 0, 0, 1, 0x02, 1, 0xd0];
+        let (stream, key) = ready(Codec::Hevc, idr.clone(), true, false, &sps)?;
+        assert!(key);
+        assert_eq!(stream, [&sps[..], &idr[..]].concat());
+        // Once is enough.
+        assert_eq!(ready(Codec::Hevc, stream.clone(), true, false, &sps)?.0, stream);
+        assert!(ready(Codec::Hevc, idr, true, false, &[]).is_err());
+        assert!(ready(Codec::Hevc, predicted.clone(), true, false, &sps).is_err());
+        assert_eq!(
+            ready(Codec::Hevc, predicted.clone(), false, false, &sps)?,
+            (predicted, false)
+        );
+        Ok(())
     }
 
     #[test]

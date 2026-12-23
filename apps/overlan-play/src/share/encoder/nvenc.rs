@@ -10,7 +10,8 @@
 //! streaming: preset P3 with the ultra low latency tuning, constant bit
 //! rate with a video buffer of a picture or two, no B-pictures, no look
 //! ahead, one slice, Baseline with CAVLC, and long-term references for the
-//! repairs ([`super::slots`]).
+//! repairs ([`super::slots`]). It makes HEVC (Main profile) with the same
+//! settings ([`configure_hevc`]).
 //!
 //! Everything that builds structures or reads results is plain Rust and
 //! tested on any PC; what talks to the driver needs an NVIDIA card (this
@@ -23,10 +24,10 @@
 
 use std::ffi::c_void;
 
-use super::KEY_EVERY_FRAMES;
 use super::native::{RATE, min_qp, vbv_bits};
 use super::nvenc_sys as sys;
 use super::slots::Step;
+use super::{Codec, KEY_EVERY_FRAMES};
 
 /// The API version this code speaks, the way the driver reports its own:
 /// `(major << 4) | minor`.
@@ -98,26 +99,7 @@ fn status_advice(code: u32) -> Option<&'static str> {
 /// B-pictures, Baseline, and long-term references when `ltr`.
 fn configure(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool, small_buffer: bool) {
     config.profileGUID = sys::NV_ENC_H264_PROFILE_BASELINE_GUID;
-    // The key pictures come when asked and, as a last resort, now and then.
-    config.gopLength = KEY_EVERY_FRAMES;
-    // One picture predicted from the one before: no B-pictures.
-    config.frameIntervalP = 1;
-    rate(config, bps, small_buffer);
-    let rc = &mut config.rcParams;
-    rc.rateControlMode = sys::NV_ENC_PARAMS_RC_CBR;
-    rc.multiPass = sys::NV_ENC_MULTI_PASS_DISABLED;
-    rc.lookaheadDepth = 0;
-    set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_enableLookahead, 0);
-    set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_zeroReorderDelay, 1);
-    // A floor for the quantizer (see `native::MIN_QP`).
-    if let Some(qp) = min_qp() {
-        set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_enableMinQP, 1);
-        rc.minQP = sys::NV_ENC_QP {
-            qpInterP: qp,
-            qpInterB: qp,
-            qpIntra: qp,
-        };
-    }
+    configure_any(config, bps, small_buffer);
     // SAFETY: the codec configuration is a union; this one is H.264's.
     let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
     h264.level = sys::NV_ENC_LEVEL_AUTOSELECT;
@@ -151,6 +133,69 @@ fn configure(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool, small_buffer:
     } else {
         h264.ltrNumFrames = 0;
         h264.maxNumRefFrames = 1;
+    }
+}
+
+/// [`configure`] for an HEVC preset's configuration: Main profile, 8 bit.
+fn configure_hevc(config: &mut sys::NV_ENC_CONFIG, bps: u32, ltr: bool, small_buffer: bool) {
+    config.profileGUID = sys::NV_ENC_HEVC_PROFILE_MAIN_GUID;
+    configure_any(config, bps, small_buffer);
+    // SAFETY: the codec configuration is a union; this one is HEVC's.
+    let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
+    hevc.level = sys::NV_ENC_LEVEL_AUTOSELECT;
+    hevc.tier = sys::NV_ENC_TIER_HEVC_MAIN;
+    hevc.idrPeriod = KEY_EVERY_FRAMES;
+    // One slice, headers on key pictures, "per picture" references: as above.
+    hevc.sliceMode = 3;
+    hevc.sliceModeData = 1;
+    hevc.ltrTrustMode = 0;
+    // Predicted from one picture only. Left to itself the encoder takes two,
+    // and a repair would lean on the lost picture before it as well.
+    hevc.numRefL0 = sys::NV_ENC_NUM_REF_FRAMES_1;
+    (hevc.ltrNumFrames, hevc.maxNumRefFramesInDPB) = if ltr { (LTR_FRAMES, LTR_FRAMES + 1) } else { (0, 1) };
+    for (field, value) in [
+        (sys::NV_ENC_CONFIG_HEVC_outputAUD, 0),
+        (sys::NV_ENC_CONFIG_HEVC_disableSPSPPS, 0),
+        (sys::NV_ENC_CONFIG_HEVC_repeatSPSPPS, 1),
+        (sys::NV_ENC_CONFIG_HEVC_enableIntraRefresh, 0),
+        (sys::NV_ENC_CONFIG_HEVC_enableFillerDataInsertion, 0),
+        (sys::NV_ENC_CONFIG_HEVC_chromaFormatIDC, 1),
+        (sys::NV_ENC_CONFIG_HEVC_pixelBitDepthMinus8, 0),
+        (sys::NV_ENC_CONFIG_HEVC_enableLTR, u32::from(ltr)),
+    ] {
+        set_bits(&mut hevc.bits1, field, value);
+    }
+}
+
+/// The settings that are the same whatever the codec.
+fn configure_any(config: &mut sys::NV_ENC_CONFIG, bps: u32, small_buffer: bool) {
+    // The key pictures come when asked and, as a last resort, now and then.
+    config.gopLength = KEY_EVERY_FRAMES;
+    // One picture predicted from the one before: no B-pictures.
+    config.frameIntervalP = 1;
+    rate(config, bps, small_buffer);
+    let rc = &mut config.rcParams;
+    rc.rateControlMode = sys::NV_ENC_PARAMS_RC_CBR;
+    rc.multiPass = sys::NV_ENC_MULTI_PASS_DISABLED;
+    rc.lookaheadDepth = 0;
+    set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_enableLookahead, 0);
+    set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_zeroReorderDelay, 1);
+    // A floor for the quantizer (see `native::MIN_QP`).
+    if let Some(qp) = min_qp() {
+        set_bits(&mut rc.bits1, sys::NV_ENC_RC_PARAMS_enableMinQP, 1);
+        rc.minQP = sys::NV_ENC_QP {
+            qpInterP: qp,
+            qpInterB: qp,
+            qpIntra: qp,
+        };
+    }
+}
+
+/// How the encoder names `codec`.
+fn codec_guid(codec: Codec) -> sys::Guid {
+    match codec {
+        Codec::H264 => sys::NV_ENC_CODEC_H264_GUID,
+        Codec::Hevc => sys::NV_ENC_CODEC_HEVC_GUID,
     }
 }
 
@@ -215,6 +260,79 @@ fn ltr_use(step: Step, ltr: bool) -> (bool, u32, bool, u32) {
     }
 }
 
+/// The pictures an HEVC encoder has in its long-term reference slots, by
+/// number.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Marked([Option<u64>; LTR_FRAMES as usize]);
+
+impl Marked {
+    /// Picture `number` does `step`: the pictures to let go of before, so that a
+    /// repair lists no picture newer than the one it refers to. These are the
+    /// ones before it that the encoder still has and a mark made since. `None`
+    /// when there is nothing in the slot to refer to.
+    fn step(&mut self, number: u64, step: Step) -> Option<Vec<u64>> {
+        match step {
+            Step::Nothing => {}
+            Step::Mark(slot) => *self.0.get_mut(slot as usize)? = Some(number),
+            Step::Refer(slot) => {
+                let from = (*self.0.get(slot as usize)?)?;
+                let recent = number.saturating_sub(u64::from(LTR_FRAMES) + 1).max(from + 1);
+                let mut gone: Vec<u64> = (recent..number).collect();
+                for held in &mut self.0 {
+                    if let Some(newer) = held.take_if(|held| *held > from)
+                        && newer < recent
+                    {
+                        gone.push(newer);
+                    }
+                }
+                return Some(gone);
+            }
+        }
+        Some(Vec::new())
+    }
+}
+
+/// Tells a picture's parameters what to do about the long-term references.
+fn use_references(picture: &mut sys::NV_ENC_PIC_PARAMS, codec: Codec, step: Step, ltr: bool) {
+    let (mark, mark_slot, refer, refer_slots) = ltr_use(step, ltr);
+    // SAFETY: the codec parameters are a union, of which the one of the
+    // session's codec is used; both are plain numbers.
+    unsafe {
+        match codec {
+            Codec::H264 => {
+                let h264 = &mut picture.codecPicParams.h264PicParams;
+                set_bits(
+                    &mut h264.bits1,
+                    sys::NV_ENC_PIC_PARAMS_H264_ltrMarkFrame,
+                    u32::from(mark),
+                );
+                set_bits(
+                    &mut h264.bits1,
+                    sys::NV_ENC_PIC_PARAMS_H264_ltrUseFrames,
+                    u32::from(refer),
+                );
+                h264.ltrMarkFrameIdx = mark_slot;
+                h264.ltrUseFrameBitmap = refer_slots;
+            }
+            Codec::Hevc => {
+                let hevc = &mut picture.codecPicParams.hevcPicParams;
+                set_bits(
+                    &mut hevc.bits1,
+                    sys::NV_ENC_PIC_PARAMS_HEVC_ltrMarkFrame,
+                    u32::from(mark),
+                );
+                set_bits(
+                    &mut hevc.bits1,
+                    sys::NV_ENC_PIC_PARAMS_HEVC_ltrUseFrames,
+                    u32::from(refer),
+                );
+                hevc.ltrMarkFrameIdx = mark_slot;
+                hevc.ltrUseFrameBitmap = refer_slots;
+            }
+        }
+    }
+}
+
 /// The flags of a picture: a key picture is an IDR with its sequence header.
 fn picture_flags(key: bool) -> u32 {
     if key {
@@ -244,14 +362,13 @@ mod session {
 
     use super::super::backend::{Kind, Vendor};
     use super::super::gpu::{self, Converter, Device};
-    use super::super::native::{HardwareEncoder, load_system_library, output_len, picture_time};
-    use super::super::{h264, nvenc_sys as sys};
+    use super::super::native::{HardwareEncoder, load_system_library, output_len, picture_time, ready};
+    use super::super::nvenc_sys as sys;
     use super::{
-        API_VERSION, c_void, configure, initialization, is_key_type, ltr_fits, ltr_use, picture_flags, rate,
-        set_bits, status_advice, status_name,
+        API_VERSION, Codec, Marked, c_void, codec_guid, configure, configure_hevc, initialization,
+        is_key_type, ltr_fits, picture_flags, rate, set_bits, status_advice, status_name, use_references,
     };
     use crate::share::encoder::slots::Step;
-    use crate::share::video::VideoDecoder;
 
     type Status = u32;
     type OpenEx =
@@ -273,6 +390,7 @@ mod session {
     type Encode = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_PIC_PARAMS) -> Status;
     type Lock = unsafe extern "system" fn(*mut c_void, *mut sys::NV_ENC_LOCK_BITSTREAM) -> Status;
     type Destroy = unsafe extern "system" fn(*mut c_void) -> Status;
+    type Invalidate = unsafe extern "system" fn(*mut c_void, u64) -> Status;
     type Caps =
         unsafe extern "system" fn(*mut c_void, sys::Guid, *mut sys::NV_ENC_CAPS_PARAM, *mut i32) -> Status;
     type LastError = unsafe extern "system" fn(*mut c_void) -> *const c_char;
@@ -294,6 +412,7 @@ mod session {
         unlock: Release,
         destroy: Destroy,
         last_error: Option<LastError>,
+        invalidate: Option<Invalidate>,
         caps: Option<Caps>,
     }
 
@@ -302,6 +421,16 @@ mod session {
         API.get_or_init(|| load().map_err(|error| format!("{error:#}")))
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    /// A function every driver has.
+    fn entry(pointer: *const c_void, name: &str) -> Result<*const c_void> {
+        optional(pointer).with_context(|| format!("the NVIDIA runtime lacks {name}"))
+    }
+
+    /// A function the driver may lack.
+    fn optional(pointer: *const c_void) -> Option<*const c_void> {
+        (!pointer.is_null()).then_some(pointer)
     }
 
     fn load() -> Result<Api> {
@@ -339,12 +468,6 @@ mod session {
                 ..sys::NV_ENCODE_API_FUNCTION_LIST::default()
             };
             check(create(&raw mut list), "NvEncodeAPICreateInstance")?;
-            let entry = |pointer: *const c_void, name: &str| -> Result<*const c_void> {
-                if pointer.is_null() {
-                    bail!("the NVIDIA runtime lacks {name}");
-                }
-                Ok(pointer)
-            };
             Ok(Api {
                 open: std::mem::transmute::<*const c_void, OpenEx>(entry(
                     list.nvEncOpenEncodeSessionEx,
@@ -402,10 +525,12 @@ mod session {
                     list.nvEncDestroyEncoder,
                     "nvEncDestroyEncoder",
                 )?),
-                last_error: (!list.nvEncGetLastErrorString.is_null())
-                    .then(|| std::mem::transmute::<*const c_void, LastError>(list.nvEncGetLastErrorString)),
-                caps: (!list.nvEncGetEncodeCaps.is_null())
-                    .then(|| std::mem::transmute::<*const c_void, Caps>(list.nvEncGetEncodeCaps)),
+                last_error: optional(list.nvEncGetLastErrorString)
+                    .map(|p| std::mem::transmute::<*const c_void, LastError>(p)),
+                invalidate: optional(list.nvEncInvalidateRefFrames)
+                    .map(|p| std::mem::transmute::<*const c_void, Invalidate>(p)),
+                caps: optional(list.nvEncGetEncodeCaps)
+                    .map(|p| std::mem::transmute::<*const c_void, Caps>(p)),
             })
         }
     }
@@ -427,6 +552,7 @@ mod session {
 
     /// The pieces that go to the background when the encoder is dropped.
     struct Session {
+        codec: Codec,
         api: &'static Api,
         encoder: *mut c_void,
         registered: Vec<*mut c_void>,
@@ -471,17 +597,55 @@ mod session {
             let status = unsafe {
                 caps(
                     self.encoder,
-                    sys::NV_ENC_CODEC_H264_GUID,
+                    codec_guid(self.codec),
                     &raw mut query,
                     &raw mut value,
                 )
             };
             if status == sys::NV_ENC_SUCCESS { value } else { 0 }
         }
+
+        /// Makes the encoder let go of these pictures; whether it did.
+        fn let_go(&self, pictures: &[u64]) -> bool {
+            let Some(invalidate) = self.api.invalidate else {
+                return false;
+            };
+            pictures.iter().all(|&number| {
+                let time = u64::try_from(picture_time(number)).unwrap_or(0);
+                // SAFETY: a live session; pictures are known by their time stamp.
+                unsafe { invalidate(self.encoder, time) == sys::NV_ENC_SUCCESS }
+            })
+        }
+
+        /// Registers the encoder's textures of `size` pictures, once.
+        fn register(&mut self, size: (u32, u32)) -> Result<()> {
+            let textures: Vec<_> = self.converter.targets().cloned().collect();
+            for texture in &textures {
+                let mut register = sys::NV_ENC_REGISTER_RESOURCE {
+                    version: sys::NV_ENC_REGISTER_RESOURCE_VER,
+                    resourceType: sys::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
+                    width: size.0,
+                    height: size.1,
+                    pitch: 0,
+                    resourceToRegister: texture.as_raw(),
+                    bufferFormat: sys::NV_ENC_BUFFER_FORMAT_NV12,
+                    bufferUsage: sys::NV_ENC_INPUT_IMAGE,
+                    ..sys::NV_ENC_REGISTER_RESOURCE::default()
+                };
+                // SAFETY: a live session and texture.
+                check(
+                    unsafe { (self.api.register)(self.encoder, &raw mut register) },
+                    "NVENC cannot take the NV12 texture",
+                )?;
+                self.registered.push(register.registeredResource);
+            }
+            Ok(())
+        }
     }
 
     /// NVIDIA's encoder at one picture size.
     pub(in crate::share::encoder) struct Nvenc {
+        codec: Codec,
         session: Option<Session>,
         name: String,
         size: (u32, u32),
@@ -493,6 +657,8 @@ mod session {
         /// The next picture must be a key picture (after the test pictures).
         key_next: bool,
         ltr: bool,
+        /// What HEVC's long-term references are.
+        marked: Marked,
         /// The small video buffer is in use (the encoder takes a custom one).
         small_buffer: bool,
     }
@@ -507,29 +673,47 @@ mod session {
     }
 
     impl Nvenc {
-        /// An encoder for `size` (even) pictures at `bps` bits per second on
-        /// the first `GeForce`, if it passes the test pictures.
+        /// An H.264 encoder for `size` (even) pictures at `bps` bits per second
+        /// on the first `GeForce`, if it passes the test pictures.
         pub(in crate::share::encoder) fn new(size: (u32, u32), bps: u32) -> Result<Self> {
-            let card = gpu::card_of(Vendor::Nvidia).context("no GeForce graphics card")?;
-            let mut encoder = match Self::open(card.clone(), size, bps, true).and_then(Self::tested) {
+            Self::checked(Codec::H264, size, bps)
+        }
+
+        /// The same for HEVC.
+        pub(in crate::share::encoder) fn hevc(size: (u32, u32), bps: u32) -> Result<Self> {
+            Self::checked(Codec::Hevc, size, bps)
+        }
+
+        fn checked(codec: Codec, size: (u32, u32), bps: u32) -> Result<Self> {
+            let mut encoder = match Self::open(codec, size, bps, true).and_then(Self::tested) {
                 Ok(encoder) => encoder,
                 // A driver that dislikes the long-term references (or
                 // anything about them) still has an encoder without.
                 Err(error) => {
                     tracing::info!("NVENC with long-term references failed ({error:#}): trying without");
-                    Self::open(card.clone(), size, bps, false).and_then(Self::tested)?
+                    Self::open(codec, size, bps, false).and_then(Self::tested)?
                 }
             };
             if encoder.ltr && !super::super::selftest::repairs_or_say(&mut encoder) {
-                encoder = Self::open(card, size, bps, false)?.tested()?;
+                encoder = Self::open(codec, size, bps, false)?.tested()?;
             }
             encoder.key_next = true;
             Ok(encoder)
         }
 
-        fn open(card: gpu::Card, size: (u32, u32), bps: u32, want_ltr: bool) -> Result<Self> {
+        /// One that nothing was checked of yet.
+        pub(in crate::share::encoder) fn open(
+            codec: Codec,
+            size: (u32, u32),
+            bps: u32,
+            want_ltr: bool,
+        ) -> Result<Self> {
+            let card = gpu::card_of(Vendor::Nvidia).context("no GeForce graphics card")?;
             let api = api()?;
-            let name = format!("NVIDIA NVENC ({})", card.name);
+            let name = match codec {
+                Codec::H264 => format!("NVIDIA NVENC ({})", card.name),
+                Codec::Hevc => format!("NVIDIA NVENC HEVC ({})", card.name),
+            };
             let device = Rc::new(Device::open(card)?);
             let converter = Converter::new(device.clone(), size)?;
             let mut open = sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
@@ -547,6 +731,7 @@ mod session {
             )?;
             // From here on the session is released if anything fails.
             let mut session = Session {
+                codec,
                 api,
                 encoder,
                 registered: Vec::new(),
@@ -557,7 +742,10 @@ mod session {
             let small_buffer = session.cap(sys::NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE) > 0;
             let ltr = want_ltr
                 && std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
-                && ltr_fits(max_ltr);
+                && ltr_fits(max_ltr)
+                // An HEVC repair needs it (see `Marked`).
+                && (codec == Codec::H264
+                    || session.cap(sys::NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) > 0);
             tracing::debug!(max_ltr, small_buffer, ltr, "NVENC capabilities");
             let mut preset = sys::NV_ENC_PRESET_CONFIG {
                 version: sys::NV_ENC_PRESET_CONFIG_VER,
@@ -572,7 +760,7 @@ mod session {
                 unsafe {
                     (api.preset)(
                         encoder,
-                        sys::NV_ENC_CODEC_H264_GUID,
+                        codec_guid(codec),
                         sys::NV_ENC_PRESET_P3_GUID,
                         sys::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                         &raw mut preset,
@@ -582,35 +770,19 @@ mod session {
             )?;
             let mut config = Box::new(preset.presetCfg);
             config.version = sys::NV_ENC_CONFIG_VER;
-            configure(&mut config, bps, ltr, small_buffer);
+            match codec {
+                Codec::H264 => configure(&mut config, bps, ltr, small_buffer),
+                Codec::Hevc => configure_hevc(&mut config, bps, ltr, small_buffer),
+            }
             let mut init = Box::new(initialization(size, &raw mut *config));
+            init.encodeGUID = codec_guid(codec);
             // SAFETY: a live session; the parameters and configuration live
             // in boxes the encoder struct keeps.
             check(
                 unsafe { (api.initialize)(encoder, &raw mut *init) },
                 "cannot start the NVENC encoder",
             )?;
-            // The encoder's textures are registered once.
-            let textures: Vec<_> = session.converter.targets().cloned().collect();
-            for texture in &textures {
-                let mut register = sys::NV_ENC_REGISTER_RESOURCE {
-                    version: sys::NV_ENC_REGISTER_RESOURCE_VER,
-                    resourceType: sys::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
-                    width: size.0,
-                    height: size.1,
-                    pitch: 0,
-                    resourceToRegister: texture.as_raw(),
-                    bufferFormat: sys::NV_ENC_BUFFER_FORMAT_NV12,
-                    bufferUsage: sys::NV_ENC_INPUT_IMAGE,
-                    ..sys::NV_ENC_REGISTER_RESOURCE::default()
-                };
-                // SAFETY: a live session and texture.
-                check(
-                    unsafe { (api.register)(encoder, &raw mut register) },
-                    "NVENC cannot take the NV12 texture",
-                )?;
-                session.registered.push(register.registeredResource);
-            }
+            session.register(size)?;
             let mut buffer = sys::NV_ENC_CREATE_BITSTREAM_BUFFER {
                 version: sys::NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
                 ..sys::NV_ENC_CREATE_BITSTREAM_BUFFER::default()
@@ -623,6 +795,7 @@ mod session {
             session.bitstream = buffer.bitstreamBuffer;
             tracing::debug!(encoder = %name, ltr, "NVIDIA encoder set up");
             Ok(Self {
+                codec,
                 session: Some(session),
                 name,
                 size,
@@ -631,32 +804,13 @@ mod session {
                 pictures: 0,
                 key_next: false,
                 ltr,
+                marked: Marked::default(),
                 small_buffer,
             })
         }
 
-        /// Encodes two test pictures and checks the stream: one picture out
-        /// for each in, Baseline, and `OpenH264` decodes it.
         fn tested(mut self) -> Result<Self> {
-            let (width, height) = self.size;
-            let mut decoder = VideoDecoder::new()?;
-            let mut shown = crate::libretro::host::Frame::default();
-            for (n, shade) in [0x0040_6080_u32, 0x0048_6878].into_iter().enumerate() {
-                let pixels = vec![shade; (width * height) as usize];
-                let (stream, key) = self.encode_with(&pixels, n == 0, Step::Nothing)?;
-                if n == 0 {
-                    if !key {
-                        bail!("the first picture is no key picture");
-                    }
-                    match h264::profile(&stream) {
-                        Some(h264::BASELINE) => {}
-                        profile => bail!("the stream is not Baseline (profile {profile:?})"),
-                    }
-                }
-                if !decoder.decode(&stream, &mut shown)? || (shown.width, shown.height) != self.size {
-                    bail!("OpenH264 cannot show test picture {n}");
-                }
-            }
+            super::super::selftest::shows_pictures(&mut self)?;
             Ok(self)
         }
 
@@ -681,7 +835,10 @@ mod session {
 
     impl HardwareEncoder for Nvenc {
         fn kind(&self) -> Kind {
-            Kind::Nvenc
+            match self.codec {
+                Codec::H264 => Kind::Nvenc,
+                Codec::Hevc => Kind::NvencHevc,
+            }
         }
 
         fn name(&self) -> &str {
@@ -722,11 +879,15 @@ mod session {
         }
 
         fn encode_with(&mut self, pixels: &[u32], key: bool, step: Step) -> Result<(Vec<u8>, bool)> {
-            let key = key || std::mem::take(&mut self.key_next);
+            let mut key = key || std::mem::take(&mut self.key_next);
             let size = self.size;
             let number = self.pictures;
-            let (mark, mark_slot, refer, refer_slots) = ltr_use(step, self.ltr);
             let session = self.session.as_mut().context("the encoder is closed")?;
+            if self.codec == Codec::Hevc && self.ltr && !key {
+                let gone = self.marked.step(number, step);
+                // A repair that cannot be made is a key picture.
+                key = !gone.is_some_and(|gone| gone.is_empty() || session.let_go(&gone));
+            }
             let api = session.api;
             let (texture, turn) = session.converter.convert(pixels)?;
             let _ = texture;
@@ -757,22 +918,7 @@ mod session {
                 pictureStruct: sys::NV_ENC_PIC_STRUCT_FRAME,
                 ..sys::NV_ENC_PIC_PARAMS::default()
             };
-            // SAFETY: the codec parameters are a union; this one is H.264's.
-            unsafe {
-                let h264 = &mut picture.codecPicParams.h264PicParams;
-                set_bits(
-                    &mut h264.bits1,
-                    sys::NV_ENC_PIC_PARAMS_H264_ltrMarkFrame,
-                    u32::from(mark),
-                );
-                set_bits(
-                    &mut h264.bits1,
-                    sys::NV_ENC_PIC_PARAMS_H264_ltrUseFrames,
-                    u32::from(refer),
-                );
-                h264.ltrMarkFrameIdx = mark_slot;
-                h264.ltrUseFrameBitmap = refer_slots;
-            }
+            use_references(&mut picture, self.codec, step, self.ltr);
             let (encoder, bitstream) = (session.encoder, session.bitstream);
             // SAFETY: a live session; the parameters live through the call.
             let status = unsafe { (api.encode)(encoder, &raw mut picture) };
@@ -817,19 +963,10 @@ mod session {
             let Some(bytes) = bytes else {
                 bail!("the encoder gave no usable bitstream");
             };
-            let stream = h264::without_filler(bytes);
-            let is_key = h264::is_key(&stream) || is_key_type(kind);
-            if key && !is_key {
-                bail!("the encoder ignores key picture requests");
+            let (stream, is_key) = ready(self.codec, bytes, key, is_key_type(kind), &[])?;
+            if is_key {
+                self.marked = Marked::default();
             }
-            if is_key && !h264::kinds(&stream).any(|kind| kind == h264::SPS) {
-                bail!("a key picture comes without its sequence header");
-            }
-            let stream = if is_key {
-                h264::allow_frame_num_gaps(stream)
-            } else {
-                stream
-            };
             Ok((stream, is_key))
         }
     }
@@ -903,6 +1040,66 @@ mod tests {
         assert_eq!(h264.sliceMode, 3, "a fixed number of slices");
         assert_eq!(h264.sliceModeData, 1, "one slice a picture");
         assert_eq!(h264.chromaFormatIDC, 1);
+    }
+
+    #[test]
+    fn the_hevc_settings_are_main_with_headers_on_key_pictures() {
+        for (ltr, slots) in [(true, LTR_FRAMES), (false, 0)] {
+            let mut config = sys::NV_ENC_CONFIG::default();
+            configure_hevc(&mut config, 2_500_000, ltr, true);
+            assert_eq!(config.profileGUID, sys::NV_ENC_HEVC_PROFILE_MAIN_GUID);
+            assert_eq!(config.rcParams.rateControlMode, sys::NV_ENC_PARAMS_RC_CBR);
+            assert_eq!(config.rcParams.averageBitRate, 2_500_000);
+            assert_eq!(config.rcParams.minQP.qpInterP, 20);
+            assert_eq!((config.frameIntervalP, config.gopLength), (1, KEY_EVERY_FRAMES));
+            // SAFETY: the HEVC member of the union was the one set.
+            let hevc = unsafe { config.encodeCodecConfig.hevcConfig };
+            assert_eq!(hevc.idrPeriod, KEY_EVERY_FRAMES);
+            assert_eq!(
+                (hevc.sliceMode, hevc.sliceModeData),
+                (3, 1),
+                "one slice a picture"
+            );
+            let bit = |field| get_bits(hevc.bits1, field);
+            assert_eq!(bit(sys::NV_ENC_CONFIG_HEVC_repeatSPSPPS), 1);
+            assert_eq!(bit(sys::NV_ENC_CONFIG_HEVC_chromaFormatIDC), 1);
+            assert_eq!(bit(sys::NV_ENC_CONFIG_HEVC_pixelBitDepthMinus8), 0);
+            assert_eq!(bit(sys::NV_ENC_CONFIG_HEVC_enableFillerDataInsertion), 0);
+            assert_eq!(bit(sys::NV_ENC_CONFIG_HEVC_enableLTR), u32::from(ltr));
+            assert_eq!(hevc.ltrNumFrames, slots);
+            assert_eq!(hevc.maxNumRefFramesInDPB, slots + 1);
+            assert_eq!(hevc.numRefL0, sys::NV_ENC_NUM_REF_FRAMES_1);
+        }
+    }
+
+    #[test]
+    fn an_hevc_repair_lets_go_of_everything_since_its_reference() {
+        let mut marked = Marked::default();
+        assert_eq!(marked.step(5, Step::Refer(0)), None, "nothing marked");
+        assert_eq!(marked.step(8, Step::Mark(0)), Some(vec![]));
+        assert_eq!(marked.step(9, Step::Nothing), Some(vec![]));
+        // Only what came after the reference, however soon.
+        assert_eq!(marked.step(10, Step::Refer(0)), Some(vec![9]));
+        assert_eq!(marked.step(30, Step::Mark(1)), Some(vec![]));
+        // The mark made since goes too, and cannot be referred to any more.
+        assert_eq!(marked.step(50, Step::Refer(0)), Some(vec![47, 48, 49, 30]));
+        assert_eq!(marked.step(51, Step::Refer(1)), None);
+        // An older one stays: every viewer had it.
+        assert_eq!(marked.step(60, Step::Mark(1)), Some(vec![]));
+        assert_eq!(marked.step(62, Step::Refer(1)), Some(vec![61]));
+        assert_eq!(marked.step(63, Step::Refer(0)), Some(vec![60, 61, 62]));
+        assert_eq!(marked.step(64, Step::Mark(7)), None, "no such slot");
+    }
+
+    #[test]
+    fn hevc_pictures_mark_and_refer_in_their_own_fields() {
+        let mut picture = sys::NV_ENC_PIC_PARAMS::default();
+        use_references(&mut picture, Codec::Hevc, Step::Refer(1), true);
+        // SAFETY: the HEVC member of the union was the one set.
+        let hevc = unsafe { picture.codecPicParams.hevcPicParams };
+        assert_eq!(get_bits(hevc.bits1, sys::NV_ENC_PIC_PARAMS_HEVC_ltrUseFrames), 1);
+        assert_eq!(get_bits(hevc.bits1, sys::NV_ENC_PIC_PARAMS_HEVC_ltrMarkFrame), 0);
+        assert_eq!(hevc.ltrUseFrameBitmap, 0b10);
     }
 
     #[test]
