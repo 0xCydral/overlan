@@ -6,13 +6,20 @@
 
 use std::fmt;
 
-/// One way of encoding on the GPU.
+use super::Codec;
+
+/// One way of encoding on the GPU. A card's HEVC encoder is one of its own: it
+/// fails, crashes and proves too slow apart from the H.264 one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     /// NVIDIA's own runtime (`nvEncodeAPI64.dll`).
     Nvenc,
+    /// The same, making HEVC.
+    NvencHevc,
     /// AMD's own runtime (`amfrt64.dll`).
     Amf,
+    /// The same, making HEVC.
+    AmfHevc,
     /// Intel's own runtime (oneVPL or Media SDK).
     Vpl,
     /// The hardware encoder Media Foundation offers (whatever GPU).
@@ -20,13 +27,33 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    /// The name `OVERLAN_PLAY_ENCODER` and the logs use.
+    /// The name the logs, the crash notes and (H.264 only)
+    /// `OVERLAN_PLAY_ENCODER` use.
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Nvenc => "nvenc",
+            Self::NvencHevc => "nvenc-hevc",
             Self::Amf => "amf",
+            Self::AmfHevc => "amf-hevc",
             Self::Vpl => "vpl",
             Self::MediaFoundation => "mf",
+        }
+    }
+
+    /// What it makes.
+    pub(super) fn codec(self) -> Codec {
+        match self {
+            Self::NvencHevc | Self::AmfHevc => Codec::Hevc,
+            Self::Nvenc | Self::Amf | Self::Vpl | Self::MediaFoundation => Codec::H264,
+        }
+    }
+
+    /// The HEVC encoder of the same runtime, if it has one here.
+    fn hevc(self) -> Option<Self> {
+        match self {
+            Self::Nvenc => Some(Self::NvencHevc),
+            Self::Amf => Some(Self::AmfHevc),
+            _ => None,
         }
     }
 }
@@ -63,6 +90,37 @@ impl Vendor {
             Self::Amd => Some(Kind::Amf),
             Self::Intel => Some(Kind::Vpl),
             Self::Other => None,
+        }
+    }
+}
+
+/// The codecs a stream's encoder is looked for in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Codecs {
+    H264,
+    /// The HEVC encoders, then all of the H.264 ones.
+    HevcFirst,
+    /// The HEVC encoders alone: an H.264 one is at work already.
+    HevcOnly,
+}
+
+/// The codec the tester asks for (`OVERLAN_PLAY_CODEC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CodecChoice {
+    /// HEVC where every viewer takes it and an encoder keeps up.
+    Auto,
+    H264,
+    /// As `Auto`, whatever the HEVC encoder's speed.
+    Hevc,
+}
+
+impl CodecChoice {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "h264" => Some(Self::H264),
+            "hevc" => Some(Self::Hevc),
+            _ => None,
         }
     }
 }
@@ -116,6 +174,18 @@ impl Choice {
             }
         }
     }
+
+    /// [`Self::plan`] for `codecs`: the HEVC encoders come in the order of
+    /// the same cards' H.264 ones.
+    pub(super) fn plan_for(self, codecs: Codecs, cards: &[Vendor]) -> Vec<Kind> {
+        let h264 = self.plan(cards);
+        let hevc = h264.iter().filter_map(|kind| kind.hevc());
+        match codecs {
+            Codecs::H264 => h264,
+            Codecs::HevcOnly => hevc.collect(),
+            Codecs::HevcFirst => hevc.chain(h264.iter().copied()).collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +225,48 @@ mod tests {
         // Forcing one asks for that one alone; the CPU for none.
         assert_eq!(Choice::Only(Kind::Vpl).plan(&both), vec![Kind::Vpl]);
         assert_eq!(Choice::Cpu.plan(&both), Vec::<Kind>::new());
+    }
+
+    #[test]
+    fn hevc_comes_first_in_the_order_of_the_cards() {
+        let both = [Vendor::Nvidia, Vendor::Amd];
+        assert_eq!(
+            Choice::Auto.plan_for(Codecs::HevcFirst, &both),
+            vec![
+                Kind::NvencHevc,
+                Kind::AmfHevc,
+                Kind::Nvenc,
+                Kind::Amf,
+                Kind::MediaFoundation
+            ]
+        );
+        assert_eq!(
+            Choice::Auto.plan_for(Codecs::HevcOnly, &both),
+            vec![Kind::NvencHevc, Kind::AmfHevc]
+        );
+        assert_eq!(
+            Choice::Auto.plan_for(Codecs::H264, &both),
+            Choice::Auto.plan(&both)
+        );
+        // One card alone, then its own H.264.
+        assert_eq!(
+            Choice::Only(Kind::Amf).plan_for(Codecs::HevcFirst, &both),
+            vec![Kind::AmfHevc, Kind::Amf]
+        );
+        // Intel, Media Foundation and the CPU have none.
+        assert_eq!(
+            Choice::Auto.plan_for(Codecs::HevcFirst, &[Vendor::Intel]),
+            vec![Kind::Vpl, Kind::MediaFoundation]
+        );
+        assert_eq!(Choice::Cpu.plan_for(Codecs::HevcFirst, &both), Vec::<Kind>::new());
+    }
+
+    #[test]
+    fn codec_choices_parse() {
+        assert_eq!(CodecChoice::parse(""), Some(CodecChoice::Auto));
+        assert_eq!(CodecChoice::parse(" H264 "), Some(CodecChoice::H264));
+        assert_eq!(CodecChoice::parse("hevc"), Some(CodecChoice::Hevc));
+        assert_eq!(CodecChoice::parse("av1"), None);
     }
 
     #[test]

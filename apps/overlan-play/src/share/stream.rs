@@ -9,7 +9,8 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::encoder::VideoEncoder;
+use super::HostEncoder;
+use super::encoder::Codec;
 use super::ltr::Gate;
 use super::quality::{Quality, Rate};
 use super::stats::Timing;
@@ -27,8 +28,8 @@ pub(crate) enum Which {
     /// What everybody gets, at the quality the viewers can take.
     #[default]
     Main,
-    /// Half the pictures and a lighter picture, for a viewer whose connection
-    /// cannot take the main one while the others' can.
+    /// A lighter picture (720p at most, H.264), for a viewer whose connection
+    /// or PC cannot take the main one, or that does not decode its HEVC.
     Low,
 }
 
@@ -58,7 +59,9 @@ pub(super) struct Kept {
 /// One stream's encoder, rate and repair state.
 #[derive(Debug)]
 pub(super) struct Stream {
-    pub(super) encoder: Option<VideoEncoder>,
+    pub(super) encoder: Option<HostEncoder>,
+    /// How the last picture was coded.
+    pub(super) codec: Codec,
     pub(super) rate: Rate,
     /// The next picture must be a key picture.
     pub(super) key: bool,
@@ -87,6 +90,7 @@ impl Stream {
     pub(super) fn new(quality: Quality) -> Self {
         Self {
             encoder: None,
+            codec: Codec::H264,
             rate: Rate::new(quality),
             key: true,
             recover: false,

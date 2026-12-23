@@ -818,6 +818,8 @@ pub const NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC: u32 = 2;
 pub const NV_ENC_H264_ADAPTIVE_TRANSFORM_AUTOSELECT: u32 = 0;
 pub const NV_ENC_H264_ADAPTIVE_TRANSFORM_DISABLE: u32 = 1;
 pub const NV_ENC_LEVEL_AUTOSELECT: u32 = 0;
+pub const NV_ENC_TIER_HEVC_MAIN: u32 = 0;
+pub const NV_ENC_NUM_REF_FRAMES_1: u32 = 1;
 pub const NV_ENC_CAPS_SUPPORT_FIELD_ENCODING: u32 = 2;
 pub const NV_ENC_CAPS_SUPPORT_MONOCHROME: u32 = 3;
 pub const NV_ENC_CAPS_SUPPORT_FMO: u32 = 4;
@@ -892,11 +894,23 @@ pub const NV_ENC_CODEC_H264_GUID: Guid = Guid {
     data3: 0x4ca4,
     data4: [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf],
 };
+pub const NV_ENC_CODEC_HEVC_GUID: Guid = Guid {
+    data1: 0x790cdc88,
+    data2: 0x4522,
+    data3: 0x4d7b,
+    data4: [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x3],
+};
 pub const NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID: Guid = Guid {
     data1: 0xbfd6f8e7,
     data2: 0x233c,
     data3: 0x4341,
     data4: [0x8b, 0x3e, 0x48, 0x18, 0x52, 0x38, 0x3, 0xf4],
+};
+pub const NV_ENC_HEVC_PROFILE_MAIN_GUID: Guid = Guid {
+    data1: 0xb514c39a,
+    data2: 0xb55b,
+    data3: 0x40fa,
+    data4: [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec],
 };
 pub const NV_ENC_PRESET_P1_GUID: Guid = Guid {
     data1: 0xfc0a8d3e,

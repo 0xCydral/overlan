@@ -43,11 +43,16 @@ pub(super) fn is_key(stream: &[u8]) -> bool {
 /// constant bitrate, which would only take up the network (decoders skip
 /// it anyway).
 pub(super) fn without_filler(stream: Vec<u8>) -> Vec<u8> {
-    if !kinds(&stream).any(|kind| kind == FILLER) {
+    without(stream, |unit| unit[0] & 0x1f == FILLER)
+}
+
+/// `stream` without the units `unwanted` picks.
+pub(super) fn without(stream: Vec<u8>, unwanted: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    if !units(&stream).any(&unwanted) {
         return stream;
     }
     let mut kept = Vec::with_capacity(stream.len());
-    for unit in units(&stream).filter(|unit| unit[0] & 0x1f != FILLER) {
+    for unit in units(&stream).filter(|unit| !unwanted(unit)) {
         kept.extend_from_slice(&[0, 0, 0, 1]);
         kept.extend_from_slice(unit);
     }

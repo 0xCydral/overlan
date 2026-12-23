@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use super::wire::{self, Fragment, Picture};
+use super::wire::{self, Coding, Fragment, Picture};
 
 /// A frame kept around this long after newer frames started arriving is
 /// asked for again; at most this many times.
@@ -35,7 +35,7 @@ pub(crate) struct Assembled {
     pub(crate) frame: u32,
     pub(crate) key: bool,
     pub(crate) recovery: bool,
-    pub(crate) exact: bool,
+    pub(crate) coding: Coding,
     pub(crate) picture: Picture,
     pub(crate) stamp: u32,
     pub(crate) bitstream: Vec<u8>,
@@ -49,7 +49,7 @@ struct Partial {
     key: bool,
     recovery: bool,
     half: bool,
-    exact: bool,
+    coding: Coding,
     picture: Picture,
     stamp: u32,
     size: usize,
@@ -76,7 +76,7 @@ impl Partial {
             key: fragment.key,
             recovery: fragment.recovery,
             half: fragment.half,
-            exact: fragment.exact,
+            coding: fragment.coding,
             picture: fragment.picture,
             stamp: fragment.stamp,
             size: fragment.size as usize,
@@ -215,7 +215,7 @@ impl Repair {
         if partial.count != usize::from(fragment.count)
             || partial.parity != usize::from(fragment.parity)
             || partial.key != fragment.key
-            || partial.exact != fragment.exact
+            || partial.coding != fragment.coding
             || partial.picture != fragment.picture
             || partial.stamp != fragment.stamp
             || partial.size != fragment.size as usize
@@ -354,7 +354,7 @@ impl Repair {
             frame: next,
             key: partial.key,
             recovery: partial.recovery,
-            exact: partial.exact,
+            coding: partial.coding,
             picture: partial.picture,
             stamp: partial.stamp,
             bitstream,
@@ -436,7 +436,7 @@ impl Repair {
                             key: false,
                             recovery: false,
                             half: false,
-                            exact: false,
+                            coding: Coding::H264,
                             picture: Picture {
                                 width: 0,
                                 height: 0,

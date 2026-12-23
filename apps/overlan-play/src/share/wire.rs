@@ -1,7 +1,7 @@
 //! Screen-share packets on UDP.
 //!
 //! Every packet starts with `b"OS"`, a version byte and a kind byte. Video
-//! frames (H.264 or negotiated RGB) are cut into fragments that fit one datagram,
+//! frames (H.264, HEVC or negotiated RGB) are cut into fragments that fit one datagram,
 //! followed by a few parity fragments: parity fragment `g` is the XOR of the
 //! data fragments `i` with `i % parity == g`, so any one loss in each group
 //! (and a burst of up to `parity` losses in a row) is repaired on arrival.
@@ -61,6 +61,12 @@ const KIND_EXACT: u8 = 0x83;
 // Old readers ignore unknown kinds too: the host only confirms a seat the
 // viewer already echoes.
 const KIND_CONFIRMED: u8 = 0x84;
+/// A video fragment whose bitstream is HEVC: only for viewers that announced
+/// [`CAP_HEVC`]; every other reader ignores the kind.
+const KIND_HEVC: u8 = 0x85;
+/// Whether a viewer's PC keeps up with the stream ([`Packet::PcSlow`]). Older
+/// hosts ignore it.
+const KIND_PC_SLOW: u8 = 0x86;
 
 /// Offers append a nonce to the v3 input old hosts already understand.
 /// Only echoing a fresh host challenge confirms both the seat and RGB support.
@@ -92,10 +98,17 @@ pub(crate) const CAP_QUALITY: u8 = 16;
 /// A host announcing it plays Wii remotes and lets each viewer choose how its
 /// own is held ([`Packet::Remote`]).
 pub(crate) const CAP_REMOTE: u8 = 32;
+/// A viewer announcing it decodes HEVC on its graphics card right now. It may
+/// take that back at any time with a `Hello` without it.
+pub(crate) const CAP_HEVC: u8 = 64;
 
 /// [`Packet::StreamState`] flag: the choice cannot be honoured at the moment
 /// (the lighter stream was asked for and the PC cannot encode it).
 pub(crate) const STATE_LIMITED: u8 = 1;
+/// [`Packet::StreamState`] flags: why the host put the viewer on the lighter
+/// stream, when it is not the connection. Older viewers ignore them.
+pub(crate) const STATE_SLOW_PC: u8 = 2;
+pub(crate) const STATE_NO_HEVC: u8 = 4;
 
 /// Most Opus frames one datagram carries (the newest and the copies of the
 /// ones before it).
@@ -116,6 +129,9 @@ const FLAG_RESENT: u8 = 2;
 const FLAG_RECOVERY: u8 = 4;
 /// A lower-rate stream: only every other picture number is sent in it.
 const FLAG_HALF: u8 = 8;
+/// The picture is marked as a long-term reference ([`KIND_HEVC`] only: an
+/// H.264 picture says so itself).
+const FLAG_MARKED: u8 = 16;
 
 /// What a video frame looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,9 +142,19 @@ pub(crate) struct Picture {
     pub(crate) aspect_milli: u16,
 }
 
+/// How a picture is coded on the wire (its packet kind says so).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Coding {
+    #[default]
+    H264,
+    /// `marked`: the picture is marked as a long-term reference.
+    Hevc { marked: bool },
+    /// Raw RGB (see [`KIND_EXACT`]); always a key picture.
+    Exact,
+}
+
 /// What kind of picture a frame carries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)] // the flags of the header
 pub(crate) struct Kind {
     /// A key picture: nothing before it is needed.
     pub(crate) key: bool,
@@ -136,8 +162,7 @@ pub(crate) struct Kind {
     pub(crate) recovery: bool,
     /// In a lower-rate stream, where picture numbers step by two.
     pub(crate) half: bool,
-    /// Raw RGB, not H.264 (see [`KIND_EXACT`]); always a key picture.
-    pub(crate) exact: bool,
+    pub(crate) coding: Coding,
 }
 
 impl Kind {
@@ -148,7 +173,7 @@ impl Kind {
             key,
             recovery: false,
             half: false,
-            exact: false,
+            coding: Coding::H264,
         }
     }
 
@@ -157,7 +182,7 @@ impl Kind {
         key: true,
         recovery: false,
         half: false,
-        exact: true,
+        coding: Coding::Exact,
     };
 }
 
@@ -177,8 +202,7 @@ pub(crate) struct Fragment {
     pub(crate) recovery: bool,
     /// Belongs to a lower-rate stream, where picture numbers step by two.
     pub(crate) half: bool,
-    /// Raw RGB of a negotiated exact picture, not H.264 (see [`KIND_EXACT`]).
-    pub(crate) exact: bool,
+    pub(crate) coding: Coding,
     /// A copy sent again on request.
     pub(crate) resent: bool,
     pub(crate) picture: Picture,
@@ -186,6 +210,13 @@ pub(crate) struct Fragment {
     pub(crate) stamp: u32,
     /// Bitstream bytes of the whole frame.
     pub(crate) size: u32,
+}
+
+impl Fragment {
+    /// Raw RGB of a negotiated exact picture.
+    pub(crate) fn exact(&self) -> bool {
+        self.coding == Coding::Exact
+    }
 }
 
 /// A decoded packet.
@@ -289,6 +320,13 @@ pub(crate) enum Packet<'a> {
         style: u8,
         seq: u8,
     },
+    /// Whether the viewer's PC (not its connection) is too slow for the
+    /// stream it gets. Each change has its own `seq` and is told a few times;
+    /// while `slow` it is told again every second.
+    PcSlow {
+        slow: bool,
+        seq: u8,
+    },
     /// How the pictures are arriving at a viewer (every half second).
     Report {
         /// Fragments that did not arrive, per thousand.
@@ -308,7 +346,12 @@ impl Packet<'_> {
         match self {
             Self::Video { fragment, data } => {
                 let f = fragment;
-                out.push(if f.exact { KIND_EXACT } else { KIND_VIDEO });
+                out.push(match f.coding {
+                    Coding::H264 => KIND_VIDEO,
+                    Coding::Hevc { .. } => KIND_HEVC,
+                    Coding::Exact => KIND_EXACT,
+                });
+                let marked = f.coding == Coding::Hevc { marked: true };
                 out.extend_from_slice(&f.frame.to_le_bytes());
                 out.extend_from_slice(&f.index.to_le_bytes());
                 out.extend_from_slice(&f.count.to_le_bytes());
@@ -317,7 +360,8 @@ impl Packet<'_> {
                     if f.key { FLAG_KEY } else { 0 }
                         | if f.resent { FLAG_RESENT } else { 0 }
                         | if f.recovery { FLAG_RECOVERY } else { 0 }
-                        | if f.half { FLAG_HALF } else { 0 },
+                        | if f.half { FLAG_HALF } else { 0 }
+                        | if marked { FLAG_MARKED } else { 0 },
                 );
                 out.extend_from_slice(&f.picture.width.to_le_bytes());
                 out.extend_from_slice(&f.picture.height.to_le_bytes());
@@ -384,6 +428,10 @@ impl Packet<'_> {
             Self::Prefer { pref, seq } => {
                 out.push(KIND_PREFER);
                 out.extend_from_slice(&[*pref, *seq]);
+            }
+            Self::PcSlow { slow, seq } => {
+                out.push(KIND_PC_SLOW);
+                out.extend_from_slice(&[u8::from(*slow), *seq]);
             }
             Self::Remote { style, seq } => {
                 out.push(KIND_REMOTE);
@@ -458,7 +506,7 @@ impl Packet<'_> {
         let u32_at = |at: usize| Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?));
         let u64_at = |at: usize| Some(u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?));
         Some(match header[3] {
-            KIND_VIDEO | KIND_EXACT => decode_video(body, header[3] == KIND_EXACT)?,
+            KIND_VIDEO | KIND_EXACT | KIND_HEVC => decode_video(body, header[3])?,
             KIND_AUDIO => Packet::Audio {
                 seq: u32_at(0)?,
                 rate: u32_at(4)?,
@@ -508,6 +556,14 @@ impl Packet<'_> {
             },
             KIND_REMOTE => Packet::Remote {
                 style: *body.first()?,
+                seq: *body.get(1)?,
+            },
+            KIND_PC_SLOW => Packet::PcSlow {
+                slow: match *body.first()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                },
                 seq: *body.get(1)?,
             },
             KIND_STREAM_STATE => Packet::StreamState {
@@ -563,7 +619,7 @@ impl Packet<'_> {
     }
 }
 
-fn decode_video(body: &[u8], exact: bool) -> Option<Packet<'_>> {
+fn decode_video(body: &[u8], kind: u8) -> Option<Packet<'_>> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(body.get(at..at + 2)?.try_into().ok()?));
     let u32_at = |at: usize| Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?));
     let index = u16_at(4)?;
@@ -575,15 +631,23 @@ fn decode_video(body: &[u8], exact: bool) -> Option<Packet<'_>> {
     let flags = *body.get(9)?;
     let size = u32_at(20)?;
     let data = body.get(VIDEO_HEADER..)?;
-    if exact {
+    let coding = match kind {
+        KIND_EXACT => Coding::Exact,
+        KIND_HEVC => Coding::Hevc {
+            marked: flags & FLAG_MARKED != 0,
+        },
+        _ => Coding::H264,
+    };
+    if coding == Coding::Exact
+        && (flags & !FLAG_RESENT != FLAG_KEY || size as usize > super::exact::MAX_BYTES)
+    {
+        return None;
+    }
+    if coding != Coding::H264 {
         let count = usize::from(count);
         let size = size as usize;
         let index = usize::from(index);
-        if flags & !FLAG_RESENT != FLAG_KEY
-            || size > super::exact::MAX_BYTES
-            || size.div_ceil(CHUNK) != count
-            || usize::from(parity) > count
-        {
+        if size.div_ceil(CHUNK) != count || usize::from(parity) > count {
             return None;
         }
         // Each XOR group is as long as its first member.
@@ -594,7 +658,7 @@ fn decode_video(body: &[u8], exact: bool) -> Option<Packet<'_>> {
     }
     Some(Packet::Video {
         fragment: Fragment {
-            exact,
+            coding,
             frame: u32_at(0)?,
             index,
             count,
@@ -677,7 +741,7 @@ pub(crate) fn fragments(
         key: kind.key,
         recovery: kind.recovery,
         half: kind.half,
-        exact: kind.exact,
+        coding: kind.coding,
         resent: false,
         picture,
         stamp,
@@ -712,7 +776,7 @@ pub(crate) fn fragments(
 
 /// Marks an encoded video datagram as sent again.
 pub(crate) fn mark_resent(datagram: &mut [u8]) {
-    if datagram.len() > 4 + 9 && matches!(datagram[3], KIND_VIDEO | KIND_EXACT) {
+    if datagram.len() > 4 + 9 && matches!(datagram[3], KIND_VIDEO | KIND_EXACT | KIND_HEVC) {
         datagram[4 + 9] |= FLAG_RESENT;
     }
 }
@@ -803,6 +867,8 @@ mod tests {
             Packet::Recover { newest: 77 },
             Packet::Prefer { pref: 2, seq: 255 },
             Packet::Remote { style: 3, seq: 9 },
+            Packet::PcSlow { slow: true, seq: 200 },
+            Packet::PcSlow { slow: false, seq: 0 },
             Packet::StreamState {
                 pref: 1,
                 seq: 7,
@@ -835,7 +901,7 @@ mod tests {
                     key: true,
                     recovery: false,
                     half: false,
-                    exact: false,
+                    coding: Coding::H264,
                     resent: true,
                     picture: PICTURE,
                     stamp: 1234,
@@ -893,7 +959,7 @@ mod tests {
         let mut chunk = fragments(9, Kind::EXACT, PICTURE, 1, &[1, 2, 3], 1).remove(0);
         mark_resent(&mut chunk);
         assert!(
-            matches!(Packet::decode(&chunk), Some(Packet::Video { fragment, .. }) if fragment.exact && fragment.key && fragment.resent)
+            matches!(Packet::decode(&chunk), Some(Packet::Video { fragment, .. }) if fragment.exact() && fragment.key && fragment.resent)
         );
         assert_eq!(Packet::decode(&chunk[..chunk.len() - 1]), None);
         for (index, byte) in [(10, 2), (12, 2), (13, 0), (27, 255)] {
@@ -927,6 +993,9 @@ mod tests {
             KIND_LEAVE,
             KIND_EXACT,
             KIND_CONFIRMED,
+            KIND_REMOTE,
+            KIND_HEVC,
+            KIND_PC_SLOW,
         ];
         let mut distinct = kinds.to_vec();
         distinct.sort_unstable();
@@ -1066,7 +1135,7 @@ mod tests {
             key: false,
             recovery: true,
             half: true,
-            exact: false,
+            coding: Coding::H264,
         };
         let datagrams = fragments(11, kind, PICTURE, 5, &[1, 2, 3, 4], 1);
         for datagram in &datagrams {
@@ -1089,6 +1158,53 @@ mod tests {
             panic!("not video");
         };
         assert!(fragment.resent && fragment.recovery && fragment.half);
+    }
+
+    #[test]
+    fn hevc_pictures_say_so_and_v0_14_x_never_takes_them_for_its_own() {
+        use super::super::wire_v0_14_1 as old;
+        let bitstream: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        for marked in [false, true] {
+            let kind = Kind {
+                recovery: true,
+                coding: Coding::Hevc { marked },
+                ..Kind::default()
+            };
+            for mut datagram in fragments(9, kind, PICTURE, 1, &bitstream, 2) {
+                assert!(old::Packet::decode(&datagram).is_none());
+                mark_resent(&mut datagram);
+                let Some(Packet::Video { fragment, .. }) = Packet::decode(&datagram) else {
+                    panic!("not video");
+                };
+                assert_eq!(fragment.coding, Coding::Hevc { marked });
+                assert!(fragment.resent && fragment.recovery && !fragment.key);
+                for cut in 0..datagram.len() {
+                    assert_eq!(Packet::decode(&datagram[..cut]), None, "cut at {cut}");
+                }
+            }
+        }
+        // The mark means nothing in H.264.
+        let mut plain = fragments(9, Kind::key(true), PICTURE, 1, &[1, 2, 3], 0).remove(0);
+        plain[4 + 9] |= FLAG_MARKED;
+        let Some(Packet::Video { fragment, .. }) = Packet::decode(&plain) else {
+            panic!("not video");
+        };
+        assert_eq!(fragment.coding, Coding::H264);
+    }
+
+    #[test]
+    fn a_slow_pc_is_told_in_a_packet_older_hosts_ignore() {
+        use super::super::wire_v0_14_1 as old;
+        let mut slow = Packet::PcSlow { slow: true, seq: 7 }.encode();
+        assert!(old::Packet::decode(&slow).is_none());
+        for cut in 0..slow.len() {
+            assert_eq!(Packet::decode(&slow[..cut]), None);
+        }
+        slow[4] = 2;
+        assert_eq!(Packet::decode(&slow), None);
+        // The new capability is a plain hello to them.
+        let hello = Packet::Hello { caps: CAP_HEVC }.encode();
+        assert!(matches!(old::Packet::decode(&hello), Some(old::Packet::Hello)));
     }
 
     #[test]

@@ -6,7 +6,9 @@
 //! to memory. The encoder runs in its ultra low latency usage: constant
 //! bit rate, a video buffer of a picture or two, no B-pictures, no frame
 //! skipping, Constrained Baseline, and long-term references for the
-//! repairs ([`super::slots`]).
+//! repairs ([`super::slots`]). It makes HEVC (Main profile) with the same
+//! settings, whose properties have other names and, some of them, other
+//! values ([`Names`], [`hevc_settings`]).
 //!
 //! The interfaces are COM-like tables of functions, written out here in the
 //! order of AMD's headers (checked against them by the tests that have the
@@ -26,11 +28,10 @@ use super::backend::Kind;
 use super::gpu::{self, Converter, Device};
 use super::native::{
     FIRST_PICTURES, FIRST_WAIT, HardwareEncoder, RATE, WAIT, deferred, load_system_library, min_qp,
-    output_len, picture_time, vbv_bits,
+    output_len, picture_time, ready, vbv_bits,
 };
 use super::slots::Step;
-use super::{KEY_EVERY_FRAMES, h264};
-use crate::share::video::VideoDecoder;
+use super::{Codec, KEY_EVERY_FRAMES};
 
 // ---------------------------------------------------------------------
 // AMD's types, as the headers have them.
@@ -385,8 +386,68 @@ impl<F: FnOnce()> Drop for OnFail<F> {
     }
 }
 
+/// What the runtime calls the encoder of a codec and the properties used one
+/// by one (the rest are in [`settings`] and [`hevc_settings`]).
+struct Names {
+    component: &'static str,
+    /// Target, peak and video buffer: what a new bit rate changes.
+    rate: [&'static str; 3],
+    frame_size: &'static str,
+    most_references: &'static str,
+    /// What becomes of the other long-term reference when a repair refers to
+    /// one: it stays (1), so that it can still be confirmed, or it goes (0), as
+    /// HEVC needs (see [`Step::Refer`]).
+    reference_mode: (&'static str, i64),
+    min_qp: &'static [&'static str],
+    query_timeout: &'static str,
+    header: &'static str,
+    picture_type: &'static str,
+    /// Set on a key picture, so that its parameter sets come with it.
+    insert_header: &'static [&'static str],
+    mark: &'static str,
+    refer: &'static str,
+}
+
+const H264: Names = Names {
+    component: "AMFVideoEncoderVCE_AVC",
+    rate: ["TargetBitrate", "PeakBitrate", "VBVBufferSize"],
+    frame_size: "FrameSize",
+    most_references: "MaxOfLTRFrames",
+    reference_mode: ("LTRMode", 1),
+    min_qp: &["MinQP"],
+    query_timeout: "QueryTimeout",
+    header: "ExtraData",
+    picture_type: "ForcePictureType",
+    insert_header: &["InsertSPS", "InsertPPS"],
+    mark: "MarkCurrentWithLTRIndex",
+    refer: "ForceLTRReferenceBitfield",
+};
+
+const HEVC: Names = Names {
+    component: "AMFVideoEncoderHW_HEVC",
+    rate: ["HevcTargetBitrate", "HevcPeakBitrate", "HevcVBVBufferSize"],
+    frame_size: "HevcFrameSize",
+    most_references: "HevcMaxOfLTRFrames",
+    reference_mode: ("HevcLTRMode", 0),
+    min_qp: &["HevcMinQP_I", "HevcMinQP_P"],
+    query_timeout: "HevcQueryTimeout",
+    header: "HevcExtraData",
+    picture_type: "HevcForcePictureType",
+    insert_header: &["HevcInsertHeader"],
+    mark: "HevcMarkCurrentWithLTRIndex",
+    refer: "HevcForceLTRReferenceBitfield",
+};
+
+fn names(codec: Codec) -> &'static Names {
+    match codec {
+        Codec::H264 => &H264,
+        Codec::Hevc => &HEVC,
+    }
+}
+
 /// AMD's encoder at one picture size.
 pub(super) struct Amf {
+    codec: Codec,
     // Dropped in the background (see `Drop`).
     parts: Option<Parts>,
     name: String,
@@ -446,22 +507,120 @@ fn settings(bps: u32) -> Vec<(&'static str, Variant)> {
     ]
 }
 
-impl Amf {
-    /// An encoder for `size` (even) pictures at `bps` bits per second on the
-    /// first Radeon, if it passes the test pictures.
-    pub(super) fn new(size: (u32, u32), bps: u32) -> Result<Self> {
-        let card = gpu::card_of(super::backend::Vendor::Amd).context("no Radeon graphics card")?;
-        let mut encoder = Self::open(card.clone(), size, bps, true)?.tested()?;
-        if encoder.ltr && !super::selftest::repairs_or_say(&mut encoder) {
-            encoder = Self::open(card, size, bps, false)?.tested()?;
+/// [`settings`] for HEVC: the same stream, in the HEVC encoder's names and
+/// values (constant bit rate is 3 there and not 1, the balanced preset 5 and
+/// not 0).
+fn hevc_settings(bps: u32) -> Vec<(&'static str, Variant)> {
+    let rate = i64::from(bps);
+    vec![
+        ("HevcUsage", Variant::int(1)), // ultra low latency; first, as above
+        ("HevcQualityPreset", Variant::int(5)),
+        ("HevcRateControlMethod", Variant::int(3)), // constant bit rate
+        ("HevcTargetBitrate", Variant::int(rate)),
+        ("HevcPeakBitrate", Variant::int(rate)),
+        ("HevcVBVBufferSize", Variant::int(i64::from(vbv_bits(bps)))),
+        ("HevcRateControlSkipFrameEnable", Variant::boolean(false)),
+        ("HevcFillerDataEnable", Variant::boolean(false)),
+        ("HevcEnforceHRD", Variant::boolean(true)),
+        // There are no B-pictures to turn off. A key picture starts each
+        // group of pictures.
+        ("HevcGOPSize", Variant::int(i64::from(KEY_EVERY_FRAMES))),
+        ("HevcGOPSPerIDR", Variant::int(1)),
+        ("HevcSlicesPerFrame", Variant::int(1)),
+        ("LowLatencyInternal", Variant::boolean(true)),
+        ("HevcFrameRate", Variant::rate(RATE, 1)),
+        ("HevcProfile", Variant::int(1)), // Main
+        ("HevcTier", Variant::int(0)),    // Main
+        // The colours are BT.601, limited range, as they come in: left to
+        // itself the encoder calls those of large pictures BT.709.
+        ("HevcNominalRange", Variant::boolean(false)),
+        ("HevcInColorProfile", Variant::int(0)),
+        ("HevcOutColorProfile", Variant::int(0)),
+    ]
+}
+
+/// Sets a new encoder up, before it is started; whether it keeps long-term
+/// references (only if `want_ltr`) and whether `QueryOutput` waits.
+fn configure(
+    component: &Object<ComponentTable>,
+    codec: Codec,
+    size: (u32, u32),
+    bps: u32,
+    want_ltr: bool,
+) -> Result<(bool, bool)> {
+    let names = names(codec);
+    let table = match codec {
+        Codec::H264 => settings(bps),
+        Codec::Hevc => hevc_settings(bps),
+    };
+    for (name, value) in table {
+        if let Err(error) = component.set(name, value) {
+            // The ones that matter fail the whole encoder below (the
+            // test pictures check what came out); others are optional.
+            tracing::debug!("{error:#}");
         }
-        encoder.key_next = true;
+    }
+    component.set(names.frame_size, Variant::size(size.0, size.1))?;
+    if codec == Codec::H264 {
+        // Baseline: the viewers' decoder takes nothing more.
+        if component.set("Profile", Variant::int(256)).is_err() {
+            component
+                .set("Profile", Variant::int(66))
+                .context("the encoder refuses the Baseline profile")?;
+        }
+        component.set("ProfileLevel", Variant::int(42))?;
+        // Full range off: limited, like the CPU conversion.
+        let _ = component.set("FullRangeColor", Variant::boolean(false));
+    }
+    let ltr = want_ltr
+        && std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
+        && component.set(names.most_references, Variant::int(2)).is_ok()
+        // The one every viewer confirmed stays while the other is marked.
+        && component.set(names.reference_mode.0, Variant::int(names.reference_mode.1)).is_ok();
+    // A floor for the quantizer: easy pictures are not sent at a finer
+    // quality than the eye can tell, which would only make them bigger.
+    if let Some(qp) = min_qp() {
+        for name in names.min_qp {
+            let _ = component.set(name, Variant::int(i64::from(qp)));
+        }
+    }
+    let waits =
+        component.has(names.query_timeout) && component.set(names.query_timeout, Variant::int(20)).is_ok();
+    Ok((ltr, waits))
+}
+
+impl Amf {
+    /// An H.264 encoder for `size` (even) pictures at `bps` bits per second on
+    /// the first Radeon, if it passes the test pictures.
+    pub(super) fn new(size: (u32, u32), bps: u32) -> Result<Self> {
+        Self::checked(Codec::H264, size, bps)
+    }
+
+    /// The same for HEVC.
+    pub(super) fn hevc(size: (u32, u32), bps: u32) -> Result<Self> {
+        Self::checked(Codec::Hevc, size, bps)
+    }
+
+    fn checked(codec: Codec, size: (u32, u32), bps: u32) -> Result<Self> {
+        let mut encoder = Self::open(codec, size, bps, true)?.tested()?;
+        if encoder.ltr && !super::selftest::repairs_or_say(&mut encoder) {
+            encoder = Self::open(codec, size, bps, false)?.tested()?;
+        }
+        // (The front end asks for a key picture when it takes an encoder over.
+        // Asked for here as well, H.264's second picture is one too.)
+        encoder.key_next = codec == Codec::H264;
         Ok(encoder)
     }
 
-    fn open(card: gpu::Card, size: (u32, u32), bps: u32, want_ltr: bool) -> Result<Self> {
+    /// One that nothing was checked of yet.
+    pub(super) fn open(codec: Codec, size: (u32, u32), bps: u32, want_ltr: bool) -> Result<Self> {
+        let card = gpu::card_of(super::backend::Vendor::Amd).context("no Radeon graphics card")?;
         let runtime = runtime()?;
-        let name = format!("AMD AMF ({})", card.name);
+        let names = names(codec);
+        let (name, what) = match codec {
+            Codec::H264 => (format!("AMD AMF ({})", card.name), "H.264"),
+            Codec::Hevc => (format!("AMD AMF HEVC ({})", card.name), "HEVC"),
+        };
         let device = Rc::new(Device::open(card)?);
         let converter = Converter::new(device.clone(), size)?;
         let mut context = std::ptr::null_mut();
@@ -481,7 +640,7 @@ impl Amf {
             "AMF cannot use the Direct3D 11 device",
         )?;
         let mut component = std::ptr::null_mut();
-        let id = wide("AMFVideoEncoderVCE_AVC");
+        let id = wide(names.component);
         // SAFETY: as above; the name is terminated.
         check(
             unsafe {
@@ -492,7 +651,7 @@ impl Amf {
                     &raw mut component,
                 )
             },
-            "cannot create the AMD H.264 encoder",
+            &format!("cannot create the AMD {what} encoder"),
         )?;
         let component = Object::<ComponentTable>::new(component, "encoder")?;
         // SAFETY: a live encoder.
@@ -500,35 +659,7 @@ impl Amf {
             let _ = (component.table().terminate)(component.this());
         });
 
-        for (name, value) in settings(bps) {
-            if let Err(error) = component.set(name, value) {
-                // The ones that matter fail the whole encoder below (the
-                // test pictures check what came out); others are optional.
-                tracing::debug!("{error:#}");
-            }
-        }
-        component.set("FrameSize", Variant::size(size.0, size.1))?;
-        // Baseline: the viewers' decoder takes nothing more.
-        if component.set("Profile", Variant::int(256)).is_err() {
-            component
-                .set("Profile", Variant::int(66))
-                .context("the encoder refuses the Baseline profile")?;
-        }
-        component.set("ProfileLevel", Variant::int(42))?;
-        let ltr = want_ltr
-            && std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
-            && component.set("MaxOfLTRFrames", Variant::int(2)).is_ok()
-            // Keep the one every viewer confirmed while the other is marked.
-            && component.set("LTRMode", Variant::int(1)).is_ok();
-        // Full range off: limited, like the CPU conversion.
-        let _ = component.set("FullRangeColor", Variant::boolean(false));
-        // A floor for the quantizer: easy pictures are not sent at a finer
-        // quality than the eye can tell, which would only make them bigger.
-        if let Some(qp) = min_qp() {
-            let _ = component.set("MinQP", Variant::int(i64::from(qp)));
-        }
-        let waits = component.has("QueryTimeout") && component.set("QueryTimeout", Variant::int(20)).is_ok();
-
+        let (ltr, waits) = configure(&component, codec, size, bps, want_ltr)?;
         // SAFETY: a live encoder.
         check(
             unsafe {
@@ -539,10 +670,10 @@ impl Amf {
                     i32::try_from(size.1)?,
                 )
             },
-            "cannot start the AMD H.264 encoder",
+            &format!("cannot start the AMD {what} encoder"),
         )?;
         let header = component
-            .get("ExtraData")
+            .get(names.header)
             .and_then(|v| v.as_interface())
             .map_or_else(Vec::new, |pointer| {
                 // The buffer is owned by the property, not by this reference.
@@ -553,6 +684,7 @@ impl Amf {
         component_guard.disarm();
         context_guard.disarm();
         Ok(Self {
+            codec,
             parts: Some(Parts {
                 component,
                 context,
@@ -568,28 +700,8 @@ impl Amf {
         })
     }
 
-    /// Encodes two test pictures and checks the stream: one picture out
-    /// for each in, Baseline, and `OpenH264` decodes it.
     fn tested(mut self) -> Result<Self> {
-        let (width, height) = self.size;
-        let mut decoder = VideoDecoder::new()?;
-        let mut shown = crate::libretro::host::Frame::default();
-        for (n, shade) in [0x0040_6080_u32, 0x0048_6878].into_iter().enumerate() {
-            let pixels = vec![shade; (width * height) as usize];
-            let (stream, key) = self.encode_with(&pixels, n == 0, Step::Nothing)?;
-            if n == 0 {
-                if !key {
-                    bail!("the first picture is no key picture");
-                }
-                match h264::profile(&stream) {
-                    Some(h264::BASELINE) => {}
-                    profile => bail!("the stream is not Baseline (profile {profile:?})"),
-                }
-            }
-            if !decoder.decode(&stream, &mut shown)? || (shown.width, shown.height) != self.size {
-                bail!("OpenH264 cannot show test picture {n}");
-            }
-        }
+        super::selftest::shows_pictures(&mut self)?;
         Ok(self)
     }
 }
@@ -616,7 +728,10 @@ unsafe fn buffer_bytes(pointer: *mut c_void) -> Vec<u8> {
 
 impl HardwareEncoder for Amf {
     fn kind(&self) -> Kind {
-        Kind::Amf
+        match self.codec {
+            Codec::H264 => Kind::Amf,
+            Codec::Hevc => Kind::AmfHevc,
+        }
     }
 
     fn name(&self) -> &str {
@@ -635,11 +750,8 @@ impl HardwareEncoder for Amf {
         let Some(parts) = &self.parts else { return false };
         let rate = i64::from(bps);
         let mut done = true;
-        for (name, value) in [
-            ("TargetBitrate", rate),
-            ("PeakBitrate", rate),
-            ("VBVBufferSize", i64::from(vbv_bits(bps))),
-        ] {
+        let values = [rate, rate, i64::from(vbv_bits(bps))];
+        for (name, value) in names(self.codec).rate.into_iter().zip(values) {
             if let Err(error) = parts.component.set(name, Variant::int(value)) {
                 tracing::warn!("{error:#}");
                 done = false;
@@ -655,6 +767,7 @@ impl HardwareEncoder for Amf {
         } else {
             WAIT
         };
+        let names = names(self.codec);
         let parts = self.parts.as_mut().context("the encoder is closed")?;
         // SAFETY: a live context; unlocked below whatever happens.
         unsafe { (parts.context.table().lock_dx11)(parts.context.this()) };
@@ -680,16 +793,17 @@ impl HardwareEncoder for Amf {
                 (surface.table().set_duration)(surface.this(), picture_time(1));
             }
             if key {
-                surface.set("ForcePictureType", Variant::int(2))?; // IDR
-                surface.set("InsertSPS", Variant::boolean(true))?;
-                surface.set("InsertPPS", Variant::boolean(true))?;
+                surface.set(names.picture_type, Variant::int(2))?; // IDR
+                for name in names.insert_header {
+                    surface.set(name, Variant::boolean(true))?;
+                }
             }
             match (step, self.ltr) {
                 (Step::Mark(slot), true) => {
-                    surface.set("MarkCurrentWithLTRIndex", Variant::int(i64::from(slot)))?;
+                    surface.set(names.mark, Variant::int(i64::from(slot)))?;
                 }
                 (Step::Refer(slot), true) => {
-                    surface.set("ForceLTRReferenceBitfield", Variant::int(1 << slot))?;
+                    surface.set(names.refer, Variant::int(1 << slot))?;
                 }
                 _ => {}
             }
@@ -740,23 +854,7 @@ impl HardwareEncoder for Amf {
         if kind != DATA_BUFFER || bytes.is_empty() {
             bail!("the encoder gave no bitstream");
         }
-        let mut stream = h264::without_filler(bytes);
-        let is_key = h264::is_key(&stream);
-        if key && !is_key {
-            bail!("the encoder ignores key picture requests");
-        }
-        if is_key && !h264::kinds(&stream).any(|kind| kind == h264::SPS) {
-            if self.header.is_empty() {
-                bail!("a key picture comes without its sequence header");
-            }
-            stream.splice(0..0, self.header.iter().copied());
-        }
-        let stream = if is_key {
-            h264::allow_frame_num_gaps(stream)
-        } else {
-            stream
-        };
-        Ok((stream, is_key))
+        ready(self.codec, bytes, key, false, &self.header)
     }
 }
 
@@ -851,5 +949,25 @@ mod tests {
             .find(|(n, _)| *n == "RateControlSkipFrameEnable")
             .map(|(_, v)| v.value[0]);
         assert_eq!(skip, Some(0));
+    }
+
+    /// The numbers are those of AMD's `VideoEncoderHEVC.h`.
+    #[test]
+    fn the_hevc_settings_ask_for_the_same_stream_in_their_own_values() {
+        let table = hevc_settings(2_500_000);
+        let value = |name: &str| table.iter().find(|(n, _)| *n == name).map(|(_, v)| v.value[0]);
+        assert_eq!(table[0].0, "HevcUsage");
+        assert_eq!(value("HevcUsage"), Some(1), "ultra low latency");
+        assert_eq!(value("HevcRateControlMethod"), Some(3), "constant bit rate");
+        assert_eq!(value("HevcQualityPreset"), Some(5), "balanced");
+        assert_eq!(value("HevcProfile"), Some(1), "Main");
+        for name in HEVC.rate {
+            assert!(value(name).is_some(), "{name}");
+        }
+        assert_eq!(value(HEVC.rate[0]), Some(2_500_000));
+        assert_eq!(value("HevcRateControlSkipFrameEnable"), Some(0));
+        assert_eq!(value("HevcFillerDataEnable"), Some(0));
+        assert_eq!(value("HevcNominalRange"), Some(0), "limited range");
+        assert_eq!(value("HevcOutColorProfile"), Some(0), "BT.601");
     }
 }
