@@ -1877,13 +1877,11 @@ impl ShareHost {
             return true;
         }
         let main = self.streams[0].encode_ms();
-        match self.streams[1].measured_ms() {
-            Some(low) => profile::affordable(main, low, FRAME_MS, self.budget),
-            None => {
-                let guess = profile::guess_encode_ms(self.low_pixels);
-                profile::worth_trying(main, guess, FRAME_MS, self.budget)
-            }
+        if let Some(low) = self.streams[1].measured_ms() {
+            return profile::affordable(main, low, FRAME_MS, self.budget);
         }
+        let guess = profile::guess_encode_ms(self.low_pixels);
+        profile::worth_trying(main, guess, FRAME_MS, self.budget)
     }
 
     /// Puts viewers on the lighter stream for the reasons that last (see

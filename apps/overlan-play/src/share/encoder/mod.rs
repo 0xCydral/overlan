@@ -458,6 +458,7 @@ impl VideoEncoder {
 
     /// Whether a hardware encoder is on its way: what encoding costs now says
     /// little about what it will.
+    #[cfg_attr(not(windows), allow(clippy::unused_self))]
     pub(crate) fn settling(&self) -> bool {
         #[cfg(windows)]
         let settling = self.pending.is_some();
