@@ -139,8 +139,10 @@ if (-not $Resume -and (ConvertTo-VersionKey $Version) -le (ConvertTo-VersionKey 
 $status = (Invoke-Git status --porcelain)
 if (-not $DryRun) {
     if ($status) { throw "The working tree is not clean:`n$($status -join "`n")" }
-    $branch = (Invoke-Git rev-parse --abbrev-ref HEAD) | Select-Object -First 1
-    if ($branch -cne $ReleaseBranch) { throw "Expected branch $ReleaseBranch, got $branch." }
+    # The full name: the rolling `nightly` release has a tag of the same name,
+    # which makes the short one come out as `heads/nightly`.
+    $branch = (Invoke-Git symbolic-ref -q HEAD) | Select-Object -First 1
+    if ($branch -cne "refs/heads/$ReleaseBranch") { throw "Expected branch $ReleaseBranch, got $branch." }
     Say 'Fetching origin'
     Invoke-Git fetch --quiet --tags origin
     $behind = [int]((Invoke-Git rev-list --count "HEAD..origin/$ReleaseBranch") | Select-Object -First 1)
