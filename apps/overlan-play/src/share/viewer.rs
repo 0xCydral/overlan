@@ -937,10 +937,14 @@ struct Receiver {
     /// last key one (`None`: a key picture is needed first; exact pictures
     /// are independent, never references).
     chain: Option<Codec>,
+    /// The number of the last picture decoded.
+    decoded: u32,
     /// What the host said it can do ([`wire::CAP_RECOVER`]...).
     host_caps: u8,
     /// What this viewer announces it can do.
     caps: u8,
+    /// The host was told whether this viewer decodes HEVC.
+    introduced: bool,
     /// When HEVC was last refused.
     refused: Option<Instant>,
     hevc: HevcWatch,
@@ -1203,8 +1207,10 @@ impl Receiver {
             last_key_request: None,
             broken: false,
             chain: None,
+            decoded: 0,
             host_caps: 0,
             caps,
+            introduced: false,
             refused: None,
             hevc: HevcWatch::default(),
             pace: Pace::default(),
@@ -1244,10 +1250,6 @@ impl Receiver {
     fn run(mut self, stop: &AtomicBool) {
         // The card's decoders are started on the thread that uses them.
         self.decoder.start();
-        if self.decoder.takes_hevc() {
-            self.caps |= wire::CAP_HEVC;
-        }
-        self.announce();
         let mut buffer = [0u8; 2048];
         while !stop.load(Ordering::Relaxed) {
             let begun = Instant::now();
@@ -1357,7 +1359,9 @@ impl Receiver {
                 if matches!(fragment.coding, Coding::Hevc { .. }) && self.caps & wire::CAP_HEVC == 0 {
                     // The host has not heard. Pictures go on meanwhile if
                     // there is still a decoder for them.
-                    self.refuse_hevc(now);
+                    if self.introduced {
+                        self.refuse_hevc(now);
+                    }
                     if !self.decoder.takes_hevc() {
                         return;
                     }
@@ -1500,7 +1504,16 @@ impl Receiver {
             // holds.
             let other = self.chain.is_some() && self.chain != codec;
             let follows = self.chain.is_some() && !self.broken;
-            if !frame.key && (other || !(frame.recovery || follows)) {
+            // An HEVC decoder does not always see that pictures are missing
+            // (their numbers may have four bits only): it is never asked to
+            // decode one that does not follow the last.
+            let blind = codec == Some(Codec::Hevc)
+                && if frame.recovery {
+                    self.chain.is_none()
+                } else {
+                    frame.frame != self.decoded.wrapping_add(1)
+                };
+            if !frame.key && (other || blind || !(frame.recovery || follows)) {
                 self.request_key(now);
                 continue;
             }
@@ -1537,11 +1550,18 @@ impl Receiver {
             {
                 self.pace_changed(begun + took);
             }
+            if let Ok(shown) = decoded {
+                self.decoded = frame.frame;
+                // (An HEVC picture that cannot be shown is a reference still.)
+                if shown || codec == Some(Codec::Hevc) {
+                    self.note_marking(frame.frame, frame.coding, now);
+                }
+            }
             match decoded {
                 Ok(true) => {
                     self.broken = false;
                     self.chain = codec;
-                    if codec == Some(Codec::H264) && self.caps & wire::CAP_HEVC == 0 {
+                    if codec == Some(Codec::H264) && self.introduced && self.caps & wire::CAP_HEVC == 0 {
                         self.decoder.drop_hevc();
                     }
                     if frame.key || frame.recovery {
@@ -1551,7 +1571,6 @@ impl Receiver {
                             self.figures.recovered += 1;
                         }
                     }
-                    self.note_marking(frame.frame, frame.coding, now);
                     self.live.size = Some((frame.picture.width, frame.picture.height));
                     self.live.shown += 1;
                     self.note_picture(now, frame.key);
@@ -1579,7 +1598,13 @@ impl Receiver {
                 }
             }
         }
-        let Some(picture) = shown else { return };
+        if let Some(picture) = shown {
+            self.show(picture, now);
+        }
+    }
+
+    /// Hands a picture to the window.
+    fn show(&mut self, picture: Picture, now: Instant) {
         if let Some(since) = self.starting_over.take() {
             tracing::info!(
                 picture_ms = since.elapsed().as_millis(),
@@ -1699,6 +1724,13 @@ impl Receiver {
     }
 
     fn housekeeping(&mut self, now: Instant) {
+        if !self.introduced && self.decoder.settled() {
+            self.introduced = true;
+            if self.decoder.takes_hevc() {
+                self.caps |= wire::CAP_HEVC;
+            }
+            self.announce();
+        }
         let ping = Duration::from_millis(u64::from(self.ping_ms.unwrap_or(DEFAULT_PING_MS)));
         // Ask again after about a round trip; give up on a frame after a
         // few round trips (a key frame then costs about one more).
@@ -2139,6 +2171,8 @@ mod tests {
     }
 
     use super::*;
+    use crate::share::encoder::Request;
+    use crate::share::fake_hevc::{self, Encoder, Knobs};
 
     /// A viewer named "Me" in seat 3, and the host's end of its seat.
     fn third_seat() -> Result<(std::net::TcpStream, ShareViewer)> {
@@ -2530,6 +2564,210 @@ mod tests {
         assert_eq!(pile_up(&mut receiver, 46..76, slow).0, 75);
         let still = slow + Duration::from_millis(1100);
         assert_eq!(pile_up(&mut receiver, 76..136, still), (76, Some(135)));
+        Ok(())
+    }
+
+    /// A receiver that decodes the pretended HEVC, and the host's socket.
+    fn hevc_receiver(knobs: Knobs) -> Result<(Receiver, UdpSocket)> {
+        fake_hevc::pretend(knobs);
+        let (mut receiver, host) = receiver()?;
+        receiver.decoder.start();
+        receiver.caps |= wire::CAP_HEVC;
+        Ok((receiver, host))
+    }
+
+    const PRETENDED: Knobs = Knobs {
+        hevc: Some(true),
+        fails_after: None,
+        full_at: None,
+        slowness: Duration::ZERO,
+    };
+
+    /// Pictures 1 to `last` as a host sends them, a key one where `keys` says.
+    fn stream(codec: Codec, last: u32, keys: &[u32]) -> Result<Vec<Vec<Vec<u8>>>> {
+        fake_hevc::pretend(PRETENDED);
+        let mut encoder = None;
+        let mut sent = Vec::new();
+        for number in 1..=last + 20 {
+            let frame = Frame {
+                width: 64,
+                height: 64,
+                pixels: (0..4096)
+                    .map(|p| ((p + number * 5) * 0x0002_0304) & 0x00ff_ffff)
+                    .collect(),
+            };
+            encoder = Encoder::for_stream(encoder, &frame, 1.0, false, codec == Codec::Hevc)?;
+            // (The encoder warms up first.)
+            let Some(number) = number.checked_sub(20).filter(|n| *n > 0) else {
+                encoder
+                    .as_mut()
+                    .context("no encoder")?
+                    .encode_with(&frame, Request::Next, 0)?;
+                continue;
+            };
+            let request = if keys.contains(&number) {
+                Request::Key
+            } else {
+                Request::Next
+            };
+            let made = encoder
+                .as_mut()
+                .context("no encoder")?
+                .encode_with(&frame, request, number)?;
+            assert_eq!((made.codec, made.key), (codec, keys.contains(&number)));
+            let kind = wire::Kind {
+                key: made.key,
+                coding: match codec {
+                    Codec::H264 => Coding::H264,
+                    Codec::Hevc => Coding::Hevc { marked: made.marked },
+                },
+                ..wire::Kind::default()
+            };
+            let picture = wire::Picture {
+                width: 64,
+                height: 64,
+                aspect_milli: 1000,
+            };
+            sent.push(wire::fragments(number, kind, picture, number, &made.bitstream, 0));
+        }
+        Ok(sent)
+    }
+
+    /// Takes the pictures in and decodes; how many were decoded so far, and
+    /// the last one shown.
+    fn feed(receiver: &mut Receiver, pictures: &[Vec<Vec<u8>>], now: Instant) -> (u64, Option<u32>) {
+        for datagram in pictures.iter().flatten() {
+            receiver.handle(datagram);
+        }
+        receiver.decode_ready(now);
+        let shown = lock(&receiver.inbox).picture.as_ref().map(|p| p.stamp);
+        (receiver.totals.decodes, shown)
+    }
+
+    /// Whatever made the pictures not follow each other, the HEVC decoder,
+    /// which may not notice, gets nothing until a key picture.
+    #[test]
+    fn hevc_pictures_that_do_not_follow_never_reach_the_decoder() -> Result<()> {
+        let hevc = stream(Codec::Hevc, 60, &[1, 50])?;
+        let plain = stream(Codec::H264, 8, &[1, 6])?;
+        let now = Instant::now();
+
+        // The host fell silent for seconds.
+        let (mut receiver, _host) = hevc_receiver(PRETENDED)?;
+        assert_eq!(feed(&mut receiver, &hevc[..5], now), (5, Some(5)));
+        silence(&receiver, Duration::from_secs(3));
+        assert_eq!(feed(&mut receiver, &hevc[25..30], now), (5, Some(5)));
+        assert_eq!(feed(&mut receiver, &hevc[49..52], now), (8, Some(52)));
+
+        // The decoder was behind and skipped.
+        let (mut receiver, _host) = hevc_receiver(PRETENDED)?;
+        feed(&mut receiver, &hevc[..5], now);
+        for datagram in hevc[5..25].iter().flatten() {
+            receiver.handle(datagram);
+        }
+        receiver.catch_up(now);
+        receiver.catch_up(now + BEHIND_FOR);
+        assert_eq!(feed(&mut receiver, &hevc[25..30], now), (5, Some(5)));
+        assert_eq!(feed(&mut receiver, &hevc[49..52], now), (8, Some(52)));
+
+        // Pictures of the other stream came between, and the key was lost.
+        let (mut receiver, _host) = hevc_receiver(PRETENDED)?;
+        feed(&mut receiver, &hevc[..5], now);
+        assert_eq!(feed(&mut receiver, &plain[5..7], now), (7, Some(7)));
+        assert_eq!(feed(&mut receiver, &hevc[7..10], now), (7, Some(7)));
+        assert_eq!(feed(&mut receiver, &hevc[49..52], now), (10, Some(52)));
+
+        // An exact RGB picture came between.
+        let (mut receiver, _host) = hevc_receiver(PRETENDED)?;
+        lock(&receiver.inbox).challenge = Some(1);
+        feed(&mut receiver, &hevc[..5], now);
+        let pixels = Frame {
+            width: 16,
+            height: 16,
+            pixels: vec![0x0012_3456; 256],
+        };
+        let bitstream = exact::encode_within(&pixels, 4000, Duration::MAX).context("not encoded")?;
+        let picture = wire::Picture {
+            width: 16,
+            height: 16,
+            aspect_milli: 1000,
+        };
+        let rgb = [wire::fragments(6, wire::Kind::EXACT, picture, 6, &bitstream, 0)];
+        assert_eq!(feed(&mut receiver, &rgb, now), (6, Some(6)));
+        assert_eq!(feed(&mut receiver, &hevc[6..10], now), (6, Some(6)));
+        assert_eq!(feed(&mut receiver, &hevc[49..52], now), (9, Some(52)));
+
+        // And should anything else ever let one through.
+        let (mut receiver, _host) = hevc_receiver(PRETENDED)?;
+        feed(&mut receiver, &hevc[..5], now);
+        receiver.decoded = 3;
+        assert_eq!(feed(&mut receiver, &hevc[5..10], now), (5, Some(5)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_that_holds_every_texture_is_no_fault_of_the_decoder() -> Result<()> {
+        let hevc = stream(Codec::Hevc, 40, &[1])?;
+        let (mut receiver, _host) = hevc_receiver(Knobs {
+            full_at: Some(6),
+            ..PRETENDED
+        })?;
+        let now = Instant::now();
+        assert_eq!(feed(&mut receiver, &hevc[..10], now), (10, Some(5)));
+        assert_eq!(feed(&mut receiver, &hevc[10..40], now), (40, Some(40)));
+        assert!(receiver.caps & wire::CAP_HEVC != 0);
+        assert_eq!(receiver.totals.key_requests, 0);
+        Ok(())
+    }
+
+    /// The card's decoder behind a real receiver, with AMD's and NVIDIA's own
+    /// streams: AMD's numbers its pictures in four bits.
+    #[cfg(windows)]
+    #[test]
+    fn the_card_decodes_what_comes_and_nothing_after_a_long_gap() -> Result<()> {
+        use crate::share::decoder::hevc::samples::CARDS;
+        fake_hevc::pretend(Knobs {
+            hevc: None,
+            ..PRETENDED
+        });
+        for sample in CARDS {
+            let (mut receiver, _host) = receiver()?;
+            receiver.decoder.start();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !receiver.decoder.settled() {
+                assert!(Instant::now() < deadline, "the decoder never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !receiver.decoder.takes_hevc() {
+                eprintln!("no HEVC decoder here: skipped");
+                return Ok(());
+            }
+            receiver.caps |= wire::CAP_HEVC;
+            let picture = wire::Picture {
+                width: 322,
+                height: 182,
+                aspect_milli: 1769,
+            };
+            let mut number = 0;
+            let mut sent: Vec<_> = Vec::new();
+            for bitstream in sample.pictures() {
+                number += 1;
+                let kind = wire::Kind {
+                    key: number == 1,
+                    coding: Coding::Hevc { marked: false },
+                    ..wire::Kind::default()
+                };
+                sent.push(wire::fragments(number, kind, picture, number, &bitstream, 0));
+            }
+            let now = Instant::now();
+            assert_eq!(feed(&mut receiver, &sent, now), (24, Some(24)));
+            assert_eq!(receiver.decoder.name(), "HEVC, GPU (D3D11VA)");
+            // Sixteen pictures lost: the next looks like the sixth.
+            receiver.start_over(Duration::from_secs(3), now);
+            assert_eq!(feed(&mut receiver, &sent[..5], now), (29, Some(5)));
+            receiver.start_over(Duration::from_secs(3), now);
+            assert_eq!(feed(&mut receiver, &sent[21..], now), (29, Some(5)));
+        }
         Ok(())
     }
 

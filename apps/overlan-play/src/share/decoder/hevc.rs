@@ -984,7 +984,7 @@ impl Decoded {
 
 /// The streams the tests decode.
 #[cfg(test)]
-pub(super) mod samples {
+pub(crate) mod samples {
     use super::units;
 
     pub(crate) struct Sample {

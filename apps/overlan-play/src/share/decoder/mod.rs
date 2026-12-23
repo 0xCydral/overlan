@@ -15,6 +15,9 @@
 //! stream goes on after the next key picture.
 
 #[cfg(windows)]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -31,7 +34,7 @@ mod gpu;
 mod hardware;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))] // read by the card's decoder
-mod hevc;
+pub(super) mod hevc;
 #[cfg(windows)]
 pub(crate) mod interop;
 #[cfg(any(windows, test))]
@@ -128,23 +131,43 @@ impl Hevc {
         }
     }
 
+    /// [`Self::card`], on a thread of its own: a graphics driver may take its
+    /// time, and H.264 pictures are shown meanwhile.
+    #[cfg(windows)]
+    fn card_later() -> Option<Receiver<Option<Self>>> {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("hevc setup".to_owned())
+            .spawn(move || {
+                // (Nobody waits for it any more: it is dropped here.)
+                let _ = sender.send(Self::card());
+            })
+            .inspect_err(|error| tracing::warn!(%error, "no thread for the HEVC decoder"))
+            .ok()
+            .map(|_| receiver)
+    }
+
     #[cfg(not(windows))]
-    fn card() -> Option<Self> {
+    fn card_later() -> Option<Receiver<Option<Self>>> {
         None
     }
 
-    /// Decodes one picture, as [`ViewerDecoder::decode`] does.
+    /// Decodes one picture, as [`ViewerDecoder::decode`] does. `false`: it was
+    /// decoded but cannot be shown.
     #[cfg_attr(not(all(windows, test)), allow(unused_variables))]
-    fn decode(&mut self, bitstream: &[u8], frame: &mut Frame, surface: &mut Option<Surface>) -> Result<()> {
+    fn decode(&mut self, bitstream: &[u8], frame: &mut Frame, surface: &mut Option<Surface>) -> Result<bool> {
         match self {
             #[cfg(windows)]
             Self::Card(decoder) => {
-                let picture = decoder.decode(bitstream)?;
+                let picture = match decoder.decode(bitstream) {
+                    Err(error) if error.is::<d3d11_hevc::NoFreeTexture>() => return Ok(false),
+                    other => other?,
+                };
                 if interop_works() == Some(false) {
-                    return decoder.read(&picture, frame);
+                    return decoder.read(&picture, frame).map(|()| true);
                 }
                 show(picture, frame, surface);
-                Ok(())
+                Ok(true)
             }
             #[cfg(test)]
             Self::Fake(decoder) => decoder.decode(bitstream, frame),
@@ -235,6 +258,8 @@ pub(crate) struct ViewerDecoder {
     #[cfg(windows)]
     hardware: Option<hardware::Hardware>,
     hevc: Option<Hevc>,
+    /// The HEVC decoder on its way, or the news that there is none.
+    starting: Option<Receiver<Option<Hevc>>>,
     /// How the last picture was coded.
     codec: Codec,
     #[cfg(test)]
@@ -262,6 +287,7 @@ impl ViewerDecoder {
             #[cfg(windows)]
             hardware: None,
             hevc: None,
+            starting: None,
             codec: Codec::H264,
             #[cfg(test)]
             knobs: super::fake_hevc::knobs(),
@@ -271,6 +297,21 @@ impl ViewerDecoder {
     /// Whether it decodes HEVC.
     pub(crate) fn takes_hevc(&self) -> bool {
         self.hevc.is_some()
+    }
+
+    /// Whether it is known if this PC decodes HEVC: takes the decoder over once
+    /// it is up.
+    pub(crate) fn settled(&mut self) -> bool {
+        let Some(starting) = &self.starting else {
+            return true;
+        };
+        match starting.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(hevc) => self.hevc = hevc,
+            Err(TryRecvError::Disconnected) => {}
+        }
+        self.starting = None;
+        true
     }
 
     /// HEVC is not decoded any more.
@@ -293,13 +334,16 @@ impl ViewerDecoder {
 
     /// Starts the card's decoders, on the thread that decodes with them.
     pub(crate) fn start(&mut self) {
+        // Pretending, a test has nothing to do with this PC's card.
+        #[cfg(test)]
+        if let Some(pretend) = self.knobs.hevc {
+            let decoder = pretend.then(|| super::fake_hevc::Decoder::new(self.knobs).ok());
+            self.hevc = decoder.flatten().map(Hevc::Fake);
+            return;
+        }
         // The comparison and the CPU alone are about H.264.
         if matches!(self.choice, Choice::Auto | Choice::Hardware) && !super::keys_only() {
-            self.hevc = Hevc::card();
-        }
-        #[cfg(test)]
-        if self.knobs.hevc {
-            self.hevc = super::fake_hevc::Decoder::new(self.knobs).ok().map(Hevc::Fake);
+            self.starting = Hevc::card_later();
         }
         #[cfg(windows)]
         if self.choice != Choice::Cpu {
@@ -360,7 +404,7 @@ impl ViewerDecoder {
         let begun = std::time::Instant::now();
         let decoded = match (codec, &mut self.hevc) {
             (Codec::H264, _) => self.decode_h264(bitstream, frame, surface),
-            (Codec::Hevc, Some(hevc)) => hevc.decode(bitstream, frame, surface).map(|()| true),
+            (Codec::Hevc, Some(hevc)) => hevc.decode(bitstream, frame, surface),
             (Codec::Hevc, None) => Err(anyhow::anyhow!("no HEVC decoder")),
         };
         #[cfg(test)]

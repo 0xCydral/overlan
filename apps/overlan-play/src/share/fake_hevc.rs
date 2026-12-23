@@ -23,16 +23,19 @@ use crate::libretro::host::Frame;
 /// What this thread's hosts and viewers pretend.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Knobs {
-    /// The host's encoder and the viewers' decoder know "HEVC".
-    pub(super) hevc: bool,
+    /// The host's encoder and the viewers' decoder know the pretended HEVC, or
+    /// none at all (`None`: what this PC really has).
+    pub(super) hevc: Option<bool>,
     /// The viewer's decoder fails every "HEVC" picture after this many.
     pub(super) fails_after: Option<u32>,
+    /// The window holds every texture from this picture on, for ten pictures.
+    pub(super) full_at: Option<u32>,
     /// What decoding a megapixel takes the viewer, at least.
     pub(super) slowness: Duration,
 }
 
 thread_local! {
-    static KNOBS: Cell<Knobs> = const { Cell::new(Knobs { hevc: false, fails_after: None, slowness: Duration::ZERO }) };
+    static KNOBS: Cell<Knobs> = const { Cell::new(Knobs { hevc: None, fails_after: None, full_at: None, slowness: Duration::ZERO }) };
 }
 
 pub(super) fn pretend(knobs: Knobs) {
@@ -68,12 +71,13 @@ impl Encoder {
         low: bool,
         hevc: bool,
     ) -> Result<Option<Self>> {
-        let pretend = knobs().hevc;
+        let pretend = knobs().hevc == Some(true);
         let (real, rest) = current
             .map(|c| (c.real, (c.warming, c.codec, c.parser, c.marks)))
             .unzip();
         let (warming, codec, parser, marks) = rest.unwrap_or_default();
-        let real = VideoEncoder::for_stream(real, frame, scale, low, hevc && !pretend)?;
+        // (On the CPU: what this PC's graphics card does is not the matter.)
+        let real = VideoEncoder::for_stream(real, frame, scale, low || pretend, hevc && !pretend)?;
         Ok(real.map(|real| Self {
             real,
             warming: (hevc && pretend && !low).then(|| warming.unwrap_or(WARM_UP)),
@@ -84,7 +88,7 @@ impl Encoder {
     }
 
     pub(crate) fn encode_with(&mut self, frame: &Frame, request: Request, number: u32) -> Result<Encoded> {
-        if !knobs().hevc {
+        if knobs().hevc != Some(true) {
             return self.real.encode_with(frame, request, number);
         }
         let codec = match &mut self.warming {
@@ -145,6 +149,8 @@ impl Encoder {
 pub(super) struct Decoder {
     real: VideoDecoder,
     left: Option<u32>,
+    full_at: Option<u32>,
+    pictures: u32,
 }
 
 impl Decoder {
@@ -152,15 +158,19 @@ impl Decoder {
         Ok(Self {
             real: VideoDecoder::new()?,
             left: knobs.fails_after,
+            full_at: knobs.full_at,
+            pictures: 0,
         })
     }
 
-    pub(super) fn decode(&mut self, bitstream: &[u8], frame: &mut Frame) -> Result<()> {
+    pub(super) fn decode(&mut self, bitstream: &[u8], frame: &mut Frame) -> Result<bool> {
+        self.pictures += 1;
         if let Some(left) = &mut self.left {
             *left = left.checked_sub(1).context("a pretended failure")?;
         }
         let bitstream = bitstream.strip_prefix(MAGIC).context("not HEVC")?;
         anyhow::ensure!(self.real.decode(bitstream, frame)?, "no picture");
-        Ok(())
+        let full = |at: u32| (at..at + 10).contains(&self.pictures);
+        Ok(!self.full_at.is_some_and(full))
     }
 }
