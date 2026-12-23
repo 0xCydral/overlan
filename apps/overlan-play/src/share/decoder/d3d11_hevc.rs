@@ -175,7 +175,19 @@ struct Session {
     decoded: Decoded,
 }
 
-#[allow(dead_code)] // until the viewer and the encoders' checks use it
+/// The picture was decoded, and later ones can refer to it, but it cannot be
+/// shown: the window still holds every texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoFreeTexture;
+
+impl std::fmt::Display for NoFreeTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no free texture for the picture")
+    }
+}
+
+impl std::error::Error for NoFreeTexture {}
+
 impl HevcDecoder {
     /// A decoder on the default graphics card.
     pub(crate) fn new() -> Result<Self> {
@@ -208,7 +220,8 @@ impl HevcDecoder {
         &self.gpu.name
     }
 
-    /// Decodes one picture (Annex B): one picture out for each picture in.
+    /// Decodes one picture (Annex B): one picture out for each picture in, or
+    /// [`NoFreeTexture`] when it cannot be shown.
     ///
     /// After an error, later pictures are decoded if the ones they are
     /// predicted from are here, and in any case from the next key picture
@@ -235,7 +248,7 @@ impl HevcDecoder {
         };
         self.gpu
             .convert(&session.texture, plan.slot.into(), crop)?
-            .context("no free texture for the picture")
+            .ok_or_else(|| NoFreeTexture.into())
     }
 
     /// Copies a decoded picture to memory (`0x00RRGGBB`).

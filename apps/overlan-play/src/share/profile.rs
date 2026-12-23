@@ -7,6 +7,10 @@
 //! does not moves to a second, lighter stream ([`decide`]), if the PC can
 //! encode two ([`affordable`]), and comes back once it has been calm for a
 //! while.
+//!
+//! Two more reasons put a viewer there, for as long as they hold
+//! ([`standing`]): its PC cannot keep up with the main stream, or it cannot
+//! decode HEVC while others can.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -161,6 +165,94 @@ pub(crate) struct Candidate {
     pub(crate) hold: Duration,
 }
 
+/// Why a viewer is on the lighter stream (its own choice apart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Its connection cannot take the main stream.
+    Link,
+    /// Its PC cannot keep up with the main stream.
+    SlowPc,
+    /// It does not decode HEVC, and the main stream is HEVC for the others.
+    NoHevc,
+}
+
+/// What [`standing`] needs to know about a viewer.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent facts
+pub(crate) struct Needs {
+    pub(crate) stream: Which,
+    /// The viewer can follow the lighter stream.
+    pub(crate) can_split: bool,
+    /// It chose the main stream, or the lighter one, itself.
+    pub(crate) wants_main: bool,
+    pub(crate) wants_low: bool,
+    /// It is on the lighter stream because of its connection.
+    pub(crate) link: bool,
+    /// It said that its PC cannot keep up.
+    pub(crate) slow: bool,
+    /// Whether it decodes HEVC (`None`: it has not said yet).
+    pub(crate) hevc: Option<bool>,
+}
+
+/// What the host can do about the viewers' needs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Means {
+    /// A lighter stream may run.
+    pub(crate) low: bool,
+    /// The host can make HEVC, as far as it knows.
+    pub(crate) hevc: bool,
+    /// The main stream was exact RGB lately, better than anything the lighter
+    /// one has: nobody is moved there just for HEVC.
+    pub(crate) exact: bool,
+}
+
+/// The reason each viewer belongs on the lighter stream for as long as it
+/// holds, whatever its connection does (`None`: no such reason).
+///
+/// Viewers without HEVC only move when that makes the main stream HEVC: not
+/// for a viewer that has to stay there without it.
+pub(crate) fn standing(viewers: &[Needs], means: Means) -> Vec<Option<Why>> {
+    let movable = |v: &Needs| means.low && v.can_split && !v.wants_main;
+    let slow = |v: &Needs| v.slow && movable(v);
+    let on_main = |v: &&Needs| !slow(v) && !v.wants_low && !v.link;
+    let hevc = means.hevc
+        && viewers.iter().filter(on_main).any(|v| v.hevc == Some(true))
+        && viewers
+            .iter()
+            .filter(on_main)
+            .all(|v| v.hevc != Some(false) || movable(v));
+    viewers
+        .iter()
+        .map(|v| {
+            if v.wants_low {
+                None
+            } else if slow(v) {
+                Some(Why::SlowPc)
+            } else if hevc && v.hevc == Some(false) && movable(v) && (!means.exact || v.stream == Which::Low)
+            {
+                Some(Why::NoHevc)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Whether a stream may be HEVC: `viewers` are those that follow it (see
+/// [`Needs::hevc`]). One that has not said what it can do yet, which it does
+/// with its first packets, does not count either way.
+pub(crate) fn takes_hevc(viewers: impl IntoIterator<Item = Option<bool>>) -> bool {
+    let mut some = false;
+    for hevc in viewers {
+        match hevc {
+            Some(true) => some = true,
+            Some(false) => return false,
+            None => {}
+        }
+    }
+    some
+}
+
 /// A viewer changing stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Move {
@@ -243,6 +335,149 @@ mod tests {
             on_stream_for: Duration::from_secs(5),
             hold: MIN_HOLD,
         }
+    }
+
+    /// A viewer on the main stream that takes HEVC and is well.
+    const FINE: Needs = Needs {
+        stream: Which::Main,
+        can_split: true,
+        wants_main: false,
+        wants_low: false,
+        link: false,
+        slow: false,
+        hevc: Some(true),
+    };
+    const OLD: Needs = Needs {
+        hevc: Some(false),
+        ..FINE
+    };
+    const ALL: Means = Means {
+        low: true,
+        hevc: true,
+        exact: false,
+    };
+
+    /// What is the case, the viewers, what the host can do and each reason.
+    type Case<'a> = (&'a str, &'a [Needs], Means, &'a [Option<Why>]);
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table
+    fn who_belongs_on_the_lighter_stream_and_why() {
+        let slow = Needs { slow: true, ..OLD };
+        let stuck = Needs {
+            can_split: false,
+            ..OLD
+        };
+        let max = Needs {
+            wants_main: true,
+            ..OLD
+        };
+        let saver = Needs {
+            wants_low: true,
+            stream: Which::Low,
+            ..OLD
+        };
+        let tight = Needs {
+            link: true,
+            stream: Which::Low,
+            ..FINE
+        };
+        let unheard = Needs {
+            can_split: false,
+            hevc: None,
+            ..FINE
+        };
+        let moved = Needs {
+            stream: Which::Low,
+            ..OLD
+        };
+        let no_low = Means { low: false, ..ALL };
+        let no_hevc = Means { hevc: false, ..ALL };
+        let exact = Means { exact: true, ..ALL };
+        let (pc, codec) = (Some(Why::SlowPc), Some(Why::NoHevc));
+        #[rustfmt::skip]
+        let table: &[Case<'_>] = &[
+            ("all take HEVC", &[FINE, FINE], ALL, &[None, None]),
+            ("one does not", &[FINE, FINE, OLD], ALL, &[None, None, codec]),
+            ("two do not", &[FINE, OLD, OLD], ALL, &[None, codec, codec]),
+            ("nobody does", &[OLD, OLD], ALL, &[None, None]),
+            ("alone without", &[OLD], ALL, &[None]),
+            ("it stays there", &[FINE, moved], ALL, &[None, codec]),
+            ("the last with HEVC left", &[moved], ALL, &[None]),
+            ("a slow PC", &[FINE, slow], ALL, &[None, pc]),
+            ("a slow PC alone", &[slow], ALL, &[pc]),
+            (
+                "slow, and no HEVC on the host",
+                &[FINE, slow],
+                no_hevc,
+                &[None, pc],
+            ),
+            (
+                "slow, but it chose the best",
+                &[FINE, Needs { slow: true, ..max }],
+                ALL,
+                &[None, None],
+            ),
+            (
+                "slow, but an old version",
+                &[FINE, Needs { slow: true, ..stuck }],
+                ALL,
+                &[None, None],
+            ),
+            ("no HEVC on the host", &[FINE, OLD], no_hevc, &[None, None]),
+            (
+                "no lighter stream",
+                &[FINE, OLD, slow],
+                no_low,
+                &[None, None, None],
+            ),
+            ("one that chose the best", &[FINE, max], ALL, &[None, None]),
+            (
+                "moving one would not do",
+                &[FINE, max, OLD],
+                ALL,
+                &[None, None, None],
+            ),
+            (
+                "nor with a version that stays",
+                &[FINE, stuck, moved],
+                ALL,
+                &[None, None, None],
+            ),
+            ("a chosen lighter stream", &[FINE, saver], ALL, &[None, None]),
+            (
+                "a full link is not in the way",
+                &[FINE, OLD, tight],
+                ALL,
+                &[None, codec, None],
+            ),
+            (
+                "nor does it make HEVC worth it",
+                &[OLD, tight],
+                ALL,
+                &[None, None],
+            ),
+            ("nobody known without it", &[FINE, unheard], ALL, &[None, None]),
+            ("exact pictures are better", &[FINE, OLD], exact, &[None, None]),
+            (
+                "but nobody goes back for them",
+                &[FINE, moved],
+                exact,
+                &[None, codec],
+            ),
+        ];
+        for (what, viewers, means, want) in table {
+            assert_eq!(standing(viewers, *means), *want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_stream_is_hevc_when_somebody_takes_it_and_nobody_does_not() {
+        assert!(!takes_hevc([]));
+        assert!(takes_hevc([Some(true), Some(true)]));
+        assert!(!takes_hevc([Some(true), Some(false)]));
+        assert!(takes_hevc([Some(true), None]));
+        assert!(!takes_hevc([None]));
     }
 
     #[test]

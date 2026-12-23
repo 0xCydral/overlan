@@ -128,11 +128,9 @@ pub(crate) enum Codec {
 #[derive(Debug)]
 pub(crate) struct Encoded {
     pub(crate) bitstream: Vec<u8>,
-    #[allow(dead_code)] // until the host reads it
     pub(crate) codec: Codec,
     /// Marked as a long-term reference. Said for HEVC only, whose pictures do
     /// not say it themselves.
-    #[allow(dead_code)] // as above
     pub(crate) marked: bool,
     /// A key picture.
     pub(crate) key: bool,

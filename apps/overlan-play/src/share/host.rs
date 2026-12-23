@@ -12,19 +12,21 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use overlan_lobby::{CAP_REJOIN, FrameRate, HOLD_SEAT, Heard, Listener, Member, NO_PORT, Notice, Room};
 
+use super::HostEncoder;
 use super::adpcm;
-use super::encoder::{Request, VideoEncoder};
+use super::encoder::{Codec, Encoded, Request};
 use super::exact;
 use super::input::SeatInput;
 use super::ltr::{self, Action};
 use super::opus;
 use super::preference::{self, Preference, State};
-use super::profile::{self, Candidate, Health, Move};
+use super::profile::{self, Candidate, Health, Means, Move, Needs, Why};
 use super::quality::{self, Quality, Rate};
 use super::relay::Played;
+use super::scale;
 use super::stats::{self, Spread, Timing};
 use super::stream::{Kept, Stream, Which};
-use super::wire::{self, Binding, Kind as PictureKind, Packet, Picture};
+use super::wire::{self, Binding, Coding, Kind as PictureKind, Packet, Picture};
 use crate::libretro::host::Frame;
 use crate::libretro::{Core, host};
 use crate::nerd::{Hosting, Insight, Kind, Peer};
@@ -50,8 +52,22 @@ const PING_EVERY: Duration = Duration::from_secs(1);
 const RESEND_TRIES: usize = 4;
 /// A viewer's report older than this no longer counts.
 const REPORT_FRESH: Duration = Duration::from_secs(3);
-/// The lighter stream's bitrate scale at most.
+/// The lighter stream's bitrate scale at most, while a viewer is on it for its
+/// connection (or to save data)...
 const LOW_SCALE: f64 = 0.5;
+/// ...and while all of them have connections that take more.
+const LOW_SCALE_GOOD_LINKS: f64 = 1.0;
+/// A viewer that just sat down may take this long to say whether it decodes
+/// HEVC: a main stream already in HEVC does not change before.
+const HELLO_GRACE: Duration = Duration::from_secs(1);
+/// Pictures sent in H.264 while HEVC was asked for (about five seconds) that
+/// mean this PC does not make it.
+const HEVC_TRY: u32 = 300;
+/// The main stream had exact RGB pictures so lately that it may again soon.
+const EXACT_LATELY: Duration = Duration::from_secs(10);
+/// A viewer whose PC is slow says so every second: silence for this long
+/// means it stopped being slow and the news was lost.
+const SLOW_FRESH: Duration = Duration::from_secs(5);
 /// A frame of the game, in milliseconds (the budget of both encoders).
 const FRAME_MS: f64 = 1000.0 / 60.0;
 /// Screens show at most this many pictures a second; a game running faster
@@ -64,6 +80,9 @@ const BALANCE_EVERY: Duration = Duration::from_millis(500);
 /// After the PC proved unable to encode two streams, the lighter one is not
 /// tried again for this long.
 const LOW_BAN: Duration = Duration::from_secs(60);
+/// Two streams may cost more than the PC has time for this long: one picture
+/// held up by something else is not a PC that cannot.
+const LOW_OVER: Duration = Duration::from_secs(1);
 /// Data fragments per parity fragment in the key picture a viewer that just
 /// moved to a stream starts on (at most).
 const MOVE_PARITY_GROUP: usize = 3;
@@ -81,6 +100,7 @@ const EXACT_COOLDOWN: u32 = 30;
 const EXACT_COOLDOWN_MAX: u32 = 240;
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent facts
 struct Viewer {
     /// Where their UDP packets come from (the room tells; they may first
     /// show up from elsewhere, see [`ShareHost::receive`]).
@@ -118,6 +138,16 @@ struct Viewer {
     opus: bool,
     /// What they announced they can do beyond v0.14.x (see [`wire::CAP_RECOVER`]).
     caps: u8,
+    /// When they sat down, until they announced it.
+    unheard: Option<Instant>,
+    /// Their PC does not keep up: when they last said so, and the number of
+    /// the last such news.
+    slow: Option<Instant>,
+    slow_seq: Option<u8>,
+    /// They are on the lighter stream because of their connection, and why
+    /// the host has them there.
+    link: bool,
+    why: Option<Why>,
     /// The stream they follow, since when, and how well it goes for them.
     stream: Which,
     since: Instant,
@@ -137,6 +167,24 @@ struct Viewer {
     remote_seq: u8,
 }
 
+impl Viewer {
+    /// Whether they decode HEVC (`None`: they may still say so).
+    fn hevc(&self, now: Instant) -> Option<bool> {
+        match self.unheard {
+            Some(since) if now.duration_since(since) < HELLO_GRACE => None,
+            _ => Some(self.caps & wire::CAP_HEVC != 0),
+        }
+    }
+
+    /// Whether their PC is too slow for the main stream.
+    fn slow(&self, now: Instant) -> bool {
+        // (Not heard at all: nothing changed.)
+        self.slow
+            .is_some_and(|said| self.seen.saturating_duration_since(said) < SLOW_FRESH)
+            || (self.slow.is_some() && now.duration_since(self.seen) >= VIEWER_UNSTABLE)
+    }
+}
+
 /// What a viewer asked for and gets, for the host's menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ViewerQuality {
@@ -144,6 +192,8 @@ pub(crate) struct ViewerQuality {
     pub(crate) name: String,
     pub(crate) pref: Preference,
     pub(crate) stream: Which,
+    /// Why the host put it on the lighter one, if it did.
+    pub(crate) why: Option<Why>,
     /// The viewer can choose (v0.15.0 and older ones cannot).
     pub(crate) supported: bool,
 }
@@ -162,12 +212,21 @@ pub(crate) struct ShareHost {
     /// viewer; it is not started again before `low_banned`.
     low_empty: Option<Instant>,
     low_banned: Option<Instant>,
+    /// Since when both streams together cost too much.
+    low_over: Option<Instant>,
     /// Times it was tried and the PC could not keep up.
     low_bans: u32,
     /// The last time viewers were reassigned to streams.
     last_balance: Option<Instant>,
-    /// Pixels of the last picture (to guess what encoding costs).
-    pixels: u32,
+    /// Pixels of the last picture in the lighter stream (to guess what
+    /// encoding costs).
+    low_pixels: u32,
+    /// The last picture scaled down for it.
+    scaled: Frame,
+    /// Pictures sent in H.264 since HEVC was asked for (see [`HEVC_TRY`]).
+    hevc_tries: u32,
+    /// When the last exact RGB picture went out.
+    last_exact: Option<Instant>,
     frame: u32,
     /// Frames run, to send every other one at low quality.
     shown: u32,
@@ -393,10 +452,14 @@ impl ShareHost {
             streams: [Stream::new(quality), Stream::new(Quality::Auto)],
             low_empty: None,
             low_banned: None,
+            low_over: None,
             low_bans: 0,
             last_balance: None,
             remotes: false,
-            pixels: 0,
+            low_pixels: 0,
+            scaled: Frame::default(),
+            hevc_tries: 0,
+            last_exact: None,
             frame: 0,
             shown: 0,
             source_fps: 0.0,
@@ -488,6 +551,7 @@ impl ShareHost {
                 name: v.name.clone(),
                 pref: v.pref,
                 stream: v.stream,
+                why: v.why,
                 supported: v.caps & wire::CAP_QUALITY != 0,
             })
             .collect();
@@ -508,6 +572,7 @@ impl ShareHost {
             limited: viewer.pref == Preference::Saver
                 && viewer.stream != Which::Low
                 && self.streams[0].rate.quality() != Quality::Low,
+            why: viewer.why,
         }
     }
 
@@ -564,8 +629,10 @@ impl ShareHost {
         // Choosing is not struggling: the automatic hold starts afresh.
         self.viewers[index].strikes = 0;
         if to != stream {
-            self.move_viewer(player, to, now);
+            self.move_viewer(player, to, None, now);
         }
+        // Other reasons for either stream count again with the next picture.
+        self.last_balance = None;
         self.tell(index, true);
     }
 
@@ -653,7 +720,14 @@ impl ShareHost {
     /// sends changes should then send its last picture again).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn wants_key(&self) -> bool {
-        self.streams.iter().any(|s| s.key) && !self.viewers.is_empty()
+        Which::BOTH
+            .into_iter()
+            .any(|which| self.streams[which.index()].key && self.followed(which))
+    }
+
+    /// Whether any viewer follows stream `which`.
+    fn followed(&self, which: Which) -> bool {
+        self.viewers.iter().any(|v| v.stream == which)
     }
 
     /// The shared program showed a new picture: how many come a second tells how
@@ -750,6 +824,11 @@ impl ShareHost {
                 seat,
                 opus: false,
                 caps: 0,
+                unheard: Some(now),
+                slow: None,
+                slow_seq: None,
+                link: false,
+                why: None,
                 stream: Which::Main,
                 since: now,
                 health: Health::new(now),
@@ -947,7 +1026,7 @@ impl ShareHost {
         if let Some((frame, aspect)) = picture {
             self.shown = self.shown.wrapping_add(1);
             let every = self.streams[0].rate.send_every() * thin_by(self.source_fps);
-            if self.shown.is_multiple_of(every) || self.streams[0].key {
+            if self.shown.is_multiple_of(every) || self.wants_key() {
                 self.send_picture(frame, aspect)?;
             }
         }
@@ -996,7 +1075,9 @@ impl ShareHost {
             audio_kbps = stats::kbps(figures.audio_bytes, figures.since, now),
             opus_viewers = self.viewers.iter().filter(|v| v.opus).count(),
             encode_ms = figures.encode.show(),
-            encoder = self.streams[0].encoder.as_ref().map_or("-", VideoEncoder::label),
+            encoder = self.streams[0].encoder.as_ref().map_or("-", HostEncoder::label),
+            codec = ?self.streams[0].codec,
+            low_encode_ms = format!("{:.1}", self.streams[1].encode_ms()),
             input_ms = figures.input.show(),
             parity_group = figures.parity_group,
             scale = format!("{:.2}", self.streams[0].rate.current()),
@@ -1167,6 +1248,24 @@ impl ShareHost {
                 Some(Packet::Hello { caps }) => {
                     viewer.opus = plays_opus(caps, self.opus.is_some());
                     viewer.caps = caps;
+                    viewer.unheard = None;
+                }
+                Some(Packet::PcSlow { slow, seq }) => {
+                    // Old news may come late: numbers go up (and wrap).
+                    let old = viewer
+                        .slow_seq
+                        .is_some_and(|last| last.wrapping_sub(seq).wrapping_sub(1) < 127);
+                    if !old {
+                        viewer.slow = slow.then_some(now);
+                        if viewer.slow_seq.replace(seq) != Some(seq) {
+                            tracing::info!(
+                                player = viewer.player,
+                                slow,
+                                "a viewer's PC says how it keeps up"
+                            );
+                            self.last_balance = None;
+                        }
+                    }
                 }
                 Some(Packet::Prefer { pref, seq }) => {
                     let pref = Preference::from_byte(pref);
@@ -1410,11 +1509,9 @@ impl ShareHost {
 
     /// What the host announces it can do (see [`wire::CAP_RECOVER`]).
     fn caps(&self) -> u8 {
-        let recovers = !super::keys_only()
-            && self.streams[0]
-                .encoder
-                .as_ref()
-                .is_some_and(VideoEncoder::recovers);
+        // (The lighter stream may be the only one that ever ran.)
+        let encoder = self.streams.iter().find_map(|s| s.encoder.as_ref());
+        let recovers = !super::keys_only() && encoder.is_some_and(HostEncoder::recovers);
         (if recovers { wire::CAP_RECOVER } else { 0 })
             | wire::CAP_QUALITY
             | if self.remotes { wire::CAP_REMOTE } else { 0 }
@@ -1455,22 +1552,87 @@ impl ShareHost {
 
     fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
         let now = Instant::now();
-        self.pixels = frame.width * frame.height;
+        let (width, height) = scale::fitted(frame.width, frame.height);
+        self.low_pixels = width * height;
         self.settle(now);
         let number = self.frame.wrapping_add(1);
-        if !self.send_stream(Which::Main, frame, aspect, number, now)? {
+        // A main stream nobody follows costs nothing.
+        let main = self.followed(Which::Main);
+        if main && !self.send_stream(Which::Main, frame, aspect, number, now)? {
             return Ok(());
         }
-        self.frame = number;
-        self.figures.pictures += 1;
-        self.totals.pictures += 1;
-        self.stream.0 += 1;
         // The lighter stream gets every picture too (a viewer on a poor link
         // keeps its rate; what drops is the bit rate), from the same source.
-        if self.viewers.iter().any(|v| v.stream == Which::Low) {
-            self.send_stream(Which::Low, frame, aspect, number, now)?;
+        let low = self.followed(Which::Low) && self.send_stream(Which::Low, frame, aspect, number, now)?;
+        if main || low {
+            self.frame = number;
+            self.figures.pictures += 1;
+            self.totals.pictures += 1;
+            self.stream.0 += 1;
         }
         Ok(())
+    }
+
+    /// Encodes `frame` as picture `number` of stream `which`, as its viewers
+    /// need it; `None` when there is no encoder for it.
+    fn encode(&mut self, which: Which, frame: &Frame, number: u32, now: Instant) -> Result<Option<Encoded>> {
+        let index = which.index();
+        let low = which == Which::Low;
+        let hevc = !low && !super::keys_only() && self.main_takes_hevc(now);
+        let scale = self.streams[index].rate.scale(now);
+        let scale = if low {
+            // Lighter than the main stream, whatever that is.
+            let spares = |v: &Viewer| v.link || v.pref == Preference::Saver;
+            let tight = self.viewers.iter().any(|v| v.stream == which && spares(v));
+            scale.min(if tight { LOW_SCALE } else { LOW_SCALE_GOOD_LINKS })
+        } else {
+            scale
+        };
+        let begun = Instant::now();
+        let frame = if low && scale::fit(frame, &mut self.scaled) {
+            &self.scaled
+        } else {
+            frame
+        };
+        // Next to a main stream it is encoded on the CPU; alone it may have the
+        // graphics card.
+        let second = low && self.followed(Which::Main);
+        let stream = &mut self.streams[index];
+        stream.encoder = HostEncoder::for_stream(stream.encoder.take(), frame, scale, second, hevc)?;
+        let Some(encoder) = &mut stream.encoder else {
+            return Ok(None);
+        };
+        // After an exact RGB picture the viewers' decoder must start over.
+        let request = if stream.key || (!low && self.exact_idr) {
+            Request::Key
+        } else if stream.recover {
+            Request::Recover
+        } else {
+            Request::Next
+        };
+        let output = encoder.encode_with(frame, request, number)?;
+        // (Scaling included: it is part of what the lighter stream costs.)
+        let took = begun.elapsed();
+        stream.encode.add(took);
+        stream.note_encode_time(took);
+        if !low || !self.followed(Which::Main) {
+            self.figures.encode.add(took);
+            self.totals.encode_us += u64::try_from(took.as_micros()).unwrap_or(0);
+            self.totals.encodes += 1;
+        }
+        if hevc && !output.bitstream.is_empty() {
+            self.hevc_tries = match output.codec {
+                Codec::Hevc => 0,
+                Codec::H264 => self.hevc_tries.saturating_add(1),
+            };
+        }
+        Ok(Some(output))
+    }
+
+    /// Whether every viewer of the main stream decodes HEVC.
+    fn main_takes_hevc(&self, now: Instant) -> bool {
+        let main = self.viewers.iter().filter(|v| v.stream == Which::Main);
+        profile::takes_hevc(main.map(|v| v.hevc(now)))
     }
 
     /// Encodes `frame` as picture `number` of stream `which` and sends it to
@@ -1488,42 +1650,23 @@ impl ShareHost {
         if !low && self.send_exact(frame, aspect, number, now) {
             return Ok(true);
         }
-        let scale = if low {
-            // Lighter than the main stream, whatever that is.
-            let own = self.streams[index].rate.scale(now);
-            own.min(LOW_SCALE)
-        } else {
-            self.streams[index].rate.scale(now)
-        };
-        let stream = &mut self.streams[index];
-        stream.encoder = VideoEncoder::for_stream(stream.encoder.take(), frame, scale, low, false)?;
-        let Some(encoder) = &mut stream.encoder else {
+        let Some(output) = self.encode(which, frame, number, now)? else {
             return Ok(false);
         };
-        // After an exact RGB picture the viewers' decoder must start over.
-        let request = if stream.key || (!low && self.exact_idr) {
-            Request::Key
-        } else if stream.recover {
-            Request::Recover
-        } else {
-            Request::Next
-        };
-        let begun = Instant::now();
-        let output = encoder.encode_with(frame, request, number)?;
-        let took = begun.elapsed();
-        stream.encode.add(took);
-        stream.note_encode_time(took);
-        if !low {
-            self.figures.encode.add(took);
-            self.totals.encode_us += u64::try_from(took.as_micros()).unwrap_or(0);
-            self.totals.encodes += 1;
-        }
         if output.bitstream.is_empty() {
             return Ok(false);
         }
+        let stream = &mut self.streams[index];
         stream.recover = false;
-        // H.264 crops to even dimensions for its chroma planes.
-        let picture = picture_of(frame, aspect, !1);
+        stream.codec = output.codec;
+        // Both codecs crop to even dimensions for their chroma planes.
+        let mut picture = picture_of(frame, aspect, !1);
+        if low {
+            // Its own size, in the shape of the original.
+            let (width, height) = scale::fitted(frame.width, frame.height);
+            picture.width = u16::try_from(width).unwrap_or(u16::MAX);
+            picture.height = u16::try_from(height).unwrap_or(u16::MAX);
+        }
         let size = output.bitstream.len();
         self.figures.biggest = self.figures.biggest.max(size);
         if output.key {
@@ -1570,7 +1713,12 @@ impl ShareHost {
             key: output.key,
             recovery: output.recovery,
             half: false,
-            exact: false,
+            coding: match output.codec {
+                Codec::H264 => Coding::H264,
+                Codec::Hevc => Coding::Hevc {
+                    marked: output.marked,
+                },
+            },
         };
         let datagrams = wire::fragments(number, kind, picture, wire::wall_ms(), &output.bitstream, parity);
         for datagram in &datagrams {
@@ -1625,6 +1773,7 @@ impl ShareHost {
         stream.recover = false;
         stream.last_key = Some(now);
         self.exact_idr = true;
+        self.last_exact = Some(now);
         for viewer in self.viewers.iter_mut().filter(|v| v.stream == Which::Main) {
             viewer.keyed.get_or_insert(now);
         }
@@ -1695,20 +1844,89 @@ impl ShareHost {
             return false;
         }
         self.low_fits()
+            || self
+                .low_over
+                .is_some_and(|since| now.duration_since(since) < LOW_OVER)
     }
 
     /// Whether the PC has time for the lighter stream next to the main one: by
     /// what it takes once that is known, else whether it is worth a try.
     fn low_fits(&self) -> bool {
+        // The main stream only runs while somebody follows it: not when the
+        // one viewer there is moves away. The lighter one then takes its place
+        // and its choice of encoders, with smaller pictures.
+        if self.viewers.len() == 1 || !self.followed(Which::Main) {
+            return true;
+        }
         let main = self.streams[0].encode_ms();
         match self.streams[1].measured_ms() {
             Some(low) => profile::affordable(main, low, FRAME_MS),
-            None => profile::worth_trying(main, profile::guess_encode_ms(self.pixels), FRAME_MS),
+            None => profile::worth_trying(main, profile::guess_encode_ms(self.low_pixels), FRAME_MS),
+        }
+    }
+
+    /// Puts viewers on the lighter stream for the reasons that last (see
+    /// [`profile::standing`]) and back when they are over. Returns each
+    /// viewer's reason.
+    fn settle_standing(&mut self, allowed: bool, now: Instant) -> Vec<Option<Why>> {
+        let needs: Vec<Needs> = self
+            .viewers
+            .iter()
+            .map(|v| Needs {
+                stream: v.stream,
+                can_split: v.caps & wire::CAP_PROFILES != 0,
+                wants_main: v.pref == Preference::Max,
+                wants_low: v.pref == Preference::Saver,
+                link: v.link,
+                slow: v.slow(now),
+                hevc: v.hevc(now),
+            })
+            .collect();
+        let means = Means {
+            low: allowed,
+            hevc: self.hevc_tries < HEVC_TRY,
+            exact: self
+                .last_exact
+                .is_some_and(|t| now.duration_since(t) < EXACT_LATELY),
+        };
+        let standing = profile::standing(&needs, means);
+        for (index, &why) in standing.iter().enumerate() {
+            let viewer = &self.viewers[index];
+            let (player, stream) = (viewer.player, viewer.stream);
+            let free = viewer.pref == Preference::Auto && !viewer.link;
+            match (stream, why) {
+                (Which::Main, Some(_)) => self.move_viewer(player, Which::Low, why, now),
+                (Which::Low, None) if free => self.move_viewer(player, Which::Main, None, now),
+                _ => {}
+            }
+        }
+        standing
+    }
+
+    /// Notes which viewers of the lighter stream need it for their connection
+    /// (it then has fewer bits), and says why each one is there.
+    fn settle_reasons(&mut self, standing: &[Option<Why>], now: Instant) {
+        for (viewer, standing) in self.viewers.iter_mut().zip(standing) {
+            if viewer.stream == Which::Main || viewer.pref != Preference::Auto {
+                viewer.link = false;
+                viewer.why = None;
+                continue;
+            }
+            if viewer.health.struggling(now) {
+                viewer.link = true;
+            } else if standing.is_some() && viewer.health.calm_for(now) >= profile::CALM_BEFORE_RETURN {
+                viewer.link = false;
+            }
+            viewer.why = if viewer.link { Some(Why::Link) } else { *standing };
         }
     }
 
     /// Reassigns viewers to streams (a few times a second at most).
     fn balance(&mut self, now: Instant) {
+        // One of its viewers stopped taking the HEVC it gets: at once.
+        if self.streams[0].codec == Codec::Hevc && self.followed(Which::Main) && !self.main_takes_hevc(now) {
+            self.last_balance = None;
+        }
         if self
             .last_balance
             .is_some_and(|t| now.duration_since(t) < BALANCE_EVERY)
@@ -1719,6 +1937,14 @@ impl ShareHost {
         // A lighter stream the PC cannot keep up with is dropped.
         let low_in_use = self.viewers.iter().any(|v| v.stream == Which::Low);
         if low_in_use && self.streams[1].encoder.is_some() && !self.low_fits() {
+            self.low_over.get_or_insert(now);
+        } else {
+            self.low_over = None;
+        }
+        if self
+            .low_over
+            .is_some_and(|since| now.duration_since(since) >= LOW_OVER)
+        {
             tracing::warn!(
                 main_ms = self.streams[0].encode_ms(),
                 low_ms = self.streams[1].encode_ms(),
@@ -1727,6 +1953,7 @@ impl ShareHost {
             // Each try that fails makes the next one wait twice as long.
             self.low_banned = Some(now + LOW_BAN * (1 << self.low_bans.min(3)));
             self.low_bans += 1;
+            self.low_over = None;
             let players: Vec<u8> = self
                 .viewers
                 .iter()
@@ -1734,7 +1961,7 @@ impl ShareHost {
                 .map(|v| v.player)
                 .collect();
             for player in players {
-                self.move_viewer(player, Which::Main, now);
+                self.move_viewer(player, Which::Main, None, now);
             }
         }
         let allowed = self.low_allowed(now);
@@ -1749,16 +1976,18 @@ impl ShareHost {
             })
             .collect();
         for (player, to) in wanted {
-            self.move_viewer(player, to, now);
+            self.move_viewer(player, to, None, now);
         }
+        let standing = self.settle_standing(allowed, now);
         let candidates: Vec<Candidate> = self
             .viewers
             .iter_mut()
-            .map(|v| Candidate {
+            .zip(&standing)
+            .map(|(v, standing)| Candidate {
                 player: v.player,
                 stream: v.stream,
                 can_split: v.caps & wire::CAP_PROFILES != 0,
-                pinned: v.pref != Preference::Auto,
+                pinned: v.pref != Preference::Auto || standing.is_some(),
                 struggling: v.health.struggling(now),
                 calm_for: v.health.calm_for(now),
                 on_stream_for: now.duration_since(v.since),
@@ -1766,10 +1995,11 @@ impl ShareHost {
             })
             .collect();
         match profile::decide(&candidates, allowed) {
-            Some(Move::ToLow(player)) => self.move_viewer(player, Which::Low, now),
-            Some(Move::ToMain(player)) => self.move_viewer(player, Which::Main, now),
+            Some(Move::ToLow(player)) => self.move_viewer(player, Which::Low, Some(Why::Link), now),
+            Some(Move::ToMain(player)) => self.move_viewer(player, Which::Main, None, now),
             None => {}
         }
+        self.settle_reasons(&standing, now);
         self.tell_all(false);
         // A lighter stream nobody follows is not worth an encoder.
         if self.viewers.iter().any(|v| v.stream == Which::Low) {
@@ -1784,8 +2014,9 @@ impl ShareHost {
         }
     }
 
-    /// Moves a viewer to stream `to`; the stream starts from a key picture.
-    fn move_viewer(&mut self, player: u8, to: Which, now: Instant) {
+    /// Moves a viewer to stream `to`, for the reason `why` (its own choice, or
+    /// back: none); the stream starts from a key picture.
+    fn move_viewer(&mut self, player: u8, to: Which, why: Option<Why>, now: Instant) {
         let Some(viewer) = self.viewers.iter_mut().find(|v| v.player == player) else {
             return;
         };
@@ -1793,6 +2024,8 @@ impl ShareHost {
             return;
         }
         match to {
+            // Not its connection: nothing to hold against it.
+            Which::Low if why != Some(Why::Link) => {}
             Which::Low => {
                 // Struggling again soon after coming back: stay longer.
                 viewer.strikes = if viewer
@@ -1810,10 +2043,13 @@ impl ShareHost {
             player,
             name = %viewer.name,
             ?to,
+            ?why,
             strikes = viewer.strikes,
             "a viewer follows another stream"
         );
         viewer.stream = to;
+        viewer.why = why;
+        viewer.link = why == Some(Why::Link);
         viewer.since = now;
         viewer.keyed = None;
         viewer.health.restart(now);
@@ -2031,8 +2267,15 @@ impl ShareHost {
     /// What the advanced panel shows about the shared screen.
     pub(crate) fn insight(&self) -> Insight {
         let mut hosting = self.totals.clone();
-        hosting.encoder = self.streams[0].encoder.as_ref().map(|e| e.label().to_owned());
-        hosting.scale = self.streams[0].rate.current();
+        let stream = &self.streams[usize::from(!self.followed(Which::Main) && self.followed(Which::Low))];
+        hosting.encoder = stream.encoder.as_ref().map(|encoder| {
+            let codec = match stream.codec {
+                Codec::H264 => "H.264",
+                Codec::Hevc => "HEVC",
+            };
+            format!("{codec}, {}", encoder.label())
+        });
+        hosting.scale = stream.rate.current();
         let mut viewers: Vec<&Viewer> = self.viewers.iter().collect();
         viewers.sort_by_key(|v| v.player);
         Insight {
