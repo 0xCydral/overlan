@@ -291,7 +291,23 @@ fn read(path: &Path, reader: &Reader) -> Option<Kind> {
             })
             .unwrap_or(0)
     };
-    if let Some((_, _, game)) = programs().find(|(_, _, f)| low(f.title_id) < UPDATE_BIT) {
+    // An update's program often carries the game's own title id, so only its
+    // meta NCA tells the two apart. A file with the game and its update has
+    // the game's meta NCA as well, and is a game.
+    let metas = || {
+        ncas.iter()
+            .filter(|(_, header, _)| header[0x205] == META)
+            .map(|(_, _, fields)| fields.title_id)
+    };
+    let update_meta = metas()
+        .find(|&id| low(id) == UPDATE_BIT)
+        .filter(|_| !metas().any(|id| low(id) < UPDATE_BIT));
+    let update = programs()
+        .map(|(_, _, fields)| fields.title_id)
+        .find(|&id| low(id) & UPDATE_BIT != 0);
+    if update_meta.is_none()
+        && let Some((_, _, game)) = programs().find(|(_, _, f)| low(f.title_id) < UPDATE_BIT)
+    {
         let id = base_of(game.title_id);
         let version = version_of(id);
         let version_name = icon::display_version(&mut file, &entries, &reader.keys, &reader.titles);
@@ -301,14 +317,13 @@ fn read(path: &Path, reader: &Reader) -> Option<Kind> {
             version_name,
         });
     }
-    if let Some((_, _, update)) = programs().find(|(_, _, f)| low(f.title_id) & UPDATE_BIT != 0) {
-        let id = update.title_id;
+    if let Some(id) = update_meta.or(update) {
         let generation = ncas
             .iter()
-            .filter(|(_, _, f)| f.title_id == id)
+            .filter(|(_, _, f)| base_of(f.title_id) == base_of(id))
             .map(|(_, _, f)| f.generation)
             .max()
-            .unwrap_or(update.generation);
+            .unwrap_or_default();
         let version = version_of(id);
         let version_name = icon::display_version(&mut file, &entries, &reader.keys, &reader.titles);
         return Some(Kind::Update {
@@ -649,6 +664,32 @@ mod tests {
                 generation: 0x11
             })
         );
+        // Super Smash Bros. Ultimate's: the program has the game's own id.
+        let update = dir.join("update-with-the-games-id.nsp");
+        nsp(
+            &update,
+            &[("p.nca", PROGRAM, GAME, 7), ("m.nca", META, GAME | 0x800, 7)],
+        )?;
+        assert_eq!(
+            read(&update, &reader),
+            Some(Kind::Update {
+                base: GAME,
+                version: 0,
+                version_name: None,
+                generation: 7
+            })
+        );
+        let both = dir.join("game-with-its-update.nsp");
+        nsp(
+            &both,
+            &[
+                ("up.nca", PROGRAM, GAME, 7),
+                ("um.nca", META, GAME | 0x800, 7),
+                ("gp.nca", PROGRAM, GAME, 2),
+                ("gm.nca", META, GAME, 2),
+            ],
+        )?;
+        assert!(matches!(read(&both, &reader), Some(Kind::Game { id: GAME, .. })));
         let dlc = dir.join("dlc.nsp");
         nsp(
             &dlc,
