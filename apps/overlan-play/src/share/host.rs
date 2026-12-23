@@ -80,6 +80,9 @@ const BALANCE_EVERY: Duration = Duration::from_millis(500);
 /// After the PC proved unable to encode two streams, the lighter one is not
 /// tried again for this long.
 const LOW_BAN: Duration = Duration::from_secs(60);
+/// Two streams may cost more than the PC has time for this long: one picture
+/// held up by something else is not a PC that cannot.
+const LOW_OVER: Duration = Duration::from_secs(1);
 /// Data fragments per parity fragment in the key picture a viewer that just
 /// moved to a stream starts on (at most).
 const MOVE_PARITY_GROUP: usize = 3;
@@ -97,6 +100,7 @@ const EXACT_COOLDOWN: u32 = 30;
 const EXACT_COOLDOWN_MAX: u32 = 240;
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent facts
 struct Viewer {
     /// Where their UDP packets come from (the room tells; they may first
     /// show up from elsewhere, see [`ShareHost::receive`]).
@@ -208,6 +212,8 @@ pub(crate) struct ShareHost {
     /// viewer; it is not started again before `low_banned`.
     low_empty: Option<Instant>,
     low_banned: Option<Instant>,
+    /// Since when both streams together cost too much.
+    low_over: Option<Instant>,
     /// Times it was tried and the PC could not keep up.
     low_bans: u32,
     /// The last time viewers were reassigned to streams.
@@ -446,6 +452,7 @@ impl ShareHost {
             streams: [Stream::new(quality), Stream::new(Quality::Auto)],
             low_empty: None,
             low_banned: None,
+            low_over: None,
             low_bans: 0,
             last_balance: None,
             remotes: false,
@@ -1587,8 +1594,11 @@ impl ShareHost {
         } else {
             frame
         };
+        // Next to a main stream it is encoded on the CPU; alone it may have the
+        // graphics card.
+        let second = low && self.followed(Which::Main);
         let stream = &mut self.streams[index];
-        stream.encoder = HostEncoder::for_stream(stream.encoder.take(), frame, scale, low, hevc)?;
+        stream.encoder = HostEncoder::for_stream(stream.encoder.take(), frame, scale, second, hevc)?;
         let Some(encoder) = &mut stream.encoder else {
             return Ok(None);
         };
@@ -1834,18 +1844,21 @@ impl ShareHost {
             return false;
         }
         self.low_fits()
+            || self
+                .low_over
+                .is_some_and(|since| now.duration_since(since) < LOW_OVER)
     }
 
     /// Whether the PC has time for the lighter stream next to the main one: by
     /// what it takes once that is known, else whether it is worth a try.
     fn low_fits(&self) -> bool {
         // The main stream only runs while somebody follows it: not when the
-        // one viewer there is moves away.
-        let main = if self.viewers.len() > 1 && self.followed(Which::Main) {
-            self.streams[0].encode_ms()
-        } else {
-            0.0
-        };
+        // one viewer there is moves away. The lighter one then takes its place
+        // and its choice of encoders, with smaller pictures.
+        if self.viewers.len() == 1 || !self.followed(Which::Main) {
+            return true;
+        }
+        let main = self.streams[0].encode_ms();
         match self.streams[1].measured_ms() {
             Some(low) => profile::affordable(main, low, FRAME_MS),
             None => profile::worth_trying(main, profile::guess_encode_ms(self.low_pixels), FRAME_MS),
@@ -1924,6 +1937,14 @@ impl ShareHost {
         // A lighter stream the PC cannot keep up with is dropped.
         let low_in_use = self.viewers.iter().any(|v| v.stream == Which::Low);
         if low_in_use && self.streams[1].encoder.is_some() && !self.low_fits() {
+            self.low_over.get_or_insert(now);
+        } else {
+            self.low_over = None;
+        }
+        if self
+            .low_over
+            .is_some_and(|since| now.duration_since(since) >= LOW_OVER)
+        {
             tracing::warn!(
                 main_ms = self.streams[0].encode_ms(),
                 low_ms = self.streams[1].encode_ms(),
@@ -1932,6 +1953,7 @@ impl ShareHost {
             // Each try that fails makes the next one wait twice as long.
             self.low_banned = Some(now + LOW_BAN * (1 << self.low_bans.min(3)));
             self.low_bans += 1;
+            self.low_over = None;
             let players: Vec<u8> = self
                 .viewers
                 .iter()

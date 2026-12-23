@@ -178,6 +178,7 @@ pub(crate) enum Why {
 
 /// What [`standing`] needs to know about a viewer.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent facts
 pub(crate) struct Needs {
     pub(crate) stream: Which,
     /// The viewer can follow the lighter stream.
@@ -356,7 +357,11 @@ mod tests {
         exact: false,
     };
 
+    /// What is the case, the viewers, what the host can do and each reason.
+    type Case<'a> = (&'a str, &'a [Needs], Means, &'a [Option<Why>]);
+
     #[test]
+    #[allow(clippy::too_many_lines)] // one table
     fn who_belongs_on_the_lighter_stream_and_why() {
         let slow = Needs { slow: true, ..OLD };
         let stuck = Needs {
@@ -391,7 +396,7 @@ mod tests {
         let exact = Means { exact: true, ..ALL };
         let (pc, codec) = (Some(Why::SlowPc), Some(Why::NoHevc));
         #[rustfmt::skip]
-        let table: &[(&str, &[Needs], Means, &[Option<Why>])] = &[
+        let table: &[Case<'_>] = &[
             ("all take HEVC", &[FINE, FINE], ALL, &[None, None]),
             ("one does not", &[FINE, FINE, OLD], ALL, &[None, None, codec]),
             ("two do not", &[FINE, OLD, OLD], ALL, &[None, codec, codec]),
@@ -401,20 +406,65 @@ mod tests {
             ("the last with HEVC left", &[moved], ALL, &[None]),
             ("a slow PC", &[FINE, slow], ALL, &[None, pc]),
             ("a slow PC alone", &[slow], ALL, &[pc]),
-            ("slow, and no HEVC on the host", &[FINE, slow], no_hevc, &[None, pc]),
-            ("slow, but it chose the best", &[FINE, Needs { slow: true, ..max }], ALL, &[None, None]),
-            ("slow, but an old version", &[FINE, Needs { slow: true, ..stuck }], ALL, &[None, None]),
+            (
+                "slow, and no HEVC on the host",
+                &[FINE, slow],
+                no_hevc,
+                &[None, pc],
+            ),
+            (
+                "slow, but it chose the best",
+                &[FINE, Needs { slow: true, ..max }],
+                ALL,
+                &[None, None],
+            ),
+            (
+                "slow, but an old version",
+                &[FINE, Needs { slow: true, ..stuck }],
+                ALL,
+                &[None, None],
+            ),
             ("no HEVC on the host", &[FINE, OLD], no_hevc, &[None, None]),
-            ("no lighter stream", &[FINE, OLD, slow], no_low, &[None, None, None]),
+            (
+                "no lighter stream",
+                &[FINE, OLD, slow],
+                no_low,
+                &[None, None, None],
+            ),
             ("one that chose the best", &[FINE, max], ALL, &[None, None]),
-            ("moving one would not do", &[FINE, max, OLD], ALL, &[None, None, None]),
-            ("nor with a version that stays", &[FINE, stuck, moved], ALL, &[None, None, None]),
+            (
+                "moving one would not do",
+                &[FINE, max, OLD],
+                ALL,
+                &[None, None, None],
+            ),
+            (
+                "nor with a version that stays",
+                &[FINE, stuck, moved],
+                ALL,
+                &[None, None, None],
+            ),
             ("a chosen lighter stream", &[FINE, saver], ALL, &[None, None]),
-            ("a full link is not in the way", &[FINE, OLD, tight], ALL, &[None, codec, None]),
-            ("nor does it make HEVC worth it", &[OLD, tight], ALL, &[None, None]),
+            (
+                "a full link is not in the way",
+                &[FINE, OLD, tight],
+                ALL,
+                &[None, codec, None],
+            ),
+            (
+                "nor does it make HEVC worth it",
+                &[OLD, tight],
+                ALL,
+                &[None, None],
+            ),
             ("nobody known without it", &[FINE, unheard], ALL, &[None, None]),
             ("exact pictures are better", &[FINE, OLD], exact, &[None, None]),
-            ("but nobody goes back for them", &[FINE, moved], exact, &[None, codec]),
+            (
+                "but nobody goes back for them",
+                &[FINE, moved],
+                exact,
+                &[None, codec],
+            ),
         ];
         for (what, viewers, means, want) in table {
             assert_eq!(standing(viewers, *means), *want, "{what}");

@@ -33,7 +33,7 @@ use crate::settings::Settings;
 use crate::share::preference::{Preference, State};
 use crate::share::quality::Quality;
 use crate::share::stream::Which;
-use crate::share::{QualityView, ViewerQuality};
+use crate::share::{QualityView, ViewerQuality, Why};
 use winit::keyboard::KeyCode;
 
 /// Window sizes (and scale factors): the smallest window, a small one, the
@@ -169,6 +169,14 @@ fn scenes() -> Vec<Scene> {
     let mut watch_saver = watch_menu.clone();
     watch_saver.settings.watch_quality = Preference::Saver;
     watch_saver.quality = viewer_note(&view(Preference::Saver, Which::Low, false));
+    let mut watch_slow = watch_menu.clone();
+    watch_slow.settings.watch_quality = Preference::Auto;
+    let mut slow = view(Preference::Auto, Which::Low, false);
+    slow.state = slow.state.map(|state| State {
+        why: Some(Why::SlowPc),
+        ..state
+    });
+    watch_slow.quality = viewer_note(&slow);
     let mut watch_old = watch_menu.clone();
     watch_old.quality = viewer_note(&QualityView {
         supported: Some(false),

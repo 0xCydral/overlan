@@ -153,7 +153,11 @@ mod tests {
     #[test]
     fn a_pc_that_takes_too_long_is_slow_within_seconds() {
         let mut pc = pc();
-        assert!(pc.run(MINUTE, 9, true).is_empty(), "9 ms fit in a picture's time");
+        assert_eq!(
+            pc.run(MINUTE, 9, true),
+            [] as [Duration; 0],
+            "9 ms fit in a picture's time"
+        );
         let changes = pc.run(MINUTE, 14, true);
         assert!(
             changes.len() == 1 && changes[0] < Duration::from_secs(5),
@@ -165,7 +169,7 @@ mod tests {
     #[test]
     fn a_late_link_or_a_still_screen_is_not_a_slow_pc() {
         let mut pc = pc();
-        assert!(pc.run(MINUTE, 14, false).is_empty());
+        assert_eq!(pc.run(MINUTE, 14, false), [] as [Duration; 0]);
         assert!(!pc.pace.behind(false));
         // One picture a second.
         for _ in 0..60 {
@@ -181,16 +185,16 @@ mod tests {
         let mut pc = pc();
         pc.pace.behind(true);
         // Neither quick nor slow: it stays.
-        assert!(pc.run(MINUTE * 5, 8, true).is_empty());
+        assert_eq!(pc.run(MINUTE * 5, 8, true), [] as [Duration; 0]);
         for minutes in [1, 2, 4, 8, 8] {
             // A slow spell in the middle starts the count again.
-            assert!(pc.run(MINUTE / 2, 2, true).is_empty());
+            assert_eq!(pc.run(MINUTE / 2, 2, true), [] as [Duration; 0]);
             pc.run(Duration::from_secs(3), 7, true);
             let changes = pc.run(MINUTE * 10, 2, true);
             assert_eq!(changes.len(), 1);
             let late = changes[0].saturating_sub(MINUTE * minutes);
             assert!(
-                changes[0] >= MINUTE * minutes - WINDOW && late < WINDOW * 3,
+                changes[0] + WINDOW >= MINUTE * minutes && late < WINDOW * 3,
                 "{changes:?}"
             );
             assert!(!pc.pace.slow());

@@ -163,6 +163,7 @@ fn three_to_two(from: &[u32], width: usize, out: &mut [u32]) {
 /// Three pixels in one by `weights`, which add up to 256.
 #[inline(always)]
 #[allow(clippy::inline_always)] // vector code needs the weights in sight
+#[allow(clippy::many_single_char_names)] // three pixels, three weights
 fn mix([x, y, z]: [u32; 3], [a, b, c]: [u32; 3]) -> u32 {
     let green = |pixel: u32| (pixel & GREEN) >> 8;
     let red_blue = (x & RED_BLUE) * a + (y & RED_BLUE) * b + (z & RED_BLUE) * c + 0x0080_0080;
@@ -174,6 +175,7 @@ fn mix([x, y, z]: [u32; 3], [a, b, c]: [u32; 3]) -> u32 {
 mod tests {
     use super::*;
 
+    #[allow(clippy::field_reassign_with_default)] // elsewhere it has more fields
     fn frame(width: u32, height: u32, pixel: impl Fn(u32, u32) -> u32) -> Frame {
         let mut frame = Frame::default();
         frame.width = width;
@@ -261,7 +263,7 @@ mod tests {
             })
             .collect();
         times.sort_by(f64::total_cmp);
-        println!(
+        eprintln!(
             "1080p to 720p: median {:.2} ms, worst {:.2} ms",
             times[100], times[199]
         );

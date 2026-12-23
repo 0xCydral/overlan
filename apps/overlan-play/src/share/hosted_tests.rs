@@ -11,7 +11,7 @@ use anyhow::Result;
 use overlan_lobby::{CAP_REJOIN, Joiner, Mode, NO_GAME, Room, Table};
 
 use super::quality::Quality;
-use super::wire::{self, Packet};
+use super::wire::Packet;
 use super::{ShareHost, ShareViewer};
 use crate::libretro::host::{self, Frame};
 use crate::pad::Pad;
@@ -330,7 +330,7 @@ fn a_screen_played_elsewhere_takes_its_buttons_from_its_one_viewer() -> Result<(
 }
 
 /// The automatic scale after one viewer reported (loss, queue) `bad` for a
-/// while and another nothing, on a picture too big for a lighter stream.
+/// while and another nothing, when neither can follow a lighter stream.
 fn scale_with_one_full_link(bad: (u16, u16)) -> Result<f64> {
     let room = room(2)?;
     let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
@@ -355,7 +355,7 @@ fn scale_with_one_full_link(bad: (u16, u16)) -> Result<f64> {
         pixels: vec![0; 1920 * 1080],
     };
     host.send_media(Some((&frame, 0.0)), 48000.0, &[])?;
-    let caps = wire::CAP_PROFILES;
+    let caps = 0;
     for (socket, _) in &guests {
         socket.send(&Packet::Hello { caps }.encode())?;
     }
