@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*", "tools/*"]
 exclude = ["crates/overlan-compat/v0.13.0", "crates/overlan-compat/v0.14.0", "third_party/ggrs"]
 
 [workspace.package]
-version = "0.23.0"
+version = "0.23.1"
 edition = "2024"
 rust-version = "1.93"
 authors = ["Jean Christopher"]
