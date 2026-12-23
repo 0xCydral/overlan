@@ -11,6 +11,10 @@ pub(crate) mod decoder;
 pub(crate) mod encoder;
 mod exact;
 pub(crate) mod external;
+#[cfg(test)]
+mod fake_hevc;
+#[cfg(test)]
+mod hevc_tests;
 mod host;
 #[cfg(test)]
 mod hosted_tests;
@@ -22,14 +26,22 @@ mod profile;
 pub(crate) mod quality;
 mod relay;
 mod repair;
+mod scale;
+mod slow;
 mod stats;
 pub(crate) mod stream;
 pub(crate) mod video;
 mod viewer;
 pub(crate) mod wire;
 
+/// The host's encoder; tests can pretend it makes HEVC.
+#[cfg(not(test))]
+use self::encoder::VideoEncoder as HostEncoder;
+#[cfg(test)]
+use self::fake_hevc::Encoder as HostEncoder;
 pub(crate) use self::host::{ShareHost, ViewerQuality};
-pub(crate) use self::viewer::{QualityView, ShareViewer};
+pub(crate) use self::profile::Why;
+pub(crate) use self::viewer::{QualityView, ShareViewer, light_stream};
 
 /// Socket buffers for the shared screen: a key frame is dozens of
 /// datagrams sent at once, more than the system's default buffers hold

@@ -18,13 +18,16 @@ use overlan_lobby::{FrameRate, Heard, Listener, Member, NO_PORT, Notice};
 
 use super::adpcm;
 use super::decoder::{Surface, ViewerDecoder};
+use super::encoder::Codec;
 use super::exact;
 use super::opus;
 use super::preference::{Preference, State};
+use super::profile::Why;
 use super::repair::{Counts, Repair};
+use super::slow::Pace;
 use super::stats::{self, Spread, Timing};
 use super::stream::Which;
-use super::wire::{self, Binding, Packet};
+use super::wire::{self, Binding, Coding, Packet};
 use crate::i18n::{Key, t, tf, tn};
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{GameGeometry, SystemAvInfo, SystemTiming};
@@ -71,6 +74,24 @@ const CATCH_UP_EVERY: Duration = Duration::from_secs(5);
 /// UDP.
 const MARK_COPIES: u8 = 3;
 const MARK_GAP: Duration = Duration::from_millis(80);
+/// Whether the PC keeps up is told as many times when it changes, and again
+/// this often while it does not.
+const SLOW_EVERY: Duration = Duration::from_secs(1);
+/// Two HEVC pictures this close that fail for no lost picture: the decoder
+/// does not do.
+const HEVC_ERRORS_WITHIN: Duration = Duration::from_secs(5);
+/// HEVC pictures that take longer than this on average, over this many, are
+/// no gain.
+const HEVC_SLOW: Duration = Duration::from_millis(10);
+const HEVC_PICTURES: u32 = 60;
+/// HEVC still comes after it was taken back: the host is told again this often.
+const HELLO_AGAIN: Duration = Duration::from_millis(100);
+/// Pictures queuing up this much (ms) on the way are late for no fault of
+/// this PC.
+const LATE_MS: u16 = 40;
+/// After decoding for this long the packets waiting say how long this PC
+/// took, not the way.
+const OWN_DELAY: Duration = Duration::from_millis(8);
 /// A request to go on from a long-term reference is asked for this many
 /// times before a key frame is asked for instead.
 const RECOVER_TRIES: u32 = 1;
@@ -131,6 +152,9 @@ struct Inbox {
     want: (Preference, u8),
     /// How its Wii remote is held.
     remote: Remote,
+    /// What this viewer announces it can do (see [`wire::CAP_OPUS`]); `None`
+    /// until the decoders are up, which decides about HEVC.
+    caps: Option<u8>,
     /// Notices about the quality, for the window to show.
     notes: Vec<String>,
 }
@@ -189,12 +213,22 @@ impl QualityView {
             return t(Key::QualityHostOldShort).to_owned();
         }
         let stream = match self.state.map(|s| s.stream) {
-            Some(Which::Low) => t(Key::StreamLight),
+            Some(Which::Low) => light_stream(self.state.and_then(|s| s.why)),
             Some(Which::Main) => t(Key::StreamMain),
             None => t(Key::StreamWaiting),
         };
         format!("{} \u{b7} {stream}", self.pref.label())
     }
+}
+
+/// The lighter stream, and why the host chose it, in a few words.
+pub(crate) fn light_stream(why: Option<Why>) -> &'static str {
+    t(match why {
+        None => Key::StreamLight,
+        Some(Why::Link) => Key::StreamLightLink,
+        Some(Why::SlowPc) => Key::StreamLightSlowPc,
+        Some(Why::NoHevc) => Key::StreamLightNoHevc,
+    })
 }
 
 /// Watching a shared game.
@@ -211,7 +245,7 @@ pub(crate) struct ShareViewer {
     /// The buttons sent last.
     sent_buttons: u16,
     joining_buttons: u16,
-    /// What this viewer announces it can do (see [`wire::CAP_OPUS`]).
+    /// What this viewer can do whatever its graphics card does.
     caps: u8,
     rate: u32,
     status: Status,
@@ -595,8 +629,15 @@ impl ShareViewer {
             .last_hello
             .is_none_or(|t| now.duration_since(t) >= HELLO_EVERY)
         {
-            self.last_hello = Some(now);
-            self.send(&Packet::Hello { caps: self.caps });
+            // Not before the decoders are up: the host would settle on H.264
+            // for everybody, or a lighter stream, for a moment. A graphics
+            // driver that hangs is not waited for.
+            let known = lock(&self.inbox).caps;
+            let late = now.duration_since(self.started) >= HELLO_EVERY;
+            if let Some(caps) = known.or(late.then_some(self.caps)) {
+                self.last_hello = Some(now);
+                self.send(&Packet::Hello { caps });
+            }
         }
         self.watch_seat(now);
         self.follow_reconnect(now);
@@ -892,12 +933,25 @@ struct Receiver {
     last_key_request: Option<Instant>,
     /// The decoder failed: a key frame is needed.
     broken: bool,
-    /// Exact pictures are independent, never references for an H.264 delta.
-    need_h264_key: bool,
+    /// Whose references are good: the codec of the pictures decoded since the
+    /// last key one (`None`: a key picture is needed first; exact pictures
+    /// are independent, never references).
+    chain: Option<Codec>,
     /// What the host said it can do ([`wire::CAP_RECOVER`]...).
     host_caps: u8,
     /// What this viewer announces it can do.
     caps: u8,
+    /// When HEVC was last refused.
+    refused: Option<Instant>,
+    hevc: HevcWatch,
+    /// Whether this PC keeps up, and the news of it still to be told: its
+    /// number, the copies left and when the next one is due.
+    pace: Pace,
+    pace_told: (u8, u8, Option<Instant>),
+    /// How long this PC decoded before it read the packets it reads now.
+    busy: Duration,
+    /// How late the pictures were in the last report.
+    queued_ms: u16,
     /// A request to go on from a long-term reference: when it was last made
     /// and how many times.
     recovering: Option<(Instant, u32)>,
@@ -932,6 +986,19 @@ struct Receiver {
     /// When the host was heard again after a long quiet (until the first
     /// picture after it).
     starting_over: Option<Instant>,
+}
+
+/// Whether the HEVC decoder does.
+#[derive(Debug, Default)]
+struct HevcWatch {
+    /// The pictures decoded since the last look, and the time they took.
+    pictures: u32,
+    spent: Duration,
+    /// The last failure that no lost picture explains.
+    failed: Option<Instant>,
+    /// The pictures given up on when the last key one was decoded: with more
+    /// of them, a failure may be the network's.
+    given_up: u32,
 }
 
 /// A change of quality, timed from the moment it was asked for.
@@ -1135,9 +1202,15 @@ impl Receiver {
             last_ping: None,
             last_key_request: None,
             broken: false,
-            need_h264_key: true,
+            chain: None,
             host_caps: 0,
             caps,
+            refused: None,
+            hevc: HevcWatch::default(),
+            pace: Pace::default(),
+            pace_told: (0, 0, None),
+            busy: Duration::ZERO,
+            queued_ms: 0,
             recovering: None,
             behind: None,
             caught_up: None,
@@ -1169,17 +1242,27 @@ impl Receiver {
     }
 
     fn run(mut self, stop: &AtomicBool) {
-        // The card's decoder is started on the thread that uses it.
+        // The card's decoders are started on the thread that uses them.
         self.decoder.start();
+        if self.decoder.takes_hevc() {
+            self.caps |= wire::CAP_HEVC;
+        }
+        self.announce();
         let mut buffer = [0u8; 2048];
         while !stop.load(Ordering::Relaxed) {
-            match self.socket.recv_from(&mut buffer) {
+            let begun = Instant::now();
+            let received = self.socket.recv_from(&mut buffer);
+            if begun.elapsed() >= Duration::from_millis(1) {
+                self.busy = Duration::ZERO; // it waited for this one
+            }
+            match received {
                 Ok((len, from)) if from.ip() == self.host.ip() => {
                     self.handle(&buffer[..len]);
                     self.read_ahead(&mut buffer);
                     let now = Instant::now();
                     self.catch_up(now);
                     self.decode_ready(now);
+                    self.busy = now.elapsed();
                 }
                 // Timeouts, strangers, and ports reported closed (Windows
                 // reports them here): keep going.
@@ -1228,6 +1311,9 @@ impl Receiver {
         tracing::info!(ready, "pictures come faster than they are decoded: skipping");
         self.behind = None;
         self.caught_up = Some(now);
+        if !self.decoder.comparing() && self.pace.behind(self.queued_ms < LATE_MS) {
+            self.pace_changed(now);
+        }
         let requests = self.repair.skip();
         if let Some(newest) = requests.recover {
             self.ask_to_recover(newest, now);
@@ -1265,11 +1351,19 @@ impl Receiver {
                 }
             }
             Some(Packet::Video { fragment, data }) => {
-                if fragment.exact && lock(&self.inbox).challenge.is_none() {
+                if fragment.exact() && lock(&self.inbox).challenge.is_none() {
                     return;
                 }
+                if matches!(fragment.coding, Coding::Hevc { .. }) && self.caps & wire::CAP_HEVC == 0 {
+                    // The host has not heard. Pictures go on meanwhile if
+                    // there is still a decoder for them.
+                    self.refuse_hevc(now);
+                    if !self.decoder.takes_hevc() {
+                        return;
+                    }
+                }
                 self.live.video_bytes += datagram.len() as u64;
-                if fragment.index == 0 && !fragment.resent {
+                if fragment.index == 0 && !fragment.resent && self.busy < OWN_DELAY {
                     // A frame's first piece: how long the way takes now.
                     self.delays.add(fragment.stamp, now);
                 }
@@ -1358,7 +1452,7 @@ impl Receiver {
         }
         self.broken = false;
         // Deltas refer to pictures that never arrived: wait for the new key.
-        self.need_h264_key = true;
+        self.chain = None;
         self.recovering = None;
         self.mark = None;
         self.last_key_request = None;
@@ -1396,9 +1490,17 @@ impl Receiver {
     fn decode_ready(&mut self, now: Instant) {
         let mut shown = None;
         while let Some(frame) = self.repair.pop(now) {
-            // A delta needs the H.264 pictures before it; a recovery
-            // picture goes on from a long-term reference the decoder holds.
-            if !frame.key && !frame.recovery && (self.need_h264_key || self.broken) {
+            let codec = match frame.coding {
+                Coding::H264 => Some(Codec::H264),
+                Coding::Hevc { .. } => Some(Codec::Hevc),
+                Coding::Exact => None,
+            };
+            // A delta needs the pictures before it, in its own codec; a
+            // recovery picture goes on from a long-term reference the decoder
+            // holds.
+            let other = self.chain.is_some() && self.chain != codec;
+            let follows = self.chain.is_some() && !self.broken;
+            if !frame.key && (other || !(frame.recovery || follows)) {
                 self.request_key(now);
                 continue;
             }
@@ -1407,9 +1509,13 @@ impl Receiver {
                 ..Frame::default()
             };
             let mut surface = None;
+            let comparing = self.decoder.comparing();
             let begun = Instant::now();
-            let decoded = if frame.exact {
-                self.need_h264_key = true;
+            let decoded = if let Some(codec) = codec {
+                self.decoder
+                    .decode(codec, &frame.bitstream, &mut target, &mut surface)
+            } else {
+                self.chain = None;
                 let picture = frame.picture;
                 if !exact::decode(&frame.bitstream, picture.width, picture.height, &mut target) {
                     self.broken = true;
@@ -1417,16 +1523,27 @@ impl Receiver {
                     continue;
                 }
                 Ok(true)
-            } else {
-                self.decoder.decode(&frame.bitstream, &mut target, &mut surface)
             };
-            self.figures.decode.add(begun.elapsed());
-            self.totals.decode_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(0);
+            let took = begun.elapsed();
+            self.figures.decode.add(took);
+            self.totals.decode_us += u64::try_from(took.as_micros()).unwrap_or(0);
             self.totals.decodes += 1;
+            if codec == Some(Codec::Hevc) {
+                self.watch_hevc(frame.key, decoded.is_ok(), took, begun + took);
+            }
+            if codec.is_some()
+                && !comparing
+                && self.pace.decoded(took, self.queued_ms < LATE_MS, begun + took)
+            {
+                self.pace_changed(begun + took);
+            }
             match decoded {
                 Ok(true) => {
                     self.broken = false;
-                    self.need_h264_key = frame.exact;
+                    self.chain = codec;
+                    if codec == Some(Codec::H264) && self.caps & wire::CAP_HEVC == 0 {
+                        self.decoder.drop_hevc();
+                    }
                     if frame.key || frame.recovery {
                         // Back on track: nothing more to ask for.
                         self.recovering = None;
@@ -1434,10 +1551,7 @@ impl Receiver {
                             self.figures.recovered += 1;
                         }
                     }
-                    // An exact RGB picture never went through the decoder.
-                    if !frame.exact {
-                        self.note_marking(frame.frame, now);
-                    }
+                    self.note_marking(frame.frame, frame.coding, now);
                     self.live.size = Some((frame.picture.width, frame.picture.height));
                     self.live.shown += 1;
                     self.note_picture(now, frame.key);
@@ -1452,10 +1566,10 @@ impl Receiver {
                 // all the same, so the pictures after it are good.
                 Ok(false) if frame.key => {
                     self.broken = false;
-                    self.need_h264_key = false;
+                    self.chain = codec;
                 }
                 // A recovery picture only helps a decoder that had a key.
-                Ok(false) if frame.recovery && !self.need_h264_key => self.broken = false,
+                Ok(false) if frame.recovery && self.chain.is_some() => self.broken = false,
                 Ok(false) => {}
                 Err(error) => {
                     tracing::debug!(%error, frame = frame.frame, "picture lost");
@@ -1491,6 +1605,97 @@ impl Receiver {
         if let Some(wake) = &inbox.waker {
             wake();
         }
+    }
+
+    /// Tells the host and the window what this viewer can do now.
+    fn announce(&mut self) {
+        lock(&self.inbox).caps = Some(self.caps);
+        self.send(&Packet::Hello { caps: self.caps });
+    }
+
+    /// HEVC comes to a viewer that does not take it: tells the host (again).
+    fn refuse_hevc(&mut self, now: Instant) {
+        if self.refused.is_none_or(|t| now.duration_since(t) >= HELLO_AGAIN) {
+            self.refused = Some(now);
+            self.announce();
+        }
+    }
+
+    /// An HEVC picture was decoded in `took`, or was not: judges the decoder.
+    fn watch_hevc(&mut self, key: bool, decoded: bool, took: Duration, now: Instant) {
+        let given_up = self.repair.counts.given_up;
+        let watch = &mut self.hevc;
+        if !decoded {
+            // A picture whose references may be missing proves nothing.
+            if !key && given_up != watch.given_up {
+                return;
+            }
+            let again = watch
+                .failed
+                .replace(now)
+                .is_some_and(|t| now.duration_since(t) < HEVC_ERRORS_WITHIN);
+            if again {
+                self.withdraw_hevc("it fails", now);
+            }
+            return;
+        }
+        if key {
+            watch.given_up = given_up;
+        }
+        watch.pictures += 1;
+        watch.spent += took;
+        if watch.pictures >= HEVC_PICTURES {
+            let average = watch.spent / watch.pictures;
+            (watch.pictures, watch.spent) = (0, Duration::ZERO);
+            if average > HEVC_SLOW {
+                self.withdraw_hevc("it is too slow", now);
+            }
+        }
+    }
+
+    /// Goes back to H.264 for the rest of the session. The decoder stays until
+    /// the first H.264 picture, so the picture does not stop meanwhile.
+    fn withdraw_hevc(&mut self, why: &str, now: Instant) {
+        if self.caps & wire::CAP_HEVC == 0 {
+            return;
+        }
+        tracing::warn!(why, "the HEVC decoder does not do: asking for H.264");
+        self.caps &= !wire::CAP_HEVC;
+        self.pace.look_again();
+        self.refuse_hevc(now);
+        self.request_key(now);
+    }
+
+    /// This PC turned out too slow for the stream, or quick enough again.
+    fn pace_changed(&mut self, now: Instant) {
+        if self.pace.slow() && self.chain == Some(Codec::Hevc) && self.caps & wire::CAP_HEVC != 0 {
+            // It may well keep up in H.264.
+            self.withdraw_hevc("this PC does not keep up", now);
+            self.pace.pardon();
+            return;
+        }
+        tracing::info!(slow = self.pace.slow(), "whether this PC keeps up changed");
+        self.pace_told = (self.pace_told.0.wrapping_add(1), MARK_COPIES, Some(now));
+    }
+
+    /// Tells the host whether this PC keeps up: a few times when it changed,
+    /// and now and then while it does not.
+    fn tell_pace(&mut self, now: Instant) {
+        let (seq, copies, Some(at)) = self.pace_told else {
+            return;
+        };
+        if now < at {
+            return;
+        }
+        let slow = self.pace.slow();
+        self.send(&Packet::PcSlow { slow, seq });
+        let copies = copies.saturating_sub(1);
+        let next = if copies > 0 {
+            Some(now + MARK_GAP)
+        } else {
+            slow.then_some(now + SLOW_EVERY)
+        };
+        self.pace_told = (seq, copies, next);
     }
 
     fn housekeeping(&mut self, now: Instant) {
@@ -1530,6 +1735,7 @@ impl Receiver {
         lock(&self.inbox).waiting =
             self.broken || self.repair.needs_key() || self.repair.waiting_for_recovery();
         self.repeat_mark(now);
+        self.tell_pace(now);
         self.prefer(now);
         self.ask_remote(now);
         self.measure(now);
@@ -1574,10 +1780,11 @@ impl Receiver {
         // and did not change).
         if before.stream != state.stream && before.pref == state.pref && state.pref == Preference::Auto {
             inbox.notes.push(
-                t(if state.stream == Which::Low {
-                    Key::ToastQualityLowered
-                } else {
-                    Key::ToastQualityRestored
+                t(match (state.stream, state.why) {
+                    (Which::Main, _) => Key::ToastQualityRestored,
+                    (Which::Low, Some(Why::SlowPc)) => Key::ToastLighterForPc,
+                    (Which::Low, Some(Why::NoHevc)) => Key::ToastNoHevc,
+                    (Which::Low, _) => Key::ToastQualityLowered,
                 })
                 .to_owned(),
             );
@@ -1725,17 +1932,22 @@ impl Receiver {
 
     /// The picture `frame` was decoded: when it marked a long-term reference
     /// the host is told, so that it can refer to it once every viewer holds it.
-    fn note_marking(&mut self, frame: u32, now: Instant) {
+    fn note_marking(&mut self, frame: u32, coding: Coding, now: Instant) {
         if !self.recovers() {
             return;
         }
-        let marking = self.decoder.marking();
-        if let Some(num) = marking.marked {
-            let packet = Packet::LtrMark {
-                frame,
-                idr: marking.idr,
-                num,
-            };
+        let marked = match coding {
+            Coding::H264 => {
+                let marking = self.decoder.marking();
+                marking.marked.map(|num| (marking.idr, num))
+            }
+            // The host knows it by the picture's number alone.
+            Coding::Hevc { marked } => marked.then_some((0, 0)),
+            // It never went through a decoder.
+            Coding::Exact => None,
+        };
+        if let Some((idr, num)) = marked {
+            let packet = Packet::LtrMark { frame, idr, num };
             self.send(&packet);
             self.mark = Some((packet, MARK_COPIES - 1, now + MARK_GAP));
         }
@@ -1823,6 +2035,7 @@ impl Receiver {
             u16::try_from(u64::from(missed) * 1000 / u64::from(total)).unwrap_or(1000)
         };
         let queued_ms = self.delays.queued();
+        self.queued_ms = queued_ms;
         self.send(&Packet::Report {
             loss_permille,
             queued_ms,

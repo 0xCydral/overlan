@@ -126,7 +126,8 @@ pub(crate) struct Hosting {
     pub(crate) bytes: u64,
     pub(crate) encode_us: u64,
     pub(crate) encodes: u64,
-    /// The encoder's name ("`OpenH264` (CPU)" or the hardware one's).
+    /// The codec and the encoder's name ("H.264, `OpenH264` (CPU)" or the
+    /// hardware one's).
     pub(crate) encoder: Option<String>,
     /// The bitrate in use relative to the usual one.
     pub(crate) scale: f64,
@@ -145,7 +146,8 @@ pub(crate) struct Watching {
     pub(crate) bytes: u64,
     pub(crate) decode_us: u64,
     pub(crate) decodes: u64,
-    /// What decodes the pictures ("GPU (`D3D11VA`)" or "CPU (`OpenH264`)").
+    /// What decodes the pictures ("HEVC, GPU (`D3D11VA`)", "H.264, CPU
+    /// (`OpenH264`)"...).
     pub(crate) decoder: Option<String>,
     /// Display latency (host makes a picture, window gets it): average and
     /// worst of the last few seconds, estimated without comparing the two

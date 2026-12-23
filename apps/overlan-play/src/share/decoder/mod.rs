@@ -1,5 +1,8 @@
-//! The viewer's video decoder: the graphics card's when it decodes faster
-//! than the CPU, `OpenH264` otherwise.
+//! The viewer's video decoder. HEVC pictures go to the graphics card
+//! ([`d3d11_hevc`]), which is the only one that decodes them; H.264 ones to
+//! the card's H.264 decoder when it is faster than the CPU, `OpenH264`
+//! otherwise. The host sends what the viewer announced, so a viewer whose
+//! HEVC decoder does not do says so and goes on in H.264.
 //!
 //! On Windows the card's decoder is Media Foundation's H.264 decoder in
 //! low-latency mode ([`hardware`]), whose pictures stay in textures of the
@@ -16,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use super::encoder::Codec;
 use super::video::{Marking, VideoDecoder};
 use crate::libretro::host::Frame;
 
@@ -90,6 +94,71 @@ impl Choice {
     }
 }
 
+/// What decodes HEVC.
+enum Hevc {
+    #[cfg(windows)]
+    Card(Box<d3d11_hevc::HevcDecoder>),
+    #[cfg(test)]
+    Fake(super::fake_hevc::Decoder),
+}
+
+impl Hevc {
+    /// The graphics card's decoder, if it has one.
+    #[cfg(windows)]
+    fn card() -> Option<Self> {
+        use d3d11_hevc::HevcDecoder;
+        if !HevcDecoder::supported() {
+            tracing::info!("the graphics card does not decode HEVC");
+            return None;
+        }
+        match HevcDecoder::new() {
+            Ok(decoder) => {
+                tracing::info!(card = decoder.name(), "HEVC decoder ready");
+                Some(Self::Card(Box::new(decoder)))
+            }
+            Err(error) => {
+                tracing::info!("no HEVC decoder: {error:#}");
+                None
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn card() -> Option<Self> {
+        None
+    }
+
+    /// Decodes one picture, as [`ViewerDecoder::decode`] does.
+    #[cfg_attr(not(all(windows, test)), allow(unused_variables))]
+    fn decode(&mut self, bitstream: &[u8], frame: &mut Frame, surface: &mut Option<Surface>) -> Result<()> {
+        match self {
+            #[cfg(windows)]
+            Self::Card(decoder) => {
+                let picture = decoder.decode(bitstream)?;
+                if interop_works() == Some(false) {
+                    return decoder.read(&picture, frame);
+                }
+                show(picture, frame, surface);
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Fake(decoder) => decoder.decode(bitstream, frame),
+            #[cfg(not(any(windows, test)))]
+            _ => anyhow::bail!("no HEVC decoder"),
+        }
+    }
+}
+
+/// Hands a picture the card holds to the window: `frame` has only its size.
+#[cfg(windows)]
+fn show(picture: Surface, frame: &mut Frame, surface: &mut Option<Surface>) {
+    let (width, height) = picture.size();
+    frame.width = width;
+    frame.height = height;
+    frame.pixels.clear();
+    *surface = Some(picture);
+}
+
 enum Stage {
     Cpu,
     /// Both decode; the CPU's pictures are shown.
@@ -160,6 +229,11 @@ pub(crate) struct ViewerDecoder {
     marking: Marking,
     #[cfg(windows)]
     hardware: Option<hardware::Hardware>,
+    hevc: Option<Hevc>,
+    /// How the last picture was coded.
+    codec: Codec,
+    #[cfg(test)]
+    knobs: super::fake_hevc::Knobs,
 }
 
 impl std::fmt::Debug for ViewerDecoder {
@@ -182,12 +256,46 @@ impl ViewerDecoder {
             marking: Marking::default(),
             #[cfg(windows)]
             hardware: None,
+            hevc: None,
+            codec: Codec::H264,
+            #[cfg(test)]
+            knobs: super::fake_hevc::knobs(),
         })
     }
 
-    /// Starts the card's decoder, on the thread that decodes with it.
-    #[cfg_attr(not(windows), allow(clippy::unused_self))]
+    /// Whether it decodes HEVC.
+    pub(crate) fn takes_hevc(&self) -> bool {
+        self.hevc.is_some()
+    }
+
+    /// HEVC is not decoded any more.
+    pub(crate) fn drop_hevc(&mut self) {
+        self.hevc = None;
+    }
+
+    /// Whether two decoders are being compared: the time a picture takes says
+    /// nothing about either.
+    pub(crate) fn comparing(&self) -> bool {
+        self.codec == Codec::H264
+            && match self.stage {
+                Stage::Cpu => false,
+                #[cfg(windows)]
+                Stage::Hardware => false,
+                #[cfg(windows)]
+                Stage::Trial(_) | Stage::Compare(_) => true,
+            }
+    }
+
+    /// Starts the card's decoders, on the thread that decodes with them.
     pub(crate) fn start(&mut self) {
+        // The comparison and the CPU alone are about H.264.
+        if matches!(self.choice, Choice::Auto | Choice::Hardware) && !super::keys_only() {
+            self.hevc = Hevc::card();
+        }
+        #[cfg(test)]
+        if self.knobs.hevc {
+            self.hevc = super::fake_hevc::Decoder::new(self.knobs).ok().map(Hevc::Fake);
+        }
         #[cfg(windows)]
         if self.choice != Choice::Cpu {
             match hardware::Hardware::new() {
@@ -207,16 +315,19 @@ impl ViewerDecoder {
 
     /// What decodes the pictures now, for the advanced panel.
     pub(crate) fn name(&self) -> &'static str {
+        if self.codec == Codec::Hevc {
+            return "HEVC, GPU (D3D11VA)";
+        }
         match self.stage {
             #[cfg(windows)]
-            Stage::Hardware => "GPU (D3D11VA)",
+            Stage::Hardware => "H.264, GPU (D3D11VA)",
             #[cfg(windows)]
-            Stage::Trial(_) | Stage::Compare(_) => "CPU (OpenH264)",
-            Stage::Cpu => "CPU (OpenH264)",
+            Stage::Trial(_) | Stage::Compare(_) => "H.264, CPU (OpenH264)",
+            Stage::Cpu => "H.264, CPU (OpenH264)",
         }
     }
 
-    /// What the last picture said about long-term references.
+    /// What the last H.264 picture said about long-term references.
     pub(crate) fn marking(&mut self) -> Marking {
         match self.stage {
             #[cfg(windows)]
@@ -227,16 +338,42 @@ impl ViewerDecoder {
         }
     }
 
-    /// Decodes one frame's bitstream. The picture is in `frame.pixels`
-    /// (`0x00RRGGBB`) or, when the card's decoder made it, in `surface`
-    /// with only the size in `frame`; `false` when there is no picture.
+    /// Decodes one frame's bitstream, coded as `codec`. The picture is in
+    /// `frame.pixels` (`0x00RRGGBB`) or, when the card's decoder made it, in
+    /// `surface` with only the size in `frame`; `false` when there is no
+    /// picture.
     pub(crate) fn decode(
         &mut self,
+        codec: Codec,
         bitstream: &[u8],
         frame: &mut Frame,
         surface: &mut Option<Surface>,
     ) -> Result<bool> {
         *surface = None;
+        self.codec = codec;
+        #[cfg(test)]
+        let begun = std::time::Instant::now();
+        let decoded = match (codec, &mut self.hevc) {
+            (Codec::H264, _) => self.decode_h264(bitstream, frame, surface),
+            (Codec::Hevc, Some(hevc)) => hevc.decode(bitstream, frame, surface).map(|()| true),
+            (Codec::Hevc, None) => Err(anyhow::anyhow!("no HEVC decoder")),
+        };
+        #[cfg(test)]
+        {
+            let megapixels = f64::from(frame.width * frame.height) / 1e6;
+            let least = self.knobs.slowness.mul_f64(megapixels);
+            std::thread::sleep(least.saturating_sub(begun.elapsed()));
+        }
+        decoded
+    }
+
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn decode_h264(
+        &mut self,
+        bitstream: &[u8],
+        frame: &mut Frame,
+        surface: &mut Option<Surface>,
+    ) -> Result<bool> {
         // Every picture, those of the trial and those the card holds back
         // too: the parameter sets that later ones are read with come with the
         // key picture alone.
@@ -284,11 +421,7 @@ impl ViewerDecoder {
             match picture {
                 None => Ok(false),
                 Some(picture) if interop_works() != Some(false) => {
-                    let (width, height) = picture.size();
-                    frame.width = width;
-                    frame.height = height;
-                    frame.pixels.clear();
-                    *surface = Some(picture);
+                    show(picture, frame, surface);
                     Ok(true)
                 }
                 Some(picture) => hardware.read(&picture, frame).map(|()| true),
@@ -633,7 +766,7 @@ mod hardware_tests {
             }
             cpu.decode(bitstream, &mut frame)?;
             let expected = cpu.marking();
-            if decoder.decode(bitstream, &mut frame, &mut surface)? {
+            if decoder.decode(Codec::H264, bitstream, &mut frame, &mut surface)? {
                 assert_eq!(decoder.marking(), expected, "picture {i}");
                 read += 1;
             }
@@ -655,7 +788,7 @@ mod hardware_tests {
         let pictures = stream((640, 480), 30)?;
         let (mut frame, mut surface) = (Frame::default(), None);
         for bitstream in &pictures[..10] {
-            assert!(decoder.decode(bitstream, &mut frame, &mut surface)?);
+            assert!(decoder.decode(Codec::H264, bitstream, &mut frame, &mut surface)?);
         }
         let mut noise = vec![0, 0, 0, 1, 0x41];
         noise.extend(
@@ -665,14 +798,14 @@ mod hardware_tests {
         cut.truncate(cut.len() / 3);
         for bad in [&noise[..], &cut[..], &[0, 0, 1][..], &[][..]] {
             // Whatever it says, it says without crashing.
-            let _ = decoder.decode(bad, &mut frame, &mut surface);
+            let _ = decoder.decode(Codec::H264, bad, &mut frame, &mut surface);
         }
         // A key picture puts everything right again.
         let mut again = stream((640, 480), 5)?;
         let mut shown = 0;
         for bitstream in again.drain(..) {
             if decoder
-                .decode(&bitstream, &mut frame, &mut surface)
+                .decode(Codec::H264, &bitstream, &mut frame, &mut surface)
                 .unwrap_or(false)
             {
                 shown += 1;

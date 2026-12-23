@@ -11,7 +11,7 @@ use super::ShareHost;
 use super::quality::Quality;
 use super::repair::{Assembled, Repair};
 use super::video::VideoDecoder;
-use super::wire::{Binding, Packet};
+use super::wire::{Binding, Coding, Packet};
 use super::{exact, roomy};
 use crate::libretro::host::Frame;
 use crate::pad::Pad;
@@ -111,7 +111,7 @@ impl Guest {
 
     fn decode(&mut self, frame: &Assembled, source: &Frame) -> Result<()> {
         let mut shown = Frame::default();
-        if frame.exact {
+        if frame.coding == Coding::Exact {
             let picture = frame.picture;
             assert!(exact::decode(
                 &frame.bitstream,
@@ -219,7 +219,7 @@ fn both_guests_decode_exact_rgb_then_h264_motion_and_key_recovery() -> Result<()
         let left = guests[0].receive(id)?;
         let right = guests[1].receive(id)?;
         assert!(left == right, "guests received different streams on picture {id}");
-        assert_eq!(left.exact, id == 2, "picture {id}");
+        assert_eq!(left.coding == Coding::Exact, id == 2, "picture {id}");
         assert_eq!(left.key, matches!(id, 1 | 2 | 3 | 6), "picture {id}");
         guests[0].decode(&left, &source)?;
         guests[1].decode(&right, &source)?;

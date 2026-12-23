@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::profile::Why;
 use super::quality::Quality;
 use super::stream::Which;
 use super::wire;
@@ -107,6 +108,9 @@ pub(crate) struct State {
     /// The lighter stream was asked for and cannot run (the PC is too slow
     /// for two encoders): the viewer gets the main one.
     pub(crate) limited: bool,
+    /// Why the host put the viewer on the lighter stream (`None`: it did not,
+    /// or the viewer chose it).
+    pub(crate) why: Option<Why>,
 }
 
 impl State {
@@ -116,18 +120,35 @@ impl State {
             seq: self.seq,
             stream: u8::from(self.stream == Which::Low),
             quality: quality_byte(self.quality),
-            flags: if self.limited { wire::STATE_LIMITED } else { 0 },
+            flags: (if self.limited { wire::STATE_LIMITED } else { 0 })
+                | match self.why {
+                    Some(Why::SlowPc) => wire::STATE_SLOW_PC,
+                    Some(Why::NoHevc) => wire::STATE_NO_HEVC,
+                    // What it always was: older hosts say nothing.
+                    Some(Why::Link) | None => 0,
+                },
         }
     }
 
     /// The state a [`wire::Packet::StreamState`] carries.
     pub(crate) fn from_wire(pref: u8, seq: u8, stream: u8, quality: u8, flags: u8) -> Self {
+        let pref = Preference::from_byte(pref);
+        let why = if stream == 0 || pref != Preference::Auto {
+            None
+        } else if flags & wire::STATE_SLOW_PC != 0 {
+            Some(Why::SlowPc)
+        } else if flags & wire::STATE_NO_HEVC != 0 {
+            Some(Why::NoHevc)
+        } else {
+            Some(Why::Link)
+        };
         Self {
-            pref: Preference::from_byte(pref),
+            pref,
             seq,
             stream: if stream == 0 { Which::Main } else { Which::Low },
             quality: quality_from_byte(quality).unwrap_or_default(),
             limited: flags & wire::STATE_LIMITED != 0,
+            why,
         }
     }
 }
@@ -173,13 +194,26 @@ mod tests {
 
     #[test]
     fn state_round_trips_through_its_packet() {
-        let state = State {
+        let chosen = State {
             pref: Preference::Saver,
             seq: 9,
             stream: Which::Low,
             quality: Quality::High,
             limited: true,
+            why: None,
         };
+        survives_the_wire(chosen);
+        for why in [Why::Link, Why::SlowPc, Why::NoHevc] {
+            survives_the_wire(State {
+                pref: Preference::Auto,
+                limited: false,
+                why: Some(why),
+                ..chosen
+            });
+        }
+    }
+
+    fn survives_the_wire(state: State) {
         let wire::Packet::StreamState {
             pref,
             seq,

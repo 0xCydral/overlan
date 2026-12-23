@@ -102,6 +102,7 @@ fn view(pref: Preference, stream: Which, limited: bool) -> QualityView {
             stream,
             quality: Quality::Auto,
             limited,
+            why: None,
         }),
         acked: true,
         size: Some((1280, 720)),
@@ -137,6 +138,7 @@ fn scenes() -> Vec<Scene> {
             name: "Ana".into(),
             pref: Preference::Auto,
             stream: Which::Main,
+            why: None,
             supported: true,
         },
         ViewerQuality {
@@ -144,6 +146,7 @@ fn scenes() -> Vec<Scene> {
             name: "Bruno".into(),
             pref: Preference::Saver,
             stream: Which::Low,
+            why: None,
             supported: true,
         },
         ViewerQuality {
@@ -151,6 +154,7 @@ fn scenes() -> Vec<Scene> {
             name: "Carla".into(),
             pref: Preference::Auto,
             stream: Which::Main,
+            why: None,
             supported: false,
         },
     ]);
@@ -923,7 +927,7 @@ fn nerd_scenes() -> Vec<Scene> {
             bytes: 9_000_000,
             decode_us: 3_900 * 1_100,
             decodes: 3_900,
-            decoder: Some("GPU (D3D11VA)".to_owned()),
+            decoder: Some("H.264, GPU (D3D11VA)".to_owned()),
             latency_ms: Some((38.0, 61.0)),
             quality: Some(format!("{} · {}", Quality::Auto.label(), t(Key::StreamMain))),
         }),

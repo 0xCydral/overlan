@@ -397,6 +397,11 @@ catalog! {
         "El anfitri\u{f3}n no puede enviar el flujo ligero ahora"
     ),
     ToastQualityLowered => ("Quality adjusted to your connection", "Calidad ajustada a tu conexi\u{f3}n"),
+    ToastLighterForPc => ("Quality adjusted to your PC", "Calidad ajustada a tu PC"),
+    ToastNoHevc => (
+        "Lighter picture: your PC does not decode HEVC",
+        "Imagen m\u{e1}s ligera: tu PC no decodifica HEVC"
+    ),
     ToastQualityRestored => ("Full quality again", "Calidad completa de nuevo"),
 
     // Picture quality.
@@ -407,6 +412,9 @@ catalog! {
     PrefMax => ("Maximum", "M\u{e1}xima"),
     PrefSaver => ("Data saver", "Ahorro de datos"),
     StreamLight => ("light stream", "flujo ligero"),
+    StreamLightLink => ("light stream (slow connection)", "flujo ligero (conexi\u{f3}n lenta)"),
+    StreamLightSlowPc => ("light stream (slow PC)", "flujo ligero (PC lento)"),
+    StreamLightNoHevc => ("light stream (no HEVC)", "flujo ligero (sin HEVC)"),
     StreamMain => ("main stream", "flujo principal"),
     StreamWaiting => ("waiting", "esperando"),
     QualityHostOldShort => ("unavailable (older host)", "no disponible (anfitri\u{f3}n anterior)"),
@@ -426,6 +434,14 @@ catalog! {
     WhyTight => (
         "Your connection is tight: light stream for now",
         "Tu conexi\u{f3}n va justa: flujo ligero por ahora"
+    ),
+    WhySlowPc => (
+        "Your PC cannot keep up: light stream for now",
+        "Tu PC no llega a tiempo: flujo ligero por ahora"
+    ),
+    WhyNoHevc => (
+        "Your PC does not decode HEVC: light stream",
+        "Tu PC no decodifica HEVC: flujo ligero"
     ),
     WhyAdapts => ("Adapts to your connection", "Se ajusta a tu conexi\u{f3}n"),
     ViewerOld => ("{name}: older version, no choice", "{name}: versi\u{f3}n anterior, sin elecci\u{f3}n"),
