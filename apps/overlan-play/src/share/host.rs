@@ -14,7 +14,7 @@ use overlan_lobby::{CAP_REJOIN, FrameRate, HOLD_SEAT, Heard, Listener, Member, N
 
 use super::HostEncoder;
 use super::adpcm;
-use super::encoder::{Codec, Encoded, Request};
+use super::encoder::{Codec, Encoded, Request, Role};
 use super::exact;
 use super::input::SeatInput;
 use super::ltr::{self, Action};
@@ -212,6 +212,8 @@ pub(crate) struct ShareHost {
     /// viewer; it is not started again before `low_banned`.
     low_empty: Option<Instant>,
     low_banned: Option<Instant>,
+    /// The part of a picture's time both streams may take.
+    budget: f64,
     /// Since when both streams together cost too much.
     low_over: Option<Instant>,
     /// Times it was tried and the PC could not keep up.
@@ -452,6 +454,7 @@ impl ShareHost {
             streams: [Stream::new(quality), Stream::new(Quality::Auto)],
             low_empty: None,
             low_banned: None,
+            budget: profile::BUDGET,
             low_over: None,
             low_bans: 0,
             last_balance: None,
@@ -714,6 +717,13 @@ impl ShareHost {
             .max()
             .unwrap_or(1)
             .max(2)
+    }
+
+    /// The game is another program (a Switch emulator): encoding holds nothing
+    /// up, so two streams may take more time.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn game_runs_apart(&mut self) {
+        self.budget = profile::BUDGET_APART;
     }
 
     /// Whether a viewer waits for a key frame (a picture source that only
@@ -1594,11 +1604,14 @@ impl ShareHost {
         } else {
             frame
         };
-        // Next to a main stream it is encoded on the CPU; alone it may have the
-        // graphics card.
-        let second = low && self.followed(Which::Main);
+        // Alone, the lighter stream has the main one's encoders.
+        let role = if low && self.followed(Which::Main) {
+            Role::Second
+        } else {
+            Role::Main
+        };
         let stream = &mut self.streams[index];
-        stream.encoder = HostEncoder::for_stream(stream.encoder.take(), frame, scale, second, hevc)?;
+        stream.encoder = HostEncoder::for_stream(stream.encoder.take(), frame, scale, role, hevc)?;
         let Some(encoder) = &mut stream.encoder else {
             return Ok(None);
         };
@@ -1858,10 +1871,18 @@ impl ShareHost {
         if self.viewers.len() == 1 || !self.followed(Which::Main) {
             return true;
         }
+        // It starts on the CPU and moves to the graphics card, if there is one
+        // that does, within moments: judged then.
+        if (self.streams[1].encoder.as_ref()).is_some_and(HostEncoder::settling) {
+            return true;
+        }
         let main = self.streams[0].encode_ms();
         match self.streams[1].measured_ms() {
-            Some(low) => profile::affordable(main, low, FRAME_MS),
-            None => profile::worth_trying(main, profile::guess_encode_ms(self.low_pixels), FRAME_MS),
+            Some(low) => profile::affordable(main, low, FRAME_MS, self.budget),
+            None => {
+                let guess = profile::guess_encode_ms(self.low_pixels);
+                profile::worth_trying(main, guess, FRAME_MS, self.budget)
+            }
         }
     }
 

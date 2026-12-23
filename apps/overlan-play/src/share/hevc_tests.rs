@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use overlan_lobby::{CAP_REJOIN, Joiner, Mode, NO_GAME, Room, Table};
 
-use super::encoder::{Request, VideoEncoder};
+use super::encoder::{Request, Role, VideoEncoder};
 use super::fake_hevc::{self, Knobs};
 use super::quality::Quality;
 use super::repair::Repair;
@@ -745,7 +745,7 @@ fn a_v0_14_1_host_is_watched_as_ever() -> Result<()> {
     let mut bytes = [0; 2048];
     for number in 1..=60 {
         let frame = scene(SMALL, number);
-        encoder = VideoEncoder::for_stream(encoder, &frame, 1.0, true, false)?;
+        encoder = VideoEncoder::for_stream(encoder, &frame, 1.0, Role::Cpu, false)?;
         let request = if number % 20 == 1 {
             Request::Key
         } else {
@@ -772,5 +772,61 @@ fn a_v0_14_1_host_is_watched_as_ever() -> Result<()> {
     assert!(hello, "the host never heard a hello");
     assert!(guest.times().len() > 30, "{} pictures", guest.times().len());
     assert!(guest.decoder().starts_with("H.264"), "{}", guest.decoder());
+    Ok(())
+}
+
+/// Nothing pretended: this PC's graphics card encodes and decodes.
+/// `OVERLAN_PLAY_ENCODER=amf` or `nvenc` picks the one that encodes. Alone in
+/// its process: it has the viewers read their pictures back into memory.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs a graphics card with HEVC, and an optimised build"]
+fn real_cards_play_hevc_through_losses_and_a_viewer_without_it() -> Result<()> {
+    const REAL: Knobs = Knobs { hevc: None, ..HEVC };
+    super::decoder::set_interop(false);
+    let lossy = Arc::new(AtomicBool::new(false));
+    let on = Arc::clone(&lossy);
+    let mut dice = 12_345u32;
+    let mut party = Party::new((1280, 720))?;
+    party.host.game_runs_apart(); // as for a Switch game
+    let port = free_port()?;
+    let wire = Wire::new(party.address, local(port), move |_| {
+        dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        on.load(Ordering::Relaxed) && (dice >> 16) % 100 < 5
+    })?;
+    party.join_through(REAL, port, wire.port, local(wire.port))?;
+    party.join(REAL)?;
+    fake_hevc::pretend(REAL);
+    let hevc = |p: &Party| {
+        p.encoder().contains("HEVC") && p.guests[..2].iter().all(|g| g.decoder().starts_with("HEVC"))
+    };
+    party.until("HEVC on the cards", |p| hevc(p))?;
+    party.run(Duration::from_secs(3), |_| {})?;
+    let clean = shown_against_sent(&mut party)?;
+    eprintln!("{}; difference {clean:.2}", party.state());
+    assert!(clean < 6.0, "the pictures differ by {clean}");
+
+    lossy.store(true, Ordering::Relaxed);
+    let since = Instant::now();
+    party.run(Duration::from_secs(10), |_| {})?;
+    lossy.store(false, Ordering::Relaxed);
+    let gap = party.guests[0].longest_gap(since).as_millis();
+    party.run(Duration::from_secs(2), |_| {})?;
+    let after = shown_against_sent(&mut party)?;
+    eprintln!("5 % loss for 10 s: {gap} ms at most without a picture, difference {after:.2} afterwards");
+    assert!(after < clean + 1.5, "{after} against {clean} before the loss");
+    assert!(hevc(&party), "{}", party.state());
+
+    let joined = Instant::now();
+    party.join(H264)?;
+    fake_hevc::pretend(REAL);
+    party.run(Duration::from_secs(4), |_| {})?;
+    eprintln!("a viewer without HEVC joins: {}", party.state());
+    assert!(hevc(&party), "{}", party.state());
+    assert_eq!(party.place(4), Some((Which::Low, Some(Why::NoHevc))));
+    assert!(party.guests[2].times().len() > 60, "{}", party.state());
+    let gap = party.guests[0].longest_gap(joined).as_millis();
+    eprintln!("{gap} ms at most between two pictures of the others");
+    assert!(gap < 300, "{gap} ms without a picture");
     Ok(())
 }

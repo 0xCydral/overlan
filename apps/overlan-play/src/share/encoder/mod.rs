@@ -166,9 +166,34 @@ impl CodecChoice {
     }
 }
 
+/// What an encoder is for, which decides what may do the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// The main stream: the best encoder there is.
+    Main,
+    /// The lighter stream next to it, H.264 only. The graphics card if it has
+    /// an encoder: two on the CPU leave a busy PC no time for the game. It is
+    /// not timed against the CPU, which is what it is there to spare.
+    Second,
+    /// The CPU and nothing else.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Cpu,
+}
+
+impl Role {
+    fn choice(self) -> Choice {
+        match (self, Choice::get()) {
+            (Self::Cpu, _) => Choice::Cpu,
+            (Self::Second, Choice::Auto) => Choice::Hardware,
+            (_, choice) => choice,
+        }
+    }
+}
+
 /// Encodes the host's pictures.
 pub(crate) struct VideoEncoder {
     backend: Backend,
+    role: Role,
     size: (u32, u32),
     /// The pictures may be HEVC.
     hevc: bool,
@@ -259,11 +284,9 @@ impl std::fmt::Debug for VideoEncoder {
 }
 
 impl VideoEncoder {
-    fn new(size: (u32, u32), scale: f64, low: bool, hevc: bool) -> Result<Self> {
+    fn new(size: (u32, u32), scale: f64, role: Role, hevc: bool) -> Result<Self> {
         let bps = bits_per_second(size, scale);
-        // The lighter stream is always on the CPU: the hardware encoder is
-        // the main stream's, and this one costs little at a low bit rate.
-        let choice = if low { Choice::Cpu } else { Choice::get() };
+        let choice = role.choice();
         #[cfg(windows)]
         let mut pending = None;
         match choice {
@@ -288,6 +311,7 @@ impl VideoEncoder {
         }
         Ok(Self {
             backend: Backend::Cpu(Box::new(Cpu::at(size, bps, 60.0)?)),
+            role,
             size,
             hevc,
             scale,
@@ -308,28 +332,28 @@ impl VideoEncoder {
     /// planes are half size) at `scale` times the usual bitrate.
     #[cfg(test)]
     pub(crate) fn for_frame(current: Option<Self>, frame: &Frame, scale: f64) -> Result<Option<Self>> {
-        Self::for_stream(current, frame, scale, false, false)
+        Self::for_stream(current, frame, scale, Role::Main, false)
     }
 
-    /// As [`Self::for_frame`], for the lighter stream (`low`): always on the
-    /// CPU. `hevc`: every viewer of the stream takes HEVC. When that changes the
+    /// As [`Self::for_frame`], for a stream's `role`. `hevc`: every viewer of the stream takes HEVC. When that changes the
     /// stream goes on at once with an encoder that suits (H.264 on the CPU, if
     /// HEVC is no longer taken) while the best one is set up.
     pub(crate) fn for_stream(
         current: Option<Self>,
         frame: &Frame,
         scale: f64,
-        low: bool,
+        role: Role,
         hevc: bool,
     ) -> Result<Option<Self>> {
         let size = (frame.width & !1, frame.height & !1);
         if size.0 == 0 || size.1 == 0 {
             return Ok(None);
         }
-        let hevc = hevc && !low && CodecChoice::get() != CodecChoice::H264;
+        let hevc = hevc && role == Role::Main && CodecChoice::get() != CodecChoice::H264;
         let mut current = current;
         if let Some(encoder) = current.as_mut().filter(|encoder| encoder.size == size) {
-            encoder.allow_hevc(hevc, Choice::get())?;
+            encoder.role = role;
+            encoder.allow_hevc(hevc, role.choice())?;
         }
         match current {
             Some(encoder) if encoder.size == size && (encoder.scale - scale).abs() < 0.01 => {
@@ -355,17 +379,17 @@ impl VideoEncoder {
                             "video encoder: the bitrate was refused, a new encoder takes over"
                         );
                         #[cfg(windows)]
-                        if !low && matches!(encoder.backend, Backend::Hardware(_)) {
+                        if matches!(encoder.backend, Backend::Hardware(_)) {
                             // The new one is built on a worker thread; this
                             // one goes on until it is ready.
                             encoder.rebuilds = policy::Rebuilds::after_rebuild(now);
                             if encoder.pending.is_none() {
-                                let search = hardware::Search::all(Choice::get(), hevc);
+                                let search = hardware::Search::all(role.choice(), hevc);
                                 encoder.pending = hardware::build_later(size, scale, search);
                             }
                             return Ok(Some(encoder));
                         }
-                        let mut fresh = Self::new(size, scale, low, hevc)?;
+                        let mut fresh = Self::new(size, scale, role, hevc)?;
                         fresh.rebuilds = policy::Rebuilds::after_rebuild(now);
                         Ok(Some(fresh))
                     }
@@ -378,7 +402,7 @@ impl VideoEncoder {
                     }
                 }
             }
-            _ => Self::new(size, scale, low, hevc).map(Some),
+            _ => Self::new(size, scale, role, hevc).map(Some),
         }
     }
 
@@ -430,6 +454,16 @@ impl VideoEncoder {
         self.key_next = true;
         self.confirmed = None;
         self.confirm_pending = None;
+    }
+
+    /// Whether a hardware encoder is on its way: what encoding costs now says
+    /// little about what it will.
+    pub(crate) fn settling(&self) -> bool {
+        #[cfg(windows)]
+        let settling = self.pending.is_some();
+        #[cfg(not(windows))]
+        let settling = false;
+        settling
     }
 
     /// Which encoder is at work, for the logs.
@@ -500,7 +534,7 @@ impl VideoEncoder {
         let Some(pending) = &self.pending else {
             if self.retry_at.is_some_and(|at| Instant::now() >= at) {
                 self.retry_at = None;
-                let search = hardware::Search::all(Choice::get(), self.hevc);
+                let search = hardware::Search::all(self.role.choice(), self.hevc);
                 self.pending = hardware::build_later(self.size, self.scale, search);
             }
             return;
@@ -1281,6 +1315,7 @@ mod tests {
         let size = (frame.width & !1, frame.height & !1);
         Ok(VideoEncoder {
             backend: Backend::Cpu(Box::new(Cpu::new(size, bits_per_second(size, scale))?)),
+            role: Role::Main,
             size,
             hevc: false,
             scale,
@@ -1324,6 +1359,7 @@ mod tests {
             .ok()?;
         Some(VideoEncoder {
             backend: Backend::Hardware(Box::new(hardware::Run::new(encoder, Choice::Only(kind)))),
+            role: Role::Main,
             size,
             hevc: false,
             scale,

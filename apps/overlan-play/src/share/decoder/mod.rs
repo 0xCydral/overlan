@@ -704,7 +704,7 @@ mod hardware_tests {
     use anyhow::Context;
 
     use super::*;
-    use crate::share::encoder::{Request, VideoEncoder};
+    use crate::share::encoder::{Request, Role, VideoEncoder};
 
     fn scene(width: u32, height: u32, i: u32) -> Frame {
         let pixels = (0..width * height)
@@ -734,7 +734,8 @@ mod hardware_tests {
 
     fn stream(size: (u32, u32), pictures: u32) -> Result<Vec<Vec<u8>>> {
         let first = scene(size.0, size.1, 0);
-        let mut encoder = VideoEncoder::for_stream(None, &first, 1.0, true, false)?.context("an encoder")?;
+        let mut encoder =
+            VideoEncoder::for_stream(None, &first, 1.0, Role::Cpu, false)?.context("an encoder")?;
         (0..pictures)
             .map(|i| {
                 let request = if i == 0 { Request::Key } else { Request::Next };

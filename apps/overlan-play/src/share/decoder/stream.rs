@@ -395,11 +395,12 @@ mod tests {
     /// a long-term reference after pictures were lost.
     #[test]
     fn marks_read_from_the_stream_are_openh264s() -> anyhow::Result<()> {
-        use crate::share::encoder::{Request, VideoEncoder};
+        use crate::share::encoder::{Request, Role, VideoEncoder};
         use crate::share::video::VideoDecoder;
 
         let first = scene(320, 240, 0);
-        let mut encoder = VideoEncoder::for_stream(None, &first, 1.0, true, false)?.context("an encoder")?;
+        let mut encoder =
+            VideoEncoder::for_stream(None, &first, 1.0, Role::Cpu, false)?.context("an encoder")?;
         let mut decoder = VideoDecoder::new()?;
         let mut parser = Parser::default();
         let mut shown = Frame::default();

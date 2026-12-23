@@ -44,7 +44,10 @@ pub(crate) const MIN_HOLD: Duration = Duration::from_secs(30);
 /// The longest.
 pub(crate) const MAX_HOLD: Duration = Duration::from_secs(240);
 /// A second encoder may use this much of a frame's time, with the first.
-const BUDGET: f64 = 0.55;
+pub(crate) const BUDGET: f64 = 0.55;
+/// As much when the game is another program: nothing else has to happen in
+/// that time but fetching the picture.
+pub(crate) const BUDGET_APART: f64 = 0.85;
 
 /// How a viewer's connection is doing, from its own reports.
 #[derive(Debug)]
@@ -302,16 +305,16 @@ pub(crate) fn hold_for(strikes: u32) -> Duration {
 /// encoder takes for a picture, `low_ms` the lighter one's (when it runs, else
 /// a guess), and a frame lasts `frame_ms`. The lighter stream encodes every
 /// picture too.
-pub(crate) fn affordable(main_ms: f64, low_ms: f64, frame_ms: f64) -> bool {
-    main_ms + low_ms <= frame_ms * BUDGET
+pub(crate) fn affordable(main_ms: f64, low_ms: f64, frame_ms: f64, budget: f64) -> bool {
+    main_ms + low_ms <= frame_ms * budget
 }
 
 /// Whether the lighter stream may be tried before it was ever measured:
 /// `guess_ms` is only a guess, so it only rules out
 /// a main encoder that leaves no room, or two that do not even fit in a frame.
 /// A try that turns out too slow is undone.
-pub(crate) fn worth_trying(main_ms: f64, guess_ms: f64, frame_ms: f64) -> bool {
-    affordable(main_ms, 0.0, frame_ms) && main_ms + guess_ms <= frame_ms
+pub(crate) fn worth_trying(main_ms: f64, guess_ms: f64, frame_ms: f64, budget: f64) -> bool {
+    affordable(main_ms, 0.0, frame_ms, budget) && main_ms + guess_ms <= frame_ms
 }
 
 /// A guess of what encoding a picture of `pixels` takes the CPU (ms), until
@@ -528,10 +531,10 @@ mod tests {
     #[test]
     fn a_720p_picture_is_tried_and_what_cannot_fit_is_not() {
         let frame = 1000.0 / 60.0;
-        assert!(worth_trying(3.0, guess_encode_ms(1280 * 720), frame));
+        assert!(worth_trying(3.0, guess_encode_ms(1280 * 720), frame, BUDGET));
         // The main encoder alone takes the budget, or the guess is far out.
-        assert!(!worth_trying(10.0, guess_encode_ms(256 * 240), frame));
-        assert!(!worth_trying(3.0, guess_encode_ms(1920 * 1080), frame));
+        assert!(!worth_trying(10.0, guess_encode_ms(256 * 240), frame, BUDGET));
+        assert!(!worth_trying(3.0, guess_encode_ms(1920 * 1080), frame, BUDGET));
     }
 
     #[test]
@@ -608,10 +611,13 @@ mod tests {
     #[test]
     fn a_second_encoder_needs_room_in_the_frame() {
         // 60 pictures a second: 16.7 ms each; the budget is about 9 ms.
-        assert!(affordable(3.0, 3.0, 16.7));
-        assert!(!affordable(8.0, 4.0, 16.7));
+        assert!(affordable(3.0, 3.0, 16.7, BUDGET));
+        assert!(!affordable(8.0, 4.0, 16.7, BUDGET));
+        // There is more time when the game is another program, not all of it.
+        assert!(affordable(8.0, 4.0, 16.7, BUDGET_APART));
+        assert!(!affordable(10.0, 5.0, 16.7, BUDGET_APART));
         // A slow PC (30 pictures a second of game) has more time per frame.
-        assert!(affordable(8.0, 4.0, 33.3));
+        assert!(affordable(8.0, 4.0, 33.3, BUDGET));
         assert!(guess_encode_ms(640 * 480) < 5.0);
         assert!(guess_encode_ms(1280 * 720) > guess_encode_ms(640 * 480));
     }

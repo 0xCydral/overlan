@@ -2171,7 +2171,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::share::encoder::Request;
+    use crate::share::encoder::{Request, Role};
     use crate::share::fake_hevc::{self, Encoder, Knobs};
 
     /// A viewer named "Me" in seat 3, and the host's end of its seat.
@@ -2596,7 +2596,7 @@ mod tests {
                     .map(|p| ((p + number * 5) * 0x0002_0304) & 0x00ff_ffff)
                     .collect(),
             };
-            encoder = Encoder::for_stream(encoder, &frame, 1.0, false, codec == Codec::Hevc)?;
+            encoder = Encoder::for_stream(encoder, &frame, 1.0, Role::Main, codec == Codec::Hevc)?;
             // (The encoder warms up first.)
             let Some(number) = number.checked_sub(20).filter(|n| *n > 0) else {
                 encoder

@@ -1203,6 +1203,11 @@ mod encoder {
         H264,
         Hevc,
     }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Role {
+        Main,
+        Second,
+    }
     pub(crate) struct Encoded {
         pub bitstream: Vec<u8>,
         pub codec: Codec,
@@ -1222,7 +1227,7 @@ mod encoder {
             current: Option<Self>,
             frame: &Frame,
             _: f64,
-            _: bool,
+            _: Role,
             _: bool,
         ) -> Result<Option<Self>> {
             anyhow::ensure!(!frame.pixels.is_empty(), "missing test pixels");
@@ -1230,6 +1235,9 @@ mod encoder {
         }
         pub(crate) fn label(&self) -> &'static str {
             "test"
+        }
+        pub(crate) fn settling(&self) -> bool {
+            false
         }
         pub(crate) fn recovers(&self) -> bool {
             false

@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use super::decoder::stream::Parser;
-use super::encoder::{Codec, Encoded, Request, VideoEncoder};
+use super::encoder::{Codec, Encoded, Request, Role, VideoEncoder};
 use super::video::VideoDecoder;
 use crate::libretro::host::Frame;
 
@@ -68,7 +68,7 @@ impl Encoder {
         current: Option<Self>,
         frame: &Frame,
         scale: f64,
-        low: bool,
+        role: Role,
         hevc: bool,
     ) -> Result<Option<Self>> {
         let pretend = knobs().hevc == Some(true);
@@ -77,10 +77,11 @@ impl Encoder {
             .unzip();
         let (warming, codec, parser, marks) = rest.unwrap_or_default();
         // (On the CPU: what this PC's graphics card does is not the matter.)
-        let real = VideoEncoder::for_stream(real, frame, scale, low || pretend, hevc && !pretend)?;
+        let on = if pretend { Role::Cpu } else { role };
+        let real = VideoEncoder::for_stream(real, frame, scale, on, hevc && !pretend)?;
         Ok(real.map(|real| Self {
             real,
-            warming: (hevc && pretend && !low).then(|| warming.unwrap_or(WARM_UP)),
+            warming: (hevc && pretend && role == Role::Main).then(|| warming.unwrap_or(WARM_UP)),
             codec,
             parser,
             marks,
@@ -120,6 +121,10 @@ impl Encoder {
         } else {
             self.real.label()
         }
+    }
+
+    pub(crate) fn settling(&self) -> bool {
+        self.real.settling()
     }
 
     pub(crate) fn recovers(&self) -> bool {

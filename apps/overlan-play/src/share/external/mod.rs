@@ -116,6 +116,7 @@ mod host {
         let players = shared.players.clamp(2, LAST_PLAYER);
         let mut pads = PadBridge::open().context("cannot open the controls connection")?;
         let mut share = open_room(shared, settings, players)?;
+        share.game_runs_apart();
 
         let secret = frames_secret();
         let mut child = start_program(shared, &pads, players, secret.as_deref())?;
