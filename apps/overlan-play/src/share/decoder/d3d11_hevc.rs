@@ -152,8 +152,9 @@ pub(crate) struct HevcDecoder {
     fed: u32,
 }
 
-// SAFETY: the decoder is made and used on one thread; the type only has to be
-// movable (unused) before that.
+// SAFETY: the decoder is built on the setup thread and then moved to the
+// thread that receives the stream, which alone uses it; the device is
+// multithread protected (`create_device`), so the hand-over is sound.
 unsafe impl Send for HevcDecoder {}
 
 impl std::fmt::Debug for HevcDecoder {
@@ -457,7 +458,8 @@ fn bitstream(slices: &[&[u8]]) -> Result<(Vec<u8>, Vec<SliceShort>)> {
     let length = data.len();
     data.resize(length.next_multiple_of(PADDING), 0);
     if let Some(last) = control.last_mut() {
-        last.bytes += u32::try_from(data.len() - length)?;
+        last.bytes = (last.bytes.checked_add(u32::try_from(data.len() - length)?))
+            .context("a picture too large for the card")?;
     }
     Ok((data, control))
 }

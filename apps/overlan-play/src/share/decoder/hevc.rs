@@ -371,7 +371,7 @@ impl Sps {
         let mut tools = u32::from(scaling.is_some());
         tools |= bits.flag_at(1)?; // amp_enabled_flag
         tools |= bits.flag_at(2)?; // sample_adaptive_offset_enabled_flag
-        tools |= pcm(bits)?;
+        tools |= pcm(bits, log2_smallest, log2_ctb)?;
         let count: usize = bits.ue(MOST_SHORT_SETS, "num_short_term_ref_pic_sets")?;
         let mut short_sets = Vec::with_capacity(count);
         for index in 0..count {
@@ -434,16 +434,24 @@ fn dimensions(bits: &mut Reader<'_>) -> Result<((u32, u32), Window)> {
 }
 
 /// The flags for blocks stored as they are, as `tools` of [`Sps`] has them.
-fn pcm(bits: &mut Reader<'_>) -> Result<u32> {
+/// `log2_smallest` and `log2_ctb` are the coding block sizes they must fit.
+fn pcm(bits: &mut Reader<'_>, log2_smallest: u8, log2_ctb: u8) -> Result<u32> {
     if !bits.flag()? {
         return Ok(0);
     }
     let mut tools = 1 << 3; // pcm_enabled_flag
-    tools |= bits.bits(4)? << 4; // pcm_sample_bit_depth_luma_minus1
-    tools |= bits.bits(4)? << 8; // pcm_sample_bit_depth_chroma_minus1
+    let luma_depth = bits.bits(4)?; // pcm_sample_bit_depth_luma_minus1
+    let chroma_depth = bits.bits(4)?; // pcm_sample_bit_depth_chroma_minus1
+    // At most the picture's 8 bits: the card is never handed more.
+    if luma_depth > 7 || chroma_depth > 7 {
+        return Err(Error::Invalid("PCM bit depth"));
+    }
+    tools |= luma_depth << 4 | chroma_depth << 8;
     let smallest = bits.ue::<u32>(2, "log2_min_pcm_luma_coding_block_size_minus3")?;
     let more = bits.ue::<u32>(2, "log2_diff_max_min_pcm_luma_coding_block_size")?;
-    if smallest + more > 2 {
+    // Between the smallest coding block and the tree's, both at most 32.
+    let (low, high) = (smallest + 3, smallest + 3 + more);
+    if low < u32::from(log2_smallest.min(5)) || high > u32::from(log2_ctb.min(5)) {
         return Err(Error::Invalid("PCM block sizes"));
     }
     tools |= smallest << 12 | more << 14;
@@ -614,6 +622,10 @@ impl Pps {
         }
         if self.diff_cu_qp_delta_depth > sps.log2_diff_max_min_cb {
             return Err(Error::Invalid("diff_cu_qp_delta_depth"));
+        }
+        let log2_ctb = u32::from(sps.log2_min_cb_minus3) + 3 + u32::from(sps.log2_diff_max_min_cb);
+        if u32::from(self.log2_parallel_merge_level_minus2) + 2 > log2_ctb {
+            return Err(Error::Invalid("log2_parallel_merge_level_minus2"));
         }
         Ok(())
     }
