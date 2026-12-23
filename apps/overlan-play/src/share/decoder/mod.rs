@@ -22,7 +22,12 @@ use crate::libretro::host::Frame;
 #[cfg(windows)]
 pub(crate) mod d3d11_hevc;
 #[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
 mod hardware;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))] // read by the card's decoder
+mod hevc;
 #[cfg(windows)]
 pub(crate) mod interop;
 #[cfg(any(windows, test))]
