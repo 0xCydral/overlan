@@ -22,6 +22,8 @@ use crate::libretro::host::Frame;
 #[cfg(windows)]
 pub(crate) mod d3d11_hevc;
 #[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
 mod hardware;
 #[cfg(windows)]
 pub(crate) mod interop;
