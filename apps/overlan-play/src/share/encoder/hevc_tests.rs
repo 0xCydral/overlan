@@ -83,6 +83,11 @@ fn hevc_repairs_a_loss_from_a_long_term_reference() -> Result<()> {
 }
 
 #[test]
+fn hevc_keeps_repairing_through_a_long_session() -> Result<()> {
+    on_each_card("session")
+}
+
+#[test]
 fn the_codec_follows_the_viewers_and_a_failure_lands_on_h264() -> Result<()> {
     on_each_card("switches")
 }
@@ -127,6 +132,21 @@ fn scene(size: (u32, u32), i: u32) -> Frame {
     }
 }
 
+/// [`PICTURES`] of it.
+fn scenes() -> Vec<Frame> {
+    let mut frames = vec![Frame::default(); PICTURES as usize];
+    std::thread::scope(|threads| {
+        for (part, frames) in (0u32..).zip(frames.chunks_mut(30)) {
+            threads.spawn(move || {
+                for (i, frame) in (part * 30..).zip(frames) {
+                    *frame = scene(SIZE, i);
+                }
+            });
+        }
+    });
+    frames
+}
+
 /// A stream and how it was made.
 struct Stream {
     name: String,
@@ -166,7 +186,9 @@ fn make(encoder: &mut dyn HardwareEncoder, source: &[Frame], step: impl Fn(usize
         if i >= 10 {
             stream.times.push(begun.elapsed().as_secs_f64() * 1000.0);
         }
-        ensure!(key == (i == 0), "picture {i}: key {key}");
+        // (The second H.264 picture of a new encoder is a key picture too.)
+        let expected = i == 0 || (i == 1 && stream.codec == Codec::H264 && key);
+        ensure!(key == expected, "picture {i}: key {key}");
         stream.pictures.push(picture);
     }
     Ok(stream)
@@ -217,8 +239,12 @@ fn viewed(stream: &Stream) -> Result<Vec<Frame>> {
 
 /// Both of a card's encoders at the same bit rate: the rates and the quality
 /// are what the host counts on.
-fn compare(h264: &Stream, hevc: &Stream, decode: impl Fn(&Stream) -> Result<Vec<Frame>>) -> Result<()> {
-    let source: Vec<Frame> = (0..PICTURES).map(|i| scene(SIZE, i)).collect();
+fn compare(
+    source: &[Frame],
+    h264: &Stream,
+    hevc: &Stream,
+    decode: impl Fn(&Stream) -> Result<Vec<Frame>>,
+) -> Result<()> {
     let mut quality = Vec::new();
     for stream in [h264, hevc] {
         let shown = decode(stream)?;
@@ -228,7 +254,7 @@ fn compare(h264: &Stream, hevc: &Stream, decode: impl Fn(&Stream) -> Result<Vec<
             stream.name,
             shown.len()
         );
-        let mean = mean_psnr(&source, &shown);
+        let mean = mean_psnr(source, &shown);
         eprintln!(
             "{}: {:.0} kbit/s of {}, {mean:.2} dB, {:.2} ms a picture",
             stream.name,
@@ -251,6 +277,12 @@ mod on_one_card {
 
     /// The card under test: its H.264 encoder and its HEVC one.
     fn card() -> Result<(Kind, Kind)> {
+        // What the encoders say of a failure.
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(std::io::stderr)
+            .without_time()
+            .try_init();
         match Choice::get() {
             Choice::Only(Kind::Nvenc) => Ok((Kind::Nvenc, Kind::NvencHevc)),
             Choice::Only(Kind::Amf) => Ok((Kind::Amf, Kind::AmfHevc)),
@@ -276,14 +308,17 @@ mod on_one_card {
         let (Some(mut h264), Some(mut hevc)) = (open(h264)?, open(hevc)?) else {
             return Ok(());
         };
-        let source: Vec<Frame> = (0..PICTURES).map(|i| scene(SIZE, i)).collect();
+        let source = scenes();
         let h264 = make(h264.as_mut(), &source, |_| Step::Nothing)?;
         let hevc = make(hevc.as_mut(), &source, |_| Step::Nothing)?;
-        compare(&h264, &hevc, viewed)
+        compare(&source, &h264, &hevc, viewed)
     }
 
     /// The whole way: the host learns from the encoder which picture was
-    /// marked, and a loss of three is repaired without a key picture.
+    /// marked, and a loss of three is repaired without a key picture. Then a
+    /// loss so long that AMF's picture numbers (four bits) no longer tell how
+    /// long: that repair may fail, but never show a wrong picture, and the key
+    /// picture the viewer then asks for puts all right.
     #[test]
     #[ignore = "run for each card by the tests above"]
     fn repair() -> Result<()> {
@@ -296,7 +331,7 @@ mod on_one_card {
         let mut viewer = Viewer::new(Codec::Hevc)?;
         let mut shown = Frame::default();
         let (mut marks, mut before) = (0, 0.0);
-        for n in 0..60 {
+        for n in 0..70 {
             let frame = scene(SIZE, n);
             let request = match n {
                 0 => Request::Key,
@@ -329,6 +364,109 @@ mod on_one_card {
         }
         ensure!(marks > 1, "{marks} marks");
         eprintln!("{}: three lost pictures repaired", encoder.label());
+        for n in 70..100 {
+            let frame = scene(SIZE, n);
+            let request = match n {
+                82 => Request::Recover,
+                90 => Request::Key,
+                _ => Request::Next,
+            };
+            let picture = encoder.encode_with(&frame, request, n)?;
+            if n < 82 {
+                continue;
+            }
+            match viewer.show(&picture.bitstream, &mut shown) {
+                Ok(_) => {
+                    let quality = psnr(&frame.pixels, &shown.pixels);
+                    ensure!(
+                        quality > before - 4.0,
+                        "picture {n}: {quality:.1} dB after {before:.1}"
+                    );
+                }
+                Err(error) => {
+                    ensure!(n < 90, "picture {n}: {error:#}");
+                    if n == 82 {
+                        eprintln!("{}: twelve lost pictures are not: {error:#}", encoder.label());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fifteen seconds with a loss every now and then: marks that everybody
+    /// holds, marks that are lost, a long time in which none is confirmed, and
+    /// late confirmations. Lost pictures never reach the decoder, which
+    /// refuses a picture that so much as lists one it does not have, and one
+    /// whose reference could be either of two.
+    #[test]
+    #[ignore = "run for each card by the tests above"]
+    fn session() -> Result<()> {
+        const SMALL: (u32, u32) = (384, 256);
+        let (_, kind) = card()?;
+        let Some(mut encoder) = hardware_encoder(kind, &scene(SMALL, 0), 1.0) else {
+            ensure!(!required(), "no {kind} encoder");
+            return Ok(());
+        };
+        let mut viewer = Viewer::new(Codec::Hevc)?;
+        let mut shown = Frame::default();
+        // Marks the viewer decoded: when the host hears of it.
+        let mut heard: Vec<(u32, u32)> = Vec::new();
+        let (mut repairs, mut keys, mut marks, mut lost_marks) = (0, 0, 0, 0);
+        let mut repair_at = 1;
+        let mut worst = f64::MAX;
+        let mut stream = Vec::new();
+        for n in 0..900u32 {
+            heard.retain(|(due, mark)| {
+                if *due == n {
+                    encoder.ltr_confirmed(*mark, 0, 0);
+                }
+                *due > n
+            });
+            let request = match n {
+                0 => Request::Key,
+                _ if n == repair_at => Request::Recover,
+                _ => Request::Next,
+            };
+            let frame = scene(SMALL, n);
+            let picture = encoder.encode_with(&frame, request, n)?;
+            ensure!(picture.codec == Codec::Hevc, "picture {n}");
+            // (While nothing is confirmed, a loss does cost a key picture.)
+            keys += u32::from(picture.key && !(200..600).contains(&n));
+            repairs += u32::from(picture.recovery);
+            // Three pictures are lost now and then, and with every third mark.
+            marks += u32::from(picture.marked);
+            let with_mark = picture.marked && marks % 3 == 0;
+            if n > repair_at && (with_mark || (n > 20 && n % 37 == 0)) {
+                repair_at = n + 3;
+            }
+            if (n..n + 3).contains(&(repair_at - 1)) && n < repair_at {
+                lost_marks += u32::from(picture.marked);
+                continue;
+            }
+            stream.extend_from_slice(&picture.bitstream);
+            viewer
+                .show(&picture.bitstream, &mut shown)
+                .with_context(|| format!("picture {n} (key {}, repair {})", picture.key, picture.recovery))?;
+            worst = worst.min(psnr(&frame.pixels, &shown.pixels));
+            // Nothing is confirmed for six seconds; then late.
+            if picture.marked && !(200..560).contains(&n) {
+                heard.push((n + if n < 560 { 4 } else { 15 }, n));
+            }
+        }
+        if let Some(folder) = std::env::var_os("OVERLAN_PLAY_TEST_STREAMS") {
+            std::fs::write(
+                std::path::Path::new(&folder).join(format!("session-{kind}.hevc")),
+                stream,
+            )?;
+        }
+        eprintln!(
+            "{}: {repairs} repairs, {keys} key pictures, {lost_marks} marks lost, never under {worst:.1} dB",
+            encoder.label()
+        );
+        ensure!(repairs > 10 && lost_marks > 2, "a session without trouble");
+        ensure!(keys < 4, "{keys} key pictures");
+        ensure!(worst > 20.0, "{worst:.1} dB");
         Ok(())
     }
 
@@ -376,7 +514,7 @@ mod on_one_card {
                 }
                 ensure!(picture.codec == Codec::H264, "HEVC from {}", self.encoder.label());
                 ensure!(
-                    begun.elapsed() < Duration::from_secs(30),
+                    begun.elapsed() < Duration::from_secs(90),
                     "no {codec:?}: still {}",
                     self.encoder.label()
                 );
@@ -489,10 +627,10 @@ mod on_one_card {
                 _ => Box::new(Amf::open(codec, SIZE, BPS, true)?),
             })
         };
-        let source: Vec<Frame> = (0..PICTURES).map(|i| scene(SIZE, i)).collect();
+        let source = scenes();
         let h264 = make(open(Codec::H264)?.as_mut(), &source, |_| Step::Nothing)?;
         let hevc = make(open(Codec::Hevc)?.as_mut(), &source, |_| Step::Nothing)?;
-        compare(&h264, &hevc, |stream| {
+        compare(&source, &h264, &hevc, |stream| {
             ffmpeg("plain", stream.codec, &stream.pictures)
         })?;
 

@@ -726,7 +726,8 @@ mod session {
             if encoder.ltr && !super::super::selftest::repairs_or_say(&mut encoder) {
                 encoder = Self::open(codec, size, bps, false)?.tested()?;
             }
-            encoder.key_next = true;
+            // (As in `Amf::checked`.)
+            encoder.key_next = codec == Codec::H264;
             Ok(encoder)
         }
 

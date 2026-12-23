@@ -606,7 +606,9 @@ impl Amf {
         if encoder.ltr && !super::selftest::repairs_or_say(&mut encoder) {
             encoder = Self::open(codec, size, bps, false)?.tested()?;
         }
-        encoder.key_next = true;
+        // (The front end asks for a key picture when it takes an encoder over.
+        // Asked for here as well, H.264's second picture is one too.)
+        encoder.key_next = codec == Codec::H264;
         Ok(encoder)
     }
 

@@ -533,13 +533,10 @@ impl VideoEncoder {
         match &self.backend {
             Backend::Cpu(_) => slots::Step::Nothing,
             #[cfg(windows)]
-            Backend::Hardware(run) if run.has_ltr() && !key => {
-                let step = self.slots.plan(false, repair, number);
-                if run.codec() == Codec::Hevc && matches!(step, slots::Step::Refer(_)) {
-                    self.slots.forget_mark();
-                }
-                step
-            }
+            Backend::Hardware(run) if run.has_ltr() && !key => match run.codec() {
+                Codec::H264 => self.slots.plan(false, repair, number),
+                Codec::Hevc => self.slots.plan_hevc(repair, number),
+            },
             #[cfg(windows)]
             Backend::Hardware(_) => slots::Step::Nothing,
         }
