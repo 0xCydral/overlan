@@ -494,8 +494,15 @@ fn a_viewer_that_says_its_pc_is_slow_moves_and_comes_back_when_it_is_not() -> Re
         let _ = peers.each_ref().map(|peer| peer.say(&Packet::Hello { caps }));
         p.place(2) == slow
     })?;
+    let moved = Instant::now();
     news(false, 10)?;
     party.until("the main stream", |p| p.place(2) == MAIN)?;
+    // Not at once: a PC that keeps changing its mind cannot churn the streams.
+    assert!(
+        moved.elapsed() > Duration::from_millis(2500),
+        "{:?}",
+        moved.elapsed()
+    );
     // A copy of the older news that comes late changes nothing.
     news(true, 9)?;
     party.run(Duration::from_millis(700), |p| assert_eq!(p.place(2), MAIN))?;

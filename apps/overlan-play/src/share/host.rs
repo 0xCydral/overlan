@@ -58,8 +58,14 @@ const LOW_SCALE: f64 = 0.5;
 /// ...and while all of them have connections that take more.
 const LOW_SCALE_GOOD_LINKS: f64 = 1.0;
 /// A viewer that just sat down may take this long to say whether it decodes
-/// HEVC: a main stream already in HEVC does not change before.
-const HELLO_GRACE: Duration = Duration::from_secs(1);
+/// HEVC: a main stream already in HEVC does not change before. Well over the
+/// second after which a viewer still testing its decoder says hello without
+/// HEVC, so a slow test does not cost everyone two codec changes.
+const HELLO_GRACE: Duration = Duration::from_secs(3);
+/// A viewer the host put on the lighter stream for its PC (slow, or no HEVC)
+/// stays there at least this long: a PC that keeps changing its mind costs
+/// the streams a key picture every few seconds at most, not at every balance.
+const RETURN_AFTER: Duration = Duration::from_secs(3);
 /// Pictures sent in H.264 while HEVC was asked for (about five seconds) that
 /// mean this PC does not make it.
 const HEVC_TRY: u32 = 300;
@@ -1624,6 +1630,7 @@ impl ShareHost {
             Request::Next
         };
         let output = encoder.encode_with(frame, request, number)?;
+        let settling = encoder.settling();
         // (Scaling included: it is part of what the lighter stream costs.)
         let took = begun.elapsed();
         stream.encode.add(took);
@@ -1636,6 +1643,8 @@ impl ShareHost {
         if hevc && !output.bitstream.is_empty() {
             self.hevc_tries = match output.codec {
                 Codec::Hevc => 0,
+                // (An HEVC encoder still being set up is no failure yet.)
+                Codec::H264 if settling => self.hevc_tries,
                 Codec::H264 => self.hevc_tries.saturating_add(1),
             };
         }
@@ -1915,7 +1924,9 @@ impl ShareHost {
             let free = viewer.pref == Preference::Auto && !viewer.link;
             match (stream, why) {
                 (Which::Main, Some(_)) => self.move_viewer(player, Which::Low, why, now),
-                (Which::Low, None) if free => self.move_viewer(player, Which::Main, None, now),
+                (Which::Low, None) if free && now.duration_since(viewer.since) >= RETURN_AFTER => {
+                    self.move_viewer(player, Which::Main, None, now);
+                }
                 _ => {}
             }
         }
