@@ -252,7 +252,7 @@ fn parse_pps(rbsp: &[u8]) -> Option<Pps> {
 }
 
 /// The units of an Annex B byte stream, each from its header byte on.
-fn units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = stream;
     std::iter::from_fn(move || {
         let start = start_code(rest)?;
@@ -269,7 +269,7 @@ fn start_code(stream: &[u8]) -> Option<usize> {
 }
 
 /// `unit` without the emulation prevention bytes.
-fn unescape(unit: &[u8]) -> Vec<u8> {
+pub(super) fn unescape(unit: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(unit.len());
     let mut zeros = 0;
     for &byte in unit {
@@ -283,24 +283,25 @@ fn unescape(unit: &[u8]) -> Vec<u8> {
     out
 }
 
-struct Bits<'a> {
+pub(super) struct Bits<'a> {
     data: &'a [u8],
-    at: usize,
+    /// Bits read so far.
+    pub(super) at: usize,
 }
 
 impl<'a> Bits<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(super) fn new(data: &'a [u8]) -> Self {
         Self { data, at: 0 }
     }
 
-    fn bit(&mut self) -> Option<bool> {
+    pub(super) fn bit(&mut self) -> Option<bool> {
         let byte = *self.data.get(self.at / 8)?;
         let bit = (byte >> (7 - self.at % 8)) & 1;
         self.at += 1;
         Some(bit == 1)
     }
 
-    fn bits(&mut self, count: u32) -> Option<u32> {
+    pub(super) fn bits(&mut self, count: u32) -> Option<u32> {
         let mut value = 0u32;
         for _ in 0..count {
             value = (value << 1) | u32::from(self.bit()?);
@@ -308,7 +309,7 @@ impl<'a> Bits<'a> {
         Some(value)
     }
 
-    fn ue(&mut self) -> Option<u32> {
+    pub(super) fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while !self.bit()? {
             zeros += 1;
@@ -320,7 +321,7 @@ impl<'a> Bits<'a> {
         u32::try_from((1u64 << zeros) - 1 + u64::from(rest)).ok()
     }
 
-    fn se(&mut self) -> Option<i32> {
+    pub(super) fn se(&mut self) -> Option<i32> {
         let n = self.ue()?;
         let magnitude = i32::try_from(n.div_ceil(2)).ok()?;
         Some(if n % 2 == 1 { magnitude } else { -magnitude })
@@ -394,11 +395,12 @@ mod tests {
     /// a long-term reference after pictures were lost.
     #[test]
     fn marks_read_from_the_stream_are_openh264s() -> anyhow::Result<()> {
-        use crate::share::encoder::{Request, VideoEncoder};
+        use crate::share::encoder::{Request, Role, VideoEncoder};
         use crate::share::video::VideoDecoder;
 
         let first = scene(320, 240, 0);
-        let mut encoder = VideoEncoder::for_stream(None, &first, 1.0, true)?.context("an encoder")?;
+        let mut encoder =
+            VideoEncoder::for_stream(None, &first, 1.0, Role::Cpu, false)?.context("an encoder")?;
         let mut decoder = VideoDecoder::new()?;
         let mut parser = Parser::default();
         let mut shown = Frame::default();

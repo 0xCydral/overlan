@@ -7,6 +7,10 @@
 //! does not moves to a second, lighter stream ([`decide`]), if the PC can
 //! encode two ([`affordable`]), and comes back once it has been calm for a
 //! while.
+//!
+//! Two more reasons put a viewer there, for as long as they hold
+//! ([`standing`]): its PC cannot keep up with the main stream, or it cannot
+//! decode HEVC while others can.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -40,7 +44,10 @@ pub(crate) const MIN_HOLD: Duration = Duration::from_secs(30);
 /// The longest.
 pub(crate) const MAX_HOLD: Duration = Duration::from_secs(240);
 /// A second encoder may use this much of a frame's time, with the first.
-const BUDGET: f64 = 0.55;
+pub(crate) const BUDGET: f64 = 0.55;
+/// As much when the game is another program: nothing else has to happen in
+/// that time but fetching the picture.
+pub(crate) const BUDGET_APART: f64 = 0.85;
 
 /// How a viewer's connection is doing, from its own reports.
 #[derive(Debug)]
@@ -161,6 +168,94 @@ pub(crate) struct Candidate {
     pub(crate) hold: Duration,
 }
 
+/// Why a viewer is on the lighter stream (its own choice apart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Its connection cannot take the main stream.
+    Link,
+    /// Its PC cannot keep up with the main stream.
+    SlowPc,
+    /// It does not decode HEVC, and the main stream is HEVC for the others.
+    NoHevc,
+}
+
+/// What [`standing`] needs to know about a viewer.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent facts
+pub(crate) struct Needs {
+    pub(crate) stream: Which,
+    /// The viewer can follow the lighter stream.
+    pub(crate) can_split: bool,
+    /// It chose the main stream, or the lighter one, itself.
+    pub(crate) wants_main: bool,
+    pub(crate) wants_low: bool,
+    /// It is on the lighter stream because of its connection.
+    pub(crate) link: bool,
+    /// It said that its PC cannot keep up.
+    pub(crate) slow: bool,
+    /// Whether it decodes HEVC (`None`: it has not said yet).
+    pub(crate) hevc: Option<bool>,
+}
+
+/// What the host can do about the viewers' needs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Means {
+    /// A lighter stream may run.
+    pub(crate) low: bool,
+    /// The host can make HEVC, as far as it knows.
+    pub(crate) hevc: bool,
+    /// The main stream was exact RGB lately, better than anything the lighter
+    /// one has: nobody is moved there just for HEVC.
+    pub(crate) exact: bool,
+}
+
+/// The reason each viewer belongs on the lighter stream for as long as it
+/// holds, whatever its connection does (`None`: no such reason).
+///
+/// Viewers without HEVC only move when that makes the main stream HEVC: not
+/// for a viewer that has to stay there without it.
+pub(crate) fn standing(viewers: &[Needs], means: Means) -> Vec<Option<Why>> {
+    let movable = |v: &Needs| means.low && v.can_split && !v.wants_main;
+    let slow = |v: &Needs| v.slow && movable(v);
+    let on_main = |v: &&Needs| !slow(v) && !v.wants_low && !v.link;
+    let hevc = means.hevc
+        && viewers.iter().filter(on_main).any(|v| v.hevc == Some(true))
+        && viewers
+            .iter()
+            .filter(on_main)
+            .all(|v| v.hevc != Some(false) || movable(v));
+    viewers
+        .iter()
+        .map(|v| {
+            if v.wants_low {
+                None
+            } else if slow(v) {
+                Some(Why::SlowPc)
+            } else if hevc && v.hevc == Some(false) && movable(v) && (!means.exact || v.stream == Which::Low)
+            {
+                Some(Why::NoHevc)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Whether a stream may be HEVC: `viewers` are those that follow it (see
+/// [`Needs::hevc`]). One that has not said what it can do yet, which it does
+/// with its first packets, does not count either way.
+pub(crate) fn takes_hevc(viewers: impl IntoIterator<Item = Option<bool>>) -> bool {
+    let mut some = false;
+    for hevc in viewers {
+        match hevc {
+            Some(true) => some = true,
+            Some(false) => return false,
+            None => {}
+        }
+    }
+    some
+}
+
 /// A viewer changing stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Move {
@@ -210,16 +305,16 @@ pub(crate) fn hold_for(strikes: u32) -> Duration {
 /// encoder takes for a picture, `low_ms` the lighter one's (when it runs, else
 /// a guess), and a frame lasts `frame_ms`. The lighter stream encodes every
 /// picture too.
-pub(crate) fn affordable(main_ms: f64, low_ms: f64, frame_ms: f64) -> bool {
-    main_ms + low_ms <= frame_ms * BUDGET
+pub(crate) fn affordable(main_ms: f64, low_ms: f64, frame_ms: f64, budget: f64) -> bool {
+    main_ms + low_ms <= frame_ms * budget
 }
 
 /// Whether the lighter stream may be tried before it was ever measured:
 /// `guess_ms` is only a guess, so it only rules out
 /// a main encoder that leaves no room, or two that do not even fit in a frame.
 /// A try that turns out too slow is undone.
-pub(crate) fn worth_trying(main_ms: f64, guess_ms: f64, frame_ms: f64) -> bool {
-    affordable(main_ms, 0.0, frame_ms) && main_ms + guess_ms <= frame_ms
+pub(crate) fn worth_trying(main_ms: f64, guess_ms: f64, frame_ms: f64, budget: f64) -> bool {
+    affordable(main_ms, 0.0, frame_ms, budget) && main_ms + guess_ms <= frame_ms
 }
 
 /// A guess of what encoding a picture of `pixels` takes the CPU (ms), until
@@ -243,6 +338,149 @@ mod tests {
             on_stream_for: Duration::from_secs(5),
             hold: MIN_HOLD,
         }
+    }
+
+    /// A viewer on the main stream that takes HEVC and is well.
+    const FINE: Needs = Needs {
+        stream: Which::Main,
+        can_split: true,
+        wants_main: false,
+        wants_low: false,
+        link: false,
+        slow: false,
+        hevc: Some(true),
+    };
+    const OLD: Needs = Needs {
+        hevc: Some(false),
+        ..FINE
+    };
+    const ALL: Means = Means {
+        low: true,
+        hevc: true,
+        exact: false,
+    };
+
+    /// What is the case, the viewers, what the host can do and each reason.
+    type Case<'a> = (&'a str, &'a [Needs], Means, &'a [Option<Why>]);
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table
+    fn who_belongs_on_the_lighter_stream_and_why() {
+        let slow = Needs { slow: true, ..OLD };
+        let stuck = Needs {
+            can_split: false,
+            ..OLD
+        };
+        let max = Needs {
+            wants_main: true,
+            ..OLD
+        };
+        let saver = Needs {
+            wants_low: true,
+            stream: Which::Low,
+            ..OLD
+        };
+        let tight = Needs {
+            link: true,
+            stream: Which::Low,
+            ..FINE
+        };
+        let unheard = Needs {
+            can_split: false,
+            hevc: None,
+            ..FINE
+        };
+        let moved = Needs {
+            stream: Which::Low,
+            ..OLD
+        };
+        let no_low = Means { low: false, ..ALL };
+        let no_hevc = Means { hevc: false, ..ALL };
+        let exact = Means { exact: true, ..ALL };
+        let (pc, codec) = (Some(Why::SlowPc), Some(Why::NoHevc));
+        #[rustfmt::skip]
+        let table: &[Case<'_>] = &[
+            ("all take HEVC", &[FINE, FINE], ALL, &[None, None]),
+            ("one does not", &[FINE, FINE, OLD], ALL, &[None, None, codec]),
+            ("two do not", &[FINE, OLD, OLD], ALL, &[None, codec, codec]),
+            ("nobody does", &[OLD, OLD], ALL, &[None, None]),
+            ("alone without", &[OLD], ALL, &[None]),
+            ("it stays there", &[FINE, moved], ALL, &[None, codec]),
+            ("the last with HEVC left", &[moved], ALL, &[None]),
+            ("a slow PC", &[FINE, slow], ALL, &[None, pc]),
+            ("a slow PC alone", &[slow], ALL, &[pc]),
+            (
+                "slow, and no HEVC on the host",
+                &[FINE, slow],
+                no_hevc,
+                &[None, pc],
+            ),
+            (
+                "slow, but it chose the best",
+                &[FINE, Needs { slow: true, ..max }],
+                ALL,
+                &[None, None],
+            ),
+            (
+                "slow, but an old version",
+                &[FINE, Needs { slow: true, ..stuck }],
+                ALL,
+                &[None, None],
+            ),
+            ("no HEVC on the host", &[FINE, OLD], no_hevc, &[None, None]),
+            (
+                "no lighter stream",
+                &[FINE, OLD, slow],
+                no_low,
+                &[None, None, None],
+            ),
+            ("one that chose the best", &[FINE, max], ALL, &[None, None]),
+            (
+                "moving one would not do",
+                &[FINE, max, OLD],
+                ALL,
+                &[None, None, None],
+            ),
+            (
+                "nor with a version that stays",
+                &[FINE, stuck, moved],
+                ALL,
+                &[None, None, None],
+            ),
+            ("a chosen lighter stream", &[FINE, saver], ALL, &[None, None]),
+            (
+                "a full link is not in the way",
+                &[FINE, OLD, tight],
+                ALL,
+                &[None, codec, None],
+            ),
+            (
+                "nor does it make HEVC worth it",
+                &[OLD, tight],
+                ALL,
+                &[None, None],
+            ),
+            ("nobody known without it", &[FINE, unheard], ALL, &[None, None]),
+            ("exact pictures are better", &[FINE, OLD], exact, &[None, None]),
+            (
+                "but nobody goes back for them",
+                &[FINE, moved],
+                exact,
+                &[None, codec],
+            ),
+        ];
+        for (what, viewers, means, want) in table {
+            assert_eq!(standing(viewers, *means), *want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_stream_is_hevc_when_somebody_takes_it_and_nobody_does_not() {
+        assert!(!takes_hevc([]));
+        assert!(takes_hevc([Some(true), Some(true)]));
+        assert!(!takes_hevc([Some(true), Some(false)]));
+        assert!(takes_hevc([Some(true), None]));
+        assert!(!takes_hevc([None]));
     }
 
     #[test]
@@ -293,10 +531,10 @@ mod tests {
     #[test]
     fn a_720p_picture_is_tried_and_what_cannot_fit_is_not() {
         let frame = 1000.0 / 60.0;
-        assert!(worth_trying(3.0, guess_encode_ms(1280 * 720), frame));
+        assert!(worth_trying(3.0, guess_encode_ms(1280 * 720), frame, BUDGET));
         // The main encoder alone takes the budget, or the guess is far out.
-        assert!(!worth_trying(10.0, guess_encode_ms(256 * 240), frame));
-        assert!(!worth_trying(3.0, guess_encode_ms(1920 * 1080), frame));
+        assert!(!worth_trying(10.0, guess_encode_ms(256 * 240), frame, BUDGET));
+        assert!(!worth_trying(3.0, guess_encode_ms(1920 * 1080), frame, BUDGET));
     }
 
     #[test]
@@ -373,10 +611,13 @@ mod tests {
     #[test]
     fn a_second_encoder_needs_room_in_the_frame() {
         // 60 pictures a second: 16.7 ms each; the budget is about 9 ms.
-        assert!(affordable(3.0, 3.0, 16.7));
-        assert!(!affordable(8.0, 4.0, 16.7));
+        assert!(affordable(3.0, 3.0, 16.7, BUDGET));
+        assert!(!affordable(8.0, 4.0, 16.7, BUDGET));
+        // There is more time when the game is another program, not all of it.
+        assert!(affordable(8.0, 4.0, 16.7, BUDGET_APART));
+        assert!(!affordable(10.0, 5.0, 16.7, BUDGET_APART));
         // A slow PC (30 pictures a second of game) has more time per frame.
-        assert!(affordable(8.0, 4.0, 33.3));
+        assert!(affordable(8.0, 4.0, 33.3, BUDGET));
         assert!(guess_encode_ms(640 * 480) < 5.0);
         assert!(guess_encode_ms(1280 * 720) > guess_encode_ms(640 * 480));
     }

@@ -33,7 +33,7 @@ use crate::settings::Settings;
 use crate::share::preference::{Preference, State};
 use crate::share::quality::Quality;
 use crate::share::stream::Which;
-use crate::share::{QualityView, ViewerQuality};
+use crate::share::{QualityView, ViewerQuality, Why};
 use winit::keyboard::KeyCode;
 
 /// Window sizes (and scale factors): the smallest window, a small one, the
@@ -102,6 +102,7 @@ fn view(pref: Preference, stream: Which, limited: bool) -> QualityView {
             stream,
             quality: Quality::Auto,
             limited,
+            why: None,
         }),
         acked: true,
         size: Some((1280, 720)),
@@ -137,6 +138,7 @@ fn scenes() -> Vec<Scene> {
             name: "Ana".into(),
             pref: Preference::Auto,
             stream: Which::Main,
+            why: None,
             supported: true,
         },
         ViewerQuality {
@@ -144,6 +146,7 @@ fn scenes() -> Vec<Scene> {
             name: "Bruno".into(),
             pref: Preference::Saver,
             stream: Which::Low,
+            why: None,
             supported: true,
         },
         ViewerQuality {
@@ -151,6 +154,7 @@ fn scenes() -> Vec<Scene> {
             name: "Carla".into(),
             pref: Preference::Auto,
             stream: Which::Main,
+            why: None,
             supported: false,
         },
     ]);
@@ -165,6 +169,14 @@ fn scenes() -> Vec<Scene> {
     let mut watch_saver = watch_menu.clone();
     watch_saver.settings.watch_quality = Preference::Saver;
     watch_saver.quality = viewer_note(&view(Preference::Saver, Which::Low, false));
+    let mut watch_slow = watch_menu.clone();
+    watch_slow.settings.watch_quality = Preference::Auto;
+    let mut slow = view(Preference::Auto, Which::Low, false);
+    slow.state = slow.state.map(|state| State {
+        why: Some(Why::SlowPc),
+        ..state
+    });
+    watch_slow.quality = viewer_note(&slow);
     let mut watch_old = watch_menu.clone();
     watch_old.quality = viewer_note(&QualityView {
         supported: Some(false),
@@ -923,7 +935,7 @@ fn nerd_scenes() -> Vec<Scene> {
             bytes: 9_000_000,
             decode_us: 3_900 * 1_100,
             decodes: 3_900,
-            decoder: Some("GPU (D3D11VA)".to_owned()),
+            decoder: Some("H.264, GPU (D3D11VA)".to_owned()),
             latency_ms: Some((38.0, 61.0)),
             quality: Some(format!("{} · {}", Quality::Auto.label(), t(Key::StreamMain))),
         }),

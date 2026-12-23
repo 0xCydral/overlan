@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use encoder::Request;
+use encoder::{Request, VideoEncoder as HostEncoder};
 use host::ShareHost;
 use libretro::host::Frame;
 use pad::Pad;
@@ -35,6 +35,8 @@ mod preference;
 mod profile;
 #[path = "../src/share/relay.rs"]
 mod relay;
+#[path = "../src/share/scale.rs"]
+mod scale;
 #[path = "../src/session/speed.rs"]
 mod speed;
 #[path = "../src/share/stats.rs"]
@@ -502,7 +504,7 @@ fn all_guests_must_confirm_exact_and_fallback_requires_a_key() -> Result<()> {
     send(&mut d.host, picture(1))?;
     for guest in &d.guests {
         let (first, id) = video(guest)?;
-        assert!(!first.exact && first.key && id == 1);
+        assert!(!first.exact() && first.key && id == 1);
     }
     let b = d.offer(1, 222)?;
     d.send_input(1, 2, Pad::default(), Binding::Bound { client: 222, seat: b })?;
@@ -516,7 +518,7 @@ fn all_guests_must_confirm_exact_and_fallback_requires_a_key() -> Result<()> {
     d.host.send_media(Some((&odd, 1.6)), 48000.0, &[])?;
     for guest in &d.guests {
         let (rgb, _) = video(guest)?;
-        assert!(rgb.exact && rgb.key);
+        assert!(rgb.exact() && rgb.key);
         assert_eq!(
             (
                 rgb.frame,
@@ -537,12 +539,12 @@ fn all_guests_must_confirm_exact_and_fallback_requires_a_key() -> Result<()> {
     send(&mut d.host, busy)?;
     for guest in &d.guests {
         let (fallback, _) = video(guest)?;
-        assert!(!fallback.exact && fallback.key);
+        assert!(!fallback.exact() && fallback.key);
     }
     send(&mut d.host, picture(4))?;
     for guest in &d.guests {
         let (cooldown, _) = video(guest)?;
-        assert!(!cooldown.exact && !cooldown.key);
+        assert!(!cooldown.exact() && !cooldown.key);
     }
     Ok(())
 }
@@ -558,7 +560,7 @@ fn replacing_an_upgraded_viewer_disables_exact_including_cached_resends() -> Res
     d.host.poll();
     send(&mut d.host, picture(1))?;
     for guest in &d.guests {
-        assert!(video(guest)?.0.exact);
+        assert!(video(guest)?.0.exact());
     }
     let nack = Packet::Nack {
         frame: 1,
@@ -568,14 +570,14 @@ fn replacing_an_upgraded_viewer_disables_exact_including_cached_resends() -> Res
     d.guests[0].send(&nack)?;
     d.host.poll();
     let (copy, _) = video(&d.guests[0])?;
-    assert!(copy.exact && copy.resent);
+    assert!(copy.exact() && copy.resent);
     d.join(0, 2)?;
     d.guests[0].send(&nack)?;
     d.host.poll();
     send(&mut d.host, picture(5))?;
     for guest in &d.guests {
         let (first, id) = video(guest)?;
-        assert!(!first.exact && first.key && id == 5);
+        assert!(!first.exact() && first.key && id == 5);
     }
     Ok(())
 }
@@ -1195,8 +1197,21 @@ mod encoder {
         Key,
         Recover,
     }
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) enum Codec {
+        #[default]
+        H264,
+        Hevc,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Role {
+        Main,
+        Second,
+    }
     pub(crate) struct Encoded {
         pub bitstream: Vec<u8>,
+        pub codec: Codec,
+        pub marked: bool,
         pub key: bool,
         pub recovery: bool,
     }
@@ -1212,6 +1227,7 @@ mod encoder {
             current: Option<Self>,
             frame: &Frame,
             _: f64,
+            _: Role,
             _: bool,
         ) -> Result<Option<Self>> {
             anyhow::ensure!(!frame.pixels.is_empty(), "missing test pixels");
@@ -1219,6 +1235,9 @@ mod encoder {
         }
         pub(crate) fn label(&self) -> &'static str {
             "test"
+        }
+        pub(crate) fn settling(&self) -> bool {
+            false
         }
         pub(crate) fn recovers(&self) -> bool {
             false
@@ -1232,12 +1251,16 @@ mod encoder {
             if std::mem::take(&mut self.first) && frame.pixels[0] == 0 {
                 return Ok(Encoded {
                     bitstream: Vec::new(),
+                    codec: Codec::H264,
+                    marked: false,
                     key: false,
                     recovery: false,
                 });
             }
             Ok(Encoded {
                 bitstream: vec![u8::try_from(frame.pixels[0])?],
+                codec: Codec::H264,
+                marked: false,
                 key: request == Request::Key,
                 recovery: request == Request::Recover,
             })

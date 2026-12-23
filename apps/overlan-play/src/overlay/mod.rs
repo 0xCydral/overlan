@@ -30,7 +30,7 @@ use crate::settings::Settings;
 use crate::share::preference::Preference;
 use crate::share::quality::Quality;
 use crate::share::stream::Which;
-use crate::share::{QualityView, ViewerQuality};
+use crate::share::{QualityView, ViewerQuality, Why, light_stream};
 
 /// Overlan's colours (`overlan-ui`'s theme).
 mod color {
@@ -1597,7 +1597,11 @@ pub(crate) fn viewer_note(view: &QualityView) -> QualityNote {
         match (view.pref, state.map(|s| s.stream)) {
             (Preference::Max, _) => Key::WhyAlwaysMain,
             (Preference::Saver, _) => Key::WhySaver,
-            (Preference::Auto, Some(Which::Low)) => Key::WhyTight,
+            (Preference::Auto, Some(Which::Low)) => match state.and_then(|s| s.why) {
+                Some(Why::SlowPc) => Key::WhySlowPc,
+                Some(Why::NoHevc) => Key::WhyNoHevc,
+                Some(Why::Link) | None => Key::WhyTight,
+            },
             (Preference::Auto, _) => Key::WhyAdapts,
         }
     });
@@ -1618,11 +1622,11 @@ pub(crate) fn host_note(viewers: &[ViewerQuality]) -> QualityNote {
             if !v.supported {
                 return tf(Key::ViewerOld, &[("name", &name)]);
             }
-            let stream = t(if v.stream == Which::Low {
-                Key::StreamLight
+            let stream = if v.stream == Which::Low {
+                light_stream(v.why)
             } else {
-                Key::StreamMain
-            });
+                t(Key::StreamMain)
+            };
             format!("{name}: {} \u{b7} {stream}", v.pref.label())
         })
         .collect();

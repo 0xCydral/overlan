@@ -242,6 +242,15 @@ mod tests {
     }
 
     #[test]
+    fn an_hevc_failure_says_nothing_about_h264_on_the_same_card() {
+        let now = Instant::now();
+        let mut out = RuledOut::default();
+        out.add(Kind::AmfHevc, "cannot decode the test pictures", now);
+        assert!(out.why(Kind::AmfHevc, now).is_some());
+        assert!(out.why(Kind::Amf, now).is_none());
+    }
+
+    #[test]
     fn a_passing_failure_never_relaxes_a_lasting_one() {
         let start = Instant::now();
         let mut out = RuledOut::default();
