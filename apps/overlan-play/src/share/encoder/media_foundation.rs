@@ -30,25 +30,27 @@ use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-    CODECAPI_AVEncVideoLTRBufferControl, CODECAPI_AVEncVideoMarkLTRFrame, CODECAPI_AVEncVideoUseLTRFrame,
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-    IMFShutdown, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput,
-    METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    CODECAPI_AVEncVideoLTRBufferControl, CODECAPI_AVEncVideoMarkLTRFrame, CODECAPI_AVEncVideoMinQP,
+    CODECAPI_AVEncVideoUseLTRFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
+    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput, METransformNeedInput,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+    MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_ConstrainedBase,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
+use super::native::min_qp;
 use super::slots::Step;
 use super::{KEY_EVERY_FRAMES, h264, yuv};
 use crate::libretro::host::Frame;
@@ -117,10 +119,7 @@ impl Hardware {
         let mut refused = Vec::new();
         for activate in candidates {
             let name = friendly_name(&activate);
-            match Self::open(&activate, name.clone(), size, bps)
-                .and_then(Self::tested)
-                .and_then(Self::checked)
-            {
+            match Self::checked(&activate, &name, size, bps) {
                 Ok(encoder) => return Ok(encoder),
                 Err(error) => {
                     tracing::info!(encoder = %name, "hardware encoder unsuitable: {error:#}");
@@ -146,7 +145,13 @@ impl Hardware {
     }
 
     #[allow(clippy::too_many_lines)] // one setting after another
-    fn open(activate: &IMFActivate, name: String, size: (u32, u32), bps: u32) -> Result<Self> {
+    fn open(
+        activate: &IMFActivate,
+        name: String,
+        size: (u32, u32),
+        bps: u32,
+        want_ltr: bool,
+    ) -> Result<Self> {
         // SAFETY: plain COM calls on live objects; out-parameters are locals.
         unsafe {
             let transform: IMFTransform = activate.ActivateObject().context("cannot start the encoder")?;
@@ -189,10 +194,22 @@ impl Hardware {
                 &VARIANT::from(KEY_EVERY_FRAMES),
                 "key interval",
             );
+            // The floor of the native encoders (see `native::MIN_QP`). Without it
+            // NVIDIA's codes an easy small picture so finely that the numbers
+            // are larger than `OpenH264` reads.
+            if let Some(qp) = min_qp() {
+                set(
+                    &codec,
+                    &CODECAPI_AVEncVideoMinQP,
+                    &VARIANT::from(qp),
+                    "quantizer floor",
+                );
+            }
 
             // Before the types: it cannot be changed once streaming. Not every
             // driver has it.
-            let ltr = std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
+            let ltr = want_ltr
+                && std::env::var_os("OVERLAN_PLAY_HW_LTR").is_none_or(|v| v != "0")
                 && codec
                     .SetValue(
                         &CODECAPI_AVEncVideoLTRBufferControl,
@@ -290,23 +307,29 @@ impl Hardware {
         Ok(self)
     }
 
-    /// Keeps the long-term references only if they repair a loss. The encoder
-    /// is not opened again without them, as the native ones are: its
-    /// activation object hands out the same one until that is shut down, and
-    /// an encoder nobody asks for a reference sends an ordinary stream.
-    fn checked(mut self) -> Result<Self> {
-        if self.ltr {
-            // An encoder that errors here would do so at its first mark.
-            self.ltr = super::selftest::ltr_repairs(&mut self).context("long-term reference check")?;
-            if !self.ltr {
-                tracing::warn!(
-                    encoder = %self.name,
-                    "long-term references do not repair a loss: key pictures instead"
-                );
-            }
-            self.key_next = true;
+    /// A tested encoder that keeps long-term references only if they repair a
+    /// loss. If not it is opened again without them, as the native ones are:
+    /// NVIDIA's marks pictures by itself once it has room for references, in a
+    /// way `OpenH264` refuses a few pictures later.
+    fn checked(activate: &IMFActivate, name: &str, size: (u32, u32), bps: u32) -> Result<Self> {
+        let mut encoder = Self::open(activate, name.to_owned(), size, bps, true)?.tested()?;
+        if !encoder.ltr {
+            return Ok(encoder);
         }
-        Ok(self)
+        // An encoder that errors here would do so at its first mark.
+        if super::selftest::ltr_repairs(&mut encoder).context("long-term reference check")? {
+            encoder.key_next = true;
+            return Ok(encoder);
+        }
+        tracing::warn!(
+            encoder = %name,
+            "long-term references do not repair a loss: key pictures instead"
+        );
+        drop(encoder);
+        // The activation object hands out the same encoder until then.
+        // SAFETY: plain COM call; the encoder is no longer used.
+        unsafe { activate.ShutdownObject() }.context("cannot start the encoder again")?;
+        Self::open(activate, name.to_owned(), size, bps, false)?.tested()
     }
 
     /// Changes the bitrate in place.
