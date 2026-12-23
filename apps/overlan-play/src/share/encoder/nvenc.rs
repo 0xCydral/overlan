@@ -14,10 +14,8 @@
 //! settings ([`configure_hevc`]).
 //!
 //! Everything that builds structures or reads results is plain Rust and
-//! tested on any PC; what talks to the driver needs an NVIDIA card (this
-//! code was written against the headers and checked against their layout,
-//! not run on one: a driver that disagrees is a failed test picture and the
-//! next encoder takes over).
+//! tested on any PC; what talks to the driver needs an NVIDIA card (a driver
+//! that disagrees is a failed test picture and the next encoder takes over).
 
 #![allow(unsafe_code)] // NVIDIA's unions, and its runtime below
 #![cfg_attr(not(windows), allow(dead_code))] // only the tests use it off Windows
@@ -371,6 +369,7 @@ mod session {
     use crate::share::encoder::slots::Step;
 
     type Status = u32;
+    type Create = unsafe extern "system" fn(*mut sys::NV_ENCODE_API_FUNCTION_LIST) -> Status;
     type OpenEx =
         unsafe extern "system" fn(*mut sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, *mut *mut c_void) -> Status;
     type PresetEx = unsafe extern "system" fn(
@@ -397,6 +396,7 @@ mod session {
 
     /// The driver's functions, taken from its table.
     struct Api {
+        create: Create,
         open: OpenEx,
         preset: PresetEx,
         initialize: Initialize,
@@ -446,10 +446,7 @@ mod session {
                 library
                     .get(b"NvEncodeAPIGetMaxSupportedVersion\0")
                     .context("the NVIDIA runtime has no NvEncodeAPIGetMaxSupportedVersion")?;
-            let create: libloading::Symbol<
-                'static,
-                unsafe extern "system" fn(*mut sys::NV_ENCODE_API_FUNCTION_LIST) -> Status,
-            > = library
+            let create: libloading::Symbol<'static, Create> = library
                 .get(b"NvEncodeAPICreateInstance\0")
                 .context("the NVIDIA runtime has no NvEncodeAPICreateInstance")?;
             let mut version = 0u32;
@@ -469,6 +466,7 @@ mod session {
             };
             check(create(&raw mut list), "NvEncodeAPICreateInstance")?;
             Ok(Api {
+                create: *create,
                 open: std::mem::transmute::<*const c_void, OpenEx>(entry(
                     list.nvEncOpenEncodeSessionEx,
                     "nvEncOpenEncodeSessionEx",
@@ -533,6 +531,37 @@ mod session {
                     .map(|p| std::mem::transmute::<*const c_void, Caps>(p)),
             })
         }
+    }
+
+    /// Opens a session. The driver takes the structures of one API version at
+    /// a time in the whole process: that of whoever asked for its functions
+    /// last, which NVIDIA's encoder for Media Foundation does too, with a
+    /// newer version. So they are asked for again first, and once more if
+    /// somebody else came between. (Sessions that are open already go on.)
+    fn open_session(
+        api: &Api,
+        open: &mut sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+        encoder: &mut *mut c_void,
+    ) -> Status {
+        let mut status = sys::NV_ENC_ERR_INVALID_VERSION;
+        for _ in 0..3 {
+            let mut list = sys::NV_ENCODE_API_FUNCTION_LIST {
+                version: sys::NV_ENCODE_API_FUNCTION_LIST_VER,
+                ..sys::NV_ENCODE_API_FUNCTION_LIST::default()
+            };
+            // SAFETY: the driver's functions; the list, the parameters and the
+            // out-pointer outlive the calls.
+            status = unsafe {
+                match (api.create)(&raw mut list) {
+                    sys::NV_ENC_SUCCESS => (api.open)(open, encoder),
+                    refused => refused,
+                }
+            };
+            if status != sys::NV_ENC_ERR_INVALID_VERSION {
+                break;
+            }
+        }
+        status
     }
 
     fn failed(code: Status, what: &str) -> anyhow::Error {
@@ -724,9 +753,8 @@ mod session {
                 ..sys::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS::default()
             };
             let mut encoder = std::ptr::null_mut();
-            // SAFETY: the parameters and the out-pointer outlive the call.
             check(
-                unsafe { (api.open)(&raw mut open, &raw mut encoder) },
+                open_session(api, &mut open, &mut encoder),
                 "cannot open the NVENC session",
             )?;
             // From here on the session is released if anything fails.
