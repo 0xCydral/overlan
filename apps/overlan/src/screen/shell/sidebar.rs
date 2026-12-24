@@ -9,7 +9,7 @@ use overlan_ui::style::button as button_style;
 use overlan_ui::style::light;
 use overlan_ui::theme::metrics::{Metrics, RADIUS, RADIUS_CARD, SPACE_SM, SPACE_XL, TEXT_SMALL};
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::avatar;
+use overlan_ui::widget::avatar::playing;
 use overlan_ui::widget::button::icon_button;
 use overlan_ui::widget::cover::{cover, letter_tile};
 use overlan_ui::widget::keycap::kbd;
@@ -58,14 +58,14 @@ pub(crate) fn sidebar<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, bar: Sidebar<'a
     }
     // Beside the page of members it would only say the same twice.
     if ctx.frame.very_tall() && bar.tab != Tab::Members {
-        now = now.push(online(ctx, snapshot));
+        now = now.push(online(ctx, snapshot, bar.room));
     }
     let content = column![
         network(ctx, snapshot),
         container(search(ctx)).padding(Padding::ZERO.top(SPACE_SM)),
         container(tabs(ctx, bar)).padding(Padding::ZERO.top(20.0)),
         scroll(container(now).padding(Padding::from([SPACE_XL, 0.0]))).height(Length::Fill),
-        this_pc(ctx, snapshot),
+        this_pc(ctx, snapshot, bar.room.is_some()),
     ];
     container(content)
         .padding(Padding::from([MARGIN, SIDE]))
@@ -347,7 +347,7 @@ fn games<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, bar: Sidebar<'a>) -> Option<
 }
 
 /// Who is online, with their ping.
-fn online<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Option<Element<'a, Message>> {
+fn online<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, room: Option<Room<'a>>) -> Option<Element<'a, Message>> {
     let m = &ctx.frame.m;
     let people: Vec<_> = roster::sorted(&snapshot.members)
         .into_iter()
@@ -359,12 +359,13 @@ fn online<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Option<Element<'a, Messa
     let count = people.len();
     let rows = people.into_iter().map(|member| {
         let node = member.node_id;
+        let plays = member.hosting.is_some() || room.is_some_and(|room| room.has(member));
         let ping = member
             .quality
             .rtt_ms
             .map(|ms| say::small(m, format!("{ms} ms")).wrapping(iced::widget::text::Wrapping::None));
         let line = row![
-            avatar(&member.name, 28.0, true),
+            playing(&member.name, 28.0, true, plays),
             truncate(member.name.clone()).size(m.body).width(Length::Fill),
         ]
         .push(ping);
@@ -382,7 +383,7 @@ fn online<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Option<Element<'a, Messa
 }
 
 /// This PC: who it is in the network, and its address to share.
-fn this_pc<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Option<Element<'a, Message>> {
+fn this_pc<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, plays: bool) -> Option<Element<'a, Message>> {
     let me = snapshot.me.as_ref()?;
     let m = &ctx.frame.m;
     let address = me.address.to_string();
@@ -407,7 +408,7 @@ fn this_pc<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Option<Element<'a, Mess
         Position::Top,
     );
     let content = row![
-        avatar(&me.name, 32.0, snapshot.status == Status::Connected),
+        playing(&me.name, 32.0, snapshot.status == Status::Connected, plays),
         texts,
         copy
     ]

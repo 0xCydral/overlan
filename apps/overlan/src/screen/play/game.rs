@@ -10,7 +10,7 @@ use overlan_ui::icon::Icon;
 use overlan_ui::theme::color;
 use overlan_ui::theme::metrics::{Metrics, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XM};
 use overlan_ui::widget::button::{Variant, button};
-use overlan_ui::widget::cover::{cover, washed};
+use overlan_ui::widget::cover::cover;
 use overlan_ui::widget::kit::{Tone, chip};
 use overlan_ui::widget::menu::more_button;
 use overlan_ui::widget::plane::{Material, card, plane};
@@ -29,8 +29,8 @@ use crate::play::launch::Way;
 use crate::play::library::Game;
 use crate::play::switch::Missing;
 use crate::play::switch::content::{Extras, Update};
-use crate::screen::Ctx;
 use crate::screen::shell::{Subject, inspector, wrapped};
+use crate::screen::{Ctx, tint_of};
 
 /// One way to play, as offered on the page.
 struct Option_ {
@@ -334,8 +334,7 @@ fn summary<'a>(state: &'a State, ctx: &Ctx<'_>, game: &'a Game) -> Element<'a, M
         if wide { SPACE_LG } else { 0.0 },
     );
     let art = state.covers.get(&game.path).map(|cover| cover.art.as_path());
-    card(washed(
-        state.tints.get(&game.path).copied(),
+    card(
         container(
             row![cover(art, width, height), container(facts).width(Length::Fill)]
                 .spacing(gap)
@@ -343,7 +342,8 @@ fn summary<'a>(state: &'a State, ctx: &Ctx<'_>, game: &'a Game) -> Element<'a, M
         )
         .padding(pad)
         .width(Length::Fill),
-    ))
+    )
+    .tint(tint_of(state, &game.title))
     .into()
 }
 

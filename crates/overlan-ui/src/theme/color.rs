@@ -109,6 +109,8 @@ pub const ACCENT: Color = hex(0x3F79F3);
 pub const ACCENT_HOVER: Color = hex(0x5A8DF6);
 /// The blue legible as text and icons on dark planes.
 pub const ACCENT_TEXT: Color = hex(0x8DB4FF);
+/// The ambient light on the sheet, a cool white.
+pub const AMBIENT: Color = hex(0x9EBDFF);
 /// [`ACCENT_TEXT`] when hovered.
 pub const ACCENT_TEXT_HOVER: Color = hex(0xACC8FF);
 /// Text and icons on solid [`ACCENT`] fills.

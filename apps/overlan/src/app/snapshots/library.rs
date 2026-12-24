@@ -34,12 +34,13 @@ use crate::screen::play::{Event, Msg, Sort, View};
 /// into the temporary folder.
 fn cover(index: usize, width: u32, height: u32) -> Cover {
     let folder = std::env::temp_dir().join("overlan-snapshot-covers");
+    let hue = u32::try_from(index).unwrap_or(0) * 67;
+    let channel = |shift: u32, light: u32| u8::try_from((hue + shift) % 160 * light / 100 + 20).unwrap_or(0);
     let cover = Cover {
         art: folder.join(format!("{index}.png")),
         backdrop: folder.join(format!("{index}.jpg")),
+        tint: [channel(0, 100), channel(53, 100), channel(107, 100)],
     };
-    let hue = u32::try_from(index).unwrap_or(0) * 67;
-    let channel = |shift: u32, light: u32| u8::try_from((hue + shift) % 160 * light / 100 + 20).unwrap_or(0);
     let picture = |light: u32| {
         image::RgbImage::from_fn(width, height, |x, y| {
             let light = light * (60 + 40 * (x * height + y * width) / (2 * width * height)) / 100;
@@ -584,10 +585,11 @@ fn pressing_a_game_opens_it_and_its_quick_actions_start_it() {
         matches!(messages[..], [Message::Play(Msg::Open(0))]),
         "{messages:?}"
     );
-    // Play, in the actions that show over the end of the row.
-    let messages = press(&app, &[Point::new(800.0, row)]);
-    assert!(
-        matches!(messages[..], [Message::Play(Msg::Start(0, _))]),
-        "{messages:?}"
-    );
+    // Play, among the actions that show over the end of the row. Its place
+    // depends on how many there are: off Windows a Switch game is not shared.
+    let started = (0_u8..14).any(|step| {
+        let at = Point::new(760.0 + f32::from(step) * 8.0, row);
+        matches!(press(&app, &[at])[..], [Message::Play(Msg::Start(0, _))])
+    });
+    assert!(started, "no action of the row starts the game");
 }

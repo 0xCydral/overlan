@@ -72,6 +72,8 @@ directories = "6"
 sys-locale = "0.3"
 embed-resource = "3"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "svg", "image", "canvas", "advanced", "x11", "wayland", "linux-theme-detection"] }
+# The renderer `iced` draws with, for the primitives of the effects.
+iced_wgpu = { version = "0.14", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

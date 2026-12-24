@@ -14,3 +14,10 @@ workspace = true
 
 [dependencies]
 iced.workspace = true
+# Draws the effects: the renderer behind `iced`, with its own primitives.
+iced_wgpu.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# Waits for the GPU of the tests.
+futures.workspace = true

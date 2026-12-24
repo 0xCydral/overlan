@@ -22,7 +22,7 @@ pub(crate) mod settings;
 pub(crate) mod shell;
 pub(crate) mod unavailable;
 
-use iced::Size;
+use iced::{Color, Size};
 
 use crate::action::Purpose;
 use crate::i18n::Lang;
@@ -50,4 +50,13 @@ impl Ctx<'_> {
     pub(crate) fn loading(&self, matches: impl Fn(&Purpose) -> bool) -> Option<f32> {
         self.pending.any(matches).then_some(self.seconds)
     }
+}
+
+/// The color of the cover of the game called `title`, when the library has
+/// both. Give it to [`Plane::tint`](overlan_ui::widget::plane::Plane::tint)
+/// for the card of a game: `card(..).tint(tint_of(library, title))`.
+pub(crate) fn tint_of(library: &play::State, title: &str) -> Option<Color> {
+    let game = library.game_titled(title)?;
+    let [r, g, b] = library.covers.get(&game.path)?.tint;
+    Some(Color::from_rgb8(r, g, b))
 }

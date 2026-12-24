@@ -217,11 +217,7 @@ impl<'a> View<'a> {
 
     /// They play in the room this device hosts.
     fn in_my_room(&self, member: &Member) -> bool {
-        member.online
-            && self
-                .room
-                .filter(|room| room.hosting)
-                .is_some_and(|room| room.players.iter().any(|player| player.name == member.name))
+        self.room.is_some_and(|room| room.has(member))
     }
 
     /// The game someone plays, as far as the network knows.

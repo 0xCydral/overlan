@@ -58,6 +58,7 @@ fn with_covers(app: &mut App) {
             Cover {
                 art: file.clone(),
                 backdrop: file,
+                tint: [80, 135, 190],
             },
         );
     }
