@@ -36,7 +36,7 @@ use iced::{
 
 use crate::style::light::{across, chosen, fill, hairline, paint};
 use crate::theme::color;
-use crate::theme::metrics::{Metrics, RADIUS, ROW_HEIGHT, SPACE_MD};
+use crate::theme::metrics::{Metrics, RADIUS, RADIUS_CARD, ROW_HEIGHT, SPACE_LG, SPACE_MD};
 use crate::widget::say;
 
 /// Space around the content of a row, left and right.
@@ -49,6 +49,7 @@ const FADE: f32 = 32.0;
 const ACTIONS_RIGHT: f32 = 8.0;
 
 /// A row of cells around `content`, see the [module](self).
+#[allow(clippy::struct_excessive_bools)]
 pub struct Row<'a, Message> {
     content: Element<'a, Message>,
     actions: Option<Element<'a, Message>>,
@@ -59,6 +60,8 @@ pub struct Row<'a, Message> {
     height: f32,
     divider: bool,
     line_from: f32,
+    /// The row grows with its content; `height` is the least it has.
+    fits: bool,
 }
 
 /// A row around `content`, as wide as its list.
@@ -77,6 +80,22 @@ pub fn list_row<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Ro
         height: ROW_HEIGHT,
         divider: true,
         line_from: LINE_FROM,
+        fits: false,
+    }
+}
+
+/// A row of a card that is as high as its content needs, at least `least`:
+/// for texts that wrap, such as the explanation of a setting.
+pub fn fitted_row<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    padding: impl Into<Padding>,
+    least: f32,
+) -> Row<'a, Message> {
+    Row {
+        content: container(content).width(Length::Fill).padding(padding).into(),
+        height: least,
+        fits: true,
+        ..list_row(space())
     }
 }
 
@@ -252,7 +271,12 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for Row<'_, Message>
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(self.height))
+        let height = if self.fits {
+            Length::Shrink
+        } else {
+            Length::Fixed(self.height)
+        };
+        Size::new(Length::Fill, height)
     }
 
     fn layout(
@@ -261,6 +285,24 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for Row<'_, Message>
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        if self.fits {
+            let width = limits.max().width;
+            let room = layout::Limits::with_compression(
+                Size::ZERO,
+                Size::new(width, f32::INFINITY),
+                Size::new(false, true),
+            );
+            let content = self
+                .content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &room);
+            let own = content.size().height;
+            let height = own.max(self.height);
+            return layout::Node::with_children(
+                Size::new(width, height),
+                vec![content.move_to(Point::new(0.0, (height - own) / 2.0))],
+            );
+        }
         let size =
             limits
                 .width(Length::Fill)
@@ -405,11 +447,20 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for Row<'_, Message>
         }
         let pointer = self.pointer(tree.state.downcast_ref(), layout, cursor);
         let lit = self.on_press.is_some() && pointer != Pointer::Away;
+        let radius = if self.fits { RADIUS_CARD } else { RADIUS };
         if self.selected {
-            paint(renderer, bounds, &chosen(RADIUS));
+            paint(renderer, bounds, &chosen(radius));
         } else if lit {
             let tint = if pointer == Pointer::Pressing { 0.05 } else { 0.03 };
-            fill(renderer, bounds, RADIUS, color::white(tint));
+            fill(renderer, bounds, radius, color::white(tint));
+        } else if self.divider && self.fits {
+            let line = Rectangle {
+                x: bounds.x + SPACE_LG,
+                y: bounds.y + bounds.height - 1.0,
+                width: bounds.width - SPACE_LG * 2.0,
+                height: 1.0,
+            };
+            fill(renderer, line, 0.0, color::LINE);
         } else if self.divider {
             let line = Rectangle {
                 x: bounds.x + self.line_from,

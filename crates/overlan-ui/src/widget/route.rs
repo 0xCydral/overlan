@@ -230,13 +230,13 @@ fn stop<'a, Message: 'a>(
 
 /// A drawing kept until what it shows changes.
 #[derive(Debug, Default)]
-struct Kept {
+pub(crate) struct Kept {
     cache: Cache,
     of: Cell<u64>,
 }
 
 impl Kept {
-    fn draw(
+    pub(crate) fn draw(
         &self,
         of: &impl Hash,
         renderer: &iced::Renderer,

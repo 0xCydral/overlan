@@ -398,7 +398,19 @@ impl App {
     fn animating(&self) -> bool {
         let busy_status = matches!(self.status(), Some(Status::Connecting | Status::Joining));
         let screen_animates = matches!(self.route(), Route::Loading | Route::Unavailable(_));
-        screen_animates || busy_status || self.pending.any(|_| true) || self.play.busy() || self.unpacking
+        let downloading = self.current_tab() == Tab::Settings
+            && self.settings.page() == settings::Page::Updates
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.update.as_ref())
+                .is_some_and(|update| !update.ready);
+        screen_animates
+            || busy_status
+            || downloading
+            || self.pending.any(|_| true)
+            || self.play.busy()
+            || self.unpacking
     }
 
     fn status(&self) -> Option<Status> {
@@ -428,7 +440,7 @@ impl App {
     // ----- update -------------------------------------------------------
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
-        let (page, subject, hosting) = (self.current_tab(), self.subject_key(), self.hosts_room());
+        let (page, subject, hosting) = (self.page_key(), self.subject_key(), self.hosts_room());
         let task = self.handle(message);
         if self.hosts_room() != hosting {
             self.members.room_changed();
@@ -436,7 +448,7 @@ impl App {
         let top =
             |area| iced::widget::operation::snap_to(area, iced::widget::scrollable::RelativeOffset::START);
         let mut tasks = vec![task];
-        if self.current_tab() != page {
+        if self.page_key() != page {
             tasks.push(top(screen::shell::PAGE));
         }
         if self.subject_key() != subject {
@@ -447,13 +459,22 @@ impl App {
 
     /// What the inspector is about; choosing something in a list leaves the
     /// list where it is.
-    fn subject_key(&self) -> (Tab, Option<usize>, Option<u32>, bool) {
-        (
-            self.current_tab(),
-            self.play.open_game(),
-            self.members.selected(),
-            self.hosts_room(),
-        )
+    fn subject_key(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.page_key().hash(&mut hasher);
+        self.play.open_game().hash(&mut hasher);
+        self.members.selected().hash(&mut hasher);
+        self.hosts_room().hash(&mut hasher);
+        self.settings.item().hash(&mut hasher);
+        self.admin.subject().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Which page is shown: the tab, and the page of the settings and the
+    /// view of the owner tools.
+    fn page_key(&self) -> (Tab, settings::Page, admin::View) {
+        (self.current_tab(), self.settings.page(), self.admin.view())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -723,7 +744,9 @@ impl App {
                 self.play.update(play::Msg::Back);
             }
             Tab::Members => self.members.close(),
-            Tab::Chat | Tab::Manage | Tab::Settings => {}
+            Tab::Settings => self.settings.close_detail(),
+            Tab::Manage => self.admin.close_detail(),
+            Tab::Chat => {}
         }
         Task::none()
     }
@@ -841,6 +864,7 @@ impl App {
                 Task::none()
             }
             Action::Navigate(tab) => self.navigate(tab),
+            Action::ShowGame(index) => self.run_palette(palette::Target::Game(index)),
             Action::Mention(name) => self.mention(name),
             Action::ReportProblem(description) => self.report_problem(&description),
             Action::SaveReport { id, json, dump } => Self::save_report(id, json, dump),
@@ -1359,7 +1383,7 @@ impl App {
                     },
                 )
             }
-            Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
+            Tab::Manage => admin::view(&self.admin, ctx, snapshot, &self.chat),
             Tab::Settings => settings::view(
                 &self.settings,
                 ctx,
@@ -1367,8 +1391,8 @@ impl App {
                 &self.play,
                 &self.play_settings,
                 &self.prefs,
-            )
-            .map(Message::Settings),
+                &self.chat,
+            ),
         }
     }
 

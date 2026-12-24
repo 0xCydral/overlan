@@ -50,6 +50,9 @@ use crate::prefs::Prefs;
 use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::{play, settings};
 
+#[path = "snapshots/settings.rs"]
+mod settings_scenes;
+
 /// The window sizes the PNGs are drawn at: the smallest the window allows,
 /// a common laptop size, full HD and 1440p.
 const SIZES: [(f32, f32); 4] = [
@@ -1237,6 +1240,7 @@ fn scenes() -> Vec<Scene> {
         }),
     ]);
     list.extend(library::scenes());
+    list.extend(settings_scenes::scenes());
     // Tooltips, placed for the smallest window (900 x 620).
     list.extend([
         hover("tip-router-edge", Point::new(783.0, 217.0), || {

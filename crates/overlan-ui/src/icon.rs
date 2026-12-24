@@ -162,15 +162,17 @@ pub enum Icon {
     Megaphone,
     /// A window with a panel at its right.
     PanelRight,
-    /// Wireless waves.
-    Wifi,
     /// Two plugs joined by a cable.
     Cable,
+    /// A crown: the owner of the network.
+    Crown,
+    /// Radio waves: a router.
+    Wifi,
 }
 
 impl Icon {
     /// Every icon, in declaration order. Handy for galleries and tests.
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 64] = [
         Self::Power,
         Self::Chat,
         Self::Help,
@@ -232,8 +234,9 @@ impl Icon {
         Self::AtSign,
         Self::Megaphone,
         Self::PanelRight,
-        Self::Wifi,
         Self::Cable,
+        Self::Crown,
+        Self::Wifi,
     ];
 
     /// A short human-readable name.
@@ -301,8 +304,9 @@ impl Icon {
             Self::AtSign => "at-sign",
             Self::Megaphone => "megaphone",
             Self::PanelRight => "panel-right",
-            Self::Wifi => "wifi",
             Self::Cable => "cable",
+            Self::Crown => "crown",
+            Self::Wifi => "wifi",
         }
     }
 
@@ -466,8 +470,11 @@ impl Icon {
             Self::PanelRight => {
                 stroke_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#)
             }
+            Self::Crown => stroke_svg!(
+                r#"<path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z"/> <path d="M5 21h14"/>"#
+            ),
             Self::Wifi => stroke_svg!(
-                r#"<path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/>"#
+                r#"<path d="M12 20h.01"/> <path d="M2 8.82a15 15 0 0 1 20 0"/> <path d="M5 12.859a10 10 0 0 1 14 0"/> <path d="M8.5 16.429a5 5 0 0 1 7 0"/>"#
             ),
             Self::Cable => stroke_svg!(
                 r#"<path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/>"#

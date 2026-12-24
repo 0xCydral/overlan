@@ -73,7 +73,7 @@ pub(crate) enum Dialog {
 }
 
 /// The main sections of a joined network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub(crate) enum Tab {
     #[default]
     Members,
@@ -114,6 +114,8 @@ pub(crate) enum Action {
     OpenMenu(Rectangle, MenuTarget),
     /// Go to another section.
     Navigate(Tab),
+    /// Open the page of a game, by its place in the library.
+    ShowGame(usize),
     /// Fetch cover art for the library, or stop.
     SetCovers(bool),
     /// Start a chat message to someone.

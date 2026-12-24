@@ -12,6 +12,7 @@ pub(crate) mod admin;
 pub(crate) mod chat;
 pub(crate) mod loading;
 pub(crate) mod members;
+mod network;
 pub(crate) mod onboarding;
 pub(crate) mod palette;
 pub(crate) mod play;

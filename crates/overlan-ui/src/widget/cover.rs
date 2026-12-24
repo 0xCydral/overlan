@@ -75,9 +75,14 @@ pub fn washed<'a, Message: 'a>(
 
 /// A square tile with an icon, for an empty state or a kind of thing.
 pub fn icon_tile<'a, Message: 'a>(icon: Icon, size: f32) -> Element<'a, Message> {
+    icon_tile_in(icon, size, color::TEXT_SOFT)
+}
+
+/// An [`icon_tile`] with its icon in `tone`.
+pub fn icon_tile_in<'a, Message: 'a>(icon: Icon, size: f32, tone: Color) -> Element<'a, Message> {
     plane(
         Material::Block,
-        container(icon.glyph((size * 0.42).round(), color::TEXT_SOFT)).center(Length::Fixed(size)),
+        container(icon.glyph((size * 0.42).round(), tone)).center(Length::Fixed(size)),
     )
     .radius(size / 4.0)
     .into()
@@ -93,6 +98,24 @@ pub fn letter_tile<'a, Message: 'a>(letters: impl Into<String>, size: f32) -> El
                 .font(crate::theme::font::BOLD)
                 .line_height(1.0)
                 .color(color::TEXT),
+        )
+        .center(Length::Fixed(size)),
+    )
+    .radius(size / 4.0)
+    .into()
+}
+
+/// A square tile with the short name of a console, up to four letters.
+pub fn badge_tile<'a, Message: 'a>(name: impl Into<String>, size: f32) -> Element<'a, Message> {
+    plane(
+        Material::Block,
+        container(
+            iced::widget::text(name.into())
+                .size(if size > 40.0 { 13.0 } else { 10.0 })
+                .font(crate::theme::font::BOLD)
+                .line_height(1.0)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(color::TEXT_SOFT),
         )
         .center(Length::Fixed(size)),
     )

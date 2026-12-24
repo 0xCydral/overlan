@@ -10,7 +10,7 @@ use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Color, Element, Length, Padding, Size};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::color;
-use overlan_ui::theme::metrics::{CONTENT_WIDTH, GUTTER, INSET, Metrics, SPACE_MD, SPACE_SM};
+use overlan_ui::theme::metrics::{INSET, Metrics, SPACE_MD, SPACE_SM};
 use overlan_ui::widget::button::icon_button;
 use overlan_ui::widget::plane::{Material, plane};
 use overlan_ui::widget::say;
@@ -255,24 +255,6 @@ pub(crate) fn panel<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a
         Material::Panel,
         container(content).width(Length::Fill).height(Length::Fill),
     )
-    .into()
-}
-
-/// A page of one centered column that scrolls: the screens that do not have
-/// a list and an inspector.
-pub(crate) fn centered_page<'a, M: 'a>(blocks: Vec<Element<'a, M>>) -> Element<'a, M> {
-    scroll(
-        container(
-            container(column(blocks).spacing(16))
-                .max_width(CONTENT_WIDTH + GUTTER * 2.0)
-                .padding(Padding::from([20.0, GUTTER]).bottom(32.0))
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .center_x(Length::Fill),
-    )
-    .id(PAGE)
-    .height(Length::Fill)
     .into()
 }
 

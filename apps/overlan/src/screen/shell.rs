@@ -20,7 +20,7 @@ use crate::i18n::Key;
 use crate::screen::Ctx;
 
 pub(crate) use banner::{diagnostics_notice, problem, update_ready};
-pub(crate) use frame::{Frame, INSPECTOR, PAGE, Subject, centered_page, head, inspector, split, wrapped};
+pub(crate) use frame::{Frame, INSPECTOR, PAGE, Subject, head, inspector, split, wrapped};
 // For the screens with the chat under their inspector.
 #[allow(unused_imports)]
 pub(crate) use frame::panel;

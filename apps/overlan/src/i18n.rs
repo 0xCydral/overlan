@@ -491,7 +491,6 @@ catalog! {
     PendingSection => ("Pending invites", "Invitaciones pendientes"),
     PendingEmpty => ("No pending invites", "No hay invitaciones pendientes"),
     ExpiresIn => ("Expires in {span}", "Caduca en {span}"),
-    Expired => ("Expired", "Caducada"),
     RevokeTip => ("Revoke invite", "Revocar invitaci\u{f3}n"),
     RemoveTitle => ("Remove {name}?", "\u{bf}Quitar a {name}?"),
     RemoveText => (
@@ -551,10 +550,6 @@ catalog! {
     RepairButton => ("Repair", "Reparar"),
     RepairDone => ("Network repaired", "Red reparada"),
     LeaveTitle => ("Leave network", "Salir de la red"),
-    LeaveText => (
-        "This device will disconnect and forget the network. To come back you will need a new invite.",
-        "Este equipo se desconectar\u{e1} y olvidar\u{e1} la red. Para volver necesitar\u{e1}s una invitaci\u{f3}n nueva."
-    ),
     LeaveButton => ("Leave network", "Salir de la red"),
     LeaveConfirmTitle => ("Leave the network?", "\u{bf}Salir de la red?"),
     LeaveConfirmText => (
@@ -812,6 +807,7 @@ catalog! {
     PaletteClose => ("close", "cerrar"),
     // Vercel-style redesign
     MembersSummary => ("{online} online of {total}", "{online} en l\u{ed}nea de {total}"),
+    YourConnection => ("Your connection", "Tu conexi\u{f3}n"),
     MembersTitle => ("People in the network", "Personas en la red"),
     AppUnknown => ("Unknown", "Desconocida"),
     HowYouConnect => ("How you connect", "C\u{f3}mo se conectan"),
@@ -842,7 +838,6 @@ catalog! {
     ViewCards => ("Cards with covers", "Tarjetas con portada"),
     RoomLive => ("Open", "Abierta"),
     PlayersUpToLong => ("Up to {n} players", "Hasta {n} jugadores"),
-    AdminLead => ("Invite people, manage who is in the network and check the server.", "Invita personas, gestiona qui\u{e9}n est\u{e1} en la red y revisa el servidor."),
     SettingsLead => ("Your profile, the network, the app and your games.", "Tu perfil, la red, la aplicaci\u{f3}n y tus juegos."),
     PropAddressShort => ("The address of this PC in the network. LAN games use it to find each other.", "La direcci\u{f3}n de este equipo en la red. Los juegos en red local la usan para encontrarse."),
     ModeLan => ("Local network", "Red local"),
@@ -1084,6 +1079,45 @@ catalog! {
     RdNatStrict => ("strict NAT", "NAT estricto"),
     RdNatOpen => ("open NAT", "NAT abierto"),
     RdLog => ("End of the log", "Final del registro"),
+
+    // Settings and owner tools: the list and its inspector
+    InUseWithEach => ("In use with each member", "En uso con cada miembro"),
+    GoodToKnow => ("Good to know", "Conviene saber"),
+    ServerPing => ("Ping to the server", "Ping al servidor"),
+    ServerPingNote => ("Under 70 ms is great for playing.", "Menos de 70 ms es ideal para jugar."),
+    UdpNote => ("Fast, the best option for games.", "R\u{e1}pido, lo ideal para jugar."),
+    TcpNote => ("It works, with a bit more lag.", "Funciona, con algo m\u{e1}s de lag."),
+    TcpName => ("TCP", "TCP"),
+    TcpMeaning => ("For networks that block UDP. It works, with a bit more lag.", "Para redes que bloquean UDP. Funciona, con algo m\u{e1}s de lag."),
+    RouterNormal => ("Normal router", "Router normal"),
+    RouterNormalNote => ("Overlan can open a direct route.", "Overlan puede abrir una ruta directa."),
+    RouterStrict => ("Strict router", "Router estricto"),
+    RouterStrictNote => ("Common on mobile data and some providers; traffic goes through the server.", "Habitual en datos m\u{f3}viles y algunos proveedores; el tr\u{e1}fico pasa por el servidor."),
+    AddressNote => ("Share it when a game asks for the host's IP.", "Comp\u{e1}rtela cuando un juego pida la IP del anfitri\u{f3}n."),
+    NowChosen => ("Now: {choice}", "Ahora: {choice}"),
+    RepairShort => ("Use this if games can't see each other.", "\u{da}salo si los juegos no se ven entre s\u{ed}."),
+    RepairWhen => ("When games can't see each other", "Cuando los juegos no se ven entre s\u{ed}"),
+    RepairWhat => ("It reapplies the network settings on this computer.", "Vuelve a aplicar la configuraci\u{f3}n de red de este equipo."),
+    WhatItDoes => ("What it does", "Qu\u{e9} hace"),
+    LeaveShort => ("This device will disconnect and forget the network.", "Este equipo se desconectar\u{e1} y olvidar\u{e1} la red."),
+    LeaveBefore => ("Before you leave", "Antes de salir"),
+    SwitchedOn => ("On", "Activado"),
+    SwitchedOff => ("Off", "Desactivado"),
+    ReportName => ("Overlan diagnostics", "Diagn\u{f3}stico de Overlan"),
+    CreditLicense => ("Licence", "Licencia"),
+    InviteTheMessage => ("The message", "El mensaje"),
+    InviteDetails => ("Details", "Detalles"),
+    InvitePending => ("Pending", "Pendiente"),
+    InvitePendingNote => ("Nobody has used it yet.", "Nadie la ha usado todav\u{ed}a."),
+    InviteExpires => ("Expires in", "Caduca en"),
+    InviteExpiresNote => ("Codes expire after 7 days.", "Los c\u{f3}digos caducan a los 7 d\u{ed}as."),
+    InviteWorks => ("Works", "Sirve"),
+    InviteOnce => ("Once", "Una vez"),
+    InviteOnceNote => ("Create a code for each person.", "Crea un c\u{f3}digo para cada persona."),
+    InviteJoinsAs => ("Joins as", "Entra como"),
+    InviteJoinsAsNote => ("The owner manages the network.", "El propietario administra la red."),
+    InviteCodeOnce => ("Each code works once.", "Cada c\u{f3}digo sirve una sola vez."),
+    InviteJustCreated => ("Just created", "Reci\u{e9}n creada"),
 }
 
 #[cfg(test)]
@@ -1157,6 +1191,7 @@ mod tests {
             Key::FilterCrt,
             Key::RdRenderer,
             Key::ExtrasDlcCount,
+            Key::TcpName,
         ];
         for &key in Key::ALL {
             if !shared.contains(&key) {
