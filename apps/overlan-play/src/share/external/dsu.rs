@@ -367,10 +367,12 @@ fn owner(address: SocketAddr) -> Option<u32> {
             let count = usize::try_from(*table.first()?).ok()?;
             return table
                 .get(1..)?
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .take(count)
                 .find(|row| {
-                    let [low, high, ..] = row[1].to_le_bytes();
+                    let [low, high, _, _] = row[1].to_le_bytes();
                     u16::from_be_bytes([low, high]) == address.port()
                 })
                 .map(|row| row[2]);

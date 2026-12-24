@@ -539,13 +539,24 @@ pub(crate) fn sort_out(games: &mut Vec<Game>, data: Option<&Path>) {
     for list in updates.values_mut() {
         list.sort_by_key(|update| std::cmp::Reverse(update.version));
     }
+    join_up(games, found, &updates, &addons);
+}
+
+/// Gives each Switch game what was `found` in its file, its `updates` and
+/// `addons` (by the game's id), and the console it is for.
+fn join_up(
+    games: &mut [Game],
+    mut found: HashMap<PathBuf, (Extras, bool)>,
+    updates: &BTreeMap<u64, Vec<Update>>,
+    addons: &BTreeMap<u64, Vec<Addon>>,
+) {
     for game in games.iter_mut().filter(|game| game.console.is_switch()) {
         let (extras, mut switch2) = found
             .remove(&game.path)
             .map_or((None, false), |(extras, switch2)| (Some(extras), switch2));
         if let Some(mut extras) = extras {
             extras.updates = updates.get(&extras.id).cloned().unwrap_or_default();
-            extras.addons = own_addons(&addons, extras.id, &game.title);
+            extras.addons = own_addons(addons, extras.id, &game.title);
             // An update can turn a Switch game into its Switch 2 edition.
             switch2 |= extras.update().is_some_and(|update| update.switch2);
             game.extras = Some(extras);

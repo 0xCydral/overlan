@@ -133,7 +133,9 @@ fn packages(file: &mut File) -> Option<Vec<Package>> {
         usize::try_from(count).ok()? * PACKAGE_LEN,
     )?;
     records
-        .chunks_exact(PACKAGE_LEN)
+        .as_chunks::<PACKAGE_LEN>()
+        .0
+        .iter()
         .map(|record| {
             Some(Package {
                 id: u64_at(record, 0x00)?,
@@ -224,8 +226,11 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
 pub(super) mod tests {
     use super::*;
 
-    /// A NUP of packages: title id, version, kind and facts.
-    pub(in crate::play::switch) fn nup(packages: &[(u64, u32, u8, Vec<(u16, Vec<u8>)>)]) -> Vec<u8> {
+    /// A package: its title id, version, kind and facts (type and value).
+    type Made = (u64, u32, u8, Vec<(u16, Vec<u8>)>);
+
+    /// A NUP of packages.
+    pub(in crate::play::switch) fn nup(packages: &[Made]) -> Vec<u8> {
         let table = HEADER_LEN;
         let mut facts_at = table + TABLE_HEADER_LEN + packages.len() * PACKAGE_LEN;
         let mut records = Vec::new();

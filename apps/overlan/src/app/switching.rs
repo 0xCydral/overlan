@@ -194,7 +194,6 @@ impl App {
         };
         let extras = game.extras.clone();
         let disabled = self.play_settings.disabled_dlc.clone();
-        let player = launch::player();
         let game = game.clone();
         let started = game.clone();
         let prepare = move || {
@@ -206,35 +205,20 @@ impl App {
                 content::check(extras, newest).map_err(SwitchStartError::Update)?;
             }
             if emulator == Console::Switch2 {
-                let files = extras
+                let content = extras
                     .as_ref()
                     .map(|extras| content::files(extras, &disabled, newest))
                     .unwrap_or_default();
-                let friends = (way == Way::Share)
-                    .then(|| {
-                        lichii::free_port().map(|port| lichii::Friends {
-                            port,
-                            players: game.share_players().max(2),
-                        })
-                    })
-                    .transpose()
-                    .map_err(disk)?;
-                let pads = player.map_or_else(Vec::new, |player| {
-                    lichii::connected(&player, &launch::settings_file(&data)).unwrap_or_else(|error| {
-                        tracing::warn!(%error, "cannot list the controllers for the Switch 2");
-                        Vec::new()
-                    })
-                });
                 let settings = lichii::Prepare {
                     name: &name,
                     spanish,
                     volume,
-                    pads: &pads,
-                    friends,
-                    content: &files,
+                    pads: &[],
+                    friends: None,
+                    content: &content,
                 };
-                lichii::prepare(&program, &data, settings).map_err(disk)?;
-                return Ok(friends.map(|friends| friends.port));
+                let players = (way == Way::Share).then(|| game.share_players().max(2));
+                return prepare_lichii(&program, &data, settings, players).map_err(disk);
             }
             if let Some(extras) = &extras {
                 content::hand_over(&root, extras, &disabled, newest).map_err(disk)?;
@@ -366,6 +350,35 @@ impl App {
     }
 }
 
+/// Prepares Lichii (`program`) with the controllers connected now and, for a
+/// game shared with `players`, the friends' (blocking).
+fn prepare_lichii(
+    program: &Path,
+    data: &Path,
+    settings: lichii::Prepare<'_>,
+    players: Option<u8>,
+) -> std::io::Result<SwitchReady> {
+    let friends = players
+        .map(|players| lichii::free_port().map(|port| lichii::Friends { port, players }))
+        .transpose()?;
+    let pads = launch::player().map_or_else(Vec::new, |player| {
+        lichii::connected(&player, &launch::settings_file(data)).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot list the controllers for the Switch 2");
+            Vec::new()
+        })
+    });
+    lichii::prepare(
+        program,
+        data,
+        lichii::Prepare {
+            pads: &pads,
+            friends,
+            ..settings
+        },
+    )?;
+    Ok(friends.map(|friends| friends.port))
+}
+
 /// Why a Switch game did not start, with what fixes it.
 pub(crate) fn switch_problem(lang: Lang, error: &SwitchStartError, game: &Game) -> Problem {
     let unreadable = lang.t(Key::ProblemSwitchGameTitle);
@@ -433,11 +446,7 @@ mod tests {
         use crate::app::snapshots::app_with;
         use crate::screen::play::Request;
 
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| panic!("set {name}"))
-        };
+        let var = |name: &str| std::env::var_os(name).map_or_else(|| panic!("set {name}"), PathBuf::from);
         let (data, path) = (var("OVERLAN_TEST_DATA"), var("OVERLAN_TEST_GAME"));
         let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"));
         let _inside = runtime.enter();

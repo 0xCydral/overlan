@@ -409,10 +409,14 @@ impl Console {
             // keep timing out of their states), so rollback would desync;
             // PCSX2 is far too heavy to rewind.
             // Dolphin: far too heavy to rewind.
-            Self::Genesis | Self::Ps1 | Self::N64 | Self::GameCube | Self::Wii | Self::Ps2 => Together::Share,
-            // Lichii's own local wireless play is not set up by Overlan: its
-            // games are played on the host's screen.
-            Self::Switch2 => Together::Share,
+            // Lichii: its own local wireless play is not set up by Overlan.
+            Self::Genesis
+            | Self::Ps1
+            | Self::N64
+            | Self::GameCube
+            | Self::Wii
+            | Self::Ps2
+            | Self::Switch2 => Together::Share,
             // Ryubing takes the games' own local wireless play over the
             // Overlan network (its "ldn_mitm" LAN mode).
             Self::Switch => Together::Lan,
