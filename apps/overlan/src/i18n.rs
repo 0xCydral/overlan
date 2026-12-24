@@ -710,7 +710,6 @@ catalog! {
     GameHowToPlay => ("How to play", "C\u{f3}mo jugar"),
     GameNeedsConsole => ("{console} is not installed yet", "{console} a\u{fa}n no est\u{e1} instalada"),
     PlayCreate => ("Create a game", "Crear partida"),
-    WayEachOwn => ("Each one on their own PC", "Cada uno en su PC"),
     WayShareButton => ("Share", "Compartir"),
     WaySoloButton => ("Play", "Jugar"),
     Recommended => ("Recommended", "Recomendado"),
@@ -814,7 +813,6 @@ catalog! {
     // Vercel-style redesign
     MembersSummary => ("{online} online of {total}", "{online} en l\u{ed}nea de {total}"),
     MembersTitle => ("People in the network", "Personas en la red"),
-    ColumnGame => ("Game", "Juego"),
     AppUnknown => ("Unknown", "Desconocida"),
     HowYouConnect => ("How you connect", "C\u{f3}mo se conectan"),
     MemberOfflineTitle => ("Offline right now", "Desconectado ahora"),

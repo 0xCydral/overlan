@@ -81,10 +81,13 @@ pub fn tooltip(_theme: &Theme) -> Style {
     }
 }
 
-/// Dialog surface.
+/// Dialog surface: a popover as dark as the inspector.
 #[must_use]
 pub fn dialog(theme: &Theme) -> Style {
-    popover(theme)
+    Style {
+        background: Some(fall(color::PANEL_TOP, color::PANEL_LOW, None, 1.0)),
+        ..popover(theme)
+    }
 }
 
 /// Full-window modal backdrop: flat translucent black.

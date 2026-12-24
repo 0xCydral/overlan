@@ -2,25 +2,30 @@
 //! screen, or with a copy of the game on this PC. Both ways are always
 //! shown; the one that cannot be used says why.
 
-use iced::widget::text::Wrapping;
-use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Element, Length};
+use std::path::Path;
+
+use iced::widget::{column, container, row, space};
+use iced::{Alignment, Element, Length, Padding};
 use overlan_ui::icon::Icon;
-use overlan_ui::style::container as shapes;
-use overlan_ui::theme::metrics::{TEXT_BASE, TEXT_SMALL};
-use overlan_ui::theme::{color, font};
+use overlan_ui::theme::color;
+use overlan_ui::theme::metrics::{Metrics, SPACE_MD, SPACE_SM};
 use overlan_ui::widget::button::{Variant, button};
-use overlan_ui::widget::kit::{Tone, icon_box, pill};
+use overlan_ui::widget::cover::{cover, icon_tile};
+use overlan_ui::widget::kit::{Tone, chip};
+use overlan_ui::widget::modal::boxed;
+use overlan_ui::widget::plane::card;
+use overlan_ui::widget::say;
 
 use crate::i18n::{Key, Lang};
 use crate::play::join::{Choice, CopyKind, Pick, Unavailable};
 use crate::play::switch::content::Mismatch;
+use crate::screen::shell::wrapped;
 
 /// DLC names a warning lists before it says how many more there are.
 const LISTED: usize = 3;
 
 /// Width of the box.
-const WIDTH: f32 = 480.0;
+const WIDTH: f32 = 540.0;
 
 /// What the box's buttons do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,159 +36,136 @@ pub(crate) enum Msg {
     Close,
 }
 
-/// The box.
-pub(crate) fn view(choice: &Choice, lang: Lang) -> Element<'_, Msg> {
+/// The box. `art` is the cover of the game, when the library has it.
+pub(crate) fn view<'a>(choice: &'a Choice, art: Option<&Path>, lang: Lang) -> Element<'a, Msg> {
+    let m = &Metrics::REGULAR;
     let recommended = choice.recommended();
-    let screen = card(
-        lang,
-        Icon::Monitor,
-        Key::JoinScreenTitle,
-        Key::JoinScreenText,
-        choice.screen,
-        &choice.title,
-        recommended == Some(Pick::Screen),
-        Key::JoinScreenButton,
-        Msg::Pick(Pick::Screen),
-        Vec::new(),
-    );
-    let mut ways = column![screen].spacing(10);
-    if let Some(copy) = &choice.copy {
-        let (icon, title, text) = match copy.kind {
-            CopyKind::Emulator => (Icon::Network, Key::JoinCopyTitle, Key::JoinCopyText),
-            CopyKind::Ryubing => (Icon::Network, Key::JoinRyubingTitle, Key::JoinRyubingText),
-        };
-        ways = ways.push(card(
+    let head = row![
+        cover(art, 52.0, 52.0),
+        column![
+            wrapped(say::lead(
+                m,
+                lang.tf(Key::JoinChoiceTitle, &[("game", &choice.title)])
+            )),
+            wrapped(say::plain(m, lang.t(Key::JoinChoiceText))),
+        ],
+    ]
+    .spacing(SPACE_MD)
+    .align_y(Alignment::Center);
+    let mut content = column![
+        head,
+        way(
             lang,
-            icon,
-            title,
-            text,
-            copy.game.as_ref().map(|_| ()).map_err(|why| *why),
-            &choice.title,
-            recommended == Some(Pick::Copy),
-            Key::WaySoloButton,
-            Msg::Pick(Pick::Copy),
-            copy.mismatch
-                .as_ref()
-                .map(|m| warnings(lang, m))
-                .unwrap_or_default(),
+            Offer {
+                icon: Icon::Monitor,
+                title: Key::JoinScreenTitle,
+                body: Key::JoinScreenText,
+                off: choice.screen.err().map(|why| why_off(lang, why, &choice.title)),
+                recommended: recommended == Some(Pick::Screen),
+                button: Key::JoinScreenButton,
+                pick: Pick::Screen,
+                warnings: Vec::new(),
+            },
+        ),
+    ]
+    .spacing(SPACE_MD);
+    if let Some(copy) = &choice.copy {
+        let (title, body) = match copy.kind {
+            CopyKind::Emulator => (Key::JoinCopyTitle, Key::JoinCopyText),
+            CopyKind::Ryubing => (Key::JoinRyubingTitle, Key::JoinRyubingText),
+        };
+        content = content.push(way(
+            lang,
+            Offer {
+                icon: Icon::Network,
+                title,
+                body,
+                off: copy
+                    .game
+                    .as_ref()
+                    .err()
+                    .map(|why| why_off(lang, *why, &choice.title)),
+                recommended: recommended == Some(Pick::Copy),
+                button: Key::WaySoloButton,
+                pick: Pick::Copy,
+                warnings: copy
+                    .mismatch
+                    .as_ref()
+                    .map(|m| warnings(lang, m))
+                    .unwrap_or_default(),
+            },
         ));
     }
-    let mut actions = row![space::horizontal()].spacing(8).align_y(Alignment::Center);
-    if choice
+    let no_copy = choice
         .copy
         .as_ref()
-        .is_some_and(|copy| copy.game == Err(Unavailable::NoCopy))
-    {
-        actions = actions.push(
+        .is_some_and(|copy| copy.game == Err(Unavailable::NoCopy));
+    let actions = row![space::horizontal()]
+        .push(no_copy.then(|| {
             button(lang.t(Key::FixAddGame))
                 .icon(Icon::Folder)
-                .on_press(Msg::AddGames),
-        );
-    }
-    actions = actions.push(button(lang.t(Key::Cancel)).on_press(Msg::Close));
-    container(
-        column![
-            text(lang.tf(Key::JoinChoiceTitle, &[("game", &choice.title)]))
-                .size(TEXT_BASE + 2.0)
-                .font(font::SEMIBOLD)
-                .color(color::TEXT)
-                .wrapping(Wrapping::WordOrGlyph)
-                .width(Length::Fill),
-            text(lang.t(Key::JoinChoiceText))
-                .size(TEXT_BASE)
-                .color(color::TEXT_2)
-                .wrapping(Wrapping::WordOrGlyph),
-            ways,
-            actions,
-        ]
-        .spacing(14),
+                .on_press(Msg::AddGames)
+        }))
+        .push(button(lang.t(Key::Cancel)).on_press(Msg::Close))
+        .spacing(SPACE_SM)
+        .align_y(Alignment::Center);
+    boxed(
+        content.push(container(actions).padding(Padding::ZERO.top(SPACE_SM))),
+        WIDTH,
     )
-    .padding(20)
-    .width(WIDTH)
-    .style(shapes::dialog)
-    .into()
 }
 
-/// One way to join: icon, name, what it is (or why it is off) and its button.
-#[allow(clippy::too_many_arguments)]
-fn card<'a>(
-    lang: Lang,
+/// A way to join, as offered in the box.
+struct Offer {
     icon: Icon,
     title: Key,
     body: Key,
-    available: Result<(), Unavailable>,
-    game: &str,
+    /// Why it cannot be used, when it cannot.
+    off: Option<String>,
     recommended: bool,
-    button_label: Key,
-    pressed: Msg,
+    button: Key,
+    pick: Pick,
     warnings: Vec<String>,
-) -> Element<'a, Msg> {
-    let enabled = available.is_ok();
-    let ink = if enabled { color::TEXT } else { color::MUTED };
-    let mut name = row![
-        text(lang.t(title))
-            .size(TEXT_BASE)
-            .font(font::SEMIBOLD)
-            .color(ink)
-            .wrapping(Wrapping::WordOrGlyph)
-            .width(Length::Fill),
-    ]
-    .spacing(8)
+}
+
+/// One way to join: icon, name, what it is (or why it is off) and its button.
+fn way<'a>(lang: Lang, offer: Offer) -> Element<'a, Msg> {
+    let m = &Metrics::REGULAR;
+    let on = offer.off.is_none();
+    let warn = |line: String| wrapped(say::small(m, line).color(color::WARN));
+    let title = row![wrapped(say::strong(m, lang.t(offer.title)).color(if on {
+        color::TEXT
+    } else {
+        color::MUTED
+    }))]
+    .push(
+        offer
+            .recommended
+            .then(|| chip(m, Tone::Accent, lang.t(Key::Recommended), false)),
+    )
+    .spacing(SPACE_SM)
     .align_y(Alignment::Center);
-    if recommended {
-        name = name.push(pill(Tone::Accent, lang.t(Key::Recommended), false));
-    }
-    let note: Element<'a, Msg> = match available {
-        Ok(()) => text(lang.t(body))
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2)
-            .line_height(1.5)
-            .wrapping(Wrapping::WordOrGlyph)
-            .into(),
-        Err(why) => text(why_off(lang, why, game))
-            .size(TEXT_SMALL)
-            .color(color::WARN)
-            .line_height(1.5)
-            .wrapping(Wrapping::WordOrGlyph)
-            .into(),
+    let note = match offer.off {
+        None => wrapped(say::small(m, lang.t(offer.body))),
+        Some(why) => warn(why),
     };
-    let action = button(lang.t(button_label))
-        .variant(if recommended {
+    let action = button(lang.t(offer.button))
+        .variant(if offer.recommended {
             Variant::Primary
         } else {
             Variant::Secondary
         })
-        .on_press_maybe(enabled.then_some(pressed));
-    container(
-        row![
-            icon_box(icon, 40.0),
-            column![name, note]
-                .extend(warnings.into_iter().map(|line| {
-                    text(line)
-                        .size(TEXT_SMALL)
-                        .color(color::WARN)
-                        .line_height(1.5)
-                        .wrapping(Wrapping::WordOrGlyph)
-                        .into()
-                }))
-                .push(container(action).padding([6.0, 0.0]))
-                .spacing(4)
-                .width(Length::Fill),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Start),
+        .on_press_maybe(on.then_some(Msg::Pick(offer.pick)));
+    let texts = column![title, note]
+        .extend(offer.warnings.into_iter().map(warn))
+        .push(container(action).padding(Padding::ZERO.top(SPACE_SM)))
+        .spacing(2)
+        .width(Length::Fill);
+    card(
+        container(row![icon_tile(offer.icon, 44.0), texts].spacing(14))
+            .padding(14)
+            .width(Length::Fill),
     )
-    .padding([14.0, 16.0])
-    .width(Length::Fill)
-    .style(|_theme| iced::widget::container::Style {
-        background: Some(color::SURFACE.into()),
-        border: iced::Border {
-            color: color::BORDER,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..iced::widget::container::Style::default()
-    })
     .into()
 }
 

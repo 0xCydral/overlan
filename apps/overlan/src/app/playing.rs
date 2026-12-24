@@ -972,7 +972,6 @@ impl App {
             running: self.running.as_ref().map(|r| (r.title.as_str(), r.hosting)),
             unpacking: self.unpacking,
             preparing: self.preparing,
-            hovering: self.hovering,
             online: self.status() == Some(overlan_ipc::Status::Connected),
         }
     }

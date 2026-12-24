@@ -32,8 +32,9 @@ use iced::{Alignment, Element, Length};
 use crate::style::container as shapes;
 use crate::theme::color;
 use crate::theme::font;
-use crate::theme::metrics::{SPACE_XM, TEXT_BASE, TEXT_LARGE};
+use crate::theme::metrics::{SPACE_LG, SPACE_XM, TEXT_BASE, TEXT_LARGE};
 use crate::widget::button::{Variant, button};
+use crate::widget::scroll::scroll;
 
 /// Width of a dialog, in pixels.
 pub const DIALOG_WIDTH: f32 = 420.0;
@@ -63,6 +64,18 @@ pub fn dialog<'a, Message: 'a>(
     .padding(SPACE_XM)
     .width(Length::Fixed(DIALOG_WIDTH))
     .style(shapes::dialog)
+    .into()
+}
+
+/// The box of a larger dialog, `width` wide, around any `content`. It keeps
+/// clear of the edges of the window and scrolls when it is taller.
+pub fn boxed<'a, Message: 'a>(content: impl Into<Element<'a, Message>>, width: f32) -> Element<'a, Message> {
+    container(
+        container(scroll(container(content).padding(SPACE_XM)))
+            .width(Length::Fixed(width))
+            .style(shapes::dialog),
+    )
+    .padding(SPACE_LG)
     .into()
 }
 

@@ -6,22 +6,26 @@
 //! one, waits behind "Details". The same box sums up what a drop of files
 //! came to when something was left out.
 
-use iced::widget::text::Wrapping;
-use iced::widget::{button as plain_button, column, container, row, scrollable, space, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{button as plain_button, column, container, row, space};
+use iced::{Alignment, Element, Length, Padding, Pixels};
 use overlan_ui::icon::Icon;
-use overlan_ui::style::container as shapes;
-use overlan_ui::theme::metrics::{TEXT_BASE, TEXT_SMALL};
-use overlan_ui::theme::{color, font};
+use overlan_ui::style::button::bare;
+use overlan_ui::theme::color;
+use overlan_ui::theme::metrics::{ICON, Metrics, SPACE_LG, SPACE_MD, SPACE_SM};
 use overlan_ui::widget::button::{Variant, button};
+use overlan_ui::widget::modal::boxed;
+use overlan_ui::widget::plane::well;
+use overlan_ui::widget::say;
+use overlan_ui::widget::scroll::scroll;
 
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::launch::Way;
 use crate::play::library::Game;
+use crate::screen::shell::wrapped;
 
 /// Width of the box.
-const WIDTH: f32 = 460.0;
+const WIDTH: f32 = 480.0;
 /// Lines listed before "and N more".
 const MAX_LINES: usize = 8;
 
@@ -126,132 +130,118 @@ pub(crate) enum Msg {
 }
 
 /// The box.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn view(problem: &Problem, lang: Lang) -> Element<'_, Msg> {
+    let m = &Metrics::REGULAR;
     let (icon, tone) = match problem.look {
         Look::Problem => (Icon::Alert, color::WARN),
-        Look::Done => (Icon::CheckCircle, color::SUCCESS),
+        Look::Done => (Icon::Check, color::SUCCESS),
     };
-    let mut content = column![
-        row![
-            icon.view(18.0, tone),
-            text(problem.title.as_str())
-                .size(TEXT_BASE + 2.0)
-                .font(font::SEMIBOLD)
-                .color(color::TEXT)
-                .wrapping(Wrapping::WordOrGlyph)
-                .width(Length::Fill),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+    let title = row![
+        icon.view(ICON, tone),
+        wrapped(say::lead(m, problem.title.as_str()))
     ]
-    .spacing(12);
-    if !problem.body.is_empty() {
-        content = content.push(
-            text(problem.body.as_str())
-                .size(TEXT_BASE)
-                .color(color::TEXT_2)
-                .line_height(1.5)
-                .wrapping(Wrapping::WordOrGlyph)
-                .width(Length::Fill),
-        );
-    }
-    if let Some((heading, items)) = &problem.list {
-        let mut list = column![
-            text(heading.as_str())
-                .size(TEXT_SMALL)
-                .font(font::SEMIBOLD)
-                .color(color::TEXT_2)
-        ]
-        .spacing(6);
-        for (name, why) in items.iter().take(MAX_LINES) {
-            list = list.push(
-                text(format!("{name} \u{2014} {why}"))
-                    .size(TEXT_SMALL)
-                    .color(color::TEXT_2)
-                    .wrapping(Wrapping::WordOrGlyph)
-                    .width(Length::Fill),
-            );
-        }
-        if items.len() > MAX_LINES {
-            let more = (items.len() - MAX_LINES).to_string();
-            list = list.push(
-                text(lang.tf(Key::ImportAndMore, &[("games", "\u{2026}"), ("n", &more)]))
-                    .size(TEXT_SMALL)
-                    .color(color::MUTED),
-            );
-        }
-        content = content.push(
-            container(list)
-                .padding([10.0, 12.0])
-                .width(Length::Fill)
-                .style(|_theme| shapes::filled(color::RAISED, 8.0)),
-        );
-    }
-    if let Some(details) = &problem.details {
-        let chevron = if problem.open {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
-        let toggle = plain_button(
-            row![
-                chevron.view(13.0, color::TEXT_2),
-                text(lang.t(Key::ProblemDetails))
-                    .size(TEXT_SMALL)
-                    .color(color::TEXT_2)
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
+    .spacing(SPACE_MD)
+    .align_y(Alignment::Center);
+    let body = (!problem.body.is_empty()).then(|| wrapped(say::plain(m, problem.body.as_str())));
+    let content = column![column![title].push(body).spacing(SPACE_SM)]
+        .push(
+            problem
+                .list
+                .as_ref()
+                .map(|(heading, items)| left_out(m, lang, heading, items)),
         )
-        .padding(0)
-        .style(|_theme, _status| iced::widget::button::Style::default())
-        .on_press(Msg::Details);
-        content = content.push(toggle);
-        if problem.open {
-            content = content.push(
-                container(
-                    scrollable(
-                        text(details.as_str())
-                            .size(TEXT_SMALL - 1.0)
-                            .font(font::MONO)
-                            .color(color::TEXT_2)
-                            .wrapping(Wrapping::WordOrGlyph)
-                            .width(Length::Fill),
-                    )
-                    .height(Length::Shrink),
-                )
-                .max_height(160)
-                .padding([8.0, 10.0])
-                .width(Length::Fill)
-                .style(|_theme| shapes::filled(color::RAISED, 8.0)),
-            );
-        }
-    }
-    let mut actions = row![space::horizontal()].spacing(8).align_y(Alignment::Center);
+        .push(
+            problem
+                .details
+                .as_ref()
+                .map(|details| technical(m, lang, details, problem.open)),
+        )
+        .push(container(actions(problem, lang)).padding(Padding::ZERO.top(SPACE_SM)))
+        .spacing(SPACE_MD);
+    boxed(content, WIDTH)
+}
+
+/// The buttons: closing it, and the one that fixes it.
+fn actions<'a>(problem: &Problem, lang: Lang) -> Element<'a, Msg> {
+    let close = button(lang.t(Key::ProblemOk)).on_press(Msg::Close);
+    let line = row![space::horizontal()]
+        .spacing(SPACE_SM)
+        .align_y(Alignment::Center);
     match &problem.fix {
-        Some(fix) => {
-            actions = actions.push(button(lang.t(Key::ProblemOk)).on_press(Msg::Close));
-            actions = actions.push(
-                button(lang.t(fix.label()))
-                    .variant(Variant::Primary)
-                    .on_press(Msg::Fix),
-            );
-        }
-        None => {
-            actions = actions.push(
-                button(lang.t(Key::ProblemOk))
-                    .variant(Variant::Primary)
-                    .on_press(Msg::Close),
-            );
-        }
+        Some(fix) => line.push(close).push(
+            button(lang.t(fix.label()))
+                .variant(Variant::Primary)
+                .on_press(Msg::Fix),
+        ),
+        None => line.push(close.variant(Variant::Primary)),
     }
-    content = content.push(actions);
-    container(content)
-        .padding(20)
-        .width(WIDTH)
-        .style(shapes::dialog)
-        .into()
+    .into()
+}
+
+/// The files left out of a drop, each with why.
+fn left_out<'a>(
+    m: &Metrics,
+    lang: Lang,
+    heading: &'a str,
+    items: &'a [(String, String)],
+) -> Element<'a, Msg> {
+    let mut list = column![say::small(m, heading)].spacing(SPACE_SM);
+    for (name, why) in items.iter().take(MAX_LINES) {
+        list = list.push(
+            row![
+                container(wrapped(say::strong(m, name.as_str()))).width(Length::FillPortion(2)),
+                container(wrapped(say::small(m, why.as_str()).line_height(Pixels(20.0))))
+                    .width(Length::FillPortion(3)),
+            ]
+            .spacing(SPACE_MD),
+        );
+    }
+    if let Some(more) = items.len().checked_sub(MAX_LINES).filter(|more| *more > 0) {
+        list = list.push(say::small(
+            m,
+            lang.tf(
+                Key::ImportAndMore,
+                &[("games", "\u{2026}"), ("n", &more.to_string())],
+            ),
+        ));
+    }
+    // A long list scrolls on its own, so the buttons stay in sight.
+    let list = container(list).padding([SPACE_MD, 14.0]).width(Length::Fill);
+    well(container(scroll(list)).max_height(280)).into()
+}
+
+/// The technical text, behind a line that opens it.
+fn technical<'a>(m: &Metrics, lang: Lang, details: &'a str, open: bool) -> Element<'a, Msg> {
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let toggle = plain_button(
+        row![
+            chevron.view(ICON, color::TEXT_2),
+            say::quiet(m, lang.t(Key::ProblemDetails))
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(bare)
+    .on_press(Msg::Details);
+    let log = open.then(|| {
+        well(
+            container(scroll(
+                container(wrapped(
+                    say::small(m, details)
+                        .line_height(Pixels(20.0))
+                        .color(color::TEXT_SOFT),
+                ))
+                .padding(SPACE_LG),
+            ))
+            .max_height(170),
+        )
+    });
+    column![toggle].push(log).spacing(SPACE_SM).into()
 }
 
 #[cfg(test)]

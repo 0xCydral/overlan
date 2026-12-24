@@ -340,19 +340,17 @@ pub fn view_switch<'a, Message: Clone + 'a>(choices: Vec<Choice<Message>>) -> El
     }))
 }
 
-/// Up to `max` dots, the first `count` lit: how many players a game takes.
-pub fn player_dots<'a, Message: 'a>(count: u8, max: u8) -> Element<'a, Message> {
-    let mut dots = row![].spacing(4).align_y(Alignment::Center);
-    for index in 0..max {
-        let lit = index < count;
-        dots = dots.push(
-            container(space())
-                .width(8)
-                .height(8)
-                .style(move |_theme| shapes::filled(if lit { color::TEXT_2 } else { color::ACTIVE }, 4.0)),
-        );
-    }
-    dots.into()
+/// One small mark per player a game takes.
+pub fn player_marks<'a, Message: 'a>(count: u8) -> Element<'a, Message> {
+    row((0..count).map(|_| {
+        container(space())
+            .width(4)
+            .height(9)
+            .style(|_theme| shapes::filled(color::white(0.24), 2.0))
+            .into()
+    }))
+    .spacing(3)
+    .into()
 }
 
 /// The title and description at the top of a page, with its actions on

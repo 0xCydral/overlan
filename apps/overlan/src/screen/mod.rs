@@ -21,12 +21,7 @@ pub(crate) mod settings;
 pub(crate) mod shell;
 pub(crate) mod unavailable;
 
-use iced::widget::{column, container, text};
-use iced::{Alignment, Element, Length, Size};
-use overlan_ui::icon::Icon;
-use overlan_ui::theme::color;
-use overlan_ui::theme::font;
-use overlan_ui::theme::metrics::{SPACE_LG, SPACE_SM, TEXT_BASE, TEXT_LARGE};
+use iced::Size;
 
 use crate::action::Purpose;
 use crate::i18n::Lang;
@@ -54,38 +49,4 @@ impl Ctx<'_> {
     pub(crate) fn loading(&self, matches: impl Fn(&Purpose) -> bool) -> Option<f32> {
         self.pending.any(matches).then_some(self.seconds)
     }
-}
-
-/// An empty state: an icon, a title, an explanation and an optional
-/// action, centered in the space it gets.
-pub(crate) fn empty_state<'a, Message: 'a>(
-    icon: Icon,
-    title: &str,
-    body: &str,
-    action: Option<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    let mut content = column![
-        icon.view(22.0, color::MUTED),
-        text(title.to_owned())
-            .size(TEXT_LARGE)
-            .font(font::MEDIUM)
-            .color(color::TEXT),
-        text(body.to_owned())
-            .size(TEXT_BASE)
-            .color(color::TEXT_2)
-            .align_x(Alignment::Center)
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .width(Length::Fill),
-    ]
-    .spacing(SPACE_SM)
-    .max_width(380)
-    .align_x(Alignment::Center);
-    if let Some(action) = action {
-        content = content.push(container(action).padding([SPACE_SM, 0.0]));
-    }
-    container(content)
-        .padding([48.0, SPACE_LG])
-        .width(Length::Fill)
-        .center_x(Length::Fill)
-        .into()
 }

@@ -213,6 +213,15 @@ pub fn across(from: Color, to: Color) -> Background {
     Linear::new(ACROSS).add_stop(0.0, from).add_stop(1.0, to).into()
 }
 
+/// The light a cover of color `tint` throws on its card.
+#[must_use]
+pub fn wash(tint: Color) -> Background {
+    Linear::new(ACROSS)
+        .add_stop(0.0, color::with_alpha(tint, tint.a * 0.1))
+        .add_stop(0.72, color::with_alpha(tint, 0.0))
+        .into()
+}
+
 /// A line of `tone` that fades out over `fade` at both ends of `width`.
 #[must_use]
 pub fn hairline(tone: Color, fade: f32, width: f32) -> Background {

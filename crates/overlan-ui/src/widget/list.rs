@@ -58,6 +58,7 @@ pub struct Row<'a, Message> {
     on_press: Option<Message>,
     height: f32,
     divider: bool,
+    line_from: f32,
 }
 
 /// A row around `content`, as wide as its list.
@@ -75,6 +76,7 @@ pub fn list_row<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Ro
         on_press: None,
         height: ROW_HEIGHT,
         divider: true,
+        line_from: LINE_FROM,
     }
 }
 
@@ -120,6 +122,14 @@ impl<'a, Message: Clone + 'a> Row<'a, Message> {
     #[must_use]
     pub fn divider(mut self, divider: bool) -> Self {
         self.divider = divider;
+        self
+    }
+
+    /// Where the line below the row starts, for a row whose first cell is
+    /// wider than a face.
+    #[must_use]
+    pub fn line_from(mut self, x: f32) -> Self {
+        self.line_from = x;
         self
     }
 
@@ -402,9 +412,9 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for Row<'_, Message>
             fill(renderer, bounds, RADIUS, color::white(tint));
         } else if self.divider {
             let line = Rectangle {
-                x: bounds.x + LINE_FROM,
+                x: bounds.x + self.line_from,
                 y: bounds.y + bounds.height - 1.0,
-                width: bounds.width - LINE_FROM - ROW_PADDING,
+                width: bounds.width - self.line_from - ROW_PADDING,
                 height: 1.0,
             };
             fill(renderer, line, 0.0, hairline(color::LINE, 24.0, line.width));
