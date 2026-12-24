@@ -945,15 +945,17 @@ impl App {
     /// Someone looks at the chat this moment: the window is in use and its
     /// page shows the chat.
     fn chat_seen(&self) -> bool {
+        let frame = screen::shell::Frame::new(self.window);
         self.motion.focused
             && match self.current_tab() {
                 Tab::Chat => true,
                 Tab::Members => self.chat_docked(),
-                Tab::Library => {
-                    let frame = screen::shell::Frame::new(self.window);
-                    frame.tall() && (!frame.narrow || self.play.open_game().is_some())
-                }
-                Tab::Manage | Tab::Settings => false,
+                Tab::Library => frame.tall() && (!frame.narrow || self.play.open_game().is_some()),
+                Tab::Settings => settings::docks_chat(&self.settings, &frame),
+                Tab::Manage => self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| admin::docks_chat(&self.admin, &frame, snapshot)),
             }
     }
 

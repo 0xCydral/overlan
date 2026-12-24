@@ -18,7 +18,7 @@ use overlan_ui::widget::scroll::scroll;
 use overlan_ui::widget::section::rule;
 use overlan_ui::widget::segmented::choices;
 
-use super::shell::{PAGE, head, split};
+use super::shell::{Frame, PAGE, head, split};
 use super::{Ctx, chat, reports};
 use crate::action::{Action, Dialog, MenuTarget, Purpose};
 use crate::app::Message;
@@ -346,12 +346,22 @@ pub(crate) fn view<'a>(
         list
     };
     let head = head(frame, lang.t(Key::NavManage), String::new(), vec![views]).map(Message::Admin);
-    let open = match state.view {
+    let open = opened(state, snapshot);
+    split(frame, column![head, list], Some(detail.map(Message::Admin)), open)
+}
+
+/// In a narrow window the page shows what was chosen, not the list.
+fn opened(state: &State, snapshot: &Snapshot) -> bool {
+    match state.view {
         View::Reports => state.reports.open_id().is_some(),
         View::Members => state.member_open(snapshot.members.iter().map(|member| member.node_id)),
         View::Invites | View::Server => state.detail,
-    };
-    split(frame, column![head, list], Some(detail.map(Message::Admin)), open)
+    }
+}
+
+/// Whether the page shows the chat, under its list. As [`view`] puts it.
+pub(crate) fn docks_chat(state: &State, frame: &Frame, snapshot: &Snapshot) -> bool {
+    frame.very_tall() && !(frame.narrow && opened(state, snapshot))
 }
 
 /// What a view is about, over its list.

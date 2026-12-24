@@ -30,7 +30,7 @@ use overlan_ui::widget::say;
 use overlan_ui::widget::scroll::scroll;
 use overlan_ui::widget::section::rule;
 
-use super::shell::{PAGE, Subject, head, inspector, panel, split};
+use super::shell::{Frame, PAGE, Subject, head, inspector, panel, split};
 use super::{Ctx, chat, network, play};
 use crate::action::{Action, Dialog, Purpose, Tab};
 use crate::app::{MAX_PROBLEM_CHARS, Message};
@@ -446,6 +446,16 @@ pub(crate) fn view<'a>(
         detail
     };
     split(frame, list, Some(detail), state.detail)
+}
+
+/// Whether the page shows the chat: under a short section, or under the
+/// inspector of a long one. As [`view`] puts it.
+pub(crate) fn docks_chat(state: &State, frame: &Frame) -> bool {
+    if state.page.long() {
+        frame.tall() && (!frame.narrow || state.detail)
+    } else {
+        frame.very_tall() && !(frame.narrow && state.detail)
+    }
 }
 
 /// The open section: its title and its groups.

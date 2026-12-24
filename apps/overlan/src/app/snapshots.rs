@@ -1558,6 +1558,21 @@ fn a_message_nobody_looks_at_stays_unread_until_the_chat_shows() {
     assert_eq!(app.unread_chat, 1);
     let _ = app.update(Message::Focused(true));
     assert_eq!(app.unread_chat, 0);
+
+    // So do the settings and the owner tools where they have room for it.
+    for (tab, height, unread) in [
+        (Tab::Settings, 700.0, 1),
+        (Tab::Settings, 1440.0, 0),
+        (Tab::Manage, 859.0, 1),
+        (Tab::Manage, 1440.0, 0),
+    ] {
+        let mut app = main_app(Lang::En, 3);
+        app.window = Size::new(2560.0, height);
+        app.motion.focused = true;
+        app.tab = tab;
+        app.on_chat(message());
+        assert_eq!(app.unread_chat, unread, "{tab:?} {height}");
+    }
 }
 
 #[test]
