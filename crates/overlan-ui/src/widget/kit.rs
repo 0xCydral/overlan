@@ -8,8 +8,7 @@ use crate::icon::Icon;
 use crate::style::button as button_style;
 use crate::style::container as shapes;
 use crate::theme::metrics::{
-    BORDER_WIDTH, Metrics, RADIUS, RADIUS_CARD, TABS_HEIGHT, TEXT_BASE, TEXT_CAPTION, TEXT_LARGE, TEXT_SMALL,
-    TEXT_TITLE,
+    BORDER_WIDTH, Metrics, RADIUS, RADIUS_CARD, TEXT_BASE, TEXT_CAPTION, TEXT_LARGE, TEXT_SMALL, TEXT_TITLE,
 };
 use crate::theme::{color, font};
 use crate::widget::segmented::{segment, segment_group};
@@ -130,56 +129,6 @@ pub fn count_badge<'a, Message: 'a>(count: u32) -> Option<Element<'a, Message>> 
         .style(|_theme| shapes::filled(color::ACCENT, 9.0))
         .into(),
     )
-}
-
-/// One tab of a [`tab_bar`].
-#[derive(Debug, Clone)]
-pub struct Tab<Message> {
-    /// The label.
-    pub label: String,
-    /// A count of new things shown next to the label.
-    pub badge: u32,
-    /// The tab is the current one.
-    pub selected: bool,
-    /// What pressing it does.
-    pub on_press: Message,
-}
-
-/// A row of tabs; the current one is bright and underlined.
-pub fn tab_bar<'a, Message: Clone + 'a>(tabs: Vec<Tab<Message>>) -> Element<'a, Message> {
-    let mut bar = row![].spacing(4).height(TABS_HEIGHT);
-    for tab in tabs {
-        let selected = tab.selected;
-        let mut label = row![
-            text(tab.label)
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(if selected { color::TEXT } else { color::TEXT_2 })
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        label = label.push(count_badge(tab.badge));
-        let line = color::ACCENT;
-        let underline = container(space())
-            .width(Length::Fill)
-            .height(2)
-            .style(move |_theme| shapes::filled(if selected { line } else { Color::TRANSPARENT }, 1.0));
-        bar = bar.push(
-            column![
-                container(
-                    button(label)
-                        .padding([6.0, 10.0])
-                        .on_press(tab.on_press)
-                        .style(|_theme, status| button_style::row(false, RADIUS, status))
-                )
-                .height(Length::Fill)
-                .align_y(Alignment::Center),
-                underline,
-            ]
-            .width(Length::Shrink),
-        );
-    }
-    bar.into()
 }
 
 /// A labelled value of a [`stat_strip`].

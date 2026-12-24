@@ -70,8 +70,6 @@ pub const INSET: f32 = 6.0;
 pub const CONTENT_WIDTH: f32 = 1080.0;
 /// Space between the content and the window edges.
 pub const GUTTER: f32 = 24.0;
-/// Height of a row of tabs.
-pub const TABS_HEIGHT: f32 = 38.0;
 
 /// The sizes that follow the window: larger on a big screen, tighter in a
 /// short one.
