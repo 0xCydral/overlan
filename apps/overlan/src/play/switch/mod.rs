@@ -14,6 +14,8 @@ pub(crate) mod firmware;
 pub(crate) mod icon;
 pub(crate) mod keys;
 mod nca;
+mod npdm;
+pub(crate) mod nup;
 pub(crate) mod ryubing;
 mod section;
 pub(crate) mod session;

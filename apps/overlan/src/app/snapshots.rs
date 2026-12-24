@@ -410,6 +410,7 @@ fn kart_extras() -> switch::content::Extras {
         version,
         version_name: Some(shown.into()),
         generation: 0x10,
+        switch2: false,
     };
     let addon = |n: u64, name: &str, generation: u8| Addon {
         id: 0x0100_1520_0002_3000 + n,
