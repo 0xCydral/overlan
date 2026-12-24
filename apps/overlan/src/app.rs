@@ -22,6 +22,7 @@ use overlan_ipc::{
     RequestKind, Response, Role, ServerStats, ServiceMessage, Snapshot, Status, UpdateInfo,
 };
 use overlan_ui::anim::{self, Clock};
+use overlan_ui::fx;
 use overlan_ui::theme;
 use overlan_ui::theme::color;
 use overlan_ui::widget::menu::menu_layer;
@@ -31,6 +32,7 @@ use overlan_ui::widget::toast::{self, toast_layer};
 use crate::action::{Action, Dialog, MenuTarget, Purpose, Tab};
 use crate::i18n::{Key, Lang};
 use crate::ipc::{self, Handle, LinkIssue, Tracker};
+use crate::motion::{self, Motion};
 use crate::play::bios::BiosError;
 use crate::play::catalog::Console;
 use crate::play::components::InstallError;
@@ -164,6 +166,12 @@ pub(crate) enum Message {
     /// The mouse's back button: leave the open page.
     GoBack,
     Resized(Size),
+    /// The window got the focus or lost it.
+    Focused(bool),
+    /// Whether the system shows animations.
+    Motion(bool),
+    /// Turn the effects on or off.
+    Effects(bool),
     /// Forget a removed membership.
     LeaveRemoved,
     ConfirmDialog,
@@ -241,6 +249,8 @@ pub(crate) struct App {
     pending: Tracker<Purpose>,
     tab: Tab,
     window: Size,
+    /// Whether something may move by itself.
+    motion: Motion,
     onboarding: onboarding::State,
     members: members::State,
     chat: chat::State,
@@ -327,6 +337,7 @@ impl App {
             pending: Tracker::new(),
             tab: Tab::default(),
             window: WINDOW_SIZE,
+            motion: Motion::default(),
             onboarding: onboarding::State::new(),
             members: members::State::default(),
             chat: chat::State::default(),
@@ -378,7 +389,7 @@ impl App {
         let mut subscriptions = vec![
             service,
             event::listen_with(key_event),
-            event::listen_with(file_event),
+            event::listen_with(window_event),
             window::resize_events().map(|(_id, size)| Message::Resized(size)),
         ];
         if self.animating() {
@@ -445,6 +456,7 @@ impl App {
         if self.hosts_room() != hosting {
             self.members.room_changed();
         }
+        fx::set(self.prefs.effects && self.motion.wanted, self.motion.focused);
         let top =
             |area| iced::widget::operation::snap_to(area, iced::widget::scrollable::RelativeOffset::START);
         let mut tasks = vec![task];
@@ -502,6 +514,10 @@ impl App {
                 | Message::FilesHovered(_)
                 | Message::Import(ImportUpdate::Progress(_))
                 | Message::OpenMenu(..)
+                | Message::Focused(_)
+                | Message::Motion(_)
+                // The menu stays to show the switch in its new place.
+                | Message::Effects(_)
         ) {
             self.menu = None;
         }
@@ -565,6 +581,26 @@ impl App {
             Message::CoverFetched(path, cover) => {
                 self.play
                     .update(play::Msg::Event(play::Event::Cover(path, cover)));
+                Task::none()
+            }
+            Message::Focused(focused) => {
+                self.motion.focused = focused;
+                if focused {
+                    // It may have been changed while the window was not in use.
+                    Task::perform(playing::blocking(motion::wanted), |wanted| {
+                        Message::Motion(wanted.unwrap_or(false))
+                    })
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Motion(wanted) => {
+                self.motion.wanted = wanted;
+                Task::none()
+            }
+            Message::Effects(on) => {
+                self.prefs.effects = on;
+                self.save_prefs();
                 Task::none()
             }
             Message::PlayTick => self.play_tick(),
@@ -1347,8 +1383,10 @@ impl App {
                 library: &self.play,
             },
         );
+        // While this device hosts, the light takes the color of the game.
+        let light = fx::light_of(room.filter(|room| room.hosting).and_then(|room| room.tint));
         let bar = room.map(|room| screen::shell::bar(ctx, room));
-        screen::shell::window(sidebar, self.banners(ctx, snapshot), page, bar)
+        screen::shell::window(sidebar, self.banners(ctx, snapshot), page, bar, light)
     }
 
     /// The inside of the sheet: the current section.
@@ -1413,6 +1451,7 @@ impl App {
         Some(screen::shell::Room {
             title: &running.title,
             art: self.play.art_of(&running.title),
+            tint: screen::tint_of(&self.play, &running.title),
             hosting: running.hosting,
             players: &running.players,
             seats: self.play.game_titled(&running.title).map(Game::max_players),
@@ -1523,9 +1562,11 @@ fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option
     wanted.then_some(Message::Key(key, modifiers))
 }
 
-/// Files dragged onto the window.
-fn file_event(event: Event, _status: event::Status, _window: window::Id) -> Option<Message> {
+/// The window got or lost the focus, or files are dragged onto it.
+fn window_event(event: Event, _status: event::Status, _window: window::Id) -> Option<Message> {
     match event {
+        Event::Window(window::Event::Focused) => Some(Message::Focused(true)),
+        Event::Window(window::Event::Unfocused) => Some(Message::Focused(false)),
         Event::Window(window::Event::FileHovered(_)) => Some(Message::FilesHovered(true)),
         Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHovered(false)),
         Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),

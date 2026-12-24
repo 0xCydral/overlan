@@ -16,6 +16,7 @@
 // Panicking is how tests fail.
 #![allow(clippy::expect_used)]
 
+mod effects;
 mod library;
 mod start;
 
@@ -321,6 +322,7 @@ fn with_covers(app: &mut App) {
             let cover = crate::play::covers::Cover {
                 backdrop: art.clone(),
                 art,
+                tint,
             };
             app.play.covers.insert(path, cover);
         }

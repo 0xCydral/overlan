@@ -12,7 +12,7 @@ use overlan_ui::icon::Icon;
 use overlan_ui::theme::metrics::{ICON, Metrics, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::button::{Size, button, icon_button};
-use overlan_ui::widget::cover::{cover, icon_tile, standing, washed};
+use overlan_ui::widget::cover::{cover, icon_tile, standing};
 use overlan_ui::widget::dropdown::dropdown;
 use overlan_ui::widget::field::search_box;
 use overlan_ui::widget::kit::{Choice as ViewChoice, Tone, dot_of, player_marks, view_switch};
@@ -33,8 +33,8 @@ use super::{Msg, Setup, Sort, State, View, busy_note, has_room, mode_mark, playe
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::Console;
 use crate::play::library::Game;
-use crate::screen::Ctx;
 use crate::screen::shell::{PAGE, head};
+use crate::screen::{Ctx, tint_of};
 
 /// A list narrower than this shows its smaller buttons without a label.
 const WORDS_FROM: f32 = 740.0;
@@ -304,7 +304,6 @@ fn room_card<'a>(state: &'a State, ctx: &Ctx<'_>, setup: Setup<'_>, member: &'a 
         facts = facts.push(mode_mark(ctx, game.console, true));
     }
     let art = game.and_then(|game| state.covers.get(&game.path));
-    let tint = game.and_then(|game| state.tints.get(&game.path)).copied();
     let line = row![
         cover(art.map(|cover| cover.art.as_path()), 84.0, 60.0),
         column![
@@ -323,12 +322,12 @@ fn room_card<'a>(state: &'a State, ctx: &Ctx<'_>, setup: Setup<'_>, member: &'a 
     ]
     .spacing(SPACE_LG)
     .align_y(Alignment::Center);
-    card(washed(
-        tint,
+    card(
         container(line)
             .padding(Padding::new(SPACE_MD).right(SPACE_LG))
             .width(Length::Fill),
-    ))
+    )
+    .tint(tint_of(state, title))
     .into()
 }
 

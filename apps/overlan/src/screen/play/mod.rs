@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use iced::widget::row;
-use iced::{Alignment, Color, Element, Rectangle};
+use iced::{Alignment, Element, Rectangle};
 use overlan_ipc::{Member, Snapshot};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::color;
@@ -38,7 +38,7 @@ use crate::app::Message;
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::components::InstallError;
-use crate::play::covers::{self, Cover};
+use crate::play::covers::Cover;
 use crate::play::import::Progress;
 use crate::play::launch::Way;
 use crate::play::library::Game;
@@ -197,8 +197,6 @@ pub(crate) struct State {
     pub(crate) importing: Option<Progress>,
     /// Fetched covers, by game file.
     pub(crate) covers: BTreeMap<PathBuf, Cover>,
-    /// The color each cover shines with, by game file.
-    tints: BTreeMap<PathBuf, Color>,
     scanning: bool,
     /// The game whose page is open.
     open: Option<usize>,
@@ -346,9 +344,6 @@ impl State {
             Event::Joining(address) => self.joining = address,
             Event::Cover(path, cover) => {
                 if let Some(cover) = cover {
-                    if let Some([r, g, b]) = covers::tint(&cover) {
-                        self.tints.insert(path.clone(), Color::from_rgb8(r, g, b));
-                    }
                     self.covers.insert(path, cover);
                 }
             }

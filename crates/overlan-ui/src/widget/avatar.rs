@@ -2,11 +2,13 @@
 //!
 //! The colors come from the name, so a person looks the same on every PC.
 //! The mark of someone online is cut into the edge of the face, so it works
-//! on any plane. Someone offline is grey.
+//! on any plane. Someone offline is grey. The colors of someone who plays
+//! drift slowly, see [`playing`].
 
 use iced::widget::{container, stack, svg, text};
 use iced::{Color, Element, Length};
 
+use crate::fx::face::Face;
 use crate::theme::color;
 use crate::theme::font;
 
@@ -141,10 +143,28 @@ fn initial(name: &str) -> String {
 ///
 /// `presence` also takes a `bool`: online or not.
 pub fn avatar<'a, Message: 'a>(name: &str, size: f32, presence: impl Into<Presence>) -> Element<'a, Message> {
+    person(name, size, presence.into(), false)
+}
+
+/// Like [`avatar`] for someone who may be playing: `plays` and online, the
+/// colors of their face drift slowly while the [effects](crate::fx) are on.
+pub fn playing<'a, Message: 'a>(
+    name: &str,
+    size: f32,
+    presence: impl Into<Presence>,
+    plays: bool,
+) -> Element<'a, Message> {
     let presence = presence.into();
-    let picture = svg(svg::Handle::from_memory(face(name, size, presence).into_bytes()))
-        .width(size)
-        .height(size);
+    person(name, size, presence, plays && presence != Presence::Offline)
+}
+
+fn person<'a, Message: 'a>(name: &str, size: f32, presence: Presence, drifts: bool) -> Element<'a, Message> {
+    let handle = svg::Handle::from_memory(face(name, size, presence).into_bytes());
+    let picture: Element<'a, Message> = if drifts {
+        Face::new(handle, face_colors(name), size, presence == Presence::Online).into()
+    } else {
+        svg(handle).width(size).height(size).into()
+    };
     let tone = if presence == Presence::Offline {
         color::TEXT_SOFT
     } else {

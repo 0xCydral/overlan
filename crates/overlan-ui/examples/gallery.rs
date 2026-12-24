@@ -571,6 +571,7 @@ impl Gallery {
             caption: caption.to_owned(),
         };
         let map = |middle: Middle, standby: Option<Standby>| RouteMap {
+            ping: Some(18),
             me: end("Jean", "This PC"),
             them: end("Ana", "10.77.0.10"),
             middle,

@@ -7,7 +7,7 @@ use overlan_ipc::{Member, PathChoice, PathInfo, PathKind, PathRole, Status};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XM};
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::avatar;
+use overlan_ui::widget::avatar::playing;
 use overlan_ui::widget::button::{button, icon_button};
 use overlan_ui::widget::kit::{Tone, chip};
 use overlan_ui::widget::menu::more_button;
@@ -73,7 +73,12 @@ pub(super) fn inspector<'a>(state: &State, v: View<'a>, member: &'a Member) -> E
     actions.push(more_button(lang.t(Key::MenuMore), move |at| Msg::Menu(at, node)));
 
     let subject = Subject {
-        mark: Some(avatar(&member.name, 52.0, member.online)),
+        mark: Some(playing(
+            &member.name,
+            52.0,
+            member.online,
+            v.plays(member).is_some(),
+        )),
         title: member.name.clone(),
         line: vec![
             state_line,
@@ -306,6 +311,7 @@ fn map(v: View<'_>, member: &Member) -> RouteMap {
         },
         middle,
         standby,
+        ping: member.quality.rtt_ms,
     }
 }
 

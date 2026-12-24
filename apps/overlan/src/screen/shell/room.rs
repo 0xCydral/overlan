@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use iced::widget::{button as iced_button, column, container, row};
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding};
 use overlan_ui::icon::Icon;
 use overlan_ui::style::button as button_style;
 use overlan_ui::theme::metrics::{RADIUS, SPACE_MD};
@@ -30,6 +30,8 @@ pub(crate) struct Room<'a> {
     pub(crate) title: &'a str,
     /// Its cover, when there is one.
     pub(crate) art: Option<&'a Path>,
+    /// The color of the cover.
+    pub(crate) tint: Option<Color>,
     /// Friends can join it.
     pub(crate) hosting: bool,
     /// Who is in it, the host included.
@@ -39,6 +41,11 @@ pub(crate) struct Room<'a> {
 }
 
 impl Room<'_> {
+    /// `member` plays in it.
+    pub(crate) fn has(&self, member: &overlan_ipc::Member) -> bool {
+        self.hosting && member.online && self.players.iter().any(|player| player.name == member.name)
+    }
+
     /// "4 of 8", or how many there are when the seats are not known.
     pub(crate) fn count(&self, lang: Lang) -> String {
         let n = self.players.len().to_string();
@@ -134,6 +141,7 @@ pub(crate) fn bar<'a>(ctx: &Ctx<'_>, room: Room<'a>) -> Element<'a, Message> {
             .padding(Padding::from([0.0, 14.0]).left(8.0))
             .align_y(Alignment::Center),
     )
+    .tint(room.tint)
     .into()
 }
 
@@ -158,6 +166,7 @@ mod tests {
         ];
         let mut room = Room {
             title: "Mario Kart 64",
+            tint: None,
             art: None,
             hosting: true,
             players: &players,

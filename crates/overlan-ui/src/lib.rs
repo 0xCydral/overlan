@@ -14,6 +14,7 @@
 //! | [`widget`] | Composed, stateless components |
 //! | [`icon`] | The inline SVG icon set |
 //! | [`anim`] | The animation clock and easing functions |
+//! | [`fx`] | The subtle GPU effects, and their switch |
 //! | [`brand`] | The app icon |
 //!
 //! A runnable visual reference of every component lives in
@@ -117,6 +118,7 @@
 
 pub mod anim;
 pub mod brand;
+pub mod fx;
 pub mod icon;
 pub mod style;
 pub mod theme;

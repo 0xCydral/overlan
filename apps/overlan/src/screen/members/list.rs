@@ -8,7 +8,7 @@ use overlan_ui::icon::Icon;
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS};
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::avatar;
+use overlan_ui::widget::avatar::playing;
 use overlan_ui::widget::button::{Size, Variant, button, icon_button};
 use overlan_ui::widget::cover::{cover, icon_tile};
 use overlan_ui::widget::hug::beside;
@@ -33,7 +33,7 @@ use crate::app::Message;
 use crate::format;
 use crate::i18n::Key;
 use crate::roster;
-use crate::screen::{chat, play, shell};
+use crate::screen::{chat, play, shell, tint_of};
 
 /// The least room the chat keeps under a long list.
 const DOCK_MIN: f32 = 230.0;
@@ -565,7 +565,7 @@ fn person<'a>(v: View<'a>, cols: Columns, member: &'a Member, chosen: bool) -> R
     let m = &v.ctx.frame.m;
     let node = member.node_id;
     let name = row![
-        avatar(&member.name, 32.0, member.online),
+        playing(&member.name, 32.0, member.online, v.plays(member).is_some()),
         truncate(member.name.clone())
             .size(m.body)
             .font(font::SEMIBOLD)
@@ -809,7 +809,8 @@ pub(super) fn game_card<'a>(v: View<'a>, member: &'a Member) -> Option<Element<'
     ]
     .spacing(SPACE_LG)
     .align_y(Alignment::Center);
-    Some(card(container(line).padding(Padding::new(SPACE_MD).right(SPACE_LG))).into())
+    let card = card(container(line).padding(Padding::new(SPACE_MD).right(SPACE_LG)));
+    Some(card.tint(tint_of(v.library, title)).into())
 }
 
 #[cfg(test)]
