@@ -10,7 +10,8 @@ mod list;
 mod person;
 mod room;
 
-use iced::{Element, Rectangle};
+use iced::widget::container;
+use iced::{Element, Length, Rectangle};
 use overlan_ipc::{
     DirectState, Hosting, Member, PathInfo, PathKind, PathNote, Quality as LinkQuality, RequestKind, Role,
     RouteInfo, RouteReason, Snapshot, Status,
@@ -321,7 +322,12 @@ pub(crate) fn beside<'a>(state: &State, v: View<'a>) -> Option<(Option<u32>, Ele
             actions: Vec::new(),
             back: None,
         };
-        let page = shell::inspector(&v.ctx.frame, subject, list::offline(v));
+        let body = card(
+            container(list::offline(v))
+                .padding(v.ctx.frame.m.gap)
+                .center_x(Length::Fill),
+        );
+        let page = shell::inspector(&v.ctx.frame, subject, body);
         return Some((None, page.map(Message::Members)));
     }
     let (chosen, inspector) = match shown(state, &v) {
