@@ -1248,7 +1248,7 @@ impl App {
                 let menu = palette::view(
                     state,
                     &self.ctx(),
-                    &self.play.games,
+                    &self.play,
                     self.snapshot.as_ref().map_or(&[][..], |s| s.members.as_slice()),
                     self.is_owner(),
                 );
@@ -1341,17 +1341,21 @@ impl App {
                 self.play_data.as_deref(),
             )
             .map(Message::Play),
-            Tab::Members => members::view(
-                &self.members,
-                members::View {
-                    ctx: self.ctx(),
+            Tab::Members => members::view(&self.members, self.members_view(snapshot)),
+            Tab::Chat => {
+                let beside = members::beside(&self.members, self.members_view(snapshot));
+                let (chosen, inspector) = beside.unzip();
+                chat::view(
+                    &self.chat,
+                    ctx,
                     snapshot,
-                    library: &self.play,
-                    chat: &self.chat,
-                    room: self.running_room(),
-                },
-            ),
-            Tab::Chat => chat::view(&self.chat, ctx, snapshot).map(Message::Chat),
+                    chat::Around {
+                        library: &self.play,
+                        chosen: chosen.flatten(),
+                        inspector,
+                    },
+                )
+            }
             Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
             Tab::Settings => settings::view(
                 &self.settings,
@@ -1362,6 +1366,17 @@ impl App {
                 &self.prefs,
             )
             .map(Message::Settings),
+        }
+    }
+
+    /// What the page of members draws from.
+    fn members_view<'a>(&'a self, snapshot: &'a Snapshot) -> members::View<'a> {
+        members::View {
+            ctx: self.ctx(),
+            snapshot,
+            library: &self.play,
+            chat: &self.chat,
+            room: self.running_room(),
         }
     }
 

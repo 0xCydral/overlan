@@ -5,10 +5,12 @@ use iced::widget::{column, container, row};
 use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::icon::Icon;
-use crate::style::container as shapes;
 use crate::theme::color;
 use crate::theme::font;
-use crate::theme::metrics::{RADIUS, TEXT_BASE, TEXT_SMALL};
+use crate::theme::metrics::{BORDER_WIDTH, RADIUS, SPACE_MD, TEXT_BASE};
+
+/// Height of a line of text.
+const LINE: iced::Pixels = iced::Pixels(20.0);
 
 /// The tone of a notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,17 +86,18 @@ impl<'a, Message: 'a> Notice<'a, Message> {
         let mut text = column![
             iced::widget::text(self.title)
                 .size(TEXT_BASE)
+                .line_height(LINE)
                 .font(font::SEMIBOLD)
                 .color(color::TEXT)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill),
             iced::widget::text(self.description)
-                .size(TEXT_SMALL)
-                .color(color::TEXT_2)
+                .size(TEXT_BASE)
+                .line_height(LINE)
+                .color(color::TEXT_SOFT)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill),
         ]
-        .spacing(3)
         .width(Length::Fill);
         if let Some(action) = self.action {
             text = text.push(container(action).padding(Padding::ZERO.top(5)));
@@ -103,13 +106,21 @@ impl<'a, Message: 'a> Notice<'a, Message> {
         let icon: Element<'a, Message> = self.kind.icon().view(16.0, tone).into();
 
         container(
-            row![container(icon).padding(Padding::ZERO.top(1)), text]
-                .spacing(10)
+            row![container(icon).padding(Padding::ZERO.top(2)), text]
+                .spacing(SPACE_MD)
                 .align_y(Alignment::Start),
         )
-        .padding(12)
+        .padding([SPACE_MD, 14.0])
         .width(Length::Fill)
-        .style(move |_theme| shapes::tinted(tone, RADIUS))
+        .style(move |_theme| container::Style {
+            background: Some(color::with_alpha(tone, 0.08).into()),
+            border: iced::Border {
+                color: color::with_alpha(tone, 0.22),
+                width: BORDER_WIDTH,
+                radius: RADIUS.into(),
+            },
+            ..container::Style::default()
+        })
         .into()
     }
 }

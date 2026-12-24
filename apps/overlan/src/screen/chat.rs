@@ -4,32 +4,38 @@
 //! one name, as in any chat. A right click on a message copies it.
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{column, container, row, space, stack, text, text_input};
-use iced::{Alignment, Color, Element, Length, Padding};
-use overlan_ipc::{ChatMessage, RequestKind, Snapshot, Status};
+use iced::widget::{button as iced_button, column, container, hover, row, space, stack, text, text_input};
+use iced::{Alignment, Color, Element, Length, Padding, Pixels};
+use overlan_ipc::{ChatMessage, Member, RequestKind, Snapshot, Status};
 use overlan_ui::icon::Icon;
 use overlan_ui::style::input as input_style;
 use overlan_ui::style::light::fall;
-use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TEXT_SMALL};
+use overlan_ui::theme::metrics::{
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XM, SPACE_XS, SPACE_XXL, TEXT_SMALL,
+};
 use overlan_ui::theme::{color, font};
 use overlan_ui::widget::avatar::{Presence, avatar};
-use overlan_ui::widget::button::{button, icon_button};
-use overlan_ui::widget::kit::{bordered, page_header};
+use overlan_ui::widget::button::{Size, button, icon_button};
+use overlan_ui::widget::cover::{cover, letter_tile};
+use overlan_ui::widget::kit::dot_of;
 use overlan_ui::widget::menu::right_click;
 use overlan_ui::widget::plane::card;
 use overlan_ui::widget::say;
 use overlan_ui::widget::scroll::scroll;
-use overlan_ui::widget::section::{divider, heading};
+use overlan_ui::widget::section::{calm, heading, rule};
 use overlan_ui::widget::tooltip::{Position, tip};
 use overlan_ui::widget::truncate::truncate;
 
-use super::shell::wrapped;
-use super::{Ctx, empty_state};
-use crate::action::{Action, Purpose, Tab};
+use super::shell::{head, initials, split, wrapped};
+use super::{Ctx, members, play};
+use crate::action::{Action, MenuTarget, Purpose, Tab};
+use crate::app::Message;
 use crate::format;
 use crate::i18n::{Key, Lang};
+use crate::roster;
 use crate::validate;
 
 /// Messages closer than this to the previous one of the same person join
@@ -39,6 +45,20 @@ const GROUP_WITHIN_MS: u64 = 5 * 60 * 1000;
 pub(crate) const INPUT: &str = "chat-input";
 /// Height over which the messages of the [`dock`] fade out at the top.
 const FADE: f32 = 28.0;
+/// Widest the conversation gets on the page.
+const LOG_WIDTH: f32 = 920.0;
+/// Widest a line of a message gets on the page.
+const TEXT_WIDTH: f32 = 680.0;
+/// Room of a face and the space after it on the page.
+const FACE_PAGE: f32 = 54.0;
+/// What the card of a room holds besides the name of its host: the cover,
+/// "Open", the button and the space between them.
+const ROOM_FIXED: f32 = 330.0;
+/// Size of a face in the head of the page, the ring around it, and how much
+/// two of them overlap.
+const FACE: f32 = 28.0;
+const FACE_RING: f32 = 2.0;
+const FACE_OVERLAP: f32 = 6.0;
 
 /// The message being typed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -111,22 +131,290 @@ impl State {
     }
 }
 
-/// The page.
-pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let header = page_header(lang.t(Key::NavChat), who_reads(lang, snapshot), Vec::new());
-    let conversation = bordered(
-        column![
-            scroll(container(history(ctx, snapshot)).padding(SPACE_XL))
-                .anchor_bottom()
-                .height(Length::Fill),
-            divider(),
-            container(composer(state, ctx, snapshot)).padding([SPACE_MD, SPACE_XL]),
+/// What the page shows around the conversation.
+pub(crate) struct Around<'a> {
+    /// The library, for the covers of the rooms friends open.
+    pub(crate) library: &'a play::State,
+    /// The member the inspector is about.
+    pub(crate) chosen: Option<u32>,
+    /// The inspector beside the conversation. Without one the conversation
+    /// has the whole sheet, and a face opens the page of that member.
+    pub(crate) inspector: Option<Element<'a, Message>>,
+}
+
+/// The page: who is here, the conversation and the box to write.
+pub(crate) fn view<'a>(
+    state: &'a State,
+    ctx: &Ctx<'_>,
+    snapshot: &'a Snapshot,
+    around: Around<'a>,
+) -> Element<'a, Message> {
+    let m = &ctx.frame.m;
+    let beside = around.inspector.is_some() && !ctx.frame.narrow;
+    let width = if beside { ctx.frame.list } else { ctx.frame.sheet() };
+    let faces = faces(ctx, snapshot, width, around.chosen.filter(|_| beside), beside);
+    let head = head(
+        &ctx.frame,
+        ctx.lang.t(Key::NavChat),
+        who_reads(ctx.lang, snapshot),
+        faces.into_iter().collect(),
+    );
+    let log: Element<'a, Message> = if snapshot.chat.is_empty() {
+        container(history(ctx, snapshot).map(Message::Chat))
+            .center(Length::Fill)
+            .into()
+    } else {
+        let list = container(conversation(ctx, snapshot, around.library))
+            .max_width(LOG_WIDTH)
+            .width(Length::Fill);
+        let log = scroll(
+            container(list)
+                .padding(Padding::from([SPACE_XM, m.pad]).bottom(if ctx.frame.large() {
+                    SPACE_XL
+                } else {
+                    SPACE_LG
+                }))
+                .width(Length::Fill),
+        )
+        .anchor_bottom();
+        // The last message stays next to the box to write, however few
+        // there are.
+        stack![
+            container(log).height(Length::Fill).align_y(Alignment::End),
+            fade(color::SHEET_TOP)
         ]
-        .height(Length::Fill),
+        .into()
+    };
+    let write = container(composer(state, ctx, snapshot).map(Message::Chat))
+        .padding(Padding::from([SPACE_SM, m.pad]).bottom(SPACE_LG));
+    let page = column![
+        head,
+        container(rule()).padding([0.0, SPACE_SM]),
+        container(log).height(Length::Fill),
+        write,
+    ];
+    split(&ctx.frame, page, around.inspector, false)
+}
+
+/// The faces of who is online, overlapping, as many as fit in `width`.
+/// Pressing one shows that member: `beside` the chat, or on their page.
+fn faces<'a>(
+    ctx: &Ctx<'_>,
+    snapshot: &'a Snapshot,
+    width: f32,
+    chosen: Option<u32>,
+    beside: bool,
+) -> Option<Element<'a, Message>> {
+    if snapshot.status == Status::Disconnected {
+        return None;
+    }
+    let people: Vec<&Member> = roster::sorted(&snapshot.members)
+        .into_iter()
+        .filter(|member| member.online)
+        .collect();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fit = ((width * 0.45) / (FACE + 2.0 * FACE_RING - FACE_OVERLAP)).max(1.0) as usize;
+    let more = people.len().saturating_sub(fit);
+    let shown = people.into_iter().take(fit).map(|member| {
+        let node = member.node_id;
+        let ring = if chosen == Some(node) {
+            color::ACCENT
+        } else {
+            color::PANEL
+        };
+        let face = iced_button(avatar(&member.name, FACE, Presence::Plain))
+            .padding(FACE_RING)
+            .on_press(if beside {
+                Message::Members(members::Msg::Select(node))
+            } else {
+                Message::ShowMember(node)
+            })
+            .style(move |_theme, status| {
+                let over = matches!(
+                    status,
+                    iced_button::Status::Hovered | iced_button::Status::Pressed
+                );
+                iced_button::Style {
+                    background: Some(if over { color::BORDER_STRONGER } else { ring }.into()),
+                    border: iced::border::rounded(FACE / 2.0 + FACE_RING),
+                    ..iced_button::Style::default()
+                }
+            });
+        tip(
+            right_click(face, move |at| Message::OpenMenu(at, MenuTarget::Member(node))),
+            member.name.clone(),
+            Position::Bottom,
+        )
+    });
+    let row = row(shown).spacing(-FACE_OVERLAP).align_y(Alignment::Center);
+    let more = (more > 0).then(|| say::small(&ctx.frame.m, format!("+{more}")).wrapping(Wrapping::None));
+    Some(
+        row![row]
+            .push(more)
+            .spacing(SPACE_SM)
+            .align_y(Alignment::Center)
+            .into(),
     )
-    .height(Length::Fill);
-    super::shell::centered_fill(column![header, conversation].spacing(24).height(Length::Fill))
+}
+
+/// What everyone wrote, after a word on whose chat this is.
+fn conversation<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, library: &'a play::State) -> Element<'a, Message> {
+    let m = &ctx.frame.m;
+    let large = ctx.frame.large();
+    let network = snapshot.network_name.as_deref().unwrap_or("Overlan");
+    let start = column![
+        letter_tile(initials(network), if large { 56.0 } else { 44.0 }),
+        container(
+            truncate(network.to_owned())
+                .size(m.title)
+                .line(28.0)
+                .font(font::BOLD)
+        )
+        .padding(Padding::ZERO.top(SPACE_SM)),
+        say::quiet(m, ctx.lang.t(Key::ChatEveryone)),
+    ]
+    .spacing(if large { SPACE_MD } else { SPACE_SM });
+
+    let rooms = rooms(snapshot);
+    let connected = snapshot.status == Status::Connected;
+    let my_id = snapshot.me.as_ref().map(|me| me.node_id);
+    let now = format::unix_now();
+    let groups = grouped(&snapshot.chat)
+        .into_iter()
+        .map(|group| page_group(ctx, &group, my_id, now, (&rooms, connected), library));
+    column![start]
+        .extend(groups)
+        .spacing(if large { 40.0 } else { SPACE_XM })
+        .width(Length::Fill)
+        .into()
+}
+
+/// The open rooms friends wrote about, each with the last message of its
+/// host that names the game: the room is offered under it.
+fn rooms(snapshot: &Snapshot) -> Vec<(&ChatMessage, &Member)> {
+    snapshot
+        .members
+        .iter()
+        .filter(|member| play::has_room(member))
+        .filter_map(|member| {
+            let game = member.hosting.as_ref()?.game.to_lowercase();
+            let said = snapshot.chat.iter().rev().find(|message| {
+                message.from == member.node_id && message.text.to_lowercase().contains(&game)
+            })?;
+            Some((said, member))
+        })
+        .collect()
+}
+
+/// Messages of one person in the page: larger than in the [`dock`], each
+/// with a button to copy it.
+fn page_group<'a>(
+    ctx: &Ctx<'_>,
+    group: &[&'a ChatMessage],
+    my_id: Option<u32>,
+    now: u64,
+    (rooms, connected): (&[(&ChatMessage, &'a Member)], bool),
+    library: &'a play::State,
+) -> Element<'a, Message> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
+    let large = ctx.frame.large();
+    let first = group[0];
+    let mut lines = column![byline(ctx, first, my_id, now)]
+        .spacing(2)
+        .width(Length::Fill);
+    for message in group {
+        let line = container(wrapped(
+            say::plain(m, message.text.as_str())
+                .size(m.lead)
+                .line_height(Pixels(if large { 26.0 } else { 24.0 })),
+        ))
+        .padding(Padding::ZERO.right(SPACE_XXL))
+        .max_width(TEXT_WIDTH)
+        .width(Length::Fill);
+        let copy = |text: &str| Message::Chat(Msg::Copy(text.to_owned()));
+        let button = tip(
+            icon_button(Icon::Copy)
+                .size(Size::Small)
+                .on_press(copy(&message.text)),
+            lang.t(Key::InviteCopyMessage),
+            Position::Top,
+        );
+        let line = hover(
+            line,
+            container(button)
+                .width(Length::Fill)
+                .max_width(TEXT_WIDTH)
+                .align_x(Alignment::End),
+        );
+        let text = message.text.clone();
+        lines = lines.push(right_click(line, move |_| Message::Chat(Msg::Copy(text.clone()))));
+        for (_, host) in rooms.iter().filter(|(said, _)| said.id == message.id) {
+            lines = lines.push(room_card(ctx, host, library, connected));
+        }
+    }
+    row![
+        avatar(&first.from_name, if large { 40.0 } else { 36.0 }, Presence::Plain),
+        lines
+    ]
+    .spacing(14)
+    .align_y(Alignment::Start)
+    .into()
+}
+
+/// The room `host` has open, to join it from the conversation.
+fn room_card<'a>(
+    ctx: &Ctx<'_>,
+    host: &'a Member,
+    library: &'a play::State,
+    connected: bool,
+) -> Element<'a, Message> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
+    let large = ctx.frame.large();
+    let game = host.hosting.as_ref().map_or("", |hosting| hosting.game.as_str());
+    let widest: f32 = if large { 600.0 } else { 520.0 };
+    let width = widest.min(ctx.frame.list - m.pad * 2.0 - FACE_PAGE);
+    let whose = row![
+        container(
+            truncate(lang.tf(Key::PlayRoomBy, &[("name", &host.name)]))
+                .size(m.lead)
+                .color(color::TEXT_2)
+        )
+        .max_width((width - ROOM_FIXED).max(0.0)),
+        dot_of(color::SUCCESS),
+        say::plain(m, lang.t(Key::RoomOpen))
+            .size(m.lead)
+            .color(color::SUCCESS)
+            .wrapping(Wrapping::None),
+    ]
+    .spacing(SPACE_SM)
+    .align_y(Alignment::Center);
+    let texts = column![
+        truncate(game.to_owned()).size(m.lead).line(22.0).font(font::BOLD),
+        whose
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    let join = button(lang.t(Key::PlayJoin))
+        .icon(Icon::Play)
+        .metrics(m)
+        .on_press_maybe(connected.then(|| Message::Play(play::Msg::Join(IpAddr::V4(host.address)))));
+    let line = row![cover(library.art_of(game), 84.0, 60.0), texts, join]
+        .spacing(SPACE_LG)
+        .align_y(Alignment::Center);
+    container(card(
+        container(line)
+            .padding(if large {
+                Padding::new(SPACE_LG)
+            } else {
+                Padding::new(SPACE_MD).right(SPACE_LG)
+            })
+            .width(Length::Fill),
+    ))
+    .padding(Padding::ZERO.top(SPACE_SM))
+    .max_width(width)
+    .into()
 }
 
 /// The chat inside another page, under a list or under the inspector: a
@@ -166,19 +454,24 @@ pub(crate) fn dock<'a>(
         .height(Length::Fill)
         .into()
     };
-    let fade = container(space())
+    column![
+        container(title).padding(Padding::from([SPACE_LG, m.pad]).bottom(SPACE_XS)),
+        stack![log, fade(ground)].height(Length::Fill),
+        container(composer(state, ctx, snapshot)).padding(Padding::from([0.0, m.pad]).bottom(SPACE_LG)),
+    ]
+    .into()
+}
+
+/// The top of the messages, where they fade into `ground`.
+fn fade<'a, M: 'a>(ground: Color) -> Element<'a, M> {
+    container(space())
         .width(Length::Fill)
         .height(FADE)
         .style(move |_theme| container::Style {
             background: Some(fall(ground, color::with_alpha(ground, 0.0), None, FADE)),
             ..container::Style::default()
-        });
-    column![
-        container(title).padding(Padding::from([SPACE_LG, m.pad]).bottom(SPACE_XS)),
-        stack![log, fade].height(Length::Fill),
-        container(composer(state, ctx, snapshot)).padding(Padding::from([0.0, m.pad]).bottom(SPACE_LG)),
-    ]
-    .into()
+        })
+        .into()
 }
 
 /// "6 online now", or this device's state while it is not connected.
@@ -198,29 +491,39 @@ fn history<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
     let my_id = snapshot.me.as_ref().map(|me| me.node_id);
     let now = format::unix_now();
     if snapshot.chat.is_empty() {
-        return empty_state(
+        return calm(
+            &ctx.frame.m,
             Icon::Chat,
             lang.t(Key::ChatEmptyTitle),
             lang.t(Key::ChatEmptyText),
             None,
         );
     }
-    let mut list = column![].spacing(ctx.frame.m.gap - SPACE_SM);
-    let mut group: Vec<&ChatMessage> = Vec::new();
-    for message in &snapshot.chat {
-        let joins = group.last().is_some_and(|last| {
-            last.from == message.from && message.at.saturating_sub(last.at) < GROUP_WITHIN_MS
-        });
-        if !joins && !group.is_empty() {
-            list = list.push(group_view(ctx, &group, my_id, now));
-            group.clear();
+    let groups = grouped(&snapshot.chat)
+        .into_iter()
+        .map(|group| group_view(ctx, &group, my_id, now));
+    column(groups)
+        .spacing(ctx.frame.m.gap - SPACE_SM)
+        .width(Length::Fill)
+        .into()
+}
+
+/// The messages in groups of one person each, written close together.
+fn grouped(chat: &[ChatMessage]) -> Vec<Vec<&ChatMessage>> {
+    let mut groups: Vec<Vec<&ChatMessage>> = Vec::new();
+    for message in chat {
+        match groups.last_mut() {
+            Some(group)
+                if group.last().is_some_and(|last| {
+                    last.from == message.from && message.at.saturating_sub(last.at) < GROUP_WITHIN_MS
+                }) =>
+            {
+                group.push(message);
+            }
+            _ => groups.push(vec![message]),
         }
-        group.push(message);
     }
-    if !group.is_empty() {
-        list = list.push(group_view(ctx, &group, my_id, now));
-    }
-    list.width(Length::Fill).into()
+    groups
 }
 
 /// The box to write a message, and how to use it.
@@ -264,6 +567,30 @@ fn composer<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element
     .into()
 }
 
+/// Who wrote `first`, and when.
+fn byline<'a, M: 'a>(ctx: &Ctx<'_>, first: &ChatMessage, my_id: Option<u32>, now: u64) -> Element<'a, M> {
+    let lang = ctx.lang;
+    let mine = my_id == Some(first.from);
+    let (name, tone) = if mine {
+        (lang.t(Key::ChatYou).to_owned(), color::ACCENT_TEXT)
+    } else {
+        (first.from_name.clone(), color::TEXT)
+    };
+    row![
+        truncate(name)
+            .size(ctx.frame.m.body)
+            .font(font::SEMIBOLD)
+            .color(tone),
+        text(format::ago(lang, now, first.at / 1000))
+            .size(TEXT_SMALL)
+            .color(color::MUTED)
+            .wrapping(Wrapping::None),
+    ]
+    .spacing(SPACE_SM)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 /// Messages of one person, under their name and the time of the first.
 fn group_view<'a>(
     ctx: &Ctx<'_>,
@@ -271,35 +598,12 @@ fn group_view<'a>(
     my_id: Option<u32>,
     now: u64,
 ) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let m = &ctx.frame.m;
     let first = group[0];
-    let mine = my_id == Some(first.from);
-    let name = if mine {
-        lang.t(Key::ChatYou).to_owned()
-    } else {
-        first.from_name.clone()
-    };
-    let when = format::ago(lang, now, first.at / 1000);
-    let mut lines = column![
-        row![
-            truncate(name).size(m.body).font(font::SEMIBOLD).color(if mine {
-                color::ACCENT_TEXT
-            } else {
-                color::TEXT
-            }),
-            text(when)
-                .size(TEXT_SMALL)
-                .color(color::MUTED)
-                .wrapping(Wrapping::None),
-        ]
-        .spacing(SPACE_SM)
-        .align_y(Alignment::Center)
-    ]
-    .spacing(1)
-    .width(Length::Fill);
+    let mut lines = column![byline(ctx, first, my_id, now)]
+        .spacing(1)
+        .width(Length::Fill);
     for message in group {
-        let line = container(wrapped(say::plain(m, message.text.as_str()))).width(Length::Fill);
+        let line = container(wrapped(say::plain(&ctx.frame.m, message.text.as_str()))).width(Length::Fill);
         let copied = message.text.clone();
         lines = lines.push(right_click(line, move |_| Msg::Copy(copied.clone())));
     }
@@ -312,6 +616,31 @@ fn group_view<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(id: u64, from: u32, minute: u64, text: &str) -> ChatMessage {
+        ChatMessage {
+            id,
+            from,
+            from_name: String::new(),
+            text: text.into(),
+            at: minute * 60 * 1000,
+        }
+    }
+
+    #[test]
+    fn messages_group_by_person_while_they_are_close_in_time() {
+        let chat = [
+            message(1, 10, 0, "a"),
+            message(2, 10, 4, "b"),
+            message(3, 11, 4, "c"),
+            message(4, 11, 9, "d"),
+        ];
+        let ids: Vec<Vec<u64>> = grouped(&chat)
+            .iter()
+            .map(|group| group.iter().map(|message| message.id).collect())
+            .collect();
+        assert_eq!(ids, [vec![1, 2], vec![3], vec![4]]);
+    }
 
     #[test]
     fn sending_clears_the_draft_and_trims() {

@@ -32,9 +32,6 @@ use crate::action::Purpose;
 use crate::i18n::Lang;
 use crate::ipc::Tracker;
 
-/// Width of single-column pages (onboarding, notices), in pixels.
-pub(crate) const PAGE_WIDTH: f32 = 380.0;
-
 /// What every view needs to know about the application.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ctx<'a> {
@@ -91,44 +88,4 @@ pub(crate) fn empty_state<'a, Message: 'a>(
         .width(Length::Fill)
         .center_x(Length::Fill)
         .into()
-}
-
-/// A vertically and horizontally centered column of at most [`PAGE_WIDTH`].
-pub(crate) fn centered<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(
-        container(content)
-            .max_width(PAGE_WIDTH)
-            .width(Length::Fill)
-            .padding(SPACE_LG),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center(Length::Fill)
-    .into()
-}
-
-/// Like [`centered`], for content taller than a small window (the join
-/// form): in a window too short for it, it scrolls from the top instead of
-/// being cut off at both ends.
-pub(crate) fn centered_or_scroll<'a, Message: 'a>(
-    ctx: &Ctx<'_>,
-    content: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    /// The least window height that shows the whole form centered.
-    const TALL: f32 = 760.0;
-    if ctx.window.height >= TALL {
-        return centered(content);
-    }
-    overlan_ui::widget::scroll::scroll(
-        container(
-            container(content)
-                .max_width(PAGE_WIDTH)
-                .width(Length::Fill)
-                .padding(SPACE_LG),
-        )
-        .width(Length::Fill)
-        .center_x(Length::Fill),
-    )
-    .height(Length::Fill)
-    .into()
 }

@@ -109,6 +109,15 @@ pub fn dot_of<'a, Message: 'a>(tone: Color) -> Element<'a, Message> {
         .into()
 }
 
+/// A 6px hollow dot of `tone`: next to the name of something switched off.
+pub fn hollow_dot<'a, Message: 'a>(tone: Color) -> Element<'a, Message> {
+    container(space())
+        .width(6)
+        .height(6)
+        .style(move |_theme| shapes::ring(tone, 1.5, 3.0))
+        .into()
+}
+
 /// A count of new things: unread messages. Nothing for zero.
 pub fn count_badge<'a, Message: 'a>(count: u32) -> Option<Element<'a, Message>> {
     let label = match count {

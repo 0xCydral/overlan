@@ -276,21 +276,6 @@ pub(crate) fn centered_page<'a, M: 'a>(blocks: Vec<Element<'a, M>>) -> Element<'
     .into()
 }
 
-/// Like [`centered_page`], filling the height instead of scrolling.
-pub(crate) fn centered_fill<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
-    container(
-        container(content)
-            .max_width(CONTENT_WIDTH + GUTTER * 2.0)
-            .padding(Padding::from([20.0, GUTTER]))
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .into()
-}
-
 /// A line of text that wraps and takes the whole width.
 pub(crate) fn wrapped<'a, M: 'a>(line: text::Text<'a>) -> Element<'a, M> {
     line.wrapping(text::Wrapping::WordOrGlyph)

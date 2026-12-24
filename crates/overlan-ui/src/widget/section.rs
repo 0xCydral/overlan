@@ -6,9 +6,12 @@ use iced::{Alignment, Element, Length};
 use crate::icon::Icon;
 use crate::style::light;
 use crate::theme::color;
-use crate::theme::metrics::{Metrics, SPACE_MD, SPACE_SM, SPACE_XM};
+use crate::theme::metrics::{Metrics, SPACE_MD, SPACE_SM, SPACE_XM, SPACE_XS};
 use crate::widget::cover::icon_tile;
 use crate::widget::say;
+
+/// Widest a centered explanation gets before it wraps.
+const CALM_WIDTH: f32 = 400.0;
 
 /// A 1px horizontal rule.
 pub fn divider<'a, Message: 'a>() -> Element<'a, Message> {
@@ -79,4 +82,32 @@ pub fn empty<'a, Message: 'a>(
         content = content.push(space().height(SPACE_SM)).push(action);
     }
     container(content).padding(SPACE_XM).width(Length::Fill).into()
+}
+
+/// Like [`empty`], centered: for a pane or a window with nothing else in it.
+/// Put it in a container that fills the pane.
+pub fn calm<'a, Message: 'a>(
+    m: &Metrics,
+    icon: Icon,
+    title: impl Into<String>,
+    body: impl Into<String>,
+    action: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut content = column![
+        icon_tile(icon, 44.0),
+        space().height(SPACE_SM),
+        say::lead(m, title.into())
+            .align_x(Alignment::Center)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        say::quiet(m, body.into())
+            .align_x(Alignment::Center)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(6)
+    .max_width(CALM_WIDTH)
+    .align_x(Alignment::Center);
+    if let Some(action) = action {
+        content = content.push(space().height(SPACE_XS)).push(action);
+    }
+    container(content).padding(SPACE_XM).center_x(Length::Fill).into()
 }

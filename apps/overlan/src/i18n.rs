@@ -460,6 +460,7 @@ catalog! {
     ChatPlaceholder => ("Type a message", "Escribe un mensaje"),
     ChatOfflinePlaceholder => ("Connect to send messages", "Con\u{e9}ctate para escribir"),
     ChatSend => ("Send", "Enviar"),
+    ChatEveryone => ("Everyone in the network reads this chat.", "Todos en la red leen este chat."),
 
     // Removed
     RemovedTitle => (

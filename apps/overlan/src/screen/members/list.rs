@@ -128,7 +128,7 @@ fn header<'a>(state: &State, v: View<'_>) -> Element<'a, Msg> {
 }
 
 /// This device is not in the network: how to enter it.
-fn offline<'a>(v: View<'_>) -> Element<'a, Msg> {
+pub(super) fn offline<'a>(v: View<'_>) -> Element<'a, Msg> {
     let lang = v.ctx.lang;
     let m = &v.ctx.frame.m;
     let connecting = v.ctx.loading(|p| *p == Purpose::Connect);

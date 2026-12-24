@@ -307,6 +307,31 @@ pub(crate) fn view<'a>(state: &'a State, mut v: View<'a>) -> Element<'a, Message
     )
 }
 
+/// The inspector for the page of the chat, and whom it is about; none where
+/// it has no room beside the conversation or nothing to say.
+pub(crate) fn beside<'a>(state: &State, v: View<'a>) -> Option<(Option<u32>, Element<'a, Message>)> {
+    if v.ctx.frame.narrow {
+        return None;
+    }
+    if v.snapshot.status == Status::Disconnected {
+        let subject = Subject {
+            mark: None,
+            title: v.ctx.lang.t(shell::status_key(v.snapshot.status)).to_owned(),
+            line: Vec::new(),
+            actions: Vec::new(),
+            back: None,
+        };
+        let page = shell::inspector(&v.ctx.frame, subject, list::offline(v));
+        return Some((None, page.map(Message::Members)));
+    }
+    let (chosen, inspector) = match shown(state, &v) {
+        Shown::Person(member) => (Some(member.node_id), person::inspector(state, v, member)),
+        Shown::Room(room) => (None, room::inspector(state, v, room)),
+        Shown::Nobody => (None, nobody(v)?),
+    };
+    Some((chosen, inspector.map(Message::Members)))
+}
+
 /// With nobody to choose, the owner gets help to bring the first friend.
 fn nobody(v: View<'_>) -> Option<Element<'_, Msg>> {
     let lang = v.ctx.lang;
