@@ -680,6 +680,7 @@ catalog! {
     MenuInstallConsole => ("Install {console}", "Instalar {console}"),
     MenuCopyMyAddress => ("Copy my address", "Copiar mi direcci\u{f3}n"),
     MenuNetworkSettings => ("Network settings", "Ajustes de la red"),
+    MenuEffects => ("Effects", "Efectos"),
     ColumnName => ("Name", "Nombre"),
     ColumnActivity => ("Activity", "Actividad"),
     ColumnPing => ("Ping", "Ping"),

@@ -49,12 +49,14 @@ pub(crate) const fn status_tone(status: Status) -> Color {
 }
 
 /// Puts the window together: the sidebar, then the sheet with the banners,
-/// the page and the bar of the running game.
+/// the page and the bar of the running game. `light` is the color of the
+/// ambient light on the sheet.
 pub(crate) fn window<'a, M: 'a>(
     sidebar: Element<'a, M>,
     banners: Vec<Element<'a, M>>,
     page: Element<'a, M>,
     bar: Option<Element<'a, M>>,
+    light: Color,
 ) -> Element<'a, M> {
     let mut sheet = column![];
     if !banners.is_empty() {
@@ -69,7 +71,7 @@ pub(crate) fn window<'a, M: 'a>(
                 .clip(true),
         )
         .push(bar.map(|bar| container(bar).padding(Padding::new(INSET).top(0.0))));
-    let sheet = plane(Material::Sheet, sheet.width(Length::Fill).height(Length::Fill));
+    let sheet = plane(Material::Sheet, sheet.width(Length::Fill).height(Length::Fill)).ambient(light);
     container(row![
         sidebar,
         container(sheet).padding(Padding::new(frame::MARGIN).left(0.0)),
@@ -92,7 +94,8 @@ pub(crate) fn solo<'a, M: 'a>(ctx: &Ctx<'_>, width: f32, block: impl Into<Elemen
     let sheet = plane(
         Material::Sheet,
         scroll(middle).width(Length::Fill).height(Length::Fill),
-    );
+    )
+    .ambient(overlan_ui::fx::light_of(None));
     container(sheet)
         .padding(frame::MARGIN)
         .width(Length::Fill)

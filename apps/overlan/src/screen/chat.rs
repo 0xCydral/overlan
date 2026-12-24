@@ -30,7 +30,7 @@ use overlan_ui::widget::tooltip::{Position, tip};
 use overlan_ui::widget::truncate::truncate;
 
 use super::shell::{head, initials, split, wrapped};
-use super::{Ctx, members, play};
+use super::{Ctx, members, play, tint_of};
 use crate::action::{Action, MenuTarget, Purpose, Tab};
 use crate::app::Message;
 use crate::format;
@@ -403,15 +403,18 @@ fn room_card<'a>(
     let line = row![cover(library.art_of(game), 84.0, 60.0), texts, join]
         .spacing(SPACE_LG)
         .align_y(Alignment::Center);
-    container(card(
-        container(line)
-            .padding(if large {
-                Padding::new(SPACE_LG)
-            } else {
-                Padding::new(SPACE_MD).right(SPACE_LG)
-            })
-            .width(Length::Fill),
-    ))
+    container(
+        card(
+            container(line)
+                .padding(if large {
+                    Padding::new(SPACE_LG)
+                } else {
+                    Padding::new(SPACE_MD).right(SPACE_LG)
+                })
+                .width(Length::Fill),
+        )
+        .tint(tint_of(library, game)),
+    )
     .padding(Padding::ZERO.top(SPACE_SM))
     .max_width(width)
     .into()

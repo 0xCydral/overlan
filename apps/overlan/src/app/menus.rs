@@ -200,6 +200,13 @@ impl App {
             lang.t(Key::NavMembers),
             Message::Navigate(Tab::Members),
         ));
+        entries.push(Entry::Separator);
+        entries.push(Entry::switch(
+            Icon::Sliders,
+            lang.t(Key::MenuEffects),
+            self.prefs.effects,
+            Message::Effects(!self.prefs.effects),
+        ));
         Some(entries)
     }
 }

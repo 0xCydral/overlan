@@ -16,7 +16,13 @@ use super::shell::{panel, split, window};
 /// The window in placeholders.
 pub(crate) fn view<'a, Message: Clone + 'a>(ctx: &Ctx<'_>) -> Element<'a, Message> {
     let page = split(&ctx.frame, people(ctx), Some(person(ctx)), false);
-    window(sidebar(ctx), Vec::new(), page, None)
+    window(
+        sidebar(ctx),
+        Vec::new(),
+        page,
+        None,
+        overlan_ui::fx::light_of(None),
+    )
 }
 
 /// Two short lines, one under the other.

@@ -6,7 +6,7 @@ use iced::{Alignment, Element, Length};
 use overlan_ui::icon::Icon;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XM};
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::{Presence, avatar};
+use overlan_ui::widget::avatar::{Presence, avatar, playing};
 use overlan_ui::widget::button::button;
 use overlan_ui::widget::cover::cover;
 use overlan_ui::widget::ping::quantity;
@@ -100,6 +100,7 @@ fn game<'a>(v: View<'a>, room: Room<'a>, address: Option<String>) -> Element<'a,
         )
         .padding(padding),
     )
+    .tint(room.tint)
     .into()
 }
 
@@ -131,7 +132,12 @@ fn seats<'a>(v: View<'a>, room: Room<'a>) -> Element<'a, Msg> {
             truncate(how).size(m.small).line(18.0).color(color::TEXT_2),
         ]
         .width(Length::Fill);
-        cells.push(card(seat(row![avatar(&name, 36.0, Presence::Plain), texts].push(end))).into());
+        cells.push(
+            card(seat(
+                row![playing(&name, 36.0, Presence::Plain, true), texts].push(end),
+            ))
+            .into(),
+        );
     }
     for number in room.players.len() + 1..=room.seats.map_or(0, usize::from) {
         let ring = vacant(container(Icon::User.glyph(16.0, color::MUTED)).center(36)).radius(18.0);
