@@ -523,10 +523,12 @@ fn a_viewer_that_says_its_pc_is_slow_moves_and_comes_back_when_it_is_not() -> Re
 fn a_slow_pc_gets_720p_of_a_bigger_picture() -> Result<()> {
     let mut party = Party::new((1600, 900))?;
     let peer = Peer::join(&party, 7)?;
+    // The host sends once it hears a hello: said after it, the news could come
+    // when a picture is already on its way.
+    peer.say(&Packet::PcSlow { slow: true, seq: 1 })?;
     peer.say(&Packet::Hello {
         caps: wire::CAP_PROFILES,
     })?;
-    peer.say(&Packet::PcSlow { slow: true, seq: 1 })?;
     let mut repair = Repair::default();
     let mut shown = Frame::default();
     party.until("a picture", |_| {
