@@ -83,6 +83,7 @@ pub fn confirm<'a, Message: Clone + 'a>(
         title,
         iced::widget::text(text.to_owned())
             .size(TEXT_BASE)
+            .line_height(iced::Pixels(20.0))
             .color(color::TEXT_SOFT)
             .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill),
@@ -93,7 +94,7 @@ pub fn confirm<'a, Message: Clone + 'a>(
     )
 }
 
-/// Draws `dialog` centered over `base`, behind a flat translucent scrim that
+/// Draws `dialog` over `base`, a little above its middle, behind a flat translucent scrim that
 /// also blocks pointer input to `base`. With `None` nothing is drawn over
 /// `base`.
 ///
@@ -111,10 +112,16 @@ pub fn modal<'a, Message: Clone + 'a>(
     let layer: Element<'a, Message> = match dialog {
         None => space().into(),
         Some(dialog) => {
-            let scrim = container(opaque(dialog))
+            // Above the middle, where the eyes already are.
+            let place = column![
+                space().height(Length::FillPortion(28)),
+                opaque(dialog),
+                space().height(Length::FillPortion(60)),
+            ];
+            let scrim = container(place)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .center(Length::Fill)
+                .center_x(Length::Fill)
                 .style(shapes::scrim);
 
             let mut area = mouse_area(scrim);
