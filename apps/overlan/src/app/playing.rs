@@ -33,7 +33,7 @@ use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event, Request};
 use crate::validate::MAX_GAME_CHARS;
 
-/// The game Overlan Play (or Ryubing, for the Switch) is running.
+/// The game Overlan Play (or a Switch emulator) is running.
 #[derive(Debug)]
 pub(crate) struct Running {
     child: Child,
@@ -50,7 +50,7 @@ pub(crate) struct Running {
     querying: bool,
     /// Room queries in a row without an answer.
     misses: u8,
-    /// A Switch game in Ryubing alone: the app keeps its session summary.
+    /// A Switch game in its emulator alone: the app keeps its session summary.
     pub(super) switch: Option<switch::session::Recorder>,
 }
 
@@ -97,7 +97,7 @@ impl Running {
         }
     }
 
-    /// A Switch game in Ryubing alone, whose summary the app keeps.
+    /// A Switch game in its emulator alone, whose summary the app keeps.
     pub(super) fn with_switch(mut self, recorder: switch::session::Recorder) -> Self {
         self.switch = Some(recorder);
         self
@@ -157,6 +157,7 @@ impl PlayFound {
         for console in Console::ALL {
             components::tidy(data, console);
         }
+        switch::lichii::clear_content(&switch::lichii::folder(data));
         Self {
             installed: Console::ALL
                 .into_iter()
@@ -392,7 +393,7 @@ impl App {
             .update(screen::Msg::Event(Event::Installed(console, result)));
         match result {
             Ok(()) => {
-                if let Some((game, way)) = self.pending_start.take_if(|(game, _)| game.console == console) {
+                if let Some((game, way)) = self.pending_start.take_if(|(game, _)| game.runs_on() == console) {
                     return self.start_game(&game, way);
                 }
                 let text = self.lang.tf(Key::PlayInstalled, &[("console", console.name())]);
@@ -425,6 +426,20 @@ impl App {
             Fix::Install(console) => self.install(console),
             Fix::PickBios(console) => self.pick_bios(console),
             Fix::SetUpSwitch => self.set_up_switch(None, None),
+            Fix::InstallRuntime(setup) => {
+                // Microsoft's own installer: it asks for the rights it needs
+                // and shows how far it is.
+                let started = std::process::Command::new(setup)
+                    .args(["/install", "/passive", "/norestart"])
+                    .spawn();
+                match started {
+                    Ok(_) => self.show_toast(toast::Kind::Info, Key::LichiiRuntimeRunning),
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot run the installer of Lichii's libraries");
+                        self.show_toast(toast::Kind::Err, Key::LichiiRuntimeFailed)
+                    }
+                }
+            }
             Fix::AddGames => self.pick_games(),
             Fix::Retry(game, way) => self.start_game(&game, way),
             Fix::CheckUpdates => self.send(RequestKind::CheckForUpdates, Purpose::CheckUpdate),
@@ -622,8 +637,8 @@ impl App {
         }
         // A console not installed yet is installed first, then the game
         // opens (one press for the user).
-        if !self.play.installed.contains(&game.console) && !launch::uses_builtin(game, way) {
-            let console = game.console;
+        let console = game.runs_on();
+        if !self.play.installed.contains(&console) && !launch::uses_builtin(game, way) {
             self.pending_start = Some((game.clone(), way));
             let text = self
                 .lang
@@ -636,9 +651,9 @@ impl App {
             return self.bios_problem(game.console);
         }
         self.last_start = Some((game.clone(), way));
-        // Switch games open in Ryubing, which finds the other players
-        // itself: every way to start is the same.
-        if game.console == Console::Switch && game.archive.is_none() {
+        // Switch games open in an emulator of their own (Ryubing finds the
+        // other players itself: every way to start is the same).
+        if game.console.is_switch() && game.archive.is_none() {
             return self.start_switch(game, way);
         }
         let (Some(player), Some(data)) = (launch::player(), self.play_data.clone()) else {
@@ -664,7 +679,7 @@ impl App {
             Some(_) => game,
             None => return self.unpack(game, way, data),
         };
-        if game.console == Console::Switch {
+        if game.console.is_switch() {
             return self.start_switch(game, way);
         }
         let me = self.player_name();
@@ -808,6 +823,14 @@ impl App {
         };
         tracing::info!(game = %running.title, ?stopped, "Overlan Play closed");
         let mut tasks = Vec::new();
+        if let Some(data) = self.play_data.clone() {
+            tasks.push(
+                Task::future(blocking(move || {
+                    switch::lichii::clear_content(&switch::lichii::folder(&data));
+                }))
+                .discard(),
+            );
+        }
         // (With the service away, `watch_room` withdraws it once it is back.)
         if running.hosting && self.handle.is_some() {
             tasks.push(self.send(
@@ -902,9 +925,13 @@ impl App {
         let work = {
             let game = game.clone();
             move || match &game.archive {
-                Some(inside) => {
-                    crate::play::archive::unpack(&data, &game.path, inside).map_err(|e| e.to_string())
-                }
+                Some(inside) => crate::play::archive::unpack(&data, &game.path, inside)
+                    .inspect(|file| {
+                        if game.console.is_switch() {
+                            switch::content::is_switch2(&data, file);
+                        }
+                    })
+                    .map_err(|e| e.to_string()),
                 None => Ok(game.path.clone()),
             }
         };
@@ -927,11 +954,23 @@ impl App {
         self.unpacking = false;
         match result {
             Ok(path) => {
-                let game = Game {
+                let mut game = Game {
                     path,
                     archive: None,
                     ..game
                 };
+                // Inside its archive a Switch 2 game looked like a Switch one
+                // (looked at while it was unpacked: no file is read here).
+                if game.console == Console::Switch
+                    && cfg!(windows)
+                    && self
+                        .play_data
+                        .as_deref()
+                        .is_some_and(|data| switch::content::is_switch2(data, &game.path))
+                {
+                    game.console = Console::Switch2;
+                    game.together = game.console.together();
+                }
                 self.start_game(&game, way)
             }
             Err(error) => {

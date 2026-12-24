@@ -78,7 +78,7 @@ impl App {
     fn game_menu(&self, index: usize) -> Option<Vec<Entry<Message>>> {
         let lang = self.lang;
         let game = self.play.games.get(index)?;
-        let console = game.console;
+        let console = game.runs_on();
         let start = |way| Message::Play(play::Msg::Start(index, way));
         let mut entries = Vec::new();
         if !self.play.installed.contains(&console) {
@@ -93,7 +93,7 @@ impl App {
                 lang.t(Key::BiosPick),
                 Message::Play(play::Msg::PickBios(console)),
             ));
-        } else if self.play.switch_missing(console).is_some() {
+        } else if self.play.files_missing(game).is_some() {
             entries.push(Entry::item(
                 Icon::Key,
                 lang.t(Key::SwitchSetUp),

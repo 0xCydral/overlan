@@ -46,7 +46,7 @@ use crate::screen::{self, Ctx, admin, chat, members, onboarding, palette, play, 
 use self::importing::ImportUpdate;
 use self::playing::{JoinError, PlayFound, RoomWatch, Running};
 pub(crate) use self::reporting::MAX_PROBLEM_CHARS;
-use self::switching::{SwitchFile, SwitchStartError};
+use self::switching::{SwitchFile, SwitchReady, SwitchStartError};
 
 /// How long a short toast stays visible.
 const TOAST_DURATION: Duration = Duration::from_millis(2800);
@@ -118,8 +118,9 @@ pub(crate) enum Message {
     SwitchSetUp(Box<switch::Status>, Result<Setup, SetupError>),
     /// The dialog for a Switch file closed.
     SwitchFilePicked(SwitchFile, Option<PathBuf>),
-    /// A Switch game was checked and Ryubing prepared (or not).
-    SwitchPrepared(Box<Game>, Way, Result<(), SwitchStartError>),
+    /// A Switch or Switch 2 game was checked and its emulator prepared (or
+    /// not).
+    SwitchPrepared(Box<Game>, Way, Result<SwitchReady, SwitchStartError>),
     /// The games folder was scanned (by which scan).
     LibraryScanned(u64, Vec<Game>),
     /// A game's cover was fetched (or it has none).

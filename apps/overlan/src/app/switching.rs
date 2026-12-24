@@ -1,10 +1,10 @@
-//! The Switch from the application: setting up the user's keys and
-//! firmware, and starting a game in Ryubing.
+//! The Switch and the Switch 2 from the application: setting up the user's
+//! keys and firmware, and starting a game in Ryubing or in Lichii.
 //!
 //! Setting up looks in the games folder first and asks with a file dialog
 //! only for what it does not find. Starting checks the game against the
-//! keys, prepares Ryubing's configuration (both off the UI thread, Ryubing
-//! is run briefly to list the controllers) and then opens the game.
+//! keys, prepares the emulator's configuration (both off the UI thread; a
+//! program is run briefly to list the controllers) and then opens the game.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ use crate::play::library::Game;
 use crate::play::switch::content::{self, UpdateError};
 use crate::play::switch::firmware::FirmwareError;
 use crate::play::switch::keys::KeysError;
-use crate::play::switch::{self, GameError, Missing, Setup, SetupError, ryubing, session};
+use crate::play::switch::{self, GameError, Missing, Setup, SetupError, lichii, ryubing, session};
 use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::play::{self as screen, Event};
 
@@ -38,9 +38,13 @@ pub(crate) enum SwitchStartError {
     Game(GameError),
     /// The game's update cannot be played.
     Update(UpdateError),
-    /// Ryubing's folder could not be prepared.
+    /// The emulator's folder could not be prepared.
     Disk(String),
 }
+
+/// A game made ready to start: for a shared one in Lichii, the port of the
+/// friends' controllers.
+pub(crate) type SwitchReady = Option<u16>;
 
 impl App {
     /// Notes what the Switch has of the user's files.
@@ -85,7 +89,7 @@ impl App {
         // With keys in place, the Switch games' icons can be read, and their
         // updates and DLCs told apart from them (a new scan loads the covers
         // too).
-        let has_switch = self.play.games.iter().any(|game| game.console == Console::Switch);
+        let has_switch = self.play.games.iter().any(|game| game.console.is_switch());
         let refresh = if has_switch {
             self.scan_games()
         } else {
@@ -144,22 +148,32 @@ impl App {
         }
     }
 
-    /// Checks the game and prepares Ryubing, then starts it
+    /// Checks the game and prepares its emulator, then starts it
     /// ([`Self::switch_prepared`]): on its own, or shared through Overlan Play
     /// (`way` [`Way::Share`]).
     pub(super) fn start_switch(&mut self, game: &Game, way: Way) -> Task<Message> {
         let Some(data) = self.play_data.clone() else {
             return self.show_toast(toast::Kind::Err, Key::PlayInstallFailedDisk);
         };
-        let Some(program) = components::program(&data, Console::Switch) else {
+        let emulator = game.runs_on();
+        let Some(program) = components::program(&data, emulator) else {
             let title = self
                 .lang
-                .tf(Key::ProblemInstallTitle, &[("console", Console::Switch.name())]);
-            let problem =
-                Problem::new(title, self.lang.t(Key::PlayInstallNote)).fix(Fix::Install(Console::Switch));
+                .tf(Key::ProblemInstallTitle, &[("console", emulator.name())]);
+            let problem = Problem::new(title, self.lang.t(Key::PlayInstallNote)).fix(Fix::Install(emulator));
             return self.show_problem(problem);
         };
-        if let Some(missing) = self.play.switch_missing(Console::Switch) {
+        if emulator == Console::Switch2
+            && let Some(setup) = lichii::missing_runtime(&program)
+        {
+            let problem = Problem::new(
+                self.lang.t(Key::LichiiRuntimeTitle),
+                self.lang.t(Key::LichiiRuntimeText),
+            )
+            .fix(Fix::InstallRuntime(setup));
+            return self.show_problem(problem);
+        }
+        if let Some(missing) = self.play.files_missing(game) {
             let problem = switch_problem(
                 self.lang,
                 &SwitchStartError::Game(GameError::Missing(missing)),
@@ -178,52 +192,87 @@ impl App {
         } else {
             self.play_settings.volume
         };
-        let path = game.path.clone();
         let extras = game.extras.clone();
         let disabled = self.play_settings.disabled_dlc.clone();
+        let player = launch::player();
         let game = game.clone();
-        Task::perform(
-            blocking(move || {
-                switch::check_game(&data, &path).map_err(SwitchStartError::Game)?;
-                let root = switch::root(&data);
-                if let Some(extras) = &extras {
-                    let newest = switch::status(&data).keys;
-                    content::check(extras, newest).map_err(SwitchStartError::Update)?;
-                    content::hand_over(&root, extras, &disabled, newest)
-                        .map_err(|error| SwitchStartError::Disk(error.to_string()))?;
-                }
-                let settings = ryubing::Prepare {
+        let started = game.clone();
+        let prepare = move || {
+            switch::check_game(&data, &game.path).map_err(SwitchStartError::Game)?;
+            let root = switch::root(&data);
+            let newest = switch::status(&data).keys;
+            let disk = |error: std::io::Error| SwitchStartError::Disk(error.to_string());
+            if let Some(extras) = extras.as_ref().filter(|_| game.needs_switch_files()) {
+                content::check(extras, newest).map_err(SwitchStartError::Update)?;
+            }
+            if emulator == Console::Switch2 {
+                let files = extras
+                    .as_ref()
+                    .map(|extras| content::files(extras, &disabled, newest))
+                    .unwrap_or_default();
+                let friends = (way == Way::Share)
+                    .then(|| {
+                        lichii::free_port().map(|port| lichii::Friends {
+                            port,
+                            players: game.share_players().max(2),
+                        })
+                    })
+                    .transpose()
+                    .map_err(disk)?;
+                let pads = player.map_or_else(Vec::new, |player| {
+                    lichii::connected(&player, &launch::settings_file(&data)).unwrap_or_else(|error| {
+                        tracing::warn!(%error, "cannot list the controllers for the Switch 2");
+                        Vec::new()
+                    })
+                });
+                let settings = lichii::Prepare {
                     name: &name,
                     spanish,
                     volume,
+                    pads: &pads,
+                    friends,
+                    content: &files,
                 };
-                ryubing::prepare(&program, &root, settings)
-                    .map_err(|error| SwitchStartError::Disk(error.to_string()))
-            }),
-            move |result| {
-                Message::SwitchPrepared(
-                    Box::new(game.clone()),
-                    way,
-                    result.unwrap_or_else(|| Err(SwitchStartError::Disk("stopped".to_owned()))),
-                )
-            },
-        )
+                lichii::prepare(&program, &data, settings).map_err(disk)?;
+                return Ok(friends.map(|friends| friends.port));
+            }
+            if let Some(extras) = &extras {
+                content::hand_over(&root, extras, &disabled, newest).map_err(disk)?;
+            }
+            let settings = ryubing::Prepare {
+                name: &name,
+                spanish,
+                volume,
+            };
+            ryubing::prepare(&program, &root, settings).map_err(disk)?;
+            Ok(None)
+        };
+        Task::perform(blocking(prepare), move |result| {
+            Message::SwitchPrepared(
+                Box::new(started.clone()),
+                way,
+                result.unwrap_or_else(|| Err(SwitchStartError::Disk("stopped".to_owned()))),
+            )
+        })
     }
 
     pub(super) fn switch_prepared(
         &mut self,
         game: Game,
         way: Way,
-        result: Result<(), SwitchStartError>,
+        result: Result<SwitchReady, SwitchStartError>,
     ) -> Task<Message> {
         self.preparing = false;
-        if let Err(error) = result {
-            if let SwitchStartError::Disk(error) = &error {
-                tracing::warn!(%error, "cannot prepare the Switch emulator");
+        let pads = match result {
+            Ok(pads) => pads,
+            Err(error) => {
+                if let SwitchStartError::Disk(error) = &error {
+                    tracing::warn!(%error, "cannot prepare the Switch emulator");
+                }
+                let problem = switch_problem(self.lang, &error, &game);
+                return self.show_problem(problem);
             }
-            let problem = switch_problem(self.lang, &error, &game);
-            return self.show_problem(problem);
-        }
+        };
         if self.game_open() {
             return self.show_toast(toast::Kind::Err, Key::PlayBusy);
         }
@@ -231,12 +280,26 @@ impl App {
             self.play_data.clone(),
             self.play_data
                 .as_deref()
-                .and_then(|data| components::program(data, Console::Switch)),
+                .and_then(|data| components::program(data, game.runs_on())),
         ) else {
             return self.start_problem(Some((&game, Way::Host)), &game.title.clone(), "");
         };
         if way == Way::Share {
-            return self.share_switch(&game, &program, &data);
+            return self.share_switch(&game, &program, &data, pads);
+        }
+        if game.runs_on() == Console::Switch2 {
+            tracing::info!(game = %game.title, "starting Lichii");
+            return match lichii::start(&program, &data, &game.path) {
+                Ok(child) => {
+                    let recorder = session::Recorder::lichii(&game, &program, lichii::log_file(&data));
+                    self.running = Some(Running::new(child, game.title).with_switch(recorder));
+                    Task::none()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot start Lichii");
+                    self.start_problem(Some((&game, way)), &game.title.clone(), &error.to_string())
+                }
+            };
         }
         tracing::info!(game = %game.title, "starting Ryubing");
         // An earlier build may still serve while the current one downloads.
@@ -256,27 +319,37 @@ impl App {
 }
 
 impl App {
-    /// Starts Overlan Play sharing Ryubing's window: Overlan Play opens the
-    /// room and starts Ryubing, and friends play as players 2 and up.
-    fn share_switch(&mut self, game: &Game, program: &Path, data: &Path) -> Task<Message> {
+    /// Starts Overlan Play sharing the emulator's window: Overlan Play opens
+    /// the room and starts the emulator, and friends play as players 2 and up
+    /// (Lichii reads their controllers from the port `pads`).
+    fn share_switch(&mut self, game: &Game, program: &Path, data: &Path, pads: Option<u16>) -> Task<Message> {
         let Some(player) = launch::player() else {
             return self.player_problem();
         };
         let me = self.player_name();
-        let ryubing = ryubing::arguments(&switch::root(data), &game.path);
+        let in_ryubing = game.runs_on() == Console::Switch;
+        let arguments = if in_ryubing {
+            ryubing::arguments(&switch::root(data), &game.path)
+        } else {
+            lichii::arguments(data, &game.path)
+        };
         // Friends who join with their own copy compare it with this one.
         let content = game
             .extras
             .as_ref()
+            .filter(|_| in_ryubing)
             .map(|extras| extras.content(&self.play_settings.disabled_dlc));
-        tracing::info!(game = %game.title, "sharing Ryubing's screen");
+        tracing::info!(game = %game.title, "sharing the emulator's screen");
         match launch::share_program(
             &player,
             data,
             game,
             content.as_ref(),
-            program,
-            ryubing,
+            launch::Program {
+                path: program,
+                arguments,
+                pads,
+            },
             launch::Player {
                 name: &me,
                 lang: self.lang,
@@ -317,7 +390,10 @@ pub(crate) fn switch_problem(lang: Lang, error: &SwitchStartError, game: &Game) 
             lang.t(Key::ProblemStartText),
         )
         .details(error.as_str())
-        .fix(Fix::Retry(Box::new(game.clone()), Way::Host)),
+        .fix(Fix::Retry(
+            Box::new(game.clone()),
+            crate::screen::play::play_way(game.runs_on()),
+        )),
     }
 }
 

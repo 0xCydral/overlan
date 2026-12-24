@@ -1,5 +1,6 @@
 //! The Nintendo Switch: Ryubing, the user's keys and firmware, and checks
-//! that a game can start before the emulator is opened.
+//! that a game can start before the emulator is opened. The Switch 2 shares
+//! all but the emulator, which is Lichii (see [`lichii`]).
 //!
 //! Unlike the other consoles, Switch games do not run in Overlan Play.
 //! Ryubing runs them in its own window, with its data in `<data>/switch`.
@@ -13,6 +14,7 @@ pub(crate) mod content;
 pub(crate) mod firmware;
 pub(crate) mod icon;
 pub(crate) mod keys;
+pub(crate) mod lichii;
 mod nca;
 mod npdm;
 pub(crate) mod nup;
@@ -198,6 +200,10 @@ pub(crate) enum GameError {
 /// Checks the game can start with the keys and firmware in place
 /// (blocking: it reads the game's headers).
 pub(crate) fn check_game(data: &Path, game: &Path) -> Result<(), GameError> {
+    // Nothing in it is encrypted.
+    if nup::is_nup(game) {
+        return Ok(());
+    }
     let status = status(data);
     if let Some(missing) = status.missing() {
         return Err(GameError::Missing(missing));

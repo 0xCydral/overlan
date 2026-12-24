@@ -30,6 +30,7 @@ use overlan_ui::widget::tooltip::{Position, explain_with};
 use overlan_ui::widget::truncate::truncate;
 
 pub(crate) use adding::drop_overlay;
+pub(crate) use game::play_way;
 
 use super::Ctx;
 use super::shell::{panel, split, wrapped};
@@ -379,9 +380,12 @@ impl State {
     /// What the Switch still needs of the user's files (for other
     /// consoles, nothing).
     pub(crate) fn switch_missing(&self, console: Console) -> Option<Missing> {
-        (console == Console::Switch)
-            .then(|| self.switch.missing())
-            .flatten()
+        console.is_switch().then(|| self.switch.missing()).flatten()
+    }
+
+    /// What `game` still needs of the user's Switch files.
+    pub(crate) fn files_missing(&self, game: &Game) -> Option<Missing> {
+        game.needs_switch_files().then(|| self.switch.missing()).flatten()
     }
 
     /// Something is downloading or a game room is being looked into (the
@@ -507,13 +511,22 @@ pub(crate) fn view<'a>(
 
 /// Whether a game can start, and if not, what is missing.
 pub(crate) fn readiness(state: &State, console: Console) -> (Tone, Key) {
+    readiness_with(state, console, state.switch_missing(console))
+}
+
+/// Whether `game` can start, and if not, what is missing.
+pub(crate) fn game_readiness(state: &State, game: &Game) -> (Tone, Key) {
+    readiness_with(state, game.runs_on(), state.files_missing(game))
+}
+
+fn readiness_with(state: &State, console: Console, files: Option<Missing>) -> (Tone, Key) {
     if state.installing.contains(&console) {
         (Tone::Neutral, Key::StatusInstalling)
     } else if !state.installed.contains(&console) {
         (Tone::Warn, Key::StatusNotInstalled)
     } else if state.needs_bios(console) {
         (Tone::Warn, Key::StatusNeedsBios)
-    } else if let Some(missing) = state.switch_missing(console) {
+    } else if let Some(missing) = files {
         match missing {
             Missing::NewerKeys => (Tone::Warn, Key::StatusNeedsNewerKeys),
             Missing::Keys | Missing::Firmware => (Tone::Warn, Key::StatusNeedsSwitchFiles),

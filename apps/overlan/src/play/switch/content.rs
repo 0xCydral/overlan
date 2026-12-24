@@ -611,6 +611,27 @@ pub(crate) fn check(extras: &Extras, newest: Option<u8>) -> Result<(), UpdateErr
     Ok(())
 }
 
+/// The files Lichii has to read for the game's update and the DLCs not
+/// `disabled`, which it takes as they are. One file can hold several DLCs: it
+/// comes along while any of them is on. DLCs that need newer keys than those
+/// in place (`newest`) stay off.
+pub(crate) fn files(extras: &Extras, disabled: &BTreeSet<String>, newest: Option<u8>) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = extras
+        .update()
+        .map(|update| update.path.clone())
+        .into_iter()
+        .collect();
+    for addon in &extras.addons {
+        if Extras::enabled(addon, disabled)
+            && Some(addon.generation) <= newest
+            && !files.contains(&addon.path)
+        {
+            files.push(addon.path.clone());
+        }
+    }
+    files
+}
+
 /// Tells Ryubing (data folder `root`) to load the game's update and the
 /// DLCs not `disabled`, in the files its own manager writes. DLCs that need
 /// newer keys than those in place (`newest`) stay off: the game would fail
@@ -1107,6 +1128,10 @@ mod tests {
         );
         assert_eq!(check(&extras, Some(0x0f)), Err(UpdateError::KeysTooOld));
         assert_eq!(check(&extras, Some(0x10)), Ok(()));
+        // Lichii reads the same choice as files.
+        let (update, pass) = (dir.join("v3.nsp"), dir.join("pass.nsp"));
+        assert_eq!(files(&extras, &off, Some(0x12)), [update.clone(), pass]);
+        assert_eq!(files(&extras, &off, Some(0x11)), [update], "both waves are off");
         fs::remove_dir_all(dir)
     }
 

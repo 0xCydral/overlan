@@ -12,6 +12,7 @@ use super::catalog::{Console, Together};
 use super::disc;
 use super::players::{self, Players};
 use super::switch::content::{self, Extras};
+use super::switch::nup;
 
 /// How deep the scan goes into sub-folders.
 const MAX_DEPTH: usize = 4;
@@ -38,6 +39,16 @@ pub(crate) struct Game {
 }
 
 impl Game {
+    /// The console whose emulator runs it: its own.
+    pub(crate) fn runs_on(&self) -> Console {
+        self.console
+    }
+
+    /// Whether it needs the user's Switch keys and system software to start.
+    pub(crate) fn needs_switch_files(&self) -> bool {
+        self.console.is_switch() && !nup::is_nup(&self.path)
+    }
+
     /// The most players the game takes (what its room waits for).
     pub(crate) fn max_players(&self) -> u8 {
         self.players.max(self.console)

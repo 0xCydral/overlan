@@ -22,7 +22,7 @@ use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::toggle::{toggle, toggle_disabled};
 use overlan_ui::widget::tooltip::{Position, explain_with, tip};
 
-use super::{Msg, Setup, State, busy_note, megabytes, mode_look, note_line, readiness};
+use super::{Msg, Setup, State, busy_note, game_readiness, megabytes, mode_look, note_line};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::launch::Way;
@@ -44,7 +44,7 @@ struct Option_ {
 
 /// The ways to play `console` with friends and alone, best first.
 fn options(lang: Lang, game: &Game) -> Vec<Option_> {
-    let console = game.console;
+    let console = game.runs_on();
     let players = game.max_players().to_string();
     let friends = game.share_players().saturating_sub(1).max(1).to_string();
     let mut list = Vec::new();
@@ -79,7 +79,10 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
         Together::Share => list.push(Option_ {
             icon: Icon::Monitor,
             title: Key::PlayCreate,
-            body: lang.tf(Key::PlayTogetherShare, &[("n", &players)]),
+            body: lang.tf(
+                Key::PlayTogetherShare,
+                &[("n", &game.share_players().to_string())],
+            ),
             way: Way::Share,
             button: Key::PlayCreate,
             recommended: true,
@@ -137,7 +140,7 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
 
 /// How "Play" starts a game: alone, except on the Switch, where the game
 /// itself finds friends (and starting is the same either way).
-pub(super) const fn play_way(console: Console) -> Way {
+pub(crate) const fn play_way(console: Console) -> Way {
     match console.together() {
         Together::Lan => Way::Host,
         _ => Way::Alone,
@@ -178,7 +181,8 @@ pub(super) fn view<'a>(
     let m = &ctx.frame.m;
     let console = game.console;
     let mut body = column![summary(state, ctx, game)]
-        .push(missing(state, ctx, console))
+        .push(missing(state, ctx, game.runs_on(), state.files_missing(game)))
+        .push((game.runs_on() == Console::Switch2).then(|| experimental(ctx)))
         .spacing(m.gap);
     if console.max_players() > 1 {
         body = body.push(players_picker(ctx, game, index));
@@ -188,7 +192,7 @@ pub(super) fn view<'a>(
         lang.t(Key::GameHowToPlay),
         ways(ctx, index, game, setup),
     ));
-    if console == Console::Switch {
+    if console.is_switch() {
         body = body.push(section(
             m,
             lang.t(Key::ExtrasTitle),
@@ -201,7 +205,7 @@ pub(super) fn view<'a>(
         file_card(ctx, index, game, data),
     ));
 
-    let (tone, status) = readiness(state, console);
+    let (tone, status) = game_readiness(state, game);
     let tone = if tone == Tone::Warn {
         color::WARN
     } else {
@@ -237,17 +241,17 @@ fn actions<'a>(
     let m = &ctx.frame.m;
     let free = setup.running.is_none() && !setup.unpacking;
     // The button that brings what is missing is the main one then.
-    let ready = readiness(state, game.console).1 == Key::StatusReady;
+    let ready = game_readiness(state, game).1 == Key::StatusReady;
     let main = if ready {
         Variant::Primary
     } else {
         Variant::Secondary
     };
-    let together = together_way(game.console);
+    let together = together_way(game.runs_on());
     let play = button(lang.t(Key::WaySoloButton))
         .icon(Icon::Play)
         .metrics(m)
-        .on_press_maybe(free.then_some(Msg::Start(index, play_way(game.console))));
+        .on_press_maybe(free.then_some(Msg::Start(index, play_way(game.runs_on()))));
     let mut actions = Vec::new();
     if let Some(together) = together {
         let folded = ctx.frame.folds_inspector();
@@ -280,7 +284,7 @@ fn summary<'a>(state: &'a State, ctx: &Ctx<'_>, game: &'a Game) -> Element<'a, M
     let lang = ctx.lang;
     let m = &ctx.frame.m;
     let console = game.console;
-    let (tone, status) = readiness(state, console);
+    let (tone, status) = game_readiness(state, game);
     let max = game.max_players();
     let players = if max == 1 {
         lang.t(Key::PlayersOne).to_owned()
@@ -289,7 +293,7 @@ fn summary<'a>(state: &'a State, ctx: &Ctx<'_>, game: &'a Game) -> Element<'a, M
     } else {
         lang.tf(Key::PlayersUpTo, &[("n", &max.to_string())])
     };
-    let (icon, mode, help) = mode_look(console);
+    let (icon, mode, help) = mode_look(game.runs_on());
     let wide = ctx.frame.inspector >= WIDE_FROM;
     let (width, height, pad, gap) = match wide {
         true if ctx.frame.large() => (248.0, 248.0, SPACE_XM, SPACE_XL),
@@ -342,7 +346,12 @@ fn summary<'a>(state: &'a State, ctx: &Ctx<'_>, game: &'a Game) -> Element<'a, M
 
 /// What is missing before the console's games can start, with the button
 /// that brings it.
-pub(super) fn missing<'a>(state: &State, ctx: &Ctx<'_>, console: Console) -> Option<Element<'a, Msg>> {
+pub(super) fn missing<'a>(
+    state: &State,
+    ctx: &Ctx<'_>,
+    console: Console,
+    files: Option<Missing>,
+) -> Option<Element<'a, Msg>> {
     let lang = ctx.lang;
     let m = &ctx.frame.m;
     let main = |label: String, icon| button(label).icon(icon).variant(Variant::Primary).metrics(m);
@@ -384,7 +393,7 @@ pub(super) fn missing<'a>(state: &State, ctx: &Ctx<'_>, console: Console) -> Opt
                 .into(),
         ));
     }
-    let (title, body) = match state.switch_missing(console)? {
+    let (title, body) = match files? {
         Missing::NewerKeys => (Key::SwitchNewerTitle, Key::SwitchNewerText),
         Missing::Keys | Missing::Firmware => (Key::SwitchNeededTitle, Key::SwitchNeededText),
     };
@@ -400,6 +409,11 @@ pub(super) fn missing<'a>(state: &State, ctx: &Ctx<'_>, console: Console) -> Opt
         lang.t(body).to_owned(),
         action.into(),
     ))
+}
+
+/// Says what to expect of the Switch 2's emulator.
+pub(super) fn experimental<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+    note_line(ctx, ctx.lang.t(Key::Switch2Experimental))
 }
 
 /// A card tinted in amber: what is missing, and its button.
@@ -497,7 +511,7 @@ pub(super) fn text_divider<'a>() -> Element<'a, Msg> {
 fn ways<'a>(ctx: &Ctx<'_>, index: usize, game: &Game, setup: Setup<'_>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let m = &ctx.frame.m;
-    let console = game.console;
+    let console = game.runs_on();
     let free = setup.running.is_none() && !setup.unpacking;
     let mut list = column![];
     for (position, option) in options(lang, game).into_iter().enumerate() {
@@ -718,7 +732,7 @@ fn file_card<'a>(ctx: &Ctx<'_>, index: usize, game: &'a Game, data: Option<&Path
     let mut list = column![
         line(label(Key::PropFile), file),
         line(label(Key::PropSize), crate::format::bytes(lang, game.size)),
-        line(label(Key::PropEmulator), game.console.core().name.to_owned()),
+        line(label(Key::PropEmulator), game.runs_on().core().name.to_owned()),
     ];
     if game.archive.is_some() {
         let unpacked = data.is_some_and(|data| game.playable(data).is_some());
