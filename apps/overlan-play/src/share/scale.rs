@@ -124,6 +124,9 @@ fn shrink(from: &[u32], size: (usize, usize), to: (usize, usize), out: &mut Vec<
     if size.0 * 2 == to.0 * 3 && size.1 * 2 == to.1 * 3 {
         return three_to_two(from, size.0, out);
     }
+    if size.0 * 3 == to.0 * 4 && size.1 * 3 == to.1 * 4 {
+        return four_to_three(from, size.0, out);
+    }
     let columns = covers(size.0, to.0);
     // One row, already scaled the other way.
     let mut row = vec![0u32; size.0];
@@ -157,6 +160,31 @@ fn three_to_two(from: &[u32], width: usize, out: &mut [u32]) {
             }
             for (pair, &[x, y, z]) in made.as_chunks_mut::<2>().0.iter_mut().zip(row.as_chunks::<3>().0) {
                 *pair = [two(x, y), two(z, y)];
+            }
+        }
+    }
+}
+
+/// 1440p to 1080p: every four pixels become three, both ways, like
+/// [`three_to_two`].
+fn four_to_three(from: &[u32], width: usize, out: &mut [u32]) {
+    // The outer pixels count three times their neighbour, the inner two alike.
+    let outer = |outer: u32, inner: u32| mix([outer, inner, 0], [192, 64, 0]);
+    let inner = |a: u32, b: u32| mix([a, b, 0], [128, 128, 0]);
+    let mut row = vec![0u32; width];
+    let to = width / 4 * 3;
+    for (lines, made) in from.chunks_exact(width * 4).zip(out.chunks_exact_mut(to * 3)) {
+        let line = |n: usize| &lines[n * width..][..width];
+        for (n, made) in made.chunks_exact_mut(to).enumerate() {
+            let (first, second) = [(line(0), line(1)), (line(1), line(2)), (line(3), line(2))][n];
+            let pairs = row.iter_mut().zip(first).zip(second);
+            if n == 1 {
+                pairs.for_each(|((mixed, &a), &b)| *mixed = inner(a, b));
+            } else {
+                pairs.for_each(|((mixed, &a), &b)| *mixed = outer(a, b));
+            }
+            for (three, &[a, b, c, d]) in made.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                *three = [outer(a, b), inner(b, c), outer(d, c)];
             }
         }
     }
@@ -248,26 +276,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_1440p_picture_in_1080p_is_what_the_general_way_makes() {
+        const FULL: (u32, u32) = (1920, 1080);
+        let source = frame(2560, 1440, |x, y| {
+            (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) & 0x00ff_ffff
+        });
+        let mut quick = Frame::default();
+        assert!(fit(&source, FULL, &mut quick));
+        assert_eq!((quick.width, quick.height), FULL);
+        // One pixel by hand: the three to one weights of both ways.
+        let at = |x: usize, y: usize| f64::from(source.pixels[y * 2560 + x] & 255);
+        let top = at(400, 800) * 0.75 + at(401, 800) * 0.25;
+        let below = at(400, 801) * 0.75 + at(401, 801) * 0.25;
+        let made = f64::from(quick.pixels[600 * 1920 + 300] & 255);
+        assert!((made - (top * 0.75 + below * 0.25)).abs() <= 1.5, "{made}");
+        // The last of the group leans to its last pixel.
+        let last = at(403, 803) * 0.75 + at(402, 803) * 0.25;
+        let above = at(403, 802) * 0.75 + at(402, 802) * 0.25;
+        let made = f64::from(quick.pixels[602 * 1920 + 302] & 255);
+        assert!((made - (last * 0.75 + above * 0.25)).abs() <= 1.5, "{made}");
+    }
+
     /// `rustc -O --test` on this file alone, or `cargo test --release`.
     #[test]
     #[ignore = "a measurement"]
-    fn scaling_1080p_cost() {
-        let source = frame(1920, 1080, |x, y| {
-            x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)
-        });
-        let mut out = Frame::default();
-        let mut times: Vec<f64> = (0..200)
-            .map(|_| {
-                let begun = std::time::Instant::now();
-                assert!(fit(std::hint::black_box(&source), LIGHT, &mut out));
-                std::hint::black_box(&out);
-                begun.elapsed().as_secs_f64() * 1000.0
-            })
-            .collect();
-        times.sort_by(f64::total_cmp);
-        eprintln!(
-            "1080p to 720p: median {:.2} ms, worst {:.2} ms",
-            times[100], times[199]
-        );
+    fn scaling_cost() {
+        for (from, to) in [((1920, 1080), LIGHT), ((2560, 1440), (1920, 1080))] {
+            let source = frame(from.0, from.1, |x, y| {
+                x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)
+            });
+            let mut out = Frame::default();
+            let mut times: Vec<f64> = (0..200)
+                .map(|_| {
+                    let begun = std::time::Instant::now();
+                    assert!(fit(std::hint::black_box(&source), to, &mut out));
+                    std::hint::black_box(&out);
+                    begun.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "{from:?} to {to:?}: median {:.2} ms, worst {:.2} ms",
+                times[100], times[199]
+            );
+        }
     }
 }

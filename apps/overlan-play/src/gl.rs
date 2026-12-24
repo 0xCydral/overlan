@@ -33,6 +33,7 @@ use winit::window::{Window, WindowAttributes};
 
 use self::enhance::Enhance;
 use self::shader::{Job, Program};
+use crate::debug::Shots;
 use crate::filter::Filter;
 use crate::libretro::host::{self, Frame};
 use crate::libretro::{HwRenderCallback, hw_kind};
@@ -79,6 +80,10 @@ pub(crate) struct GlPresenter {
     /// The picture's texture grows with the pictures (a viewer's, or a core
     /// that draws in software).
     grows: bool,
+    /// The window shows a friend's game: what debug mode notes and keeps of it.
+    friends_game: bool,
+    noted: Option<([(i32, i32); 2], Filter)>,
+    shots: Shots,
     /// How the picture is scaled to the window.
     filter: Filter,
     /// The filters' shader, when the graphics card took it.
@@ -204,6 +209,9 @@ impl GlPresenter {
                 read_back: None,
                 overlay: None,
                 grows: false,
+                friends_game: false,
+                noted: None,
+                shots: Shots::default(),
                 filter: Filter::Original,
                 shader,
                 enhance: Enhance::default(),
@@ -262,6 +270,7 @@ impl GlPresenter {
 
     /// Says that this window shows a friend's game.
     pub(crate) fn set_viewer(&mut self) {
+        self.friends_game = true;
         self.enhance.set_viewer();
     }
 
@@ -401,6 +410,9 @@ impl GlPresenter {
                 }
             }
         }
+        if self.friends_game {
+            self.watch_window((src_w, src_h), (out_w, out_h));
+        }
         self.draw_overlay(layer, out_w, out_h);
         window.pre_present_notify();
         let shown = self
@@ -415,6 +427,21 @@ impl GlPresenter {
             interop.release();
         }
         shown
+    }
+
+    /// What debug mode wants of a friend's game in this window: its sizes
+    /// and, now and then, the picture just drawn.
+    fn watch_window(&mut self, from: (i32, i32), to: (i32, i32)) {
+        let now = ([from, to], self.filter);
+        if self.noted != Some(now) {
+            self.noted = Some(now);
+            crate::debug::fact(
+                "window",
+                format!("{}x{} in {}x{}, {:?}", from.0, from.1, to.0, to.1, self.filter),
+            );
+        }
+        let gl = &self.gl;
+        self.shots.keep("window", || window_picture(gl, to));
     }
 
     /// Locks `surface` for OpenGL and attaches it to a framebuffer to read
@@ -477,6 +504,7 @@ impl GlPresenter {
         }
         if old {
             tracing::warn!("this graphics driver shows old pictures: they are copied from now on");
+            crate::debug::fact("old_pictures", "seen, copied since");
             set_interop(false);
             interop.release();
             // Left as it is until the window closes: a driver in this state
@@ -893,6 +921,35 @@ fn window_cell(window: &Window) -> f32 {
     window.scale_factor().round().max(1.0) as f32
 }
 
+/// The picture just drawn in the window, which is `size` big.
+fn window_picture(gl: &glow::Context, size: (i32, i32)) -> Frame {
+    let (width, height) = (size.0.cast_unsigned(), size.1.cast_unsigned());
+    let mut bytes = vec![0u8; width as usize * height as usize * 4];
+    // SAFETY: the buffer holds exactly the window's RGBA pixels.
+    unsafe {
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        gl.read_pixels(
+            0,
+            0,
+            size.0,
+            size.1,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut bytes)),
+        );
+    }
+    let mut frame = Frame::default();
+    (frame.width, frame.height) = (width, height);
+    // (Rows start at the bottom.)
+    let rows = bytes.chunks_exact(width as usize * 4).rev();
+    frame.pixels = rows
+        .flat_map(|row| row.as_chunks::<4>().0)
+        .map(|&[r, g, b, _]| u32::from_be_bytes([0, r, g, b]))
+        .collect();
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,6 +1032,21 @@ mod tests {
         use crate::share::decoder::Greys;
 
         let (_window, mut presenter) = GlPresenter::open_plain(event_loop, hidden(), (64, 64))?;
+        // What debug mode keeps is the window, the right way up: green above red.
+        // SAFETY: the context is current.
+        unsafe {
+            presenter.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            presenter.gl.clear_color(1.0, 0.0, 0.0, 1.0);
+            presenter.gl.clear(glow::COLOR_BUFFER_BIT);
+            presenter.gl.enable(glow::SCISSOR_TEST);
+            presenter.gl.scissor(0, 8, 64, 64);
+            presenter.gl.clear_color(0.0, 1.0, 0.0, 1.0);
+            presenter.gl.clear(glow::COLOR_BUFFER_BIT);
+            presenter.gl.disable(glow::SCISSOR_TEST);
+        }
+        let kept = window_picture(&presenter.gl, (32, 16));
+        assert_eq!((kept.width, kept.height, kept.pixels.len()), (32, 16, 512));
+        assert_eq!((kept.pixels[0], kept.pixels[511]), (0x0000_ff00, 0x00ff_0000));
         let mut card = Greys::new()?;
         // Which drivers this run is about: a PC may have two.
         // SAFETY: the context is current.

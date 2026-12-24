@@ -677,6 +677,7 @@ impl App {
                 name: &me,
                 lang: self.lang,
                 diagnostics: self.prefs.diagnostics,
+                debug: self.prefs.debug,
                 address: self.player_address(),
             },
         ) {
@@ -741,6 +742,7 @@ impl App {
                 name: &me,
                 lang: self.lang,
                 diagnostics: self.prefs.diagnostics,
+                debug: self.prefs.debug,
                 address: None,
             },
         ) {
@@ -978,7 +980,7 @@ impl App {
 }
 
 /// Shows `path` in the system's file manager.
-fn reveal(path: &Path) {
+pub(super) fn reveal(path: &Path) {
     #[cfg(windows)]
     let result = {
         let mut select = std::ffi::OsString::from("/select,");

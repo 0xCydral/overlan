@@ -989,8 +989,19 @@ catalog! {
     DiagSection => ("Diagnostics", "Diagn\u{f3}sticos"),
     DiagToggle => ("Send diagnostics to the network's owner", "Enviar diagn\u{f3}sticos al due\u{f1}o de la red"),
     DiagToggleHelp => (
-        "Overlan Play sends your network's owner a summary of each game and, if it crashes, a crash report, so they can fix problems. They hold numbers and errors, never your game, screen, voice or chats. They are sent when no game is running.",
-        "Overlan Play env\u{ed}a al due\u{f1}o de tu red un resumen de cada partida y, si falla, un informe del fallo, para que pueda arreglar problemas. Solo llevan n\u{fa}meros y errores, nunca tu juego, tu pantalla, tu voz ni tus chats. Se env\u{ed}an cuando no hay ninguna partida en curso."
+        "Overlan Play sends your network's owner a summary of each game and, if it crashes, a crash report, so they can fix problems. They hold numbers and errors, never your game, screen, voice or chats. They are sent when no game is running. While you watch a friend's game, that friend's PC notes how well the picture arrives here.",
+        "Overlan Play env\u{ed}a al due\u{f1}o de tu red un resumen de cada partida y, si falla, un informe del fallo, para que pueda arreglar problemas. Solo llevan n\u{fa}meros y errores, nunca tu juego, tu pantalla, tu voz ni tus chats. Se env\u{ed}an cuando no hay ninguna partida en curso. Mientras ves el juego de un amigo, su PC anota c\u{f3}mo de bien llega aqu\u{ed} la imagen."
+    ),
+    DebugToggle => ("Debug mode", "Modo de depuraci\u{f3}n"),
+    DebugText => (
+        "Collects more while you play, to find out why a game looks or runs badly.",
+        "Recoge m\u{e1}s datos mientras juegas, para averiguar por qu\u{e9} un juego se ve o va mal."
+    ),
+    DebugSave => ("Save debug file", "Guardar archivo"),
+    DebugSaved => ("The debug file is on your desktop", "El archivo est\u{e1} en tu escritorio"),
+    DebugHelp => (
+        "Turn it on, play for a minute or two where it looks bad, then save the debug file and send it to whoever helps you. It holds the logs of the last games, your game settings, the paths to your friends (with addresses) and a few pictures of the shared game. Nothing is sent by itself.",
+        "Act\u{ed}valo, juega uno o dos minutos donde se vea mal, guarda el archivo y m\u{e1}ndaselo a quien te ayude. Lleva los registros de las \u{fa}ltimas partidas, tus ajustes de juego, los caminos a tus amigos (con direcciones) y unas pocas im\u{e1}genes del juego compartido. Nada se env\u{ed}a por s\u{ed} solo."
     ),
     DiagNotice => (
         "Diagnostics are sent to your network's owner to fix problems.",

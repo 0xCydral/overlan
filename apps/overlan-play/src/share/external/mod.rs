@@ -80,7 +80,7 @@ mod host {
     };
 
     use super::Shared;
-    use super::capture::{Capture, Captured};
+    use super::capture::{Capture, Captured, max_size};
     use super::ending::{CloseRequest, Program};
     use super::frames::{COMMAND_STOP, COMMAND_USE_PIXELS, Frames, Message, Mode, Setup};
     use super::pads::{LAST_PLAYER, PadBridge};
@@ -88,7 +88,7 @@ mod host {
     use super::{usage, window};
     use crate::libretro::host::Frame;
     use crate::settings::Settings;
-    use crate::share::ShareHost;
+    use crate::share::{ShareHost, scale};
 
     /// How long the loop waits for a picture before it looks at the
     /// network again: friends' controls reach the program at most this late
@@ -209,6 +209,13 @@ mod host {
             {
                 speed.captured(copy, via, age, fork);
                 share.saw_picture(arrived);
+                // (The program hands over 1080p whatever this side encodes.)
+                let mut fitting = Frame::default();
+                let frame = if scale::fit(&frame, max_size(), &mut fitting) {
+                    fitting
+                } else {
+                    frame
+                };
                 new = Some(arrived);
                 last = Some((frame, Instant::now()));
             } else if share.wants_key()

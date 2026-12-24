@@ -322,6 +322,17 @@ and 60, High over 1.5 Mbit/s 0 and 30, Automatic over 1.5 Mbit/s 1 and 30;
 over 20 Mbit/s nothing changes. The sixth number of `OVERLAN_PLAY_TEST_NET` is
 the upload in kbit/s.
 
+**Bigger pictures.** A game that fills a 1440p or 4K screen goes out in 1080p
+when a graphics card encodes (720p otherwise). It begins with the bits of a 720p
+picture and climbs to its own; when the connection carries under 1.05 times a
+720p picture's base rate it is sent in 720p, and whole again from 1.3 times.
+
+**A link that just loses some.** Wi-Fi drops pictures whatever is sent. When the
+loss stays, without a queue, although under 70% of what got through in the last
+40 s is sent, the picture gets its bits back and loss alone does not lower it for
+a minute (twice as long each time). When the viewer that held the main stream down
+leaves it, its bits start over instead of climbing back slowly.
+
 **The lighter stream.** The host normally encodes once for everybody and
 its bit rate follows the worst viewer. When one viewer keeps losing
 pictures (pictures queuing up on the way, alone or with smoothed loss over 8% or repeated troubles: a link that is full; random loss with a flat delay does not count, a lighter stream would not lose fewer pictures and parity and repairs are for it) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
@@ -336,7 +347,16 @@ it. A PC that cannot keep up (both encoders over that limit for a second) is nev
 for 60 s, twice as long after each failed try (8 minutes at most), and
 meanwhile the main stream follows the struggling viewer down. Viewers that did not announce the capability (v0.14.x) never move.
 
-Two more reasons put a viewer there, for as long as they hold and even when it is the only one: its PC is too slow, or it does not decode the HEVC the others get. With nobody there for its connection (or to save data) the lighter stream has up to 1x the usual bit rate of its size. Pictures above 1280x720 are scaled to fit it in their own shape, every source pixel counting by the area it covers (1080p takes about 1.7 ms of one thread), and that time counts as encoding time. A main stream that nobody follows is not encoded. The lighter one then takes its place: it is encoded like a main stream (by the graphics card when there is one) and the 55% limit, which is about two encoders, does not apply. A viewer that chose Maximum is never moved.
+Two more reasons put a viewer there, for as long as they hold and even when it is the only one: its PC is too slow, or it does not decode the HEVC the others get. With nobody there for its connection (or to save data) the lighter stream has up to 1x the usual bit rate of its size. Pictures above 1280x720 are scaled to fit it in their own shape, every source pixel counting by the area it covers (1080p takes about 1.7 ms of one thread), and that time counts as encoding time. A main stream that nobody follows is not encoded. The lighter one then takes its place: it is encoded like a main stream (by the graphics card when there is one) and the 55% limit, which is about two encoders, does not apply. A viewer that chose Maximum is only moved for its connection, while others on the main stream do fine.
+
+**Debug mode.** Settings, Support. Overlan Play then logs more and keeps a few
+pictures in `<data>/debug` (`debug.rs`): what the host sends, and what a
+viewer's window really shows, four pictures in a row every half minute. *Save
+debug file* packs them with the logs of the last three games, the settings and what
+is installed into one `.zip` on the desktop; nothing is sent by itself. A viewer
+that allows diagnostics also tells the host every 5 s how its pictures do
+(`Note`, text only: card, decoder, window, pictures a second, losses), so the
+host's log tells both ends.
 
 **A slow PC.** A viewer tells the host (`PcSlow`, three copies, and every second while it lasts) when its PC cannot keep up: decoding takes more than 11 ms a picture on average over 2 s, or pictures pile up in front of the decoder (the 15 pictures for a second above), while they arrive on time. With HEVC it goes back to H.264 first and looks again. It takes it back after 60 s of decoding under 5 ms a picture, twice as long after each time it was wrong (8 minutes at most). The viewer's quality menu and the advanced panel say why it is on the lighter stream: slow connection, slow PC or no HEVC.
 
@@ -987,7 +1007,7 @@ the Ryubing window have no Overlan presenter and so no filter.
 
 ### Enhancing a friend's game
 
-A shared Switch game is a 720p video of a few megabits, shown on a bigger
+A shared Switch game is a 1080p video of a few megabits (720p for a weak PC or connection), shown on a bigger
 window. With *Original* or *Smooth*, a viewer's window cleans and redraws it
 (`gl/enhance`, compute shaders, OpenGL 4.3; without it the picture is shown as
 always):

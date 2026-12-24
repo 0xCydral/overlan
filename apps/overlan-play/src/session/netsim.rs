@@ -12,7 +12,8 @@
 //!
 //! With `upload_kbps` the packets of the shared screen leave one after the
 //! other at that rate, as over a slow upload: they queue for up to
-//! [`QUEUE`], and what comes then is lost.
+//! [`QUEUE`], and what comes then is lost. The jitter then holds the link up
+//! now and then, as Wi-Fi does, instead of changing the order of the packets.
 //!
 //! It covers the rollback game's socket ([`Socket`]), the shared
 //! screen's ([`Udp`]) and what the PSP core sends on its own (see
@@ -56,6 +57,8 @@ pub(crate) struct Conditions {
 
 /// The longest a router makes a packet wait for a full link.
 const QUEUE: Duration = Duration::from_millis(200);
+/// How many of the packets of such a link stall it for the jitter.
+const STALLS: f64 = 0.003;
 /// What the network adds to a packet: the headers of the packet, and of the
 /// encrypted one Overlan carries it in.
 const HEADERS: usize = 90;
@@ -174,10 +177,17 @@ impl<P: Send + 'static> Impairment<P> {
         if start - now > QUEUE {
             return;
         }
-        *free = start + takes;
-        let sent = *free;
+        // Now and then a radio takes several tries for a packet, and what
+        // comes behind it waits: jitter that keeps the order.
+        let stall = if self.random() < STALLS {
+            self.conditions.jitter
+        } else {
+            Duration::ZERO
+        };
+        *free = start + takes + stall;
+        let due = *free + self.conditions.delay;
         drop(free);
-        self.send_at(packet, sent);
+        let _ = self.held.send((due, packet));
     }
 
     fn send_at(&self, packet: P, from: Instant) {

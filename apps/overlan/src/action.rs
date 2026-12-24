@@ -122,6 +122,10 @@ pub(crate) enum Action {
     Mention(String),
     /// Allow diagnostics (or not).
     SetDiagnostics(bool),
+    /// Debug mode of Overlan Play, on or off.
+    SetDebug(bool),
+    /// Write the debug file (with the report of this device) to the desktop.
+    SaveDebug(String),
     /// Queue a member's report of a problem (their description).
     ReportProblem(String),
     /// Keep a report the owner read in a folder they pick.

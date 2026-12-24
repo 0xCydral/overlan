@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use overlan_lobby::{CAP_REJOIN, Joiner, Mode, NO_GAME, Room, Table};
 
+use super::preference::Preference;
 use super::quality::Quality;
-use super::wire::Packet;
+use super::wire::{self, Packet};
 use super::{ShareHost, ShareViewer};
 use crate::libretro::host::{self, Frame};
 use crate::pad::Pad;
@@ -330,8 +331,8 @@ fn a_screen_played_elsewhere_takes_its_buttons_from_its_one_viewer() -> Result<(
 }
 
 /// The automatic scale after one viewer reported (loss, queue) `bad` for a
-/// while and another nothing, when neither can follow a lighter stream.
-fn scale_with_one_full_link(bad: (u16, u16)) -> Result<f64> {
+/// while and another nothing. Both can do `caps`, and the first chose `pref`.
+fn scale_with_one_full_link(bad: (u16, u16), caps: u8, pref: Preference) -> Result<f64> {
     let room = room(2)?;
     let room_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port()));
     let host_port = free_port()?;
@@ -350,15 +351,17 @@ fn scale_with_one_full_link(bad: (u16, u16)) -> Result<f64> {
         std::thread::sleep(Duration::from_millis(1));
     }
     let frame = Frame {
-        width: 1920,
-        height: 1080,
-        pixels: vec![0; 1920 * 1080],
+        // Quick to encode twice: a slow PC has no lighter stream.
+        width: 320,
+        height: 240,
+        pixels: vec![0; 320 * 240],
     };
     host.send_media(Some((&frame, 0.0)), 48000.0, &[])?;
-    let caps = 0;
     for (socket, _) in &guests {
         socket.send(&Packet::Hello { caps }.encode())?;
     }
+    let pref = pref.byte();
+    guests[0].0.send(&Packet::Prefer { pref, seq: 1 }.encode())?;
     for _ in 0..6 {
         for ((socket, _), (loss_permille, queued_ms)) in guests.iter().zip([bad, (0, 0)]) {
             let report = Packet::Report {
@@ -368,6 +371,7 @@ fn scale_with_one_full_link(bad: (u16, u16)) -> Result<f64> {
             socket.send(&report.encode())?;
         }
         host.poll();
+        host.send_media(Some((&frame, 0.0)), 48000.0, &[])?;
         std::thread::sleep(Duration::from_millis(450));
     }
     Ok(host.insight().hosting.map_or(0.0, |hosting| hosting.scale))
@@ -376,11 +380,22 @@ fn scale_with_one_full_link(bad: (u16, u16)) -> Result<f64> {
 #[test]
 fn the_stream_follows_a_full_link_that_has_no_lighter_one_to_go_to() -> Result<()> {
     // The first report always counts; the ones after it must too.
-    let dropping = scale_with_one_full_link((150, 60))?;
+    let dropping = scale_with_one_full_link((150, 60), 0, Preference::Auto)?;
     assert!(dropping < 0.6, "loss and a queue: {dropping}");
     // Only a queue: the other viewer's clean reports must not hide it.
-    let queuing = scale_with_one_full_link((0, 60))?;
+    let queuing = scale_with_one_full_link((0, 60), 0, Preference::Auto)?;
     assert!(queuing < 1.0, "a queue alone: {queuing}");
+    Ok(())
+}
+
+/// Seen in a real session: a friend with poor Wi-Fi chose Maximum, and
+/// everybody got 540p for minutes.
+#[test]
+fn a_viewer_that_chose_the_best_picture_does_not_take_it_from_the_others() -> Result<()> {
+    for pref in [Preference::Auto, Preference::Max] {
+        let scale = scale_with_one_full_link((60, 60), wire::CAP_PROFILES, pref)?;
+        assert!(scale >= 1.0, "{pref:?}: {scale}");
+    }
     Ok(())
 }
 

@@ -189,6 +189,8 @@ pub(crate) enum Message {
     QueueReport(Box<overlan_diag::Report>, bool),
     /// The folder for a saved report was picked (or the dialog closed).
     ReportFolder(Option<PathBuf>, String, String, Vec<u8>),
+    /// The debug file was written (`None`: it could not be).
+    DebugSaved(Option<PathBuf>),
     /// The one-time notice about diagnostics was read; `true` turns them off.
     DiagnosticsNotice(bool),
 }
@@ -619,6 +621,7 @@ impl App {
             Message::ReportRead(entry, read) => self.report_read(&entry, read),
             Message::QueueReport(report, asked) => self.queue_report(&report, asked),
             Message::ReportFolder(folder, id, json, dump) => self.write_report(folder, &id, &json, &dump),
+            Message::DebugSaved(path) => self.debug_saved(path.as_deref()),
             Message::DiagnosticsNotice(off) => {
                 self.prefs.diagnostics_noticed = true;
                 if off {
@@ -922,6 +925,12 @@ impl App {
                 self.save_prefs();
                 Task::none()
             }
+            Action::SetDebug(on) => {
+                self.prefs.debug = on;
+                self.save_prefs();
+                Task::none()
+            }
+            Action::SaveDebug(report) => self.save_debug(report),
             Action::SetCovers(on) => {
                 self.prefs.covers = on;
                 self.save_prefs();

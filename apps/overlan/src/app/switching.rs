@@ -281,6 +281,7 @@ impl App {
                 name: &me,
                 lang: self.lang,
                 diagnostics: self.prefs.diagnostics,
+                debug: self.prefs.debug,
                 address: None,
             },
         ) {
