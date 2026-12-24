@@ -11,6 +11,7 @@ use overlan_ui::theme::{color, font};
 use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::{Size, Variant, button, icon_button};
 use overlan_ui::widget::cover::{cover, icon_tile};
+use overlan_ui::widget::hug::beside;
 use overlan_ui::widget::input::field;
 use overlan_ui::widget::kit::{Tone, chip, chip_dot};
 use overlan_ui::widget::list::{Row, blank, columns, list_row, rows};
@@ -675,20 +676,21 @@ fn activity<'a>(v: View<'a>, member: &'a Member) -> Element<'a, Msg> {
             .center_x(36)
             .into(),
     };
-    let mut line = row![
-        mark,
-        truncate(title.to_owned()).size(m.body).color(color::TEXT_SOFT)
-    ]
-    .spacing(SPACE_SM)
-    .align_y(Alignment::Center);
-    if play::has_room(member) {
-        line = line.push(if v.ctx.frame.list < 740.0 {
+    let name = truncate(title.to_owned()).size(m.body).color(color::TEXT_SOFT);
+    let name: Element<'a, Msg> = if play::has_room(member) {
+        let open = if v.ctx.frame.list < 740.0 {
             tip(chip_dot(Tone::Success), lang.t(Key::RoomOpen), Position::Top)
         } else {
             chip(m, Tone::Success, lang.t(Key::RoomOpen), true)
-        });
-    }
-    line.into()
+        };
+        beside(name, open, SPACE_SM)
+    } else {
+        name.into()
+    };
+    row![mark, name]
+        .spacing(SPACE_SM)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// The buttons a row shows under the pointer.

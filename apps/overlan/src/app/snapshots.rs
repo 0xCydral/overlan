@@ -576,6 +576,23 @@ fn scenes() -> Vec<Scene> {
         }),
         scene("friday", || friday(Lang::En)),
         scene("friday-es", || friday(Lang::Es)),
+        scene("friday-long-games", || {
+            let mut app = friday(Lang::Es);
+            if let Some(s) = &mut app.snapshot {
+                let room = Some(overlan_lobby::ROOM_PORT);
+                let games = [
+                    "Mario Party Superstars",
+                    "The Legend of Zelda: Four Swords Adventures",
+                ];
+                for (member, game) in s.members.iter_mut().zip(games) {
+                    member.hosting = Some(Hosting {
+                        game: game.into(),
+                        port: room,
+                    });
+                }
+            }
+            app
+        }),
         scene("friday-person", || {
             let mut app = friday(Lang::En);
             app.members.open(10);
