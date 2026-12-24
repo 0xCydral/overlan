@@ -16,6 +16,8 @@
 // Panicking is how tests fail.
 #![allow(clippy::expect_used)]
 
+mod library;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1110,6 +1112,7 @@ fn scenes() -> Vec<Scene> {
             app
         }),
     ]);
+    list.extend(library::scenes());
     // Tooltips, placed for the smallest window (900 x 620).
     list.extend([
         hover("tip-router-edge", Point::new(783.0, 217.0), || {
@@ -1121,7 +1124,7 @@ fn scenes() -> Vec<Scene> {
             with_library(&mut app);
             app
         }),
-        hover("tip-create-offline", Point::new(234.0, 284.0), || {
+        hover("tip-create-offline", Point::new(767.0, 50.0), || {
             let mut app = main_app(Lang::Es, 7);
             with_library(&mut app);
             if let Some(s) = &mut app.snapshot {
