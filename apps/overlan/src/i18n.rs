@@ -490,7 +490,6 @@ catalog! {
     PendingSection => ("Pending invites", "Invitaciones pendientes"),
     PendingEmpty => ("No pending invites", "No hay invitaciones pendientes"),
     ExpiresIn => ("Expires in {span}", "Caduca en {span}"),
-    Expired => ("Expired", "Caducada"),
     RevokeTip => ("Revoke invite", "Revocar invitaci\u{f3}n"),
     RemoveTitle => ("Remove {name}?", "\u{bf}Quitar a {name}?"),
     RemoveText => (
@@ -842,7 +841,6 @@ catalog! {
     ViewCards => ("Cards with covers", "Tarjetas con portada"),
     RoomLive => ("Open", "Abierta"),
     PlayersUpToLong => ("Up to {n} players", "Hasta {n} jugadores"),
-    AdminLead => ("Invite people, manage who is in the network and check the server.", "Invita personas, gestiona qui\u{e9}n est\u{e1} en la red y revisa el servidor."),
     SettingsLead => ("Your profile, the network, the app and your games.", "Tu perfil, la red, la aplicaci\u{f3}n y tus juegos."),
     PropAddressShort => ("The address of this PC in the network. LAN games use it to find each other.", "La direcci\u{f3}n de este equipo en la red. Los juegos en red local la usan para encontrarse."),
     ModeLan => ("Local network", "Red local"),

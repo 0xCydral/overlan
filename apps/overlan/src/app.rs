@@ -459,17 +459,19 @@ impl App {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
         self.settings.item().hash(&mut hasher);
+        self.admin.subject().hash(&mut hasher);
         hasher.finish()
     }
 
     /// Which page is shown: the tab and the open game, member, settings or
     /// view of the owner tools.
-    fn page_key(&self) -> (Tab, Option<usize>, Option<u32>, settings::Page) {
+    fn page_key(&self) -> (Tab, Option<usize>, Option<u32>, settings::Page, admin::View) {
         (
             self.current_tab(),
             self.play.open_game(),
             self.members.selected(),
             self.settings.page(),
+            self.admin.view(),
         )
     }
 
@@ -741,7 +743,8 @@ impl App {
             }
             Tab::Members => self.members.select(None),
             Tab::Settings => self.settings.close_detail(),
-            Tab::Chat | Tab::Manage => {}
+            Tab::Manage => self.admin.close_detail(),
+            Tab::Chat => {}
         }
         Task::none()
     }
@@ -1338,7 +1341,7 @@ impl App {
             .map(Message::Play),
             Tab::Members => members::view(&self.members, ctx, snapshot).map(Message::Members),
             Tab::Chat => chat::view(&self.chat, ctx, snapshot).map(Message::Chat),
-            Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
+            Tab::Manage => admin::view(&self.admin, ctx, snapshot, &self.chat),
             Tab::Settings => settings::view(
                 &self.settings,
                 ctx,
