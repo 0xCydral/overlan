@@ -16,6 +16,24 @@ use windows::core::Interface;
 
 use super::surface::{Image, Surface};
 
+/// Whether the OpenGL driver of `vendor` shows the decoder's textures
+/// correctly without a copy. NVIDIA's (RTX 4070, driver 32.0.16.1742) keeps
+/// showing what a texture held when it was registered: the window flips
+/// between two old pictures, "frozen and flickering", while the stream is
+/// fine. Its pictures are copied instead (about a millisecond at 720p).
+/// `OVERLAN_PLAY_INTEROP` says `on` or `off` to force it either way.
+pub(crate) fn trusted(vendor: &str) -> bool {
+    decide(std::env::var("OVERLAN_PLAY_INTEROP").ok().as_deref(), vendor)
+}
+
+fn decide(forced: Option<&str>, vendor: &str) -> bool {
+    match forced.map(|text| text.trim().to_ascii_lowercase()).as_deref() {
+        Some("on" | "1" | "true") => true,
+        Some("off" | "0" | "false") => false,
+        _ => !vendor.to_ascii_lowercase().contains("nvidia"),
+    }
+}
+
 /// `WGL_ACCESS_READ_ONLY_NV`: OpenGL only reads the textures.
 const ACCESS_READ_ONLY: u32 = 0;
 
@@ -178,5 +196,21 @@ impl Interop {
             unsafe { (self.close)(self.device) };
             self.device = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decide;
+
+    #[test]
+    fn nvidia_pictures_are_copied_unless_asked_otherwise() {
+        assert!(!decide(None, "NVIDIA Corporation"));
+        assert!(decide(None, "ATI Technologies Inc."));
+        assert!(decide(None, "Intel"));
+        assert!(decide(Some("on"), "NVIDIA Corporation"));
+        assert!(!decide(Some("off"), "ATI Technologies Inc."));
+        assert!(!decide(None, "nvidia"));
+        assert!(decide(Some("whatever"), "AMD"));
     }
 }

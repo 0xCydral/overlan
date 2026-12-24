@@ -37,7 +37,7 @@ use crate::libretro::{HwRenderCallback, hw_kind};
 use crate::overlay::Layer;
 use crate::share::decoder::Surface as GpuPicture;
 #[cfg(windows)]
-use crate::share::decoder::interop::Interop;
+use crate::share::decoder::interop::{self, Interop};
 #[cfg(windows)]
 use crate::share::decoder::set_interop;
 
@@ -82,6 +82,10 @@ pub(crate) struct GlPresenter {
     /// Shows the card's decoder pictures without a copy (see `decoder::interop`).
     #[cfg(windows)]
     link: Link,
+    /// The OpenGL driver's vendor: some show stale decoder pictures without
+    /// a copy (see `interop::trusted`).
+    #[cfg(windows)]
+    vendor: String,
     #[cfg(windows)]
     display: glutin::display::Display,
 }
@@ -153,12 +157,13 @@ impl GlPresenter {
         let gl =
             unsafe { glow::Context::from_loader_function_cstr(|name| loader.get_proc_address(name).cast()) };
         // SAFETY: the context is current on this thread; two string queries.
-        unsafe {
-            crate::diag::note_renderer(
-                &gl.get_parameter_string(glow::RENDERER),
-                &gl.get_parameter_string(glow::VENDOR),
-            );
-        }
+        let vendor = unsafe {
+            let vendor = gl.get_parameter_string(glow::VENDOR);
+            crate::diag::note_renderer(&gl.get_parameter_string(glow::RENDERER), &vendor);
+            vendor
+        };
+        #[cfg(not(windows))]
+        let _ = vendor;
         let lookup = display.clone();
         host::set_gl_loader(Box::new(move |name: &CStr| lookup.get_proc_address(name).cast()));
 
@@ -193,6 +198,8 @@ impl GlPresenter {
                 shader,
                 #[cfg(windows)]
                 link: Link::Unknown,
+                #[cfg(windows)]
+                vendor,
                 #[cfg(windows)]
                 display,
             },
@@ -364,6 +371,14 @@ impl GlPresenter {
         &mut self,
         surface: &GpuPicture,
     ) -> Option<(glow::Framebuffer, glow::Texture, (i32, i32))> {
+        if matches!(self.link, Link::Unknown) && !interop::trusted(&self.vendor) {
+            tracing::info!(
+                vendor = self.vendor,
+                "pictures of the video decoder are copied: this driver shows stale pictures without a copy"
+            );
+            set_interop(false);
+            self.link = Link::Failed;
+        }
         if matches!(self.link, Link::Unknown) {
             let display = self.display.clone();
             let loader = move |name: &CStr| display.get_proc_address(name).cast();
