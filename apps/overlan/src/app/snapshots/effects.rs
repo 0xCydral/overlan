@@ -256,6 +256,25 @@ fn median(mut times: Vec<f64>) -> f64 {
     times[times.len() / 2]
 }
 
+/// How many frames a second the view of `app` asks for in a minute when
+/// nobody touches it.
+fn frames_asked(gpu: &Gpu, app: &App) -> f64 {
+    let mut stage = Stage::new(gpu, app, None);
+    let start = stage.now;
+    let end = start + Duration::from_mins(1);
+    let mut frames = 0_u32;
+    while let window::RedrawRequest::At(next) =
+        stage.event(Event::Window(window::Event::RedrawRequested(stage.now)))
+    {
+        frames += 1;
+        stage.now = next;
+        if next >= end {
+            break;
+        }
+    }
+    f64::from(frames.saturating_sub(1)) / 60.0
+}
+
 /// Draws `frames` frames and returns the middle time of one on the CPU: the
 /// widgets, and handing the work to the GPU. The shaders are timed in
 /// `overlan-ui`.
@@ -309,6 +328,11 @@ fn effects_cost() {
     println!("scene, size: CPU ms per frame without and with effects");
     for (name, _, app) in stages() {
         let mut app = app;
+        let asked = [(false, true), (true, false), (true, true)].map(|(on, awake)| {
+            fx::set(on, awake);
+            frames_asked(&gpu, &app)
+        });
+        println!("{name}: frames a second off, without the focus, on: {asked:.1?}");
         for size in [SIZES[2], SIZES[3]] {
             app = at_size(app, size);
             // In turns, so that other work on this PC counts for both.
