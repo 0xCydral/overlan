@@ -13,7 +13,7 @@ use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::icon_button;
 use overlan_ui::widget::cover::{cover, letter_tile};
 use overlan_ui::widget::keycap::kbd;
-use overlan_ui::widget::kit::{count_badge, dot_of};
+use overlan_ui::widget::kit::{count_badge, dot_of, hollow_dot};
 use overlan_ui::widget::menu::{anchored, right_click};
 use overlan_ui::widget::plane::{card, well};
 use overlan_ui::widget::say;
@@ -75,7 +75,7 @@ pub(crate) fn sidebar<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, bar: Sidebar<'a
 }
 
 /// The two letters standing for the network.
-fn initials(name: &str) -> String {
+pub(crate) fn initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     let letters: String = match words.as_slice() {
         [] => "O".to_owned(),
@@ -102,10 +102,16 @@ fn network<'a>(ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Message> {
         (Status::Connected, Some(ms)) => format!("{} \u{b7} {ms} ms", lang.t(Key::StatusOnline)),
         (status, _) => lang.t(status_key(status)).to_owned(),
     };
+    let tone = status_tone(snapshot.status);
+    let mark = if snapshot.status == Status::Disconnected {
+        hollow_dot(tone)
+    } else {
+        dot_of(tone)
+    };
     let texts = column![
         truncate(name.clone()).size(m.body).line(18.0).font(font::BOLD),
         row![
-            dot_of(status_tone(snapshot.status)),
+            mark,
             truncate(state).size(m.small).line(18.0).color(color::TEXT_2),
         ]
         .spacing(6)
@@ -295,7 +301,7 @@ fn mini(
 fn games<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot, bar: Sidebar<'a>) -> Option<Element<'a, Message>> {
     let lang = ctx.lang;
     let m = &ctx.frame.m;
-    if snapshot.status != Status::Connected {
+    if snapshot.status == Status::Disconnected {
         return None;
     }
     let me = snapshot.me.as_ref().map_or("", |me| me.name.as_str());
@@ -347,7 +353,7 @@ fn online<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Option<Element<'a, Messa
         .into_iter()
         .filter(|member| member.online)
         .collect();
-    if people.is_empty() {
+    if people.is_empty() || snapshot.status == Status::Disconnected {
         return None;
     }
     let count = people.len();
