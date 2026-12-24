@@ -19,7 +19,7 @@ use std::ffi::CStr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use glow::HasContext;
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
 use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, PossiblyCurrentContext, Version};
@@ -163,6 +163,15 @@ impl GlPresenter {
             crate::diag::note_renderer(
                 &gl.get_parameter_string(glow::RENDERER),
                 &gl.get_parameter_string(glow::VENDOR),
+            );
+        }
+        // Without a graphics driver Windows offers OpenGL 1.1 for any request:
+        // what follows would call functions that are not there.
+        if gl.version().major < 3 {
+            bail!(
+                "this PC only offers OpenGL {}.{}",
+                gl.version().major,
+                gl.version().minor
             );
         }
         let lookup = display.clone();
