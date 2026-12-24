@@ -69,7 +69,7 @@ pub(super) fn groups<'a>(page: &Page<'a, '_>) -> Vec<Element<'a, Msg>> {
     });
     let filters = Console::ALL
         .into_iter()
-        .filter(|console| *console != Console::Switch)
+        .filter(|console| !console.is_switch())
         .map(|console| {
             Line::new(Item::Filter(Some(console)), console.name())
                 .control(filter_select(page, Some(console)))

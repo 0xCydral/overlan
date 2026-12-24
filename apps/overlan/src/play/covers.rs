@@ -70,7 +70,7 @@ const fn repositories(console: Console) -> &'static [&'static str] {
         Console::Psp => &["Sony_-_PlayStation_Portable"],
         Console::Wii => &["Nintendo_-_Wii"],
         // The collection has no Switch games.
-        Console::Switch => &[],
+        Console::Switch | Console::Switch2 => &[],
     }
 }
 
@@ -197,7 +197,7 @@ fn encode(segment: &str) -> String {
 
 /// Fetches the cover of `game` (blocking: a few small requests).
 pub(crate) fn fetch(data: &Path, game: &Game) -> Result<Cover, CoverError> {
-    if game.console == Console::Switch {
+    if game.console.is_switch() {
         return switch_cover(data, game);
     }
     let client = overlan_update::Client::default();
