@@ -66,7 +66,6 @@ pub const SPACE_XXL: f32 = 32.0;
 /// Space between the sheet's edge and the panels inside it.
 pub const INSET: f32 = 6.0;
 
-
 /// The sizes that follow the window: larger on a big screen, tighter in a
 /// short one.
 #[derive(Debug, Clone, Copy, PartialEq)]
