@@ -154,8 +154,8 @@ pub(super) fn view<'a>(
             on_press: Msg::View(View::Cards),
         },
     ]);
-    let toolbar = row![
-        search_box(lang.t(Key::PlaySearch), &state.query, Msg::Search),
+    let search = search_box(lang.t(Key::PlaySearch), &state.query, Msg::Search);
+    let filters = row![
         filter(
             Icon::Filter,
             lang.t(Key::FilterConsole),
@@ -174,6 +174,15 @@ pub(super) fn view<'a>(
     ]
     .spacing(SPACE_SM)
     .align_y(Alignment::Center);
+    // The search box needs a line of its own in a narrow page.
+    let toolbar: Element<'a, Msg> = if ctx.window.width < 760.0 {
+        column![search, filters].spacing(SPACE_SM).into()
+    } else {
+        row![search, filters]
+            .spacing(SPACE_SM)
+            .align_y(Alignment::Center)
+            .into()
+    };
 
     let mut blocks = vec![header];
     blocks.extend(import_card(state, ctx));

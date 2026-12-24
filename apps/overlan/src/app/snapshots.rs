@@ -226,6 +226,7 @@ fn main_app(lang: Lang, members_count: usize) -> App {
 pub(super) fn app_with(lang: Lang, snapshot: Option<Snapshot>) -> App {
     let prefs = Prefs {
         language: Some(lang),
+        diagnostics_noticed: true,
         ..Prefs::default()
     };
     let mut app = App::with(prefs, None, None, PlaySettings::default());
@@ -622,6 +623,11 @@ fn scenes() -> Vec<Scene> {
             }
             app.pending
                 .issue(overlan_ipc::RequestKind::ApplyUpdate, Purpose::ApplyUpdate);
+            app
+        }),
+        scene("diagnostics-notice", || {
+            let mut app = main_app(Lang::Es, 7);
+            app.prefs.diagnostics_noticed = false;
             app
         }),
         scene("chat-empty", || {

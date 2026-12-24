@@ -33,7 +33,7 @@ use overlan_ui::widget::status::Quality;
 use overlan_ui::widget::text::ellipsize;
 use overlan_ui::widget::tooltip::{Position, explain_with};
 
-use super::shell::{centered_page, status_key, status_tone};
+use super::shell::{centered_page, status_key};
 use super::{Ctx, empty_state};
 use crate::action::{Action, MenuTarget, Purpose, Tab};
 use crate::format;
@@ -254,7 +254,11 @@ fn self_strip<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
         Stat {
             label: stat_label(lang.t(Key::ColumnStatus)),
             value: container(pill(
-                status_tone(snapshot.status),
+                match snapshot.status {
+                    Status::Connected => Tone::Success,
+                    Status::Connecting | Status::Joining => Tone::Warn,
+                    _ => Tone::Neutral,
+                },
                 lang.t(status_key(snapshot.status)),
                 true,
             ))

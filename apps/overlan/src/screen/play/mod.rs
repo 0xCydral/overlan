@@ -346,6 +346,17 @@ impl State {
         self.open
     }
 
+    /// The game of the library called `title`.
+    pub(crate) fn game_titled(&self, title: &str) -> Option<&Game> {
+        self.games.iter().find(|game| game.title == title)
+    }
+
+    /// The cover of the game called `title`, when the library has both.
+    pub(crate) fn art_of(&self, title: &str) -> Option<&Path> {
+        let game = self.game_titled(title)?;
+        self.covers.get(&game.path).map(|cover| cover.art.as_path())
+    }
+
     /// The console needs the user's BIOS and does not have it yet.
     pub(crate) fn needs_bios(&self, console: Console) -> bool {
         console.bios_dir().is_some() && !self.bios.contains_key(&console)

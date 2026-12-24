@@ -147,6 +147,8 @@ pub(crate) enum Message {
     Navigate(Tab),
     /// Open a member's details in Members.
     ShowMember(u32),
+    /// Go to the room this device hosts.
+    ShowRoom,
     /// Copy a text to the clipboard.
     CopyText(String),
     OpenMenu(Rectangle, MenuTarget),
@@ -487,9 +489,16 @@ impl App {
                 let action = self.members.update(msg);
                 self.perform_all(action)
             }
+            Message::Chat(chat::Msg::Mention(name)) => self.mention(name),
             Message::Chat(msg) => {
+                let writes = matches!(msg, chat::Msg::At);
                 let action = self.chat.update(msg);
-                self.perform_all(action)
+                let task = self.perform_all(action);
+                if writes {
+                    Task::batch([task, iced::widget::operation::focus(chat::INPUT)])
+                } else {
+                    task
+                }
             }
             Message::Admin(msg) => {
                 let action = self.admin.update(msg, self.lang);
@@ -562,6 +571,10 @@ impl App {
             Message::Navigate(tab) => self.navigate(tab),
             Message::ShowMember(node) => {
                 self.members.select(Some(node));
+                self.navigate(Tab::Members)
+            }
+            Message::ShowRoom => {
+                self.members.select(None);
                 self.navigate(Tab::Members)
             }
             Message::CopyText(text) => self.perform(Action::Copy(text)),
@@ -819,10 +832,7 @@ impl App {
                 Task::none()
             }
             Action::Navigate(tab) => self.navigate(tab),
-            Action::Mention(name) => {
-                let actions = self.chat.update(chat::Msg::Mention(name));
-                self.perform_all(actions)
-            }
+            Action::Mention(name) => self.mention(name),
             Action::ReportProblem(description) => self.report_problem(&description),
             Action::SaveReport { id, json, dump } => Self::save_report(id, json, dump),
             Action::SetDiagnostics(on) => {
@@ -840,6 +850,13 @@ impl App {
                 self.load_covers()
             }
         }
+    }
+
+    /// Starts a message to someone.
+    fn mention(&mut self, name: String) -> Task<Message> {
+        let action = self.chat.update(chat::Msg::Mention(name));
+        let task = self.perform_all(action);
+        Task::batch([task, iced::widget::operation::focus(chat::INPUT)])
     }
 
     fn set_language(&mut self, lang: Lang) {
@@ -1175,6 +1192,7 @@ impl App {
             seconds: self.clock.seconds(),
             pending: &self.pending,
             window: self.window,
+            frame: screen::shell::Frame::new(self.window),
         }
     }
 
@@ -1258,7 +1276,30 @@ impl App {
 
     fn main_view<'a>(&'a self, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Message> {
         let tab = self.current_tab();
-        let page: Element<'a, Message> = match tab {
+        let page = self.page_view(ctx, snapshot);
+        let room = self.running_room();
+        let sidebar = screen::shell::sidebar(
+            ctx,
+            snapshot,
+            screen::shell::Sidebar {
+                tab,
+                is_owner: self.is_owner(),
+                unread_chat: self.unread_chat,
+                room,
+                library: &self.play,
+            },
+        );
+        let bar = room.map(|room| screen::shell::bar(ctx, room));
+        screen::shell::window(sidebar, self.banners(ctx, snapshot), page, bar)
+    }
+
+    /// The inside of the sheet: the current section.
+    fn page_view<'a>(&'a self, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Message> {
+        let ctx = &Ctx {
+            window: Size::new(ctx.frame.sheet(), ctx.window.height),
+            ..*ctx
+        };
+        match self.current_tab() {
             Tab::Library => play::view(
                 &self.play,
                 ctx,
@@ -1279,14 +1320,24 @@ impl App {
                 &self.prefs,
             )
             .map(Message::Settings),
-        };
-        let mut banners = Vec::new();
-        if let Some(running) = &self.running
-            && running.hosting
-            && !running.players.is_empty()
-        {
-            banners.push(crate::screen::shell::hosting_players(ctx, &running.players));
         }
+    }
+
+    /// The game running from this app, as the shell and the pages show it.
+    fn running_room(&self) -> Option<screen::shell::Room<'_>> {
+        let running = self.running.as_ref()?;
+        Some(screen::shell::Room {
+            title: &running.title,
+            art: self.play.art_of(&running.title),
+            hosting: running.hosting,
+            players: &running.players,
+            seats: self.play.game_titled(&running.title).map(Game::max_players),
+        })
+    }
+
+    /// The strips along the top of the sheet.
+    fn banners<'a>(&'a self, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Vec<Element<'a, Message>> {
+        let mut banners = Vec::new();
         if let Some(code) = snapshot
             .problem
             .filter(|code| self.dismissed_problem != Some(*code))
@@ -1318,22 +1369,7 @@ impl App {
         if !self.prefs.diagnostics_noticed {
             banners.push(screen::shell::diagnostics_notice(ctx));
         }
-        let header = screen::shell::header(
-            ctx,
-            snapshot,
-            screen::shell::Header {
-                tab,
-                is_owner: self.is_owner(),
-                unread_chat: self.unread_chat,
-                running: self.running.as_ref().map(|r| (r.title.as_str(), r.hosting)),
-            },
-        );
-        let frame = screen::shell::frame(header, banners, page);
-        container(column![frame])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(overlan_ui::style::container::window)
-            .into()
+        banners
     }
 
     fn dialog_view(&self) -> Option<Element<'_, Message>> {

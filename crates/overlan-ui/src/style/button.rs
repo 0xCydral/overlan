@@ -61,6 +61,7 @@ pub fn style(variant: Variant, height: f32, status: Status) -> Style {
             } else {
                 tone(edge, brightness)
             },
+            2.0,
             height,
         )),
         text_color,

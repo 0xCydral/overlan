@@ -936,6 +936,12 @@ catalog! {
     UsingRelay => ("Using the server.", "Usando el servidor."),
     UsingDirect => ("Using the direct connection.", "Usando la conexi\u{f3}n directa."),
     UsingShortcut => ("Using a shortcut.", "Usando un atajo."),
+    // The sidebar and the room bar
+    ChatMention => ("Mention someone", "Mencionar a alguien"),
+    OnlineNow => ("Online now", "En l\u{ed}nea ahora"),
+    RoomOpen => ("Open", "Abierta"),
+    RoomOpening => ("Opening the room\u{2026}", "Abriendo la sala\u{2026}"),
+    SeatsTaken => ("{n} of {max}", "{n} de {max}"),
     // States the UI audit found unclear
     MembersSummaryAlone => ("Only you for now", "Por ahora solo est\u{e1}s t\u{fa}"),
     PlayersOne => ("1 player", "1 jugador"),

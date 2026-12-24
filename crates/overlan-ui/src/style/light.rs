@@ -193,11 +193,12 @@ pub fn fall(top: Color, bottom: Color, fade: Option<f32>, height: f32) -> Backgr
         .into()
 }
 
-/// Like [`fall`] over the whole `height`, with `edge` in the row under the
-/// top border: the light on the edge of a control that is one stock quad.
+/// Like [`fall`] over the whole `height`, with `edge` in the first `rows`
+/// pixels: the light on the edge of a control that is one stock quad. Give
+/// two rows to a control with a border, which covers the first.
 #[must_use]
-pub fn lit(top: Color, bottom: Color, edge: Color, height: f32) -> Background {
-    let row = 2.0 / height.max(4.0);
+pub fn lit(top: Color, bottom: Color, edge: Color, rows: f32, height: f32) -> Background {
+    let row = rows / height.max(4.0);
     Linear::new(DOWN)
         .add_stop(0.0, edge)
         .add_stop(row * 0.98, edge)

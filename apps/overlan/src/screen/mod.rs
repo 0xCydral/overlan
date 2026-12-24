@@ -4,9 +4,9 @@
 //! typed or toggled, a `Msg` for its own events, an `update` returning an
 //! optional [`Action`](crate::action::Action), and a `view`.
 //!
-//! A joined network is shown as a sidebar ([`shell`]) next to an inset main
-//! panel; each section draws the inside of that panel: a top bar, then its
-//! content, and often a properties panel on the right.
+//! A joined network is shown as a sidebar next to an inset sheet
+//! ([`shell`]); each section draws the inside of the sheet: a list, and the
+//! inspector at its right about what is chosen in it.
 
 pub(crate) mod admin;
 pub(crate) mod chat;
@@ -44,8 +44,11 @@ pub(crate) struct Ctx<'a> {
     pub(crate) seconds: f32,
     /// Requests in flight.
     pub(crate) pending: &'a Tracker<Purpose>,
-    /// The size of the window.
+    /// The room the page has. For the sidebar and what covers the window it
+    /// is the size of the window.
     pub(crate) window: Size,
+    /// How the window is divided, and the sizes that follow it.
+    pub(crate) frame: shell::Frame,
 }
 
 impl Ctx<'_> {

@@ -85,6 +85,7 @@ pub(crate) fn segment<'a, Message: Clone + 'a>(
                         color::SEGMENT_TOP,
                         color::SEGMENT_LOW,
                         color::SEGMENT_EDGE,
+                        1.0,
                         height,
                     ))
                 } else {

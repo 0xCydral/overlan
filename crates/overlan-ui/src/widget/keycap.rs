@@ -23,7 +23,7 @@ pub fn kbd<'a, Message: 'a>(keys: &str) -> Element<'a, Message> {
         .align_y(Alignment::Center)
         .width(Length::Shrink)
         .style(move |_theme| container::Style {
-            background: Some(light::lit(look.top, look.bottom, color::BLOCK_EDGE, 20.0)),
+            background: Some(light::lit(look.top, look.bottom, color::BLOCK_EDGE, 2.0, 20.0)),
             border: iced::Border {
                 color: color::BLOCK_RING,
                 width: BORDER_WIDTH,

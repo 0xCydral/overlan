@@ -337,7 +337,7 @@ pub(crate) fn view<'a>(
         Page::About => about_page(lang, snapshot),
     };
     let nav = nav(state.page, lang);
-    let layout: Element<'a, Msg> = if ctx.window.width >= 900.0 {
+    let layout: Element<'a, Msg> = if ctx.window.width >= 640.0 {
         row![nav, container(content).width(Length::Fill)]
             .spacing(40)
             .align_y(Alignment::Start)
