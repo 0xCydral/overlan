@@ -456,7 +456,16 @@ impl App {
         if self.hosts_room() != hosting {
             self.members.room_changed();
         }
+        // Only while connected: the list of a network not yet synced is empty.
+        if let Some(snapshot) = self.snapshot.as_ref().filter(|s| s.status == Status::Connected) {
+            self.members.prune(&snapshot.members);
+        }
         fx::set(self.prefs.effects && self.motion.wanted, self.motion.focused);
+        // Whatever made the chat show (a resize, the way back from a page, the
+        // window coming back to the front) has read what it holds.
+        if self.chat_seen() {
+            self.unread_chat = 0;
+        }
         let top =
             |area| iced::widget::operation::snap_to(area, iced::widget::scrollable::RelativeOffset::START);
         let mut tasks = vec![task];
@@ -933,6 +942,21 @@ impl App {
         Task::batch([task, iced::widget::operation::focus(chat::INPUT)])
     }
 
+    /// Someone looks at the chat this moment: the window is in use and its
+    /// page shows the chat.
+    fn chat_seen(&self) -> bool {
+        self.motion.focused
+            && match self.current_tab() {
+                Tab::Chat => true,
+                Tab::Members => self.chat_docked(),
+                Tab::Library => {
+                    let frame = screen::shell::Frame::new(self.window);
+                    frame.tall() && (!frame.narrow || self.play.open_game().is_some())
+                }
+                Tab::Manage | Tab::Settings => false,
+            }
+    }
+
     /// The page of members shows the chat beside its own content.
     fn chat_docked(&self) -> bool {
         self.current_tab() == Tab::Members
@@ -1259,7 +1283,7 @@ impl App {
         }
         let mine = snapshot.me.as_ref().is_some_and(|me| me.node_id == message.from);
         snapshot.chat.push(message);
-        if !mine && self.current_tab() != Tab::Chat && !self.chat_docked() {
+        if !mine && !self.chat_seen() {
             self.unread_chat = self.unread_chat.saturating_add(1);
         }
     }

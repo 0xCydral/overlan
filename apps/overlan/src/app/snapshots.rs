@@ -1505,6 +1505,7 @@ fn escape_closes_the_box_that_asks_how_to_join() {
 fn a_message_seen_under_the_members_does_not_count_as_unread() {
     let unread = |height: f32| {
         let mut app = main_app(Lang::En, 3);
+        app.motion.focused = true;
         app.window = Size::new(1296.0, height);
         app.on_chat(ChatMessage {
             from: 10,
@@ -1514,6 +1515,49 @@ fn a_message_seen_under_the_members_does_not_count_as_unread() {
     };
     assert_eq!(unread(859.0), 0, "the chat shows under the list");
     assert_eq!(unread(700.0), 1, "no room for the chat");
+}
+
+#[test]
+fn a_message_nobody_looks_at_stays_unread_until_the_chat_shows() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    let _guard = runtime.enter();
+    let message = || ChatMessage {
+        from: 10,
+        ..chat(1).remove(0)
+    };
+    let mut app = main_app(Lang::En, 3);
+    app.window = Size::new(1296.0, 859.0);
+    // The chat is under the list, but the window is behind another one.
+    app.motion.focused = false;
+    app.on_chat(message());
+    assert_eq!(app.unread_chat, 1, "an unfocused window shows nothing to anyone");
+    let _ = app.update(Message::Focused(true));
+    assert_eq!(
+        app.unread_chat, 0,
+        "back in front, the chat under the list is read"
+    );
+
+    // No room for the chat under the list: coming back does not read it.
+    let mut app = main_app(Lang::En, 3);
+    app.window = Size::new(1296.0, 700.0);
+    app.motion.focused = true;
+    app.on_chat(message());
+    let _ = app.update(Message::Focused(true));
+    assert_eq!(app.unread_chat, 1);
+    // A taller window brings the chat in view, and with it what it holds.
+    let _ = app.update(Message::Resized(Size::new(1296.0, 859.0)));
+    assert_eq!(app.unread_chat, 0);
+
+    // The page of the chat reads it too, but only in a window in use.
+    let mut app = main_app(Lang::En, 3);
+    app.tab = Tab::Chat;
+    app.on_chat(message());
+    assert_eq!(app.unread_chat, 1);
+    let _ = app.update(Message::Focused(true));
+    assert_eq!(app.unread_chat, 0);
 }
 
 #[test]

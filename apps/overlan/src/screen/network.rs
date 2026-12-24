@@ -88,11 +88,7 @@ pub(super) fn ways<'a, M: 'a>(ctx: &Ctx<'_>, snapshot: &Snapshot, title: Key) ->
         .as_ref()
         .filter(|_| snapshot.status == Status::Connected)?;
     let reached = |member: &Member| {
-        let (way, name) = match member.path {
-            Some(PathKind::Direct) => (Way::Direct, Key::PathDirect),
-            Some(PathKind::Shortcut) => (Way::Shortcut, Key::PathShortcut),
-            Some(PathKind::Relay) | None => (Way::Server, Key::RouteServer),
-        };
+        let (way, name) = way_of(member.path);
         Reached {
             name: member.name.clone(),
             way,
@@ -146,4 +142,26 @@ pub(super) fn roles<'a, M: 'a>(ctx: &Ctx<'_>) -> Element<'a, M> {
         ctx.lang.t(Key::SettingsRole),
         kinds(&ctx.frame.m, list),
     )
+}
+
+/// How a member is reached, and the name of it. Before a path is known the
+/// drawing keeps them at the server, but the words do not claim it.
+const fn way_of(path: Option<PathKind>) -> (Way, Key) {
+    match path {
+        Some(PathKind::Direct) => (Way::Direct, Key::PathDirect),
+        Some(PathKind::Shortcut) => (Way::Shortcut, Key::PathShortcut),
+        Some(PathKind::Relay) => (Way::Server, Key::RouteServer),
+        None => (Way::Server, Key::Measuring),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_without_a_path_is_not_said_to_use_the_server() {
+        assert_eq!(way_of(None).1, Key::Measuring);
+        assert_eq!(way_of(Some(PathKind::Relay)).1, Key::RouteServer);
+    }
 }
