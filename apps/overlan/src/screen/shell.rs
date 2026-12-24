@@ -8,16 +8,17 @@ mod frame;
 mod room;
 mod sidebar;
 
-use iced::widget::{column, container, row};
-use iced::{Color, Element, Length, Padding};
+use iced::widget::{column, container, row, space};
+use iced::{Alignment, Color, Element, Length, Padding};
 use overlan_ipc::Status;
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
 use overlan_ui::theme::metrics::INSET;
 use overlan_ui::widget::plane::{Material, plane};
+use overlan_ui::widget::scroll::scroll;
 
-use crate::app::Message;
 use crate::i18n::Key;
+use crate::screen::Ctx;
 
 pub(crate) use banner::{diagnostics_notice, problem, update_ready};
 // Screens move into the frame one by one.
@@ -28,6 +29,9 @@ pub(crate) use frame::{
 #[allow(unused_imports)]
 pub(crate) use room::{Room, bar, player_name};
 pub(crate) use sidebar::{Sidebar, sidebar};
+
+/// Widest the only block of a window without a network gets, see [`solo`].
+pub(crate) const SOLO_WIDTH: f32 = 456.0;
 
 /// The text describing a status.
 pub(crate) const fn status_key(status: Status) -> Key {
@@ -49,12 +53,12 @@ pub(crate) const fn status_tone(status: Status) -> Color {
 
 /// Puts the window together: the sidebar, then the sheet with the banners,
 /// the page and the bar of the running game.
-pub(crate) fn window<'a>(
-    sidebar: Element<'a, Message>,
-    banners: Vec<Element<'a, Message>>,
-    page: Element<'a, Message>,
-    bar: Option<Element<'a, Message>>,
-) -> Element<'a, Message> {
+pub(crate) fn window<'a, M: 'a>(
+    sidebar: Element<'a, M>,
+    banners: Vec<Element<'a, M>>,
+    page: Element<'a, M>,
+    bar: Option<Element<'a, M>>,
+) -> Element<'a, M> {
     let mut sheet = column![];
     if !banners.is_empty() {
         sheet =
@@ -77,4 +81,25 @@ pub(crate) fn window<'a>(
     .height(Length::Fill)
     .style(shapes::window)
     .into()
+}
+
+/// The window before there is a network: the sheet alone, with one `block`
+/// of at most `width` in its middle. In a window too short for it, the
+/// block scrolls from its top.
+pub(crate) fn solo<'a, M: 'a>(ctx: &Ctx<'_>, width: f32, block: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    let tall = (ctx.window.height - frame::MARGIN * 2.0).max(0.0);
+    let block = container(block).max_width(width).width(Length::Fill);
+    // The empty pillars make the row at least as high as the sheet.
+    let pillar = || space().width(1).height(tall);
+    let middle = row![pillar(), container(block).center_x(Length::Fill), pillar()].align_y(Alignment::Center);
+    let sheet = plane(
+        Material::Sheet,
+        scroll(middle).width(Length::Fill).height(Length::Fill),
+    );
+    container(sheet)
+        .padding(frame::MARGIN)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(shapes::window)
+        .into()
 }
