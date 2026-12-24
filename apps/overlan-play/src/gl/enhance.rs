@@ -45,6 +45,11 @@ const SPREADS: [i32; 3] = [1, 2, 4];
 /// would be thrown away.
 const MODEL_FROM: f32 = 1.2;
 
+/// Pictures, without and with the network, that are looked at for OpenGL
+/// errors: a card that takes the shaders and then fails to run them would
+/// show nothing, and asking has a cost the later pictures need not pay.
+const CHECKED: u32 = 3;
+
 /// Texture units the passes read from.
 const UNITS: u32 = 2;
 
@@ -178,6 +183,8 @@ struct Enhancer {
     targets: Option<Targets>,
     timer: Timer,
     governor: Governor,
+    /// Pictures looked at for OpenGL errors, without and with the network.
+    checked: [u32; 2],
 }
 
 struct CleanPrograms {
@@ -282,6 +289,7 @@ impl Enhancer {
                 targets: None,
                 timer: Timer::default(),
                 governor: Governor::default(),
+                checked: [0; 2],
             })
         });
         if built.is_err() {
@@ -327,6 +335,12 @@ impl Enhancer {
             self.governor.set(Level::Clean);
         }
         let with_model = wants_model && self.model.ready() && self.governor.level == Level::Full;
+        let slot = usize::from(with_model);
+        let looking = self.checked[slot] < CHECKED;
+        if looking {
+            // What the core left is not ours to judge.
+            errors(gl);
+        }
         let targets = self.targets(gl, job.src, with_model)?;
         let wants_time = self.governor.wants_time(with_model || !wants_model);
         let timed = wants_time && self.timer.begin(gl);
@@ -349,6 +363,11 @@ impl Enhancer {
             self.timer.end(gl);
         }
         self.targets = Some(targets);
+        if looking {
+            self.checked[slot] += 1;
+            let error = errors(gl);
+            ensure!(error == glow::NO_ERROR, "OpenGL reported error {error:#x}");
+        }
         Ok(())
     }
 
@@ -1163,6 +1182,21 @@ unsafe fn run(
         gl.dispatch_compute(groups(size.0, block.0), groups(size.1, block.1), 1);
         gl.memory_barrier(glow::TEXTURE_FETCH_BARRIER_BIT | glow::SHADER_IMAGE_ACCESS_BARRIER_BIT);
     }
+}
+
+/// Takes the OpenGL errors out of the context; the last one. A lost context
+/// answers with one for ever, hence the limit.
+fn errors(gl: &glow::Context) -> u32 {
+    let mut last = glow::NO_ERROR;
+    for _ in 0..16 {
+        // SAFETY: the context is current.
+        let error = unsafe { gl.get_error() };
+        if error == glow::NO_ERROR {
+            break;
+        }
+        last = error;
+    }
+    last
 }
 
 fn cells_of(src: (i32, i32)) -> (i32, i32) {

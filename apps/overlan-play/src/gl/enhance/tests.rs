@@ -595,6 +595,24 @@ fn the_state_is_put_back() -> Result<()> {
 }
 
 #[test]
+fn an_error_of_the_card_ends_the_enhancing_instead_of_showing_nothing() -> Result<()> {
+    let Some(stage) = stage()? else { return Ok(()) };
+    let gl = &stage.gl;
+    let mut enhancer = Enhancer::new(gl)?;
+    let source = load(gl, &grey(SRC, |x, _| u8::try_from(x / 4).unwrap_or(0)), SRC)?;
+    // A viewport of no size is an error on any card.
+    let job = Job {
+        texture: source,
+        src: SRC,
+        rect: (0, 0, -1, -1),
+        top_first: true,
+    };
+    assert!(enhancer.draw(gl, &job).is_err());
+    enhancer.close(gl);
+    Ok(())
+}
+
+#[test]
 #[ignore = "a measurement: what this graphics card settles on"]
 fn the_card_finds_its_level() -> Result<()> {
     let Some(stage) = stage()? else { return Ok(()) };
