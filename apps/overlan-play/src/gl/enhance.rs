@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use glow::HasContext;
 
 use super::shader;
@@ -44,6 +44,11 @@ const SPREADS: [i32; 3] = [1, 2, 4];
 /// The network doubles the picture: below this enlargement most of its work
 /// would be thrown away.
 const MODEL_FROM: f32 = 1.2;
+
+/// Pictures, without and with the network, that are looked at for OpenGL
+/// errors: a card that takes the shaders and then fails to run them would
+/// show nothing, and asking has a cost the later pictures need not pay.
+const CHECKED: u32 = 3;
 
 /// Texture units the passes read from.
 const UNITS: u32 = 2;
@@ -178,6 +183,8 @@ struct Enhancer {
     targets: Option<Targets>,
     timer: Timer,
     governor: Governor,
+    /// Pictures looked at for OpenGL errors, without and with the network.
+    checked: [u32; 2],
 }
 
 struct CleanPrograms {
@@ -282,6 +289,7 @@ impl Enhancer {
                 targets: None,
                 timer: Timer::default(),
                 governor: Governor::default(),
+                checked: [0; 2],
             })
         });
         if built.is_err() {
@@ -318,6 +326,8 @@ impl Enhancer {
                 }
             }
         }
+        // A card that cannot be timed cannot be held to the budget.
+        ensure!(!self.governor.deaf(), "the graphics card gives no times");
         let enlarged = ratio(job.rect.2, job.src.0).min(ratio(job.rect.3, job.src.1));
         let wants_model = self.governor.level == Level::Full && enlarged >= MODEL_FROM;
         if wants_model && let Err(error) = self.model.build(gl) {
@@ -325,8 +335,18 @@ impl Enhancer {
             self.governor.set(Level::Clean);
         }
         let with_model = wants_model && self.model.ready() && self.governor.level == Level::Full;
+        let slot = usize::from(with_model);
+        let looking = self.checked[slot] < CHECKED;
+        if looking {
+            // What the core left is not ours to judge.
+            errors(gl);
+        }
         let targets = self.targets(gl, job.src, with_model)?;
-        let timed = self.governor.wants_time(with_model || !wants_model) && self.timer.begin(gl);
+        let wants_time = self.governor.wants_time(with_model || !wants_model);
+        let timed = wants_time && self.timer.begin(gl);
+        if wants_time && !timed {
+            self.governor.missed();
+        }
         // SAFETY: the context is current; every name is this module's own or
         // the picture's texture, and the state is put back by the caller.
         unsafe {
@@ -343,6 +363,11 @@ impl Enhancer {
             self.timer.end(gl);
         }
         self.targets = Some(targets);
+        if looking {
+            self.checked[slot] += 1;
+            let error = errors(gl);
+            ensure!(error == glow::NO_ERROR, "OpenGL reported error {error:#x}");
+        }
         Ok(())
     }
 
@@ -853,6 +878,8 @@ struct Governor {
     tried: bool,
     /// Pictures shown at this level since the last one timed.
     untimed: u32,
+    /// Times in a row a picture was meant to be timed and no reading came.
+    deaf: u32,
 }
 
 impl Default for Governor {
@@ -864,13 +891,17 @@ impl Default for Governor {
             settled: false,
             tried: false,
             untimed: 0,
+            deaf: 0,
         }
     }
 }
 
 impl Governor {
-    /// The card's milliseconds a picture may take.
-    const BUDGET: f32 = 5.0;
+    /// The card's milliseconds a picture may take. They are added to the
+    /// picture's way to the window (it is shown when the card is done with it),
+    /// and a weak card, shared with the video decoder, must not get later
+    /// pictures for a nicer one.
+    const BUDGET: f32 = 2.5;
     /// The network takes some eight to twelve times what the rest does
     /// (measured on two very different cards); with less than this for the
     /// rest it is worth a try.
@@ -879,6 +910,9 @@ impl Governor {
     const FAR_OVER: f32 = 3.0;
     const FEW: usize = 5;
     const SKIP: u32 = 8;
+    /// A card that gives no reading this many times in a row cannot be held to
+    /// the budget: nothing is done to its pictures.
+    const DEAF: u32 = 30;
     /// Results a decision is made from.
     const MANY: usize = 30;
     /// Once settled, one picture in this many is timed.
@@ -895,8 +929,24 @@ impl Governor {
         true
     }
 
+    /// A picture that was meant to be timed was not (no query was free).
+    fn missed(&mut self) {
+        self.deaf += 1;
+    }
+
+    /// The card gave no readings, so there is nothing to hold it to.
+    fn deaf(&self) -> bool {
+        self.deaf >= Self::DEAF
+    }
+
     /// Takes a picture's time; the milliseconds that made it change level.
     fn add(&mut self, ms: f32) -> Option<f32> {
+        // Nothing takes no time: a driver that says so has no timer.
+        if ms.is_nan() || ms <= 0.0 {
+            self.missed();
+            return None;
+        }
+        self.deaf = 0;
         if self.skip > 0 {
             self.skip -= 1;
             return None;
@@ -913,7 +963,7 @@ impl Governor {
         self.settled = true;
         // A card with little to do runs slowly: its better times say more.
         let quick = sorted[sorted.len() / 4] <= Self::QUICK;
-        let level = if self.level == Level::Clean && quick && !self.tried {
+        let level = if self.level == Level::Clean && quick && !self.tried && middle <= Self::BUDGET {
             Level::Full
         } else if middle > Self::BUDGET {
             match self.level {
@@ -1137,6 +1187,21 @@ unsafe fn run(
     }
 }
 
+/// Takes the OpenGL errors out of the context; the last one. A lost context
+/// answers with one for ever, hence the limit.
+fn errors(gl: &glow::Context) -> u32 {
+    let mut last = glow::NO_ERROR;
+    for _ in 0..16 {
+        // SAFETY: the context is current.
+        let error = unsafe { gl.get_error() };
+        if error == glow::NO_ERROR {
+            break;
+        }
+        last = error;
+    }
+    last
+}
+
 fn cells_of(src: (i32, i32)) -> (i32, i32) {
     let cells = |pixels: i32| (pixels.max(1) + 3) / 4;
     (cells(src.0), cells(src.1))
@@ -1174,7 +1239,7 @@ mod rules {
         assert_eq!(feed(&mut quick, 2.0, 1000), 1000, "it stays");
 
         let mut slow = Governor::default();
-        assert_eq!(feed(&mut slow, 4.5, 1000), 1000, "within the budget");
+        assert_eq!(feed(&mut slow, 2.0, 1000), 1000, "within the budget");
         assert_eq!(slow.level, Level::Clean);
         feed(&mut slow, 6.0, 1000);
         assert_eq!(slow.level, Level::Plain);
@@ -1196,9 +1261,39 @@ mod rules {
     fn single_slow_pictures_change_nothing() {
         let mut governor = Governor::default();
         for index in 0..1000 {
-            governor.add(if index % 4 == 0 { 30.0 } else { 3.0 });
+            governor.add(if index % 4 == 0 { 30.0 } else { 1.5 });
         }
         assert_eq!(governor.level, Level::Clean);
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_timed_is_given_up() {
+        let mut governor = Governor::default();
+        for _ in 0..Governor::DEAF - 1 {
+            governor.missed();
+        }
+        assert!(!governor.deaf());
+        governor.add(1.0);
+        assert!(!governor.deaf(), "a reading is heard");
+        for _ in 0..Governor::DEAF {
+            governor.add(0.0);
+        }
+        assert!(governor.deaf(), "readings of nothing are none");
+        governor.set(Level::Plain);
+        assert!(!governor.deaf(), "a new level starts again");
+    }
+
+    #[test]
+    fn the_network_needs_a_card_within_the_budget_too() {
+        let mut governor = Governor::default();
+        for _ in 0..Governor::SKIP {
+            governor.add(1.0);
+        }
+        // Two quick pictures among slow ones: the rest takes too long.
+        for ms in [0.5, 0.5, 30.0, 30.0, 30.0] {
+            governor.add(ms);
+        }
+        assert_eq!(governor.level, Level::Plain, "a step down, not up to the network");
     }
 
     #[test]

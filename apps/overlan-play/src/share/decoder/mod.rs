@@ -621,7 +621,8 @@ impl ViewerDecoder {
             times[times.len() / 2]
         };
         let (cpu, hardware) = (median(&mut trial.cpu), median(&mut trial.hardware));
-        let enlarges = self.hardware.as_ref().is_some_and(hardware::Hardware::enlarges);
+        // Only worth it for a player who wants the pictures enlarged.
+        let enlarges = enhance::wanted() && self.hardware.as_ref().is_some_and(hardware::Hardware::enlarges);
         let faster = better(cpu, hardware, enlarges);
         tracing::info!(
             cpu_ms = cpu.as_secs_f64() * 1000.0,
