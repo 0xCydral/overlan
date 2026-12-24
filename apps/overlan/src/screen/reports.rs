@@ -1,22 +1,32 @@
 //! The owner's view of the diagnostic reports their members sent (a view of
-//! the owner tools, see [`super::admin`]): a list by member and date, and a
-//! page that reads one report in plain words.
+//! the owner tools, see [`super::admin`]): a list by member and date, and an
+//! inspector that reads one report in plain words.
 //!
 //! The server keeps the reports; this screen asks for a page of the list
 //! and for one report at a time.
 
-use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{column, container, row};
+use iced::{Alignment, Element, Length, Pixels};
 use overlan_diag::{Kind, Report};
-use overlan_ipc::{AdminCommand, ReportInfo, ReportKind, RequestKind};
+use overlan_ipc::{AdminCommand, ReportInfo, ReportKind, RequestKind, Snapshot};
 use overlan_ui::icon::Icon;
-use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
+use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM};
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::button::{Size, Variant, button as ui_button};
-use overlan_ui::widget::property::{label, property, setting, settings_group, value};
+use overlan_ui::widget::avatar::{Presence, avatar};
+use overlan_ui::widget::button::{Variant, button};
+use overlan_ui::widget::cover::icon_tile;
+use overlan_ui::widget::list::{list_row, rows};
+use overlan_ui::widget::plane::{card, well};
+use overlan_ui::widget::rich::rich_card;
+use overlan_ui::widget::say;
+use overlan_ui::widget::section::{divider, empty, heading, section};
 use overlan_ui::widget::skeleton::skeleton;
+use overlan_ui::widget::tooltip::{Position, tip};
+use overlan_ui::widget::truncate::truncate;
 
-use super::Ctx;
+use super::admin::{inset, lead};
+use super::shell::{Subject, inspector};
+use super::{Ctx, network};
 use crate::action::{Action, Purpose};
 use crate::format;
 use crate::i18n::{Key, Lang};
@@ -61,7 +71,7 @@ pub(crate) enum Msg {
 impl State {
     /// The command that fills the list.
     pub(crate) fn refresh() -> Action {
-        list(0)
+        fetch(0)
     }
 
     /// Whether the list was fetched already.
@@ -97,12 +107,22 @@ impl State {
         });
     }
 
+    /// The report in the inspector.
+    pub(crate) fn open_id(&self) -> Option<&str> {
+        self.open.as_ref().map(|open| open.id.as_str())
+    }
+
+    /// Takes the report out of the inspector.
+    pub(crate) fn close(&mut self) {
+        self.open = None;
+    }
+
     pub(crate) fn update(&mut self, msg: Msg) -> Option<Action> {
         match msg {
-            Msg::Refresh => Some(list(0)),
+            Msg::Refresh => Some(fetch(0)),
             Msg::More => {
                 let shown = u32::try_from(self.listing.as_ref()?.entries.len()).ok()?;
-                Some(list(shown))
+                Some(fetch(shown))
             }
             Msg::Open(id) => Some(Action::Send(
                 RequestKind::Admin {
@@ -111,7 +131,7 @@ impl State {
                 Purpose::GetReport(id),
             )),
             Msg::Close => {
-                self.open = None;
+                self.close();
                 None
             }
             Msg::Save => {
@@ -126,7 +146,7 @@ impl State {
     }
 }
 
-fn list(skip: u32) -> Action {
+fn fetch(skip: u32) -> Action {
     Action::Send(
         RequestKind::Admin {
             request: AdminCommand::ListReports { skip },
@@ -143,66 +163,65 @@ fn kind_name(lang: Lang, kind: ReportKind) -> &'static str {
     })
 }
 
-/// The view's content.
-pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    if let Some(open) = &state.open {
-        return detail(open, lang);
-    }
+/// The reports, newest first.
+pub(super) fn list<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
+    let (lang, m) = (ctx.lang, &ctx.frame.m);
     let loading = ctx.loading(|p| matches!(p, Purpose::ListReports(_)));
-    let refresh = ui_button(lang.t(Key::Refresh))
-        .size(Size::Small)
+    let refresh = button(lang.t(Key::Refresh))
+        .metrics(m)
         .icon(Icon::Refresh)
         .loading_maybe(loading)
         .on_press_maybe(loading.is_none().then_some(Msg::Refresh));
-    let intro = text(lang.t(Key::AdminReportsText))
-        .size(TEXT_BASE)
-        .color(color::TEXT_2)
-        .wrapping(text::Wrapping::WordOrGlyph);
-    let now = format::unix_now();
     let body: Element<'a, Msg> = match &state.listing {
-        None if loading.is_some() => settings_group(vec![
-            container(column![skeleton(160, 12, ctx.seconds), skeleton(100, 10, ctx.seconds)].spacing(6))
-                .padding([SPACE_MD, 14.0])
-                .into(),
-        ]),
-        None => settings_group(vec![setting(lang.t(Key::NoData), "", space())]),
-        Some(listing) if listing.entries.is_empty() => settings_group(vec![setting(
+        None if loading.is_some() => {
+            let texts = column![skeleton(160, 12, ctx.seconds), skeleton(100, 10, ctx.seconds)].spacing(7);
+            inset(card(container(texts).padding(SPACE_LG).width(Length::Fill)))
+        }
+        None => {
+            let text = say::strong(m, lang.t(Key::NoData));
+            inset(card(container(text).padding(SPACE_LG).width(Length::Fill)))
+        }
+        Some(listing) if listing.entries.is_empty() => inset(card(empty(
+            m,
+            Icon::File,
             lang.t(Key::ReportsEmpty),
             lang.t(Key::ReportsEmptyText),
-            space(),
-        )]),
+            None,
+        ))),
         Some(listing) => {
-            let mut rows: Vec<Element<'a, Msg>> = listing
+            let list = listing
                 .entries
                 .iter()
-                .map(|entry| entry_row(entry, lang, now))
+                .map(|entry| entry_row(entry, state, ctx))
                 .collect();
-            if listing.entries.len() < listing.total as usize {
-                rows.push(
-                    container(
-                        ui_button(lang.t(Key::ReportsMore))
-                            .size(Size::Small)
-                            .loading_maybe(loading)
-                            .on_press_maybe(loading.is_none().then_some(Msg::More)),
-                    )
-                    .padding([SPACE_SM, 14.0])
-                    .into(),
-                );
-            }
-            settings_group(rows)
+            let more = (listing.entries.len() < listing.total as usize).then(|| {
+                let more = button(lang.t(Key::ReportsMore))
+                    .metrics(m)
+                    .loading_maybe(loading)
+                    .on_press_maybe(loading.is_none().then_some(Msg::More));
+                inset(more.view())
+            });
+            column![rows(list)].push(more).spacing(SPACE_MD).into()
         }
     };
     column![
-        intro,
-        row![space::horizontal(), refresh].align_y(Alignment::Center),
-        body
+        inset(lead(m, lang.t(Key::AdminReportsText))),
+        column![
+            inset(heading(m, lang.t(Key::AdminReports), None, Some(refresh.view()))),
+            body,
+        ]
+        .spacing(SPACE_MD),
     ]
-    .spacing(SPACE_MD)
+    .spacing(SPACE_LG)
     .into()
 }
 
-fn entry_row(entry: &ReportInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
+fn entry_row<'a>(
+    entry: &'a ReportInfo,
+    state: &State,
+    ctx: &Ctx<'_>,
+) -> overlan_ui::widget::list::Row<'a, Msg> {
+    let (lang, m) = (ctx.lang, &ctx.frame.m);
     let what = if entry.game.is_empty() {
         entry.member.clone()
     } else {
@@ -211,91 +230,157 @@ fn entry_row(entry: &ReportInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
     let when = format!(
         "{} \u{b7} {}",
         kind_name(lang, entry.kind),
-        format::ago(lang, now, entry.at)
+        format::ago(lang, format::unix_now(), entry.at)
     );
-    setting(
-        what,
-        when,
-        ui_button(lang.t(Key::ReportsOpen))
-            .size(Size::Small)
-            .on_press(Msg::Open(entry.id.clone())),
-    )
+    let fetching = ctx.loading(|p| matches!(p, Purpose::GetReport(id) if *id == entry.id));
+    let open = Msg::Open(entry.id.clone());
+    let cells = row![
+        avatar(&entry.member, 32.0, Presence::Plain),
+        column![
+            truncate(what).size(m.body).font(font::SEMIBOLD),
+            truncate(when).size(m.small).line(18.0).color(color::TEXT_2),
+        ]
+        .width(Length::Fill),
+        button(lang.t(Key::ReportsOpen))
+            .metrics(m)
+            .loading_maybe(fetching)
+            .on_press_maybe(fetching.is_none().then(|| open.clone())),
+    ]
+    .spacing(SPACE_MD)
+    .align_y(Alignment::Center);
+    list_row(cells)
+        .height(m.row + 6.0)
+        .selected(state.open_id() == Some(entry.id.as_str()))
+        .on_press(open)
 }
 
-fn detail(open: &Open, lang: Lang) -> Element<'_, Msg> {
-    let bar = row![
-        ui_button(lang.t(Key::ReportsBack))
-            .size(Size::Small)
-            .icon(Icon::Back)
-            .on_press(Msg::Close),
-        space::horizontal(),
-        ui_button(lang.t(Key::ReportsSave))
-            .size(Size::Small)
-            .variant(Variant::Primary)
-            .on_press(Msg::Save),
-    ]
-    .align_y(Alignment::Center);
-    let mut blocks = column![bar].spacing(SPACE_MD);
-    match &open.report {
-        Some(report) => {
-            blocks = blocks.push(facts(sections(lang, open, report)));
-            if let Some(log) = report.log_tail.as_deref().filter(|l| !l.is_empty()) {
-                blocks = blocks.push(log_block(lang, log));
-            }
-        }
-        None => {
-            blocks = blocks.push(
-                text(lang.t(Key::ReportUnreadable))
-                    .size(TEXT_BASE)
-                    .color(color::TEXT_2)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            );
-        }
+/// The inspector: the open report, or what the reports are.
+pub(super) fn detail<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &Snapshot) -> Element<'a, Msg> {
+    let (lang, m) = (ctx.lang, &ctx.frame.m);
+    let about = section(
+        m,
+        lang.t(Key::DiagSection),
+        rich_card(m, lang.t(Key::DiagToggleHelp)),
+    );
+    let Some(open) = &state.open else {
+        let line = match &state.listing {
+            Some(listing) if listing.entries.is_empty() => lang.t(Key::ReportsEmpty).to_owned(),
+            Some(listing) => listing.total.to_string(),
+            None if ctx.loading(|p| matches!(p, Purpose::ListReports(_))).is_some() => "\u{2026}".to_owned(),
+            None => lang.t(Key::NoData).to_owned(),
+        };
+        let map = ctx
+            .frame
+            .large()
+            .then(|| network::ways(ctx, snapshot, Key::InUseWithEach))
+            .flatten();
+        return inspector(
+            &ctx.frame,
+            Subject {
+                mark: Some(icon_tile(Icon::File, 44.0)),
+                title: lang.t(Key::AdminReports).to_owned(),
+                line: vec![(line, color::TEXT_2)],
+                actions: Vec::new(),
+                back: None,
+            },
+            column![about].push(map).spacing(m.gap),
+        );
+    };
+    let listed = state
+        .listing
+        .as_ref()
+        .and_then(|listing| listing.entries.iter().find(|entry| entry.id == open.id));
+    let mut line = Vec::new();
+    if let Some(kind) = listed.map(|entry| entry.kind) {
+        line.push((kind_name(lang, kind).to_owned(), color::TEXT_2));
     }
-    blocks.into()
+    if open.at > 0 {
+        let when = format::ago(lang, format::unix_now(), open.at);
+        line.push((when, color::TEXT_2));
+    }
+    let folded = ctx.frame.folds_inspector();
+    let save = button(lang.t(Key::ReportsSave))
+        .metrics(m)
+        .variant(Variant::Primary)
+        .icon(Icon::Download)
+        .folded(folded)
+        .on_press(Msg::Save);
+    let save = if folded {
+        tip(save, lang.t(Key::ReportsSave), Position::Bottom)
+    } else {
+        save.view()
+    };
+    let body = if let Some(report) = &open.report {
+        let log = report.log_tail.as_deref().filter(|log| !log.is_empty());
+        column![facts(ctx, sections(lang, open, report))]
+            .push(log.map(|log| log_block(ctx, log)))
+            .push(ctx.frame.large().then_some(about))
+    } else {
+        let kind = listed.map_or(ReportKind::Session, |entry| entry.kind);
+        let unreadable = empty(
+            m,
+            Icon::Alert,
+            kind_name(lang, kind),
+            lang.t(Key::ReportUnreadable),
+            None,
+        );
+        column![card(unreadable), about]
+    };
+    inspector(
+        &ctx.frame,
+        Subject {
+            mark: Some(avatar(&open.member, 52.0, Presence::Plain)),
+            title: open.member.clone(),
+            line,
+            actions: vec![save],
+            back: ctx
+                .frame
+                .narrow
+                .then(|| (lang.t(Key::ReportsBack).to_owned(), Msg::Close)),
+        },
+        body.spacing(m.gap),
+    )
 }
 
 /// Label and value lines, in the order they are read.
 type Lines = Vec<(String, String)>;
 
-fn facts<'a>(lines: Lines) -> Element<'a, Msg> {
-    container(
-        column(
-            lines
-                .into_iter()
-                .map(|(name, text)| property(label(name), value(text)))
-                .collect::<Vec<_>>(),
-        )
-        .spacing(SPACE_SM),
-    )
-    .padding([SPACE_SM, 14.0])
-    .width(Length::Fill)
-    .style(overlan_ui::style::container::panel)
-    .into()
+fn facts<'a>(ctx: &Ctx<'_>, lines: Lines) -> Element<'a, Msg> {
+    let m = &ctx.frame.m;
+    let label = if ctx.frame.folds_inspector() { 130.0 } else { 190.0 };
+    let mut list = column![];
+    for (index, (name, value)) in lines.into_iter().enumerate() {
+        if index > 0 {
+            list = list.push(divider());
+        }
+        let line = row![
+            say::quiet(m, name).width(label),
+            say::plain(m, value)
+                .color(color::TEXT)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+        ]
+        .spacing(SPACE_MD);
+        list = list.push(container(line).padding([7.0, 0.0]));
+    }
+    card(container(list).padding([SPACE_SM, SPACE_LG]).width(Length::Fill)).into()
 }
 
-fn log_block(lang: Lang, log: &str) -> Element<'_, Msg> {
+fn log_block<'a>(ctx: &Ctx<'_>, log: &str) -> Element<'a, Msg> {
+    let m = &ctx.frame.m;
     let lines: Vec<&str> = log.lines().collect();
     let shown = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
-    column![
-        text(lang.t(Key::RdLog))
-            .size(TEXT_BASE)
-            .font(font::MEDIUM)
-            .color(color::TEXT),
-        container(
-            text(shown)
-                .size(TEXT_SMALL)
-                .font(font::MONO)
-                .color(color::TEXT_2)
-                .wrapping(text::Wrapping::WordOrGlyph)
-        )
-        .padding([SPACE_SM, 14.0])
-        .width(Length::Fill)
-        .style(overlan_ui::style::container::panel),
-    ]
-    .spacing(SPACE_SM)
-    .into()
+    let text = say::small(m, shown)
+        .line_height(Pixels(20.0))
+        .color(color::TEXT_SOFT)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+    section(
+        m,
+        ctx.lang.t(Key::RdLog),
+        well(container(text).padding(SPACE_LG).width(Length::Fill)),
+    )
 }
+
 /// The lines being gathered for a report's page: empty ones are left out.
 struct Gather {
     lang: Lang,
@@ -529,7 +614,7 @@ mod tests {
         let mut state = State::default();
         assert!(state.update(Msg::More).is_none());
         state.set_listing(0, 5, vec![info("a"), info("b")]);
-        assert_eq!(state.update(Msg::More), Some(list(2)));
+        assert_eq!(state.update(Msg::More), Some(fetch(2)));
     }
 
     #[test]

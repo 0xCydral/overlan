@@ -15,14 +15,16 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, key::Named};
-use iced::widget::{column, container};
+use iced::widget::container;
 use iced::{Element, Event, Length, Rectangle, Size, Subscription, Task, Theme, clipboard, event, window};
 use overlan_ipc::{
     AdminCommand, ChatMessage, Endpoint, Event as ServiceEvent, Failure, FailureCode, InviteInfo,
     RequestKind, Response, Role, ServerStats, ServiceMessage, Snapshot, Status, UpdateInfo,
 };
 use overlan_ui::anim::{self, Clock};
+use overlan_ui::fx;
 use overlan_ui::theme;
+use overlan_ui::theme::color;
 use overlan_ui::widget::menu::menu_layer;
 use overlan_ui::widget::modal::{confirm, modal};
 use overlan_ui::widget::toast::{self, toast_layer};
@@ -30,6 +32,7 @@ use overlan_ui::widget::toast::{self, toast_layer};
 use crate::action::{Action, Dialog, MenuTarget, Purpose, Tab};
 use crate::i18n::{Key, Lang};
 use crate::ipc::{self, Handle, LinkIssue, Tracker};
+use crate::motion::{self, Motion};
 use crate::play::bios::BiosError;
 use crate::play::catalog::Console;
 use crate::play::components::InstallError;
@@ -68,7 +71,8 @@ pub(crate) fn run() -> iced::Result {
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
-        .default_font(theme::font::REGULAR)
+        .default_font(theme::font::BODY)
+        .antialiasing(true)
         .window(window::Settings {
             size: WINDOW_SIZE,
             min_size: Some(Size::new(900.0, 620.0)),
@@ -146,6 +150,8 @@ pub(crate) enum Message {
     Navigate(Tab),
     /// Open a member's details in Members.
     ShowMember(u32),
+    /// Go to the room this device hosts.
+    ShowRoom,
     /// Copy a text to the clipboard.
     CopyText(String),
     OpenMenu(Rectangle, MenuTarget),
@@ -160,6 +166,12 @@ pub(crate) enum Message {
     /// The mouse's back button: leave the open page.
     GoBack,
     Resized(Size),
+    /// The window got the focus or lost it.
+    Focused(bool),
+    /// Whether the system shows animations.
+    Motion(bool),
+    /// Turn the effects on or off.
+    Effects(bool),
     /// Forget a removed membership.
     LeaveRemoved,
     ConfirmDialog,
@@ -237,6 +249,8 @@ pub(crate) struct App {
     pending: Tracker<Purpose>,
     tab: Tab,
     window: Size,
+    /// Whether something may move by itself.
+    motion: Motion,
     onboarding: onboarding::State,
     members: members::State,
     chat: chat::State,
@@ -323,6 +337,7 @@ impl App {
             pending: Tracker::new(),
             tab: Tab::default(),
             window: WINDOW_SIZE,
+            motion: Motion::default(),
             onboarding: onboarding::State::new(),
             members: members::State::default(),
             chat: chat::State::default(),
@@ -374,7 +389,7 @@ impl App {
         let mut subscriptions = vec![
             service,
             event::listen_with(key_event),
-            event::listen_with(file_event),
+            event::listen_with(window_event),
             window::resize_events().map(|(_id, size)| Message::Resized(size)),
         ];
         if self.animating() {
@@ -394,7 +409,19 @@ impl App {
     fn animating(&self) -> bool {
         let busy_status = matches!(self.status(), Some(Status::Connecting | Status::Joining));
         let screen_animates = matches!(self.route(), Route::Loading | Route::Unavailable(_));
-        screen_animates || busy_status || self.pending.any(|_| true) || self.play.busy() || self.unpacking
+        let downloading = self.current_tab() == Tab::Settings
+            && self.settings.page() == settings::Page::Updates
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.update.as_ref())
+                .is_some_and(|update| !update.ready);
+        screen_animates
+            || busy_status
+            || downloading
+            || self.pending.any(|_| true)
+            || self.play.busy()
+            || self.unpacking
     }
 
     fn status(&self) -> Option<Status> {
@@ -424,24 +451,51 @@ impl App {
     // ----- update -------------------------------------------------------
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
-        let before = self.page_key();
+        let (page, subject, hosting) = (self.page_key(), self.subject_key(), self.hosts_room());
         let task = self.handle(message);
-        if self.page_key() == before {
-            task
-        } else {
-            Task::batch([
-                task,
-                iced::widget::operation::snap_to(
-                    screen::shell::PAGE,
-                    iced::widget::scrollable::RelativeOffset::START,
-                ),
-            ])
+        if self.hosts_room() != hosting {
+            self.members.room_changed();
         }
+        // Only while connected: the list of a network not yet synced is empty.
+        if let Some(snapshot) = self.snapshot.as_ref().filter(|s| s.status == Status::Connected) {
+            self.members.prune(&snapshot.members);
+        }
+        fx::set(self.prefs.effects && self.motion.wanted, self.motion.focused);
+        // Whatever made the chat show (a resize, the way back from a page, the
+        // window coming back to the front) has read what it holds.
+        if self.chat_seen() {
+            self.unread_chat = 0;
+        }
+        let top =
+            |area| iced::widget::operation::snap_to(area, iced::widget::scrollable::RelativeOffset::START);
+        let mut tasks = vec![task];
+        if self.page_key() != page {
+            tasks.push(top(screen::shell::PAGE));
+        }
+        if self.subject_key() != subject {
+            tasks.push(top(screen::shell::INSPECTOR));
+        }
+        Task::batch(tasks)
     }
 
-    /// Which page is shown: the tab and the open game or member.
-    fn page_key(&self) -> (Tab, Option<usize>, Option<u32>) {
-        (self.current_tab(), self.play.open_game(), self.members.selected())
+    /// What the inspector is about; choosing something in a list leaves the
+    /// list where it is.
+    fn subject_key(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.page_key().hash(&mut hasher);
+        self.play.open_game().hash(&mut hasher);
+        self.members.selected().hash(&mut hasher);
+        self.hosts_room().hash(&mut hasher);
+        self.settings.item().hash(&mut hasher);
+        self.admin.subject().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Which page is shown: the tab, and the page of the settings and the
+    /// view of the owner tools.
+    fn page_key(&self) -> (Tab, settings::Page, admin::View) {
+        (self.current_tab(), self.settings.page(), self.admin.view())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -469,6 +523,10 @@ impl App {
                 | Message::FilesHovered(_)
                 | Message::Import(ImportUpdate::Progress(_))
                 | Message::OpenMenu(..)
+                | Message::Focused(_)
+                | Message::Motion(_)
+                // The menu stays to show the switch in its new place.
+                | Message::Effects(_)
         ) {
             self.menu = None;
         }
@@ -486,9 +544,16 @@ impl App {
                 let action = self.members.update(msg);
                 self.perform_all(action)
             }
+            Message::Chat(chat::Msg::Mention(name)) => self.mention(name),
             Message::Chat(msg) => {
+                let writes = matches!(msg, chat::Msg::At);
                 let action = self.chat.update(msg);
-                self.perform_all(action)
+                let task = self.perform_all(action);
+                if writes {
+                    Task::batch([task, iced::widget::operation::focus(chat::INPUT)])
+                } else {
+                    task
+                }
             }
             Message::Admin(msg) => {
                 let action = self.admin.update(msg, self.lang);
@@ -527,6 +592,26 @@ impl App {
                     .update(play::Msg::Event(play::Event::Cover(path, cover)));
                 Task::none()
             }
+            Message::Focused(focused) => {
+                self.motion.focused = focused;
+                if focused {
+                    // It may have been changed while the window was not in use.
+                    Task::perform(playing::blocking(motion::wanted), |wanted| {
+                        Message::Motion(wanted.unwrap_or(false))
+                    })
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Motion(wanted) => {
+                self.motion.wanted = wanted;
+                Task::none()
+            }
+            Message::Effects(on) => {
+                self.prefs.effects = on;
+                self.save_prefs();
+                Task::none()
+            }
             Message::PlayTick => self.play_tick(),
             Message::RoomMembers(game, members) => self.room_members(game, members),
             Message::RoomChecked(open) => self.room_checked(open),
@@ -560,7 +645,11 @@ impl App {
             Message::Navigate(tab) if tab == self.current_tab() => self.go_back(),
             Message::Navigate(tab) => self.navigate(tab),
             Message::ShowMember(node) => {
-                self.members.select(Some(node));
+                self.members.open(node);
+                self.navigate(Tab::Members)
+            }
+            Message::ShowRoom => {
+                self.members.show_room();
                 self.navigate(Tab::Members)
             }
             Message::CopyText(text) => self.perform(Action::Copy(text)),
@@ -699,8 +788,10 @@ impl App {
             Tab::Library => {
                 self.play.update(play::Msg::Back);
             }
-            Tab::Members => self.members.select(None),
-            Tab::Chat | Tab::Manage | Tab::Settings => {}
+            Tab::Members => self.members.close(),
+            Tab::Settings => self.settings.close_detail(),
+            Tab::Manage => self.admin.close_detail(),
+            Tab::Chat => {}
         }
         Task::none()
     }
@@ -755,7 +846,7 @@ impl App {
                 self.navigate(Tab::Library)
             }
             palette::Target::Member(node) => {
-                self.members.select(Some(node));
+                self.members.open(node);
                 self.navigate(Tab::Members)
             }
             palette::Target::Settings(page) => {
@@ -818,10 +909,8 @@ impl App {
                 Task::none()
             }
             Action::Navigate(tab) => self.navigate(tab),
-            Action::Mention(name) => {
-                let actions = self.chat.update(chat::Msg::Mention(name));
-                self.perform_all(actions)
-            }
+            Action::ShowGame(index) => self.run_palette(palette::Target::Game(index)),
+            Action::Mention(name) => self.mention(name),
             Action::ReportProblem(description) => self.report_problem(&description),
             Action::SaveReport { id, json, dump } => Self::save_report(id, json, dump),
             Action::SetDiagnostics(on) => {
@@ -839,6 +928,50 @@ impl App {
                 self.load_covers()
             }
         }
+    }
+
+    /// Starts a message to someone.
+    fn mention(&mut self, name: String) -> Task<Message> {
+        let action = self.chat.update(chat::Msg::Mention(name));
+        // In the chat on this page when there is one.
+        let task = if self.chat_docked() {
+            Task::none()
+        } else {
+            self.perform_all(action)
+        };
+        Task::batch([task, iced::widget::operation::focus(chat::INPUT)])
+    }
+
+    /// Someone looks at the chat this moment: the window is in use and its
+    /// page shows the chat.
+    fn chat_seen(&self) -> bool {
+        let frame = screen::shell::Frame::new(self.window);
+        self.motion.focused
+            && match self.current_tab() {
+                Tab::Chat => true,
+                Tab::Members => self.chat_docked(),
+                Tab::Library => frame.tall() && (!frame.narrow || self.play.open_game().is_some()),
+                Tab::Settings => settings::docks_chat(&self.settings, &frame),
+                Tab::Manage => self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| admin::docks_chat(&self.admin, &frame, snapshot)),
+            }
+    }
+
+    /// The page of members shows the chat beside its own content.
+    fn chat_docked(&self) -> bool {
+        self.current_tab() == Tab::Members
+            && members::docks_chat(
+                &self.members,
+                &screen::shell::Frame::new(self.window),
+                self.snapshot.as_ref(),
+            )
+    }
+
+    /// This app runs a game friends can join.
+    fn hosts_room(&self) -> bool {
+        self.running.as_ref().is_some_and(|running| running.hosting)
     }
 
     fn set_language(&mut self, lang: Lang) {
@@ -871,7 +1004,13 @@ impl App {
                 }
                 Task::none()
             }
-            Tab::Members | Tab::Library => Task::none(),
+            Tab::Members => {
+                if self.chat_docked() {
+                    self.unread_chat = 0;
+                }
+                Task::none()
+            }
+            Tab::Library => Task::none(),
         }
     }
 
@@ -1146,7 +1285,7 @@ impl App {
         }
         let mine = snapshot.me.as_ref().is_some_and(|me| me.node_id == message.from);
         snapshot.chat.push(message);
-        if !mine && self.current_tab() != Tab::Chat {
+        if !mine && !self.chat_seen() {
             self.unread_chat = self.unread_chat.saturating_add(1);
         }
     }
@@ -1174,6 +1313,7 @@ impl App {
             seconds: self.clock.seconds(),
             pending: &self.pending,
             window: self.window,
+            frame: screen::shell::Frame::new(self.window),
         }
     }
 
@@ -1196,7 +1336,7 @@ impl App {
                 let menu = palette::view(
                     state,
                     &self.ctx(),
-                    &self.play.games,
+                    &self.play,
                     self.snapshot.as_ref().map_or(&[][..], |s| s.members.as_slice()),
                     self.is_owner(),
                 );
@@ -1212,7 +1352,7 @@ impl App {
             None => base,
         };
         let base = match (self.hovering, self.route()) {
-            (true, Route::Main) => iced::widget::stack![base, drop_overlay(self.lang)].into(),
+            (true, Route::Main) => iced::widget::stack![base, play::drop_overlay(&self.ctx())].into(),
             _ => base,
         };
         if let Some(dialog) = self.dialog_view() {
@@ -1226,10 +1366,9 @@ impl App {
                 Some(Message::Problem(play::problem::Msg::Close)),
             );
         }
-        let choose = self
-            .choosing
-            .as_ref()
-            .map(|choice| play::choose::view(choice, self.lang).map(Message::Choose));
+        let choose = self.choosing.as_ref().map(|choice| {
+            play::choose::view(choice, self.play.art_of(&choice.title), self.lang).map(Message::Choose)
+        });
         modal(base, choose, Some(Message::Choose(play::choose::Msg::Close)))
     }
 
@@ -1257,18 +1396,58 @@ impl App {
 
     fn main_view<'a>(&'a self, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Message> {
         let tab = self.current_tab();
-        let page: Element<'a, Message> = match tab {
+        let page = self.page_view(ctx, snapshot);
+        let room = self.running_room();
+        let sidebar = screen::shell::sidebar(
+            ctx,
+            snapshot,
+            screen::shell::Sidebar {
+                tab,
+                is_owner: self.is_owner(),
+                unread_chat: self.unread_chat,
+                room,
+                library: &self.play,
+            },
+        );
+        // While this device hosts, the light takes the color of the game.
+        let light = fx::light_of(room.filter(|room| room.hosting).and_then(|room| room.tint));
+        let bar = room.map(|room| screen::shell::bar(ctx, room));
+        screen::shell::window(sidebar, self.banners(ctx, snapshot), page, bar, light)
+    }
+
+    /// The inside of the sheet: the current section.
+    fn page_view<'a>(&'a self, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Message> {
+        let ctx = &Ctx {
+            window: Size::new(ctx.frame.sheet(), ctx.window.height),
+            ..*ctx
+        };
+        match self.current_tab() {
             Tab::Library => play::view(
                 &self.play,
                 ctx,
                 snapshot,
                 self.play_setup(),
                 self.play_data.as_deref(),
-            )
-            .map(Message::Play),
-            Tab::Members => members::view(&self.members, ctx, snapshot).map(Message::Members),
-            Tab::Chat => chat::view(&self.chat, ctx, snapshot).map(Message::Chat),
-            Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
+                ctx.frame
+                    .tall()
+                    .then(|| chat::dock(&self.chat, ctx, snapshot, color::PANEL_LOW).map(Message::Chat)),
+            ),
+            Tab::Members => members::view(&self.members, self.members_view(snapshot)),
+            Tab::Chat => {
+                let beside = members::beside(&self.members, self.members_view(snapshot));
+                let (chosen, inspector) = beside.unzip();
+                chat::view(
+                    &self.chat,
+                    ctx,
+                    snapshot,
+                    chat::Around {
+                        library: &self.play,
+                        chosen: chosen.flatten(),
+                        inspector,
+                    },
+                )
+            }
+            Tab::Manage => admin::view(&self.admin, ctx, snapshot, &self.chat),
             Tab::Settings => settings::view(
                 &self.settings,
                 ctx,
@@ -1276,16 +1455,38 @@ impl App {
                 &self.play,
                 &self.play_settings,
                 &self.prefs,
-            )
-            .map(Message::Settings),
-        };
-        let mut banners = Vec::new();
-        if let Some(running) = &self.running
-            && running.hosting
-            && !running.players.is_empty()
-        {
-            banners.push(crate::screen::shell::hosting_players(ctx, &running.players));
+                &self.chat,
+            ),
         }
+    }
+
+    /// What the page of members draws from.
+    fn members_view<'a>(&'a self, snapshot: &'a Snapshot) -> members::View<'a> {
+        members::View {
+            ctx: self.ctx(),
+            snapshot,
+            library: &self.play,
+            chat: &self.chat,
+            room: self.running_room(),
+        }
+    }
+
+    /// The game running from this app, as the shell and the pages show it.
+    fn running_room(&self) -> Option<screen::shell::Room<'_>> {
+        let running = self.running.as_ref()?;
+        Some(screen::shell::Room {
+            title: &running.title,
+            art: self.play.art_of(&running.title),
+            tint: screen::tint_of(&self.play, &running.title),
+            hosting: running.hosting,
+            players: &running.players,
+            seats: self.play.game_titled(&running.title).map(Game::max_players),
+        })
+    }
+
+    /// The strips along the top of the sheet.
+    fn banners<'a>(&'a self, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Vec<Element<'a, Message>> {
+        let mut banners = Vec::new();
         if let Some(code) = snapshot
             .problem
             .filter(|code| self.dismissed_problem != Some(*code))
@@ -1317,22 +1518,7 @@ impl App {
         if !self.prefs.diagnostics_noticed {
             banners.push(screen::shell::diagnostics_notice(ctx));
         }
-        let header = screen::shell::header(
-            ctx,
-            snapshot,
-            screen::shell::Header {
-                tab,
-                is_owner: self.is_owner(),
-                unread_chat: self.unread_chat,
-                running: self.running.as_ref().map(|r| (r.title.as_str(), r.hosting)),
-            },
-        );
-        let frame = screen::shell::frame(header, banners, page);
-        container(column![frame])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(overlan_ui::style::container::window)
-            .into()
+        banners
     }
 
     fn dialog_view(&self) -> Option<Element<'_, Message>> {
@@ -1402,52 +1588,16 @@ fn key_event(event: Event, status: event::Status, _window: window::Id) -> Option
     wanted.then_some(Message::Key(key, modifiers))
 }
 
-/// Files dragged onto the window.
-fn file_event(event: Event, _status: event::Status, _window: window::Id) -> Option<Message> {
+/// The window got or lost the focus, or files are dragged onto it.
+fn window_event(event: Event, _status: event::Status, _window: window::Id) -> Option<Message> {
     match event {
+        Event::Window(window::Event::Focused) => Some(Message::Focused(true)),
+        Event::Window(window::Event::Unfocused) => Some(Message::Focused(false)),
         Event::Window(window::Event::FileHovered(_)) => Some(Message::FilesHovered(true)),
         Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHovered(false)),
         Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
         _ => None,
     }
-}
-
-/// What the window shows while files are dragged over it.
-fn drop_overlay<'a>(lang: Lang) -> Element<'a, Message> {
-    use overlan_ui::theme::color;
-    use overlan_ui::theme::metrics::TEXT_BASE;
-    let card = container(
-        column![
-            overlan_ui::icon::Icon::Download.view(32.0, color::ACCENT),
-            iced::widget::text(lang.t(Key::DropTitle))
-                .size(22)
-                .font(theme::font::SEMIBOLD)
-                .color(color::TEXT),
-            iced::widget::text(lang.t(Key::DropText))
-                .size(TEXT_BASE)
-                .color(color::TEXT_2)
-                .align_x(iced::Alignment::Center)
-                .width(Length::Fill),
-        ]
-        .spacing(12)
-        .max_width(420)
-        .align_x(iced::Alignment::Center),
-    )
-    .center(Length::Fill)
-    .style(|_theme| container::Style {
-        background: Some(color::with_alpha(color::BG, 0.97).into()),
-        border: iced::Border {
-            color: color::ACCENT,
-            width: 2.0,
-            radius: 14.0.into(),
-        },
-        ..container::Style::default()
-    });
-    container(card)
-        .padding(16)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
 }
 
 fn admin_command(request: AdminCommand) -> RequestKind {

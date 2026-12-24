@@ -113,6 +113,8 @@ pub(crate) enum Item {
     Quality,
     /// The quality a viewer gets from the host.
     WatchQuality,
+    /// Shared pictures enlarged by the graphics card's own AI.
+    Enhance,
     /// How the picture is scaled to the window.
     Filter,
     ShowPlayers,
@@ -432,6 +434,7 @@ fn item_control(item: Item, facts: &Facts) -> Control {
         Item::ShowPlayers => Control::Switch(settings.show_players),
         Item::ShowFps => Control::Switch(settings.show_fps),
         Item::RunAhead => Control::Switch(settings.run_ahead),
+        Item::Enhance => Control::Switch(settings.enhance),
         Item::Fullscreen => Control::Switch(facts.fullscreen),
         Item::WatchQuality if facts.quality.unavailable => Control::Value,
         Item::Quality | Item::WatchQuality | Item::Filter | Item::Nerd | Item::Wiimote(_) => Control::Choice,
@@ -464,6 +467,7 @@ fn item_text(item: Item, facts: &Facts) -> (&'static str, String) {
                 settings.watch_quality.label().to_owned()
             },
         ),
+        Item::Enhance => (t(Key::MenuEnhance), String::new()),
         Item::ShowPlayers => (t(Key::MenuShowPlayers), String::new()),
         Item::ShowFps => (t(Key::MenuShowFps), String::new()),
         Item::Nerd => (
@@ -1517,10 +1521,13 @@ pub(crate) enum Screen {
 
 /// What a session adds to the menu beyond the entries every game has.
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)] // what is there, each on its own
 pub(crate) struct Offers {
     pub(crate) screen: Screen,
     /// The host can move players between controllers.
     pub(crate) seats: bool,
+    /// This card can enhance a shared picture.
+    pub(crate) enhance: bool,
     /// The picture filter can be chosen (OpenGL draws the picture).
     pub(crate) filters: bool,
     /// Problems can be reported to the network's owner.
@@ -1537,6 +1544,7 @@ pub(crate) fn items(offers: Offers) -> Vec<Item> {
     let Offers {
         screen,
         seats,
+        enhance,
         filters,
         reporting,
         wiimotes,
@@ -1547,6 +1555,9 @@ pub(crate) fn items(offers: Offers) -> Vec<Item> {
         Screen::Sharing => items.push(Item::Quality),
         Screen::Watching => items.push(Item::WatchQuality),
         Screen::Own => {}
+    }
+    if enhance && screen == Screen::Watching {
+        items.push(Item::Enhance);
     }
     if seats {
         items.push(Item::Seats);
@@ -1788,6 +1799,19 @@ mod tests {
             Item::Quality
         );
         assert!(!items(Offers::default()).contains(&Item::WatchQuality));
+        // Only a viewer is offered the switch, and only where the card can.
+        let enhancing = |screen, enhance| {
+            items(Offers {
+                screen,
+                enhance,
+                ..Offers::default()
+            })
+            .contains(&Item::Enhance)
+        };
+        assert!(enhancing(Screen::Watching, true));
+        assert!(!enhancing(Screen::Watching, false));
+        assert!(!enhancing(Screen::Sharing, true));
+        assert!(!enhancing(Screen::Own, true));
         let wii = items(Offers {
             wiimotes: 2,
             ..Offers::default()

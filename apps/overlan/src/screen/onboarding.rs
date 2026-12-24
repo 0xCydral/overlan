@@ -1,18 +1,23 @@
 //! First-run screen: join a network with an invite code.
 
-use iced::widget::{column, container, row, space};
-use iced::{Alignment, Element, Length};
+use iced::widget::{TextInput, column, container, row, space};
+use iced::{Alignment, Element, Length, Padding};
 use overlan_ipc::{FailureCode, RequestKind};
-use overlan_ui::theme::metrics::{SPACE_LG, SPACE_SM, SPACE_XS};
-use overlan_ui::theme::{color, font};
+use overlan_ui::style::input as input_style;
+use overlan_ui::theme::color;
+use overlan_ui::theme::metrics::{
+    Metrics, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XM, SPACE_XS, TEXT_DISPLAY,
+};
 use overlan_ui::widget::button::{Size, Variant, button};
 use overlan_ui::widget::input::field;
 use overlan_ui::widget::notice::{Kind, notice};
+use overlan_ui::widget::plane::{Material, plane};
+use overlan_ui::widget::say;
 use overlan_ui::widget::segmented::segmented;
-use overlan_ui::widget::text::{body, caption, muted, secondary};
 use overlan_ui::widget::toggle::toggle;
 
-use super::{Ctx, centered_or_scroll};
+use super::Ctx;
+use super::shell::{SOLO_WIDTH, solo, wrapped};
 use crate::action::{Action, Purpose};
 use crate::i18n::{Key, Lang};
 use crate::validate;
@@ -94,55 +99,57 @@ impl State {
 /// The join form. `joining` is true while the service works on the request.
 pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, joining: bool) -> Element<'a, Msg> {
     let lang = ctx.lang;
+    let m = &ctx.frame.m;
+    let short = ctx.frame.short();
     let can_edit = !joining;
 
-    let code_error = (!state.code.trim().is_empty())
-        .then(|| validate::invite_code(&state.code).err())
-        .flatten();
-    let name_error =
-        (!state.code.trim().is_empty() && state.name.trim().is_empty()).then_some(Key::ErrNameEmpty);
+    let typed = !state.code.trim().is_empty();
+    let code_error = typed.then(|| validate::invite_code(&state.code).err()).flatten();
+    let name_error = (typed && state.name.trim().is_empty()).then_some(Key::ErrNameEmpty);
 
+    // 38 px high, 34 in a short window.
+    let padding = [if short { 8.0 } else { 10.0 }, SPACE_MD];
     let code = field(lang.t(Key::OnboardCodePlaceholder), &state.code)
         .on_input_maybe(can_edit.then_some(Msg::Code))
         .on_submit_maybe(can_edit.then_some(Msg::Submit))
-        .font(font::MONO);
+        .size(m.body)
+        .padding(padding);
     let name = field(lang.t(Key::OnboardNamePlaceholder), &state.name)
         .on_input_maybe(can_edit.then_some(Msg::Name))
-        .on_submit_maybe(can_edit.then_some(Msg::Submit));
+        .on_submit_maybe(can_edit.then_some(Msg::Submit))
+        .size(m.body)
+        .padding(padding);
 
-    let owner = row![
-        toggle(state.as_owner, Msg::Owner),
-        body(lang.t(Key::OnboardOwnerToggle)).size(overlan_ui::theme::metrics::TEXT_SMALL),
+    let owner = column![wrapped(say::plain(m, lang.t(Key::OnboardOwnerToggle)))].push(
+        state
+            .as_owner
+            .then(|| wrapped(say::small(m, lang.t(Key::OnboardOwnerHint)))),
+    );
+    let title = column![
+        say::title(m, lang.t(Key::OnboardTitle)).size(TEXT_DISPLAY),
+        wrapped(say::quiet(m, lang.t(Key::OnboardLead))),
     ]
-    .spacing(SPACE_SM)
-    .align_y(Alignment::Center);
-
-    let mut owner_block = column![owner].spacing(SPACE_XS);
-    if state.as_owner {
-        owner_block = owner_block.push(caption(lang.t(Key::OnboardOwnerHint)));
-    }
+    .spacing(if short { 2.0 } else { SPACE_SM });
 
     let mut form = column![
-        column![
-            body(lang.t(Key::OnboardTitle)).size(20).font(font::SEMIBOLD),
-            secondary(lang.t(Key::OnboardLead)),
-        ]
-        .spacing(SPACE_SM),
+        title,
         labelled(
+            m,
             lang.t(Key::OnboardCodeLabel),
-            code.into(),
+            code,
             lang.t(Key::OnboardCodeHint),
             code_error.map(|key| lang.t(key)),
         ),
         labelled(
+            m,
             lang.t(Key::OnboardNameLabel),
-            name.into(),
+            name,
             lang.t(Key::OnboardNameHint),
             name_error.map(|key| lang.t(key)),
         ),
-        owner_block,
+        row![toggle(state.as_owner, Msg::Owner), owner].spacing(SPACE_MD),
     ]
-    .spacing(SPACE_LG);
+    .spacing(if short { 13.0 } else { SPACE_XM });
 
     if let Some(code) = state.failure {
         form = form.push(notice(
@@ -152,56 +159,84 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, joining: bool) -> Elemen
         ));
     }
 
-    let join_label = if joining {
-        Key::OnboardJoining
+    let (join_label, variant) = if joining {
+        (Key::OnboardJoining, Variant::Secondary)
     } else {
-        Key::OnboardJoin
+        (Key::OnboardJoin, Variant::Primary)
     };
     let submit = button(lang.t(join_label))
-        .variant(Variant::Primary)
+        .variant(variant)
         .size(Size::Block)
+        .metrics(m)
         .loading_maybe(joining.then_some(ctx.seconds))
         .on_press_maybe((state.request().is_some() && can_edit).then_some(Msg::Submit));
     form = form.push(submit);
 
+    let (logo, inside, outside, gap) = if short {
+        (
+            32.0,
+            Padding::from([18.0, SPACE_XL]).bottom(SPACE_XM),
+            Padding::from([SPACE_SM, SPACE_LG]).bottom(SPACE_MD),
+            SPACE_MD,
+        )
+    } else {
+        (
+            44.0,
+            Padding::new(28.0),
+            Padding::from([SPACE_XM, SPACE_LG]),
+            SPACE_XM,
+        )
+    };
+    let panel = plane(
+        Material::Panel,
+        container(form).padding(inside).width(Length::Fill),
+    );
+    let page = column![
+        overlan_ui::brand::logo(logo),
+        panel,
+        container(languages(ctx)).padding([0.0, SPACE_XS]),
+    ]
+    .spacing(gap)
+    .align_x(Alignment::Center);
+    solo(ctx, SOLO_WIDTH, container(page).padding(outside))
+}
+
+/// The choice of language, under the form.
+fn languages<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
     let language = segmented(
         Lang::ALL.map(|lang| (lang.native_name(), lang)),
         &lang,
         Msg::Language,
     );
-    let footer = row![muted(lang.t(Key::LanguageLabel)), space::horizontal(), language]
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-
-    let mark = overlan_ui::brand::logo(32.0);
-    centered_or_scroll(
-        ctx,
-        column![
-            mark,
-            container(form)
-                .padding(28)
-                .width(Length::Fill)
-                .style(overlan_ui::style::container::main_panel),
-            container(footer).padding([0.0, 4.0]),
-        ]
-        .spacing(SPACE_LG)
-        .align_x(Alignment::Center),
-    )
+    row![
+        say::quiet(m, lang.t(Key::LanguageLabel)),
+        space::horizontal(),
+        language
+    ]
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// A labelled field with its help text, replaced by `error` when there is one.
-fn labelled<'a>(label: &str, input: Element<'a, Msg>, info: &str, error: Option<&str>) -> Element<'a, Msg> {
-    let hint = match error {
-        Some(text) => caption(text.to_owned()).color(color::DANGER_TEXT),
-        None => caption(info.to_owned()),
+fn labelled<'a>(
+    m: &Metrics,
+    label: &'static str,
+    input: TextInput<'a, Msg>,
+    info: &'static str,
+    error: Option<&'static str>,
+) -> Element<'a, Msg> {
+    let (input, hint) = match error {
+        Some(error) => (
+            input.style(input_style::invalid),
+            say::small(m, error).color(color::DANGER_TEXT),
+        ),
+        None => (input, say::small(m, info)),
     };
-    column![
-        body(label.to_owned()).font(font::SEMIBOLD).size(12.5),
-        input,
-        hint
-    ]
-    .spacing(SPACE_XS + 1.0)
-    .into()
+    column![say::strong(m, label), input, wrapped(hint)]
+        .spacing(6)
+        .into()
 }
 
 #[cfg(test)]

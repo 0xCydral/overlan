@@ -28,9 +28,10 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
-use windows::core::Interface;
+use windows::core::{GUID, Interface};
 
-use super::surface::{Image, Pool, Surface};
+use super::enhance::{self, Target};
+use super::surface::{Image, Pool, Surface, interop_works};
 use crate::libretro::host::Frame;
 
 /// How long the graphics card may take over a picture before it counts as hung.
@@ -42,6 +43,23 @@ const GPU_WAIT: Duration = Duration::from_millis(500);
 const YUV_LIMITED_BT601: u32 = 1 << 4;
 const RGB_FULL: u32 = 0;
 
+/// NVIDIA's PCI vendor number.
+const NVIDIA: u32 = 0x10de;
+/// The driver's own stream settings, and the one that turns RTX Video Super
+/// Resolution on (as in Chromium's `swap_chain_presenter.cc`).
+static NVIDIA_STREAM: GUID = GUID::from_u128(0xd43ce1b3_1f4b_48ac_baee_c3c25375e6f7);
+#[repr(C)]
+struct NvidiaStream {
+    version: u32,
+    method: u32,
+    enable: u32,
+}
+static SUPER_RESOLUTION: NvidiaStream = NvidiaStream {
+    version: 1,
+    method: 2,
+    enable: 1,
+};
+
 /// A graphics card, and what turns its decoded pictures into textures the
 /// window shows.
 pub(super) struct Gpu {
@@ -50,6 +68,13 @@ pub(super) struct Gpu {
     pub(super) video_context: ID3D11VideoContext,
     pub(super) video_device: ID3D11VideoDevice,
     pub(super) name: String,
+    /// The pictures go to the window, which may want them enlarged.
+    enhance: bool,
+    nvidia: bool,
+    /// The card enlarges pictures with RTX Video Super Resolution (until it
+    /// refuses).
+    rtx: bool,
+    target: Target,
     converter: Option<Converter>,
     pool: Option<Arc<Pool>>,
     staging: Option<(ID3D11Texture2D, (u32, u32))>,
@@ -65,18 +90,24 @@ pub(super) struct Crop {
     pub(super) height: u32,
 }
 
-/// The video processor that turns NV12 into BGRA for one crop.
+/// The video processor that turns NV12 into BGRA for one crop and one size.
 struct Converter {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     crop: Crop,
+    size: (u32, u32),
+    /// Where NVIDIA's cards draw first. Its OpenGL driver never sees what the
+    /// video processor writes into a shared texture (it goes on showing what
+    /// was there when the texture was registered: two old pictures in turn),
+    /// but it does see a copy.
+    detour: Option<Image>,
 }
 
 impl Gpu {
     /// The default graphics card, or `adapter`.
     pub(super) fn new(adapter: Option<&IDXGIAdapter>) -> Result<Self> {
         let (device, context) = create_device(adapter)?;
-        let name = adapter_name(&device);
+        let (name, vendor) = adapter_name(&device);
         let video_device: ID3D11VideoDevice = device
             .cast()
             .context("this graphics card has no video decoding")?;
@@ -88,12 +119,30 @@ impl Gpu {
             context,
             video_context,
             video_device,
+            enhance: false,
+            nvidia: vendor == NVIDIA,
+            rtx: vendor == NVIDIA && name.contains("RTX"),
+            target: Target::default(),
             name,
             converter: None,
             pool: None,
             staging: None,
             query: None,
         })
+    }
+
+    /// Whether the card has RTX Video Super Resolution.
+    pub(super) fn rtx(&self) -> bool {
+        self.rtx
+    }
+
+    /// The pictures are for the window from now on, not for comparing: the
+    /// card may enlarge them.
+    pub(super) fn enhance(&mut self) {
+        self.enhance = true;
+        if self.rtx {
+            enhance::set_available(true);
+        }
     }
 
     /// Converts a decoded NV12 picture, in `slice` of `source`, into a BGRA
@@ -108,23 +157,53 @@ impl Gpu {
         if width == 0 || height == 0 {
             bail!("the decoder gave a picture of no size");
         }
+        // Only a window that shows textures directly gets large ones: reading
+        // those back would take longer than enlarging them.
+        let larger = if self.enhance && self.rtx && interop_works() == Some(true) {
+            self.target.size((width, height), Instant::now())
+        } else {
+            None
+        };
+        self.convert_to(source, slice, crop, larger)
+    }
+
+    /// As [`Self::convert`], enlarged to `larger` by the card's own AI.
+    fn convert_to(
+        &mut self,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        crop: Crop,
+        larger: Option<(u32, u32)>,
+    ) -> Result<Option<Surface>> {
+        let Crop { width, height, .. } = crop;
+        let size = larger.unwrap_or((width, height));
         // SAFETY: plain COM calls on the decoder's texture and ours.
         unsafe {
-            if self.converter.as_ref().is_none_or(|c| c.crop != crop) {
-                self.converter = Some(self.make_converter(crop)?);
-                self.pool = Some(Pool::new(self.device.clone(), (width, height)));
+            if (self.converter.as_ref()).is_none_or(|c| c.crop != crop || c.size != size) {
+                let converter = match self.make_converter(crop, size, larger.is_some()) {
+                    Err(error) if larger.is_some() => {
+                        tracing::info!("pictures are not enlarged by the card: {error:#}");
+                        self.rtx = false;
+                        enhance::set_available(false);
+                        return self.convert_to(source, slice, crop, None);
+                    }
+                    other => other?,
+                };
+                if larger.is_some() {
+                    tracing::info!(
+                        from = ?(width, height),
+                        to = ?size,
+                        "pictures are enlarged with RTX Video Super Resolution"
+                    );
+                }
+                self.converter = Some(converter);
+                self.pool = Some(Pool::new(self.device.clone(), size, (width, height)));
             }
             let (Some(converter), Some(pool)) = (&self.converter, &self.pool) else {
                 bail!("no converter");
             };
-            let Some(surface) = pool.take(|| {
-                make_image(
-                    &self.device,
-                    &self.video_device,
-                    &converter.enumerator,
-                    (width, height),
-                )
-            })?
+            let Some(surface) =
+                pool.take(|| make_image(&self.device, &self.video_device, &converter.enumerator, size))?
             else {
                 tracing::debug!("no free texture: a picture is not shown");
                 return Ok(None);
@@ -153,19 +232,24 @@ impl Gpu {
             };
             let blt = self.video_context.VideoProcessorBlt(
                 &converter.processor,
-                &surface.image_of().view,
+                &converter.detour.as_ref().unwrap_or(surface.image_of()).view,
                 0,
                 std::slice::from_ref(&stream),
             );
             drop(ManuallyDrop::into_inner(stream.pInputSurface));
             blt.context("cannot convert the picture")?;
+            if let Some(detour) = &converter.detour {
+                self.context.CopyResource(surface.texture(), &detour.texture);
+            }
             // Hand the commands to the card now: the window waits for them.
             self.context.Flush();
             Ok(Some(surface))
         }
     }
 
-    fn make_converter(&self, crop: Crop) -> Result<Converter> {
+    /// The converter of `crop` to pictures of `size`; `enhance` for the
+    /// card's own way of enlarging.
+    fn make_converter(&self, crop: Crop, size: (u32, u32), enhance: bool) -> Result<Converter> {
         let Crop {
             left,
             top,
@@ -184,8 +268,8 @@ impl Gpu {
                 Numerator: 60,
                 Denominator: 1,
             },
-            OutputWidth: width,
-            OutputHeight: height,
+            OutputWidth: size.0,
+            OutputHeight: size.1,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
         let picture = RECT {
@@ -197,8 +281,8 @@ impl Gpu {
         let rect = RECT {
             left: 0,
             top: 0,
-            right: i32::try_from(width)?,
-            bottom: i32::try_from(height)?,
+            right: i32::try_from(size.0)?,
+            bottom: i32::try_from(size.1)?,
         };
         // SAFETY: plain COM calls.
         unsafe {
@@ -225,10 +309,29 @@ impl Gpu {
             ctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&raw const rect));
             ctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&raw const rect));
             ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            if enhance {
+                let answer = ctx.VideoProcessorSetStreamExtension(
+                    &processor,
+                    0,
+                    &raw const NVIDIA_STREAM,
+                    u32::try_from(size_of::<NvidiaStream>())?,
+                    (&raw const SUPER_RESOLUTION).cast(),
+                );
+                windows::core::HRESULT(answer)
+                    .ok()
+                    .context("no RTX Video Super Resolution")?;
+            }
+            let detour = if self.nvidia {
+                Some(make_image(&self.device, &self.video_device, &enumerator, size)?)
+            } else {
+                None
+            };
             Ok(Converter {
                 enumerator,
                 processor,
                 crop,
+                size,
+                detour,
             })
         }
     }
@@ -401,7 +504,8 @@ fn create_device(adapter: Option<&IDXGIAdapter>) -> Result<(ID3D11Device, ID3D11
     }
 }
 
-fn adapter_name(device: &ID3D11Device) -> String {
+/// The card's name and its maker's PCI number.
+fn adapter_name(device: &ID3D11Device) -> (String, u32) {
     // SAFETY: plain COM calls.
     unsafe {
         let name = device
@@ -414,8 +518,73 @@ fn adapter_name(device: &ID3D11Device) -> String {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(desc.Description.len());
-                String::from_utf16_lossy(&desc.Description[..end])
+                (String::from_utf16_lossy(&desc.Description[..end]), desc.VendorId)
             });
-        name.unwrap_or_else(|_| "unknown graphics card".to_owned())
+        name.unwrap_or_else(|_| ("unknown graphics card".to_owned(), 0))
+    }
+}
+
+/// Plain grey pictures through the real converter, for the window's tests.
+#[cfg(test)]
+pub(crate) struct Greys {
+    gpu: Gpu,
+    source: ID3D11Texture2D,
+}
+
+#[cfg(test)]
+impl Greys {
+    pub(crate) const SIZE: (u32, u32) = (1280, 720);
+
+    pub(crate) fn new() -> Result<Self> {
+        let gpu = Gpu::new(None)?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: Self::SIZE.0,
+            Height: Self::SIZE.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_DECODER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut source = None;
+        // SAFETY: plain COM call.
+        unsafe {
+            gpu.device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut source))?;
+        }
+        Ok(Self {
+            gpu,
+            source: source.context("no texture")?,
+        })
+    }
+
+    pub(crate) fn rtx(&self) -> bool {
+        self.gpu.rtx
+    }
+
+    /// A picture of `luma` (16 to 235), enlarged to `larger` by the card.
+    pub(crate) fn picture(&mut self, luma: u8, larger: Option<(u32, u32)>) -> Result<Surface> {
+        let (width, height) = Self::SIZE;
+        let pixels = (width * height) as usize;
+        let mut nv12 = vec![luma; pixels];
+        nv12.resize(pixels * 3 / 2, 128);
+        // SAFETY: the memory holds a whole NV12 picture with rows of `width`.
+        unsafe {
+            self.gpu
+                .context
+                .UpdateSubresource(&self.source, 0, None, nv12.as_ptr().cast(), width, 0);
+        }
+        let crop = Crop {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        };
+        self.gpu
+            .convert_to(&self.source, 0, crop, larger)?
+            .context("no free texture")
     }
 }

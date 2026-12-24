@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -87,6 +87,9 @@ const INITIAL_SCALE: f64 = 3.0;
 /// The first window fits common screens (logical pixels).
 const MAX_INITIAL_WIDTH: f64 = 1280.0;
 const MAX_INITIAL_HEIGHT: f64 = 900.0;
+/// A viewer's first window takes this much of the screen: the size of the
+/// host's pictures is not known yet, and a shared game is worth a big one.
+const VIEWER_SCREEN_SHARE: f64 = 0.8;
 /// How long a passing status message stays on screen.
 const STATUS_FRESH: Duration = Duration::from_secs(6);
 /// Steps of the volume in the menu.
@@ -196,6 +199,8 @@ pub(crate) struct App {
     settings: Settings,
     settings_path: Option<PathBuf>,
     overlay: Overlay,
+    /// A viewer's window still has to take the shape of the host's pictures.
+    fit_window: bool,
     menu: Option<Menu>,
     pad_menu: PadMenu,
     /// Drops before the window: an OpenGL context needs its window.
@@ -417,6 +422,7 @@ impl App {
             settings: window.settings,
             settings_path: window.settings_path,
             overlay: Overlay::new(),
+            fit_window: false,
             menu: None,
             pad_menu: PadMenu::default(),
             screen: None,
@@ -541,13 +547,20 @@ impl App {
         // Never smaller than the overlay's panels need (the smallest size its
         // snapshots draw).
         let min = LogicalSize::new(width.max(480.0), height.max(432.0));
+        let mut first = LogicalSize::new((width * scale).max(min.width), (height * scale).max(min.height));
+        if self.core.is_none() && self.session.share_viewer().is_some() {
+            let screen = event_loop
+                .primary_monitor()
+                .or_else(|| event_loop.available_monitors().next())
+                .map(|monitor| monitor.size().to_logical::<f64>(monitor.scale_factor()));
+            let (width, height) = viewer_window(screen.map(|size| (size.width, size.height)));
+            first = LogicalSize::new(width.max(min.width), height.max(min.height));
+            self.fit_window = true;
+        }
         let attributes = OsWindow::default_attributes()
             .with_title(title(&self.game, &self.session.status()))
             .with_visible(!self.hidden)
-            .with_inner_size(LogicalSize::new(
-                (width * scale).max(min.width),
-                (height * scale).max(min.height),
-            ))
+            .with_inner_size(first)
             .with_min_inner_size(min)
             .with_window_icon(Icon::from_rgba(ICON.to_vec(), 64, 64).ok());
         if let Some(request) = hw::request() {
@@ -577,7 +590,10 @@ impl App {
                 GlPresenter::open_plain(event_loop, attributes.clone(), max)
             };
             match plain {
-                Ok((window, presenter)) => {
+                Ok((window, mut presenter)) => {
+                    if self.core.is_none() {
+                        presenter.set_viewer();
+                    }
                     self.screen = Some(Screen::Gl(Box::new(presenter)));
                     self.window = Some(window);
                 }
@@ -997,6 +1013,7 @@ impl App {
         overlay::items(overlay::Offers {
             screen,
             seats: !self.session.seat_rows().is_empty(),
+            enhance: matches!(&self.screen, Some(Screen::Gl(presenter)) if presenter.enhances()),
             filters: self.filters_available(),
             reporting: self.diag.is_some(),
             wiimotes: self.wiimote_count(),
@@ -1209,6 +1226,10 @@ impl App {
                 } else {
                     self.choose_preference(self.settings.watch_quality.step(forward));
                 }
+            }
+            Item::Enhance => {
+                self.settings.enhance = !self.settings.enhance;
+                self.settings_changed();
             }
             Item::ShowPlayers => {
                 self.settings.show_players = !self.settings.show_players;
@@ -1470,6 +1491,20 @@ impl App {
         self.console.as_deref() == Some("wii") && self.core.is_some()
     }
 
+    /// Takes the empty sides off a viewer's window, once, when the host's
+    /// first picture says what shape it is. It never grows.
+    fn fit_window_to(&self, aspect: f32) {
+        let Some(window) = &self.window else { return };
+        if window.fullscreen().is_some() || window.is_maximized() {
+            return;
+        }
+        let size = window.inner_size();
+        if let Some(width) = fitted_width((size.width, size.height), aspect) {
+            // The answer is the size it got, or none yet: `Resized` follows.
+            let _ = window.request_inner_size(PhysicalSize::new(width, size.height));
+        }
+    }
+
     /// Picks up what the core produced during a frame and plays its sound;
     /// returns that sound, which a shared game also sends to its viewers.
     fn after_frame(&mut self) -> Vec<i16> {
@@ -1488,6 +1523,9 @@ impl App {
             self.audio.set_input_rate(info.timing.sample_rate);
         }
         if let Some(geometry) = geometry {
+            if std::mem::take(&mut self.fit_window) {
+                self.fit_window_to(geometry.aspect_ratio);
+            }
             self.av.geometry = geometry;
             if let Some(core) = &mut self.core {
                 core.av.geometry = geometry;
@@ -1556,6 +1594,7 @@ impl App {
         } else {
             self.console.as_deref().unwrap_or_default()
         });
+        let enhance = self.settings.enhance && enhance_on();
         let mut fresh = false;
         let result = host::with(|h| {
             fresh = h.frame_ready;
@@ -1564,6 +1603,7 @@ impl App {
             match screen {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
                 Screen::Gl(presenter) => {
+                    presenter.set_enhance(enhance);
                     presenter.set_filter(filter);
                     presenter.present(window, &h.frame, h.serial, h.surface.as_ref(), aspect, layer)
                 }
@@ -1733,6 +1773,27 @@ fn is_slow(fps: f64, target: f64) -> bool {
     fps < target * 0.75
 }
 
+/// The first window (logical pixels) of a viewer on a screen of this size:
+/// 16:9, which most shared consoles are.
+fn viewer_window(screen: Option<(f64, f64)>) -> (f64, f64) {
+    let Some((width, height)) = screen.filter(|(w, h)| *w > 0.0 && *h > 0.0) else {
+        return (1280.0, 720.0);
+    };
+    let height = (height * VIEWER_SCREEN_SHARE).min(width * VIEWER_SCREEN_SHARE * 9.0 / 16.0);
+    (height * 16.0 / 9.0, height)
+}
+
+/// The width without empty sides for a window of this `size`, when that is
+/// clearly narrower.
+fn fitted_width(size: (u32, u32), aspect: f32) -> Option<u32> {
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a window's width
+    let width = (f64::from(size.1) * f64::from(aspect)).round() as u32;
+    (f64::from(width) < f64::from(size.0) * 0.98).then_some(width)
+}
+
 fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
     if geometry.aspect_ratio > 0.0 {
         geometry.aspect_ratio
@@ -1747,6 +1808,12 @@ fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
 /// run the software presenter.
 fn no_gl() -> bool {
     std::env::var_os("OVERLAN_PLAY_TEST_NO_GL").is_some_and(|v| v == "1")
+}
+
+/// Knob `OVERLAN_PLAY_ENHANCE=off`: a friend's game is shown as it arrives.
+fn enhance_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OVERLAN_PLAY_ENHANCE").is_none_or(|v| v != "off"))
 }
 
 /// Test knob `OVERLAN_PLAY_RATE_WATCH=off`: pace by what the core reports.
@@ -1851,6 +1918,24 @@ fn title(game: &str, status: &Status) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_viewers_window_is_large_and_loses_only_empty_sides() {
+        assert_eq!(viewer_window(Some((2560.0, 1440.0))), (2048.0, 1152.0));
+        // Never wider or taller than its share of an odd screen.
+        let (width, height) = viewer_window(Some((1080.0, 1920.0)));
+        assert!((width - 864.0).abs() < 0.01 && (height - 486.0).abs() < 0.01);
+        assert_eq!(viewer_window(None), (1280.0, 720.0));
+        assert_eq!(viewer_window(Some((0.0, 0.0))), (1280.0, 720.0));
+
+        // A 4:3 game takes its sides off, a 16:9 one stays as it is, and a
+        // wider one does not make the window grow.
+        assert_eq!(fitted_width((2048, 1152), 4.0 / 3.0), Some(1536));
+        assert_eq!(fitted_width((2048, 1152), 16.0 / 9.0), None);
+        assert_eq!(fitted_width((2048, 1152), 1920.0 / 1022.0), None);
+        assert_eq!(fitted_width((2048, 1152), 0.0), None);
+        assert_eq!(fitted_width((2048, 1152), f32::NAN), None);
+    }
 
     #[test]
     fn a_core_that_mixes_a_frames_sound_per_double_rate_run_is_caught() {

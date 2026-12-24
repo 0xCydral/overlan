@@ -43,6 +43,10 @@ xts-mode = "0.5"
 # Reads compressed disc images (`.cso`, `.gcz`) to tell consoles apart.
 flate2 = "1"
 
+[target.'cfg(windows)'.dependencies]
+# Asks Windows whether it shows animations.
+windows = { workspace = true, features = ["UI_ViewManagement"] }
+
 [target.'cfg(not(windows))'.dependencies]
 # The Linux build of the Switch emulator comes as a .tar.gz.
 tar = "0.4"
@@ -50,6 +54,8 @@ tar = "0.4"
 [dev-dependencies]
 # The snapshot tests lay out and draw the views without a window.
 iced_runtime = "0.14"
+# Times what the effects cost on a GPU.
+iced_wgpu.workspace = true
 # Builds the .7z files the archive tests unpack.
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress", "util"] }
 

@@ -1,6 +1,6 @@
 //! Icon set.
 //!
-//! Icons are small inline SVG documents (24x24 viewBox, 1.5 stroke, round
+//! Icons are small inline SVG documents (24x24 viewBox, 1.75 stroke, round
 //! caps and joins, Lucide geometry) embedded in the binary as strings. They
 //! are turned into widgets with [`svg::Handle::from_memory`] and recolored at
 //! draw time through the SVG widget's color filter, so a single black-stroked
@@ -30,7 +30,7 @@ macro_rules! stroke_svg {
     ($shapes:expr) => {
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" "#,
-            r##"stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"##,
+            r##"stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">"##,
             $shapes,
             "</svg>"
         )
@@ -94,7 +94,7 @@ pub enum Icon {
     Gamepad,
     /// Folder.
     Folder,
-    /// Four squares: a library of games.
+    /// Books on a shelf: a library of games.
     Library,
     /// Magnifying glass.
     Search,
@@ -148,19 +148,31 @@ pub enum Icon {
     Dot,
     /// Three linked computers.
     Network,
-    /// Two wide rows.
+    /// A frame split in rows.
     Rows,
-    /// A grid of cards.
+    /// Four tiles.
     Cards,
     /// A cross in a circle.
     XCircle,
     /// A stethoscope: diagnostics.
     Stethoscope,
+    /// The at sign: mention someone.
+    AtSign,
+    /// A megaphone: announce something.
+    Megaphone,
+    /// A window with a panel at its right.
+    PanelRight,
+    /// Two plugs joined by a cable.
+    Cable,
+    /// A crown: the owner of the network.
+    Crown,
+    /// Radio waves: a router.
+    Wifi,
 }
 
 impl Icon {
     /// Every icon, in declaration order. Handy for galleries and tests.
-    pub const ALL: [Self; 58] = [
+    pub const ALL: [Self; 64] = [
         Self::Power,
         Self::Chat,
         Self::Help,
@@ -219,6 +231,12 @@ impl Icon {
         Self::Cards,
         Self::XCircle,
         Self::Stethoscope,
+        Self::AtSign,
+        Self::Megaphone,
+        Self::PanelRight,
+        Self::Cable,
+        Self::Crown,
+        Self::Wifi,
     ];
 
     /// A short human-readable name.
@@ -283,6 +301,12 @@ impl Icon {
             Self::Cards => "cards",
             Self::XCircle => "x-circle",
             Self::Stethoscope => "stethoscope",
+            Self::AtSign => "at-sign",
+            Self::Megaphone => "megaphone",
+            Self::PanelRight => "panel-right",
+            Self::Cable => "cable",
+            Self::Crown => "crown",
+            Self::Wifi => "wifi",
         }
     }
 
@@ -293,7 +317,9 @@ impl Icon {
     pub const fn source(self) -> &'static str {
         match self {
             Self::Power => stroke_svg!(r#"<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>"#),
-            Self::Chat => stroke_svg!(r#"<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>"#),
+            Self::Chat => {
+                stroke_svg!(r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#)
+            }
             Self::Help => stroke_svg!(
                 r#"<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#
             ),
@@ -356,7 +382,7 @@ impl Icon {
                 r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#
             ),
             Self::Library => stroke_svg!(
-                r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>"#
+                r#"<path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/>"#
             ),
             Self::Search => stroke_svg!(r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#),
             Self::Filter => stroke_svg!(r#"<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>"#),
@@ -427,14 +453,32 @@ impl Icon {
                 r#"<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>"#
             ),
             Self::Rows => stroke_svg!(
-                r#"<rect width="18" height="7" x="3" y="3" rx="1"/><rect width="18" height="7" x="3" y="14" rx="1"/>"#
+                r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M21 9H3"/><path d="M21 15H3"/>"#
             ),
             Self::Cards => stroke_svg!(
-                r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/><path d="M12 3v18"/>"#
+                r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>"#
             ),
             Self::XCircle => {
                 stroke_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>"#)
             }
+            Self::AtSign => stroke_svg!(
+                r#"<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>"#
+            ),
+            Self::Megaphone => stroke_svg!(
+                r#"<path d="M11 6a13 13 0 0 0 8.4-2.8A1 1 0 0 1 21 4v12a1 1 0 0 1-1.6.8A13 13 0 0 0 11 14H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/><path d="M6 14a12 12 0 0 0 2.4 7.2 2 2 0 0 0 3.2-2.4A8 8 0 0 1 10 14"/><path d="M8 6v8"/>"#
+            ),
+            Self::PanelRight => {
+                stroke_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#)
+            }
+            Self::Crown => stroke_svg!(
+                r#"<path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z"/> <path d="M5 21h14"/>"#
+            ),
+            Self::Wifi => stroke_svg!(
+                r#"<path d="M12 20h.01"/> <path d="M2 8.82a15 15 0 0 1 20 0"/> <path d="M5 12.859a10 10 0 0 1 14 0"/> <path d="M8.5 16.429a5 5 0 0 1 7 0"/>"#
+            ),
+            Self::Cable => stroke_svg!(
+                r#"<path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/>"#
+            ),
             Self::Stethoscope => stroke_svg!(
                 r#"<path d="M11 2v2"/><path d="M5 2v2"/><path d="M5 3H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1"/><path d="M8 15a6 6 0 0 0 12 0v-3"/><circle cx="20" cy="10" r="2"/>"#
             ),
@@ -452,6 +496,12 @@ impl Icon {
     #[must_use]
     pub fn view(self, size: f32, color: Color) -> Svg<'static> {
         svg(self.handle(), size, color)
+    }
+
+    /// Like [`view`](Self::view), as an element that fits any container.
+    #[must_use]
+    pub fn glyph<'a, Message: 'a>(self, size: f32, color: Color) -> iced::Element<'a, Message> {
+        self.view(size, color).into()
     }
 }
 
@@ -478,7 +528,7 @@ mod tests {
             assert!(source.starts_with("<svg "), "{}", icon.name());
             assert!(source.ends_with("</svg>"), "{}", icon.name());
             assert!(source.contains(r#"viewBox="0 0 24 24""#), "{}", icon.name());
-            assert!(source.contains(r#"stroke-width="1.5""#), "{}", icon.name());
+            assert!(source.contains(r#"stroke-width="1.75""#), "{}", icon.name());
         }
     }
 

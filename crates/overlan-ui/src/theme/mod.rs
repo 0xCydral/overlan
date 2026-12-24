@@ -29,7 +29,7 @@ pub const fn palette() -> Palette {
     Palette {
         background: color::BG,
         text: color::TEXT,
-        primary: color::ACCENT,
+        primary: color::ACCENT_TEXT,
         success: color::SUCCESS,
         warning: color::WARN,
         danger: color::DANGER,
@@ -50,8 +50,8 @@ fn extended(palette: Palette) -> Extended {
         stronger: pair(color::BORDER_STRONGER),
         strongest: pair(color::MUTED),
     };
-    extended.primary.base = Pair::new(color::ACCENT, color::ON_SOLID);
-    extended.primary.strong = Pair::new(color::ACCENT_HOVER, color::ON_SOLID);
+    extended.primary.base = Pair::new(color::ACCENT_TEXT, color::ON_SOLID);
+    extended.primary.strong = Pair::new(color::ACCENT_TEXT_HOVER, color::ON_SOLID);
     extended.danger.base = Pair::new(color::DANGER, color::ON_SOLID);
     extended
 }
@@ -65,11 +65,11 @@ mod tests {
         let theme = overlan();
         let palette = theme.palette();
         assert_eq!(palette.background, color::BG);
-        assert_eq!(palette.primary, color::ACCENT);
+        assert_eq!(palette.primary, color::ACCENT_TEXT);
 
         let extended = theme.extended_palette();
         assert_eq!(extended.background.base.color, color::BG);
         assert_eq!(extended.background.weaker.color, color::RAISED);
-        assert_eq!(extended.primary.strong.color, color::ACCENT_HOVER);
+        assert_eq!(extended.primary.strong.color, color::ACCENT_TEXT_HOVER);
     }
 }

@@ -32,6 +32,8 @@ pub(crate) struct Prefs {
     pub(crate) diagnostics: bool,
     /// The one-time notice about diagnostics was seen.
     pub(crate) diagnostics_noticed: bool,
+    /// Draw the subtle light effects.
+    pub(crate) effects: bool,
 }
 
 impl Default for Prefs {
@@ -43,6 +45,7 @@ impl Default for Prefs {
             covers: true,
             diagnostics: true,
             diagnostics_noticed: false,
+            effects: true,
         }
     }
 }
@@ -111,6 +114,7 @@ mod tests {
             covers: false,
             diagnostics: false,
             diagnostics_noticed: true,
+            effects: false,
         };
         prefs.save_to(&path).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(Prefs::load_from(&path), prefs);

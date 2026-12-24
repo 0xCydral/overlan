@@ -32,11 +32,12 @@ use iced::{Alignment, Element, Length};
 use crate::style::container as shapes;
 use crate::theme::color;
 use crate::theme::font;
-use crate::theme::metrics::TEXT_SMALL;
+use crate::theme::metrics::{SPACE_LG, SPACE_XM, TEXT_BASE, TEXT_LARGE};
 use crate::widget::button::{Variant, button};
+use crate::widget::scroll::scroll;
 
 /// Width of a dialog, in pixels.
-pub const DIALOG_WIDTH: f32 = 340.0;
+pub const DIALOG_WIDTH: f32 = 420.0;
 
 /// A dialog box: title, body and a right-aligned row of actions.
 pub fn dialog<'a, Message: 'a>(
@@ -52,22 +53,34 @@ pub fn dialog<'a, Message: 'a>(
     container(
         column![
             iced::widget::text(title.to_owned())
-                .size(14)
-                .font(font::SEMIBOLD)
+                .size(TEXT_LARGE)
+                .font(font::BOLD)
                 .color(color::TEXT),
             body.into(),
             actions,
         ]
         .spacing(12),
     )
-    .padding(16)
+    .padding(SPACE_XM)
     .width(Length::Fixed(DIALOG_WIDTH))
     .style(shapes::dialog)
     .into()
 }
 
+/// The box of a larger dialog, `width` wide, around any `content`. It keeps
+/// clear of the edges of the window and scrolls when it is taller.
+pub fn boxed<'a, Message: 'a>(content: impl Into<Element<'a, Message>>, width: f32) -> Element<'a, Message> {
+    container(
+        container(scroll(container(content).padding(SPACE_XM)))
+            .width(Length::Fixed(width))
+            .style(shapes::dialog),
+    )
+    .padding(SPACE_LG)
+    .into()
+}
+
 /// A confirmation dialog with a wrapping `text`, a secondary cancel button
-/// and a primary (or, when `danger`, solid red) confirm button.
+/// and a primary (or, when `danger`, red) confirm button.
 pub fn confirm<'a, Message: Clone + 'a>(
     title: &str,
     text: &str,
@@ -77,17 +90,14 @@ pub fn confirm<'a, Message: Clone + 'a>(
     on_cancel: Message,
     on_confirm: Message,
 ) -> Element<'a, Message> {
-    let variant = if danger {
-        Variant::DangerSolid
-    } else {
-        Variant::Primary
-    };
+    let variant = if danger { Variant::Danger } else { Variant::Primary };
 
     dialog(
         title,
         iced::widget::text(text.to_owned())
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2)
+            .size(TEXT_BASE)
+            .line_height(iced::Pixels(20.0))
+            .color(color::TEXT_SOFT)
             .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill),
         vec![
@@ -97,7 +107,7 @@ pub fn confirm<'a, Message: Clone + 'a>(
     )
 }
 
-/// Draws `dialog` centered over `base`, behind a flat translucent scrim that
+/// Draws `dialog` over `base`, a little above its middle, behind a flat translucent scrim that
 /// also blocks pointer input to `base`. With `None` nothing is drawn over
 /// `base`.
 ///
@@ -115,10 +125,16 @@ pub fn modal<'a, Message: Clone + 'a>(
     let layer: Element<'a, Message> = match dialog {
         None => space().into(),
         Some(dialog) => {
-            let scrim = container(opaque(dialog))
+            // Above the middle, where the eyes already are.
+            let place = column![
+                space().height(Length::FillPortion(28)),
+                opaque(dialog),
+                space().height(Length::FillPortion(60)),
+            ];
+            let scrim = container(place)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .center(Length::Fill)
+                .center_x(Length::Fill)
                 .style(shapes::scrim);
 
             let mut area = mouse_area(scrim);

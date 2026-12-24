@@ -30,12 +30,13 @@ use crate::theme::metrics::{ICON_SMALL, ITEM_HEIGHT, TEXT_BASE, TEXT_CAPTION};
 use crate::theme::{color, font};
 use crate::widget::anchor::{self, Align, Side};
 use crate::widget::button::icon_button;
+use crate::widget::toggle::toggle;
 use crate::widget::tooltip::{Position, tip};
 
 /// Width of a menu.
 pub const MENU_WIDTH: f32 = 224.0;
 /// Inner padding of a menu.
-const PADDING: f32 = 4.0;
+const PADDING: f32 = 5.0;
 /// Height of a separator, with its margins.
 const SEPARATOR: f32 = 9.0;
 /// Space between a menu and the button that opened it.
@@ -276,6 +277,8 @@ pub enum Entry<Message> {
         on_press: Option<Message>,
         /// A destructive action, drawn in red.
         danger: bool,
+        /// The action turns something on and off: whether it is on.
+        switch: Option<bool>,
     },
     /// A line between groups of actions.
     Separator,
@@ -290,6 +293,7 @@ impl<Message> Entry<Message> {
             shortcut: None,
             on_press: Some(on_press),
             danger: false,
+            switch: None,
         }
     }
 
@@ -301,6 +305,19 @@ impl<Message> Entry<Message> {
             shortcut: None,
             on_press: Some(on_press),
             danger: true,
+            switch: None,
+        }
+    }
+
+    /// Something to turn on and off, now `on`, with a switch at the right.
+    pub fn switch(icon: Icon, label: impl Into<String>, on: bool, on_press: Message) -> Self {
+        Self::Item {
+            icon,
+            label: label.into(),
+            shortcut: None,
+            on_press: Some(on_press),
+            danger: false,
+            switch: Some(on),
         }
     }
 
@@ -336,7 +353,7 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                 container(space())
                     .width(Length::Fill)
                     .height(1)
-                    .style(|_theme| shapes::filled(color::BORDER_STRONG, 0.0)),
+                    .style(|_theme| shapes::filled(color::white(0.07), 0.0)),
             )
             .padding([4.0, 0.0])
             .into(),
@@ -346,6 +363,7 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                 shortcut,
                 on_press,
                 danger,
+                switch,
             } => {
                 let enabled = on_press.is_some();
                 let (tone, icon_tone) = match (enabled, danger) {
@@ -367,9 +385,13 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                     line = line.push(
                         text(keys)
                             .size(TEXT_CAPTION)
-                            .font(font::REGULAR)
-                            .color(color::MUTED),
+                            .font(font::BODY)
+                            .color(color::TEXT_SOFT),
                     );
+                }
+                if let Some((on, message)) = switch.zip(on_press.clone()) {
+                    // The whole line does the same as the switch in it.
+                    line = line.push(toggle(on, move |_| message.clone()));
                 }
                 button(line.height(Length::Fill))
                     .height(ITEM_HEIGHT)
@@ -377,9 +399,9 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                     .padding([0.0, 8.0])
                     .on_press_maybe(on_press)
                     .style(|_theme, status| {
-                        let mut style = button_style::row(false, 5.0, status);
+                        let mut style = button_style::row(false, 7.0, status);
                         if status == iced::widget::button::Status::Hovered {
-                            style.background = Some(color::ACTIVE.into());
+                            style.background = Some(color::white(0.1).into());
                         }
                         style
                     })

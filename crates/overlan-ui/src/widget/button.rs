@@ -28,7 +28,7 @@ use iced::{Alignment, Element, Length, Padding};
 use crate::icon::Icon;
 use crate::style::button as style;
 use crate::theme::metrics::{
-    CONTROL_HEIGHT, CONTROL_HEIGHT_BLOCK, CONTROL_HEIGHT_SMALL, TEXT_BASE, TEXT_SMALL,
+    CONTROL_HEIGHT_BLOCK, CONTROL_HEIGHT_SMALL, ICON, ICON_SMALL, Metrics, TEXT_SMALL,
 };
 use crate::theme::{color, font};
 use crate::widget::spinner::spinner;
@@ -38,45 +38,38 @@ pub use crate::style::button::Variant;
 /// Size of a button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Size {
-    /// 28px high.
+    /// As high as every other control: 32px, 34px on a large screen.
     #[default]
     Normal,
-    /// 24px high, 12px text.
+    /// 28px high: inside a row or a field.
     Small,
-    /// 32px high: the main action of a page.
+    /// 40px high: the main action of a page.
     Large,
-    /// 32px high and as wide as its container.
+    /// 40px high and as wide as its container.
     Block,
 }
 
 impl Size {
-    const fn height(self) -> f32 {
+    const fn height(self, m: &Metrics) -> f32 {
         match self {
-            Self::Normal => CONTROL_HEIGHT,
+            Self::Normal => m.control,
             Self::Small => CONTROL_HEIGHT_SMALL,
             Self::Large | Self::Block => CONTROL_HEIGHT_BLOCK,
         }
     }
 
-    const fn text(self) -> f32 {
-        match self {
-            Self::Small | Self::Normal => TEXT_SMALL,
-            Self::Large | Self::Block => TEXT_BASE,
-        }
-    }
-
     const fn icon(self) -> f32 {
         match self {
-            Self::Small => 13.0,
-            Self::Normal | Self::Large | Self::Block => 14.0,
+            Self::Small => ICON_SMALL,
+            Self::Normal | Self::Large | Self::Block => ICON,
         }
     }
 
     const fn padding(self) -> f32 {
         match self {
-            Self::Small => 9.0,
-            Self::Normal => 11.0,
-            Self::Large | Self::Block => 14.0,
+            Self::Small => 10.0,
+            Self::Normal => 12.0,
+            Self::Large | Self::Block => 16.0,
         }
     }
 }
@@ -90,6 +83,9 @@ pub struct Button<Message> {
     size: Size,
     on_press: Option<Message>,
     loading: Option<f32>,
+    folded: bool,
+    stretched: bool,
+    metrics: Metrics,
 }
 
 /// Creates a labelled button (secondary, normal size, disabled until
@@ -103,6 +99,9 @@ pub fn button<Message>(label: impl Into<String>) -> Button<Message> {
         size: Size::Normal,
         on_press: None,
         loading: None,
+        folded: false,
+        stretched: false,
+        metrics: Metrics::REGULAR,
     }
 }
 
@@ -118,6 +117,9 @@ pub fn icon_button<Message>(icon: Icon) -> Button<Message> {
         size: Size::Normal,
         on_press: None,
         loading: None,
+        folded: false,
+        stretched: false,
+        metrics: Metrics::REGULAR,
     }
 }
 
@@ -133,6 +135,28 @@ impl<Message> Button<Message> {
     #[must_use]
     pub fn size(mut self, size: Size) -> Self {
         self.size = size;
+        self
+    }
+
+    /// Follows the window's [`Metrics`].
+    #[must_use]
+    pub fn metrics(mut self, metrics: &Metrics) -> Self {
+        self.metrics = *metrics;
+        self
+    }
+
+    /// Leaves only the icon when `folded`, where there is no room for the
+    /// label. Name the action with a tooltip then.
+    #[must_use]
+    pub fn folded(mut self, folded: bool) -> Self {
+        self.folded = folded;
+        self
+    }
+
+    /// Fills the width of its place when `stretched`, at the same height.
+    #[must_use]
+    pub fn stretched(mut self, stretched: bool) -> Self {
+        self.stretched = stretched;
         self
     }
 
@@ -173,18 +197,18 @@ impl<Message> Button<Message> {
         self
     }
 
-    /// Color of the label and icon for the current variant.
-    fn content_color(&self) -> iced::Color {
+    /// Colors of the label and of the icon for the current variant.
+    fn content_colors(&self) -> (iced::Color, iced::Color) {
         let interactive = self.on_press.is_some() || self.loading.is_some();
         if !interactive {
-            return color::MUTED;
+            return (color::MUTED, color::MUTED);
         }
         match self.variant {
-            Variant::Primary => color::ON_PRIMARY,
-            Variant::DangerSolid => color::ON_SOLID,
-            Variant::Secondary => color::TEXT,
-            Variant::Ghost => color::TEXT_2,
-            Variant::Danger => color::DANGER_TEXT,
+            Variant::Primary => (color::ON_PRIMARY, color::ON_PRIMARY),
+            Variant::Secondary => (color::TEXT, color::TEXT_SOFT),
+            Variant::Ghost if self.label.is_none() => (color::MUTED, color::MUTED),
+            Variant::Ghost => (color::TEXT_SOFT, color::TEXT_SOFT),
+            Variant::Danger => (color::DANGER_TEXT, color::DANGER_TEXT),
         }
     }
 
@@ -194,30 +218,36 @@ impl<Message> Button<Message> {
     where
         Message: Clone + 'a,
     {
-        let tone = self.content_color();
+        let (label_tone, icon_tone) = self.content_colors();
         let size = self.size;
+        let height = size.height(&self.metrics);
         let variant = self.variant;
         let loading = self.loading.is_some();
-        let icon_only = self.label.is_none();
+        let icon_only = self.label.is_none() || (self.folded && self.icon.is_some());
 
         let mut content = row![].spacing(7).align_y(Alignment::Center);
         if let Some(seconds) = self.loading {
-            content = content.push(spinner(size.icon(), tone, seconds));
+            content = content.push(spinner(size.icon(), icon_tone, seconds));
         } else if let Some(icon) = self.icon {
-            content = content.push(icon.view(size.icon(), tone));
+            content = content.push(icon.view(size.icon(), icon_tone));
         }
-        if let Some(label) = self.label {
+        if let Some(label) = self.label.filter(|_| !icon_only) {
             content = content.push(
                 iced::widget::text(label)
-                    .size(size.text())
-                    .font(font::MEDIUM)
+                    .size(self.metrics.body)
+                    .font(if variant == Variant::Primary {
+                        font::BOLD
+                    } else {
+                        font::SEMIBOLD
+                    })
+                    .color(label_tone)
                     .wrapping(iced::widget::text::Wrapping::None),
             );
         }
 
         let (width, padding) = if icon_only {
-            (Length::Fixed(size.height()), Padding::ZERO)
-        } else if size == Size::Block {
+            (Length::Fixed(height), Padding::ZERO)
+        } else if size == Size::Block || self.stretched {
             (Length::Fill, Padding::from([0.0, size.padding()]))
         } else {
             (Length::Shrink, Padding::from([0.0, size.padding()]))
@@ -232,7 +262,7 @@ impl<Message> Button<Message> {
 
         iced_button(content)
             .width(width)
-            .height(Length::Fixed(size.height()))
+            .height(Length::Fixed(height))
             .padding(padding)
             .on_press_maybe(self.on_press)
             .style(move |_theme, status| {
@@ -240,7 +270,7 @@ impl<Message> Button<Message> {
                     iced_button::Status::Disabled if loading => iced_button::Status::Active,
                     other => other,
                 };
-                style::style(variant, status)
+                style::style(variant, height, status)
             })
             .into()
     }
