@@ -204,6 +204,7 @@ fn scenes() -> Vec<Scene> {
     });
     let mut longest_menu = share_menu.clone();
     longest_menu.items = items(Offers {
+        enhance: true,
         screen: Screen::Sharing,
         seats: true,
         filters: true,
@@ -693,6 +694,7 @@ fn every_menu_item_has_a_label() {
         Item::Mute,
         Item::Quality,
         Item::WatchQuality,
+        Item::Enhance,
         Item::Filter,
         Item::ShowPlayers,
         Item::ShowFps,

@@ -257,6 +257,17 @@ impl Hardware {
         self.gpu.convert(&source, slice, crop)
     }
 
+    /// Whether the card can enlarge its pictures for the window.
+    pub(super) fn enlarges(&self) -> bool {
+        self.gpu.rtx()
+    }
+
+    /// The pictures are for the window from now on, not for comparing: the
+    /// card may enlarge them (see `enhance`).
+    pub(super) fn enhance(&mut self) {
+        self.gpu.enhance();
+    }
+
     /// Waits until the graphics card finished what it was given.
     pub(super) fn wait(&mut self) {
         self.gpu.wait();

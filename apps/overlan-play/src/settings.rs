@@ -24,6 +24,9 @@ pub(crate) struct Settings {
     pub(crate) quality: Quality,
     /// The quality this player asks for when watching a shared screen.
     pub(crate) watch_quality: Preference,
+    /// A shared screen's pictures are enlarged by the graphics card's own AI
+    /// where it has one.
+    pub(crate) enhance: bool,
     /// Players and their ping stay on screen while playing together.
     pub(crate) show_players: bool,
     /// Every player's frames per second stay on screen while playing
@@ -78,6 +81,7 @@ impl Default for Settings {
             muted: false,
             quality: Quality::Auto,
             watch_quality: Preference::Auto,
+            enhance: true,
             show_players: true,
             show_fps: true,
             run_ahead: true,
@@ -214,6 +218,7 @@ mod tests {
             muted: true,
             quality: Quality::Low,
             watch_quality: Preference::Saver,
+            enhance: false,
             show_players: false,
             show_fps: false,
             run_ahead: false,

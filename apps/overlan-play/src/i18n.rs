@@ -224,6 +224,7 @@ catalog! {
     FilterCrt => ("CRT", "CRT"),
     FilterLcd => ("LCD", "LCD"),
     Unavailable => ("Unavailable", "No disponible"),
+    MenuEnhance => ("Enhance picture (AI)", "Mejorar imagen (IA)"),
     MenuShowPlayers => ("Show players and ping", "Mostrar jugadores y ping"),
     MenuShowFps => ("Show each player's FPS", "Mostrar FPS de cada jugador"),
     MenuAdvancedStats => ("Advanced stats", "Estad\u{ed}sticas avanzadas"),
