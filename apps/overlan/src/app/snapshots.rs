@@ -1535,7 +1535,10 @@ fn a_message_nobody_looks_at_stays_unread_until_the_chat_shows() {
     app.on_chat(message());
     assert_eq!(app.unread_chat, 1, "an unfocused window shows nothing to anyone");
     let _ = app.update(Message::Focused(true));
-    assert_eq!(app.unread_chat, 0, "back in front, the chat under the list is read");
+    assert_eq!(
+        app.unread_chat, 0,
+        "back in front, the chat under the list is read"
+    );
 
     // No room for the chat under the list: coming back does not read it.
     let mut app = main_app(Lang::En, 3);

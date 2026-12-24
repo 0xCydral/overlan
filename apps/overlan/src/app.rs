@@ -456,6 +456,10 @@ impl App {
         if self.hosts_room() != hosting {
             self.members.room_changed();
         }
+        // Only while connected: the list of a network not yet synced is empty.
+        if let Some(snapshot) = self.snapshot.as_ref().filter(|s| s.status == Status::Connected) {
+            self.members.prune(&snapshot.members);
+        }
         fx::set(self.prefs.effects && self.motion.wanted, self.motion.focused);
         // Whatever made the chat show (a resize, the way back from a page, the
         // window coming back to the front) has read what it holds.

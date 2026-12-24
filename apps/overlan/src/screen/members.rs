@@ -99,6 +99,17 @@ impl State {
         self.open = false;
     }
 
+    /// The person chosen left the network: the inspector has nobody to show
+    /// but the first one, and a page of theirs has nothing to be about.
+    pub(crate) fn prune(&mut self, members: &[Member]) {
+        if let Some(node) = self.selected
+            && !members.iter().any(|member| member.node_id == node)
+        {
+            self.selected = None;
+            self.open = false;
+        }
+    }
+
     /// A room opened or closed: the inspector starts over with what matters
     /// now.
     pub(crate) fn room_changed(&mut self) {
@@ -562,6 +573,22 @@ mod tests {
         // The list comes back with the same person chosen.
         state.update(Msg::Back);
         assert_eq!((state.selected, state.open), (Some(4), false));
+    }
+
+    #[test]
+    fn someone_who_leaves_takes_their_page_with_them() {
+        let (ana, bea) = (member(None), member(None));
+        let people = [Member { node_id: 1, ..ana }, Member { node_id: 2, ..bea }];
+        let mut state = State::default();
+        state.update(Msg::Open(2));
+        state.prune(&people);
+        assert_eq!((state.selected, state.open), (Some(2), true), "still there");
+        state.prune(&people[..1]);
+        assert_eq!((state.selected, state.open), (None, false));
+        // The room of this device has no person to lose.
+        state.update(Msg::Room);
+        state.prune(&[]);
+        assert_eq!((state.selected, state.open), (None, true));
     }
 
     #[test]
