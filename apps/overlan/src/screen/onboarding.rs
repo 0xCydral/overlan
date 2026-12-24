@@ -181,7 +181,7 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, joining: bool) -> Elemen
             container(form)
                 .padding(28)
                 .width(Length::Fill)
-                .style(overlan_ui::style::container::main_panel),
+                .style(overlan_ui::style::container::panel),
             container(footer).padding([0.0, 4.0]),
         ]
         .spacing(SPACE_LG)

@@ -5,11 +5,12 @@
 
 use iced::widget::text::Wrapping;
 use iced::widget::{container, row, space, stack};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::icon::Icon;
+use crate::style::container as shapes;
 use crate::theme::color;
-use crate::theme::metrics::{BORDER_WIDTH, RADIUS, TEXT_BASE};
+use crate::theme::metrics::TEXT_BASE;
 
 /// The tone of a toast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,7 +28,7 @@ impl Kind {
         match self {
             Self::Ok => color::SUCCESS,
             Self::Err => color::DANGER_TEXT,
-            Self::Info => color::ACCENT,
+            Self::Info => color::ACCENT_TEXT,
         }
     }
 
@@ -61,16 +62,7 @@ pub fn toast<'a, Message: 'a>(kind: Kind, message: impl Into<String>) -> Element
     )
     .padding(Padding::from([9.0, 12.0]))
     .max_width(MAX_WIDTH)
-    .style(move |_theme| container::Style {
-        background: Some(color::RAISED.into()),
-        border: Border {
-            color: color::BORDER_STRONG,
-            width: BORDER_WIDTH,
-            radius: RADIUS.into(),
-        },
-        text_color: Some(color::TEXT),
-        ..container::Style::default()
-    })
+    .style(shapes::tooltip)
     .into()
 }
 

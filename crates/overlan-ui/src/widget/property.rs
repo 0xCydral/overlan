@@ -11,8 +11,9 @@ use iced::{Alignment, Element, Length};
 
 use crate::icon::Icon;
 use crate::style::container as shapes;
-use crate::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_XS, TEXT_BASE, TEXT_SMALL};
+use crate::theme::metrics::{Metrics, SPACE_LG, SPACE_MD, SPACE_XS, TEXT_BASE, TEXT_SMALL};
 use crate::theme::{color, font};
+use crate::widget::say;
 use crate::widget::section::divider;
 use crate::widget::tooltip::Position;
 
@@ -61,25 +62,85 @@ pub fn label<'a, Message: 'a>(label: impl Into<String>) -> Element<'a, Message> 
     text(label.into()).size(TEXT_SMALL).color(color::TEXT_2).into()
 }
 
-/// A label above a long value (an address, a path) that gets the whole
-/// width of the panel.
-pub fn stacked<'a, Message: 'a>(
-    label: impl Into<Element<'a, Message>>,
-    value: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    column![label.into(), value.into()]
-        .spacing(4)
-        .padding([6.0, 0.0])
-        .width(Length::Fill)
-        .into()
-}
-
 /// A property value: primary text on one line.
 pub fn value<'a, Message: 'a>(value: impl Into<String>) -> Element<'a, Message> {
     text(value.into())
         .size(TEXT_BASE)
         .color(color::TEXT)
         .wrapping(text::Wrapping::None)
+        .into()
+}
+
+/// One line of [`facts`].
+pub struct Fact<'a, Message> {
+    /// What it is.
+    pub label: Element<'a, Message>,
+    /// Its value, at the right.
+    pub value: Element<'a, Message>,
+    /// What it means, shown under it where there is room.
+    pub note: String,
+}
+
+impl<Message> std::fmt::Debug for Fact<'_, Message> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fact")
+            .field("note", &self.note)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A fact with a plain `label` and `value`; an empty `note` shows nothing.
+pub fn fact<'a, Message: 'a>(
+    m: &Metrics,
+    label: impl Into<String>,
+    value: impl Into<String>,
+    note: impl Into<String>,
+) -> Fact<'a, Message> {
+    Fact {
+        label: say::quiet(m, label.into()).into(),
+        value: say::strong(m, value.into()).align_x(Alignment::End).into(),
+        note: note.into(),
+    }
+}
+
+/// A list of labels and values in one or two `columns`, with thin lines
+/// between them. The notes show on a large window. `padding` is the space
+/// at both sides: none inside something that already has it.
+pub fn facts<'a, Message: 'a>(
+    m: &Metrics,
+    list: Vec<Fact<'a, Message>>,
+    columns: usize,
+    padding: f32,
+) -> Element<'a, Message> {
+    let notes = *m == Metrics::LARGE;
+    let columns = columns.max(1);
+    let mut table = column![];
+    let mut cells = list.into_iter().map(|fact| {
+        let mut cell = column![
+            row![fact.label, container(fact.value).align_right(Length::Fill)]
+                .spacing(SPACE_MD)
+                .align_y(Alignment::Start)
+        ];
+        if notes && !fact.note.is_empty() {
+            cell = cell.push(say::small(m, fact.note).color(color::MUTED));
+        }
+        container(cell)
+            .padding([if notes { 13.0 } else { 11.0 }, 0.0])
+            .width(Length::Fill)
+    });
+    let mut first = true;
+    while let Some(cell) = cells.next() {
+        let mut line = vec![Element::from(cell)];
+        line.extend(cells.by_ref().take(columns - 1).map(Element::from));
+        line.resize_with(columns, || space().width(Length::Fill).into());
+        if !std::mem::take(&mut first) {
+            table = table.push(row((0..columns).map(|_| divider())).spacing(padding * 2.0));
+        }
+        table = table.push(row(line).spacing(padding * 2.0));
+    }
+    container(table)
+        .padding([0.0, padding])
+        .width(Length::Fill)
         .into()
 }
 
@@ -172,30 +233,6 @@ pub fn settings_section<'a, Message: 'a>(
     ]
     .spacing(SPACE_XS * 2.0)
     .into()
-}
-
-/// The title and description at the top of a page.
-pub fn page_title<'a, Message: 'a>(
-    title: impl Into<String>,
-    description: impl Into<String>,
-) -> Element<'a, Message> {
-    let description = description.into();
-    let mut header = column![
-        text(title.into())
-            .size(crate::theme::metrics::TEXT_TITLE)
-            .font(font::SEMIBOLD)
-            .color(color::TEXT)
-    ]
-    .spacing(4);
-    if !description.is_empty() {
-        header = header.push(
-            text(description)
-                .size(TEXT_BASE)
-                .color(color::TEXT_2)
-                .wrapping(text::Wrapping::WordOrGlyph),
-        );
-    }
-    header.into()
 }
 
 /// A short status in the secondary color with a colored dot before it.

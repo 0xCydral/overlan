@@ -9,7 +9,7 @@ use overlan_ui::style::button as button_style;
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
 use overlan_ui::theme::metrics::{SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_CAPTION, TEXT_LARGE, TEXT_SMALL};
-use overlan_ui::widget::avatar::kbd;
+use overlan_ui::widget::keycap::kbd;
 use overlan_ui::widget::section::divider;
 
 use super::Ctx;
@@ -301,8 +301,14 @@ pub(crate) fn view<'a>(
         }
         let selected = index == state.selected;
         let line = row![
-            item.icon
-                .view(15.0, if selected { color::ACCENT } else { color::TEXT_2 }),
+            item.icon.view(
+                15.0,
+                if selected {
+                    color::ACCENT_TEXT
+                } else {
+                    color::TEXT_2
+                }
+            ),
             text(item.title)
                 .size(TEXT_BASE)
                 .color(color::TEXT)

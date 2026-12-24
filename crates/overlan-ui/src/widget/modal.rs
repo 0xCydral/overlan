@@ -32,11 +32,11 @@ use iced::{Alignment, Element, Length};
 use crate::style::container as shapes;
 use crate::theme::color;
 use crate::theme::font;
-use crate::theme::metrics::TEXT_SMALL;
+use crate::theme::metrics::{SPACE_XM, TEXT_BASE, TEXT_LARGE};
 use crate::widget::button::{Variant, button};
 
 /// Width of a dialog, in pixels.
-pub const DIALOG_WIDTH: f32 = 340.0;
+pub const DIALOG_WIDTH: f32 = 420.0;
 
 /// A dialog box: title, body and a right-aligned row of actions.
 pub fn dialog<'a, Message: 'a>(
@@ -52,22 +52,22 @@ pub fn dialog<'a, Message: 'a>(
     container(
         column![
             iced::widget::text(title.to_owned())
-                .size(14)
-                .font(font::SEMIBOLD)
+                .size(TEXT_LARGE)
+                .font(font::BOLD)
                 .color(color::TEXT),
             body.into(),
             actions,
         ]
         .spacing(12),
     )
-    .padding(16)
+    .padding(SPACE_XM)
     .width(Length::Fixed(DIALOG_WIDTH))
     .style(shapes::dialog)
     .into()
 }
 
 /// A confirmation dialog with a wrapping `text`, a secondary cancel button
-/// and a primary (or, when `danger`, solid red) confirm button.
+/// and a primary (or, when `danger`, red) confirm button.
 pub fn confirm<'a, Message: Clone + 'a>(
     title: &str,
     text: &str,
@@ -77,17 +77,13 @@ pub fn confirm<'a, Message: Clone + 'a>(
     on_cancel: Message,
     on_confirm: Message,
 ) -> Element<'a, Message> {
-    let variant = if danger {
-        Variant::DangerSolid
-    } else {
-        Variant::Primary
-    };
+    let variant = if danger { Variant::Danger } else { Variant::Primary };
 
     dialog(
         title,
         iced::widget::text(text.to_owned())
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2)
+            .size(TEXT_BASE)
+            .color(color::TEXT_SOFT)
             .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill),
         vec![

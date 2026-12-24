@@ -68,7 +68,8 @@ pub(crate) fn run() -> iced::Result {
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
-        .default_font(theme::font::REGULAR)
+        .default_font(theme::font::BODY)
+        .antialiasing(true)
         .window(window::Settings {
             size: WINDOW_SIZE,
             min_size: Some(Size::new(900.0, 620.0)),
@@ -1418,7 +1419,7 @@ fn drop_overlay<'a>(lang: Lang) -> Element<'a, Message> {
     use overlan_ui::theme::metrics::TEXT_BASE;
     let card = container(
         column![
-            overlan_ui::icon::Icon::Download.view(32.0, color::ACCENT),
+            overlan_ui::icon::Icon::Download.view(32.0, color::ACCENT_TEXT),
             iced::widget::text(lang.t(Key::DropTitle))
                 .size(22)
                 .font(theme::font::SEMIBOLD)
@@ -1437,7 +1438,7 @@ fn drop_overlay<'a>(lang: Lang) -> Element<'a, Message> {
     .style(|_theme| container::Style {
         background: Some(color::with_alpha(color::BG, 0.97).into()),
         border: iced::Border {
-            color: color::ACCENT,
+            color: color::ACCENT_TEXT,
             width: 2.0,
             radius: 14.0.into(),
         },

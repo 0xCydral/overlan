@@ -1,0 +1,65 @@
+//! Game covers, as objects with a size of their own.
+
+use std::path::Path;
+
+use iced::widget::{container, image};
+use iced::{ContentFit, Element, Length};
+
+use crate::icon::Icon;
+use crate::theme::color;
+use crate::theme::metrics::RADIUS_SMALL;
+use crate::widget::plane::{Material, plane};
+
+/// The cover in the file at `art`, as large as fits `width` x `height`
+/// without cropping it; a tile with a controller when there is none.
+pub fn cover<'a, Message: 'a>(art: Option<&Path>, width: f32, height: f32) -> Element<'a, Message> {
+    let radius = (height / 12.0).clamp(4.0, RADIUS_SMALL + 2.0);
+    let inside: Element<'a, Message> = if let Some(art) = art {
+        image(art)
+            .content_fit(ContentFit::Contain)
+            .border_radius(radius)
+            .width(width)
+            .height(height)
+            .into()
+    } else {
+        let side = width.min(height);
+        plane(
+            Material::Block,
+            container(Icon::Gamepad.glyph((side * 0.5).clamp(14.0, 32.0), color::MUTED))
+                .center(Length::Fixed(side)),
+        )
+        .radius(radius + 1.0)
+        .into()
+    };
+    container(inside)
+        .center_x(Length::Fixed(width))
+        .center_y(Length::Fixed(height))
+        .into()
+}
+
+/// A square tile with an icon, for an empty state or a kind of thing.
+pub fn icon_tile<'a, Message: 'a>(icon: Icon, size: f32) -> Element<'a, Message> {
+    plane(
+        Material::Block,
+        container(icon.glyph((size * 0.42).round(), color::TEXT_SOFT)).center(Length::Fixed(size)),
+    )
+    .radius(size / 4.0)
+    .into()
+}
+
+/// A square tile with one or two letters: a network, a console.
+pub fn letter_tile<'a, Message: 'a>(letters: impl Into<String>, size: f32) -> Element<'a, Message> {
+    plane(
+        Material::Block,
+        container(
+            iced::widget::text(letters.into())
+                .size((size * 0.36).round())
+                .font(crate::theme::font::BOLD)
+                .line_height(1.0)
+                .color(color::TEXT),
+        )
+        .center(Length::Fixed(size)),
+    )
+    .radius(size / 4.0)
+    .into()
+}

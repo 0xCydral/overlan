@@ -48,8 +48,13 @@ use crate::screen::play::problem::{Fix, Problem};
 use crate::screen::{play, settings};
 
 /// The window sizes the PNGs are drawn at: the smallest the window allows,
-/// a common laptop size and full HD.
-const SIZES: [(f32, f32); 3] = [(900.0, 620.0), (1296.0, 859.0), (1920.0, 1080.0)];
+/// a common laptop size, full HD and 1440p.
+const SIZES: [(f32, f32); 4] = [
+    (900.0, 620.0),
+    (1296.0, 859.0),
+    (1920.0, 1080.0),
+    (2560.0, 1440.0),
+];
 
 /// Unix seconds of the fixtures' "now" (2026-12-17).
 const NOW: u64 = 1_797_465_600;
@@ -1152,7 +1157,7 @@ fn friends_rooms_say_why_they_cannot_be_joined() {
             });
         }
         let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
-            theme::font::REGULAR,
+            theme::font::BODY,
             iced::Pixels(16.0),
             Some("tiny-skia"),
         ))
@@ -1174,7 +1179,7 @@ fn draw(app: &mut App, size: Size, cursor: Option<Point>, png: Option<&Path>) {
     app.window = size;
     let theme: Theme = theme::overlan();
     let mut renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
-        theme::font::REGULAR,
+        theme::font::BODY,
         iced::Pixels(16.0),
         Some("tiny-skia"),
     ))
@@ -1245,24 +1250,35 @@ fn out_dir() -> PathBuf {
     target.join("ui-snapshots")
 }
 
+/// How many scenes are drawn at the same time.
+const WORKERS: usize = 6;
+
 #[test]
 fn every_scene_renders() {
-    // Tasks the updates return are dropped, but some start timers.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("a runtime");
-    let _guard = runtime.enter();
     load_fonts();
     let wanted = std::env::var("OVERLAN_SNAPSHOTS").ok();
     let dir = out_dir();
     if wanted.is_some() {
         std::fs::create_dir_all(&dir).expect("the snapshot folder is created");
     }
-    for (name, cursor, build) in scenes() {
-        let write = wanted
-            .as_deref()
-            .is_some_and(|filter| filter == "1" || name.contains(filter));
+    let (wanted, dir) = (wanted.as_deref(), dir.as_path());
+    std::thread::scope(|scope| {
+        for worker in 0..WORKERS {
+            scope.spawn(move || draw_scenes(worker, wanted, dir));
+        }
+    });
+}
+
+/// Draws every [`WORKERS`]th scene, starting at `first`.
+fn draw_scenes(first: usize, wanted: Option<&str>, dir: &Path) {
+    // Tasks the updates return are dropped, but some start timers.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    let _guard = runtime.enter();
+    for (name, cursor, build) in scenes().into_iter().skip(first).step_by(WORKERS) {
+        let write = wanted.is_some_and(|filter| filter == "1" || name.contains(filter));
         if write {
             for (width, height) in SIZES {
                 let file = dir.join(format!("{name}-{width}x{height}.png"));

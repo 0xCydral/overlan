@@ -1071,7 +1071,7 @@ fn about_page<'a>(lang: Lang, snapshot: &Snapshot) -> Element<'a, Msg> {
         credits.push(setting(core.name, console.name(), license(core.license)));
     }
     credits.push(setting(
-        "Geist, Geist Mono",
+        "Manrope, Geist Mono",
         lang.t(Key::CreditsFonts),
         license("OFL-1.1"),
     ));

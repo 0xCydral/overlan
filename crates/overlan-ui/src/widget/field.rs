@@ -38,7 +38,7 @@ pub fn selectable<'a, Message: Clone + 'a>(
     text_input("", value)
         .on_input(move |_| on_noop.clone())
         .size(size)
-        .font(if mono { font::MONO } else { font::REGULAR })
+        .font(if mono { font::MONO } else { font::BODY })
         .padding(Padding::ZERO)
         .line_height(Pixels(size + 4.0))
         .width(Length::Fixed(width))
@@ -47,15 +47,15 @@ pub fn selectable<'a, Message: Clone + 'a>(
 
 fn select_style(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     let border = match status {
-        pick_list::Status::Opened { .. } => color::PRIMARY,
-        pick_list::Status::Hovered => color::BORDER_STRONGER,
-        pick_list::Status::Active => color::BORDER_STRONG,
+        pick_list::Status::Opened { .. } => color::ACCENT,
+        pick_list::Status::Hovered => color::white(0.18),
+        pick_list::Status::Active => color::white(0.1),
     };
     pick_list::Style {
         text_color: color::TEXT,
         placeholder_color: color::MUTED,
         handle_color: color::MUTED,
-        background: Background::Color(color::RAISED),
+        background: Background::Color(color::white(0.05)),
         border: Border {
             color: border,
             width: BORDER_WIDTH,
@@ -106,7 +106,7 @@ where
     pick_list(options, selected, on_select)
         .width(Length::Shrink)
         .text_size(TEXT_BASE)
-        .padding(Padding::from([6.0, 11.0]))
+        .padding(Padding::from([7.0, 12.0]))
         .style(select_style)
         .menu_style(menu_style)
         .into()
@@ -145,9 +145,9 @@ where
     )
     .padding(Padding::from([0.0, 0.0]).left(10.0))
     .style(|_theme| container::Style {
-        background: Some(Background::Color(color::RAISED)),
+        background: Some(Background::Color(color::black(0.3))),
         border: Border {
-            color: color::BORDER_STRONG,
+            color: color::white(0.09),
             width: BORDER_WIDTH,
             radius: RADIUS.into(),
         },
@@ -169,13 +169,13 @@ pub fn slider<'a, Message: Clone + 'a>(
             let handle = match status {
                 iced::widget::slider::Status::Active => color::TEXT,
                 iced::widget::slider::Status::Hovered | iced::widget::slider::Status::Dragged => {
-                    color::PRIMARY_HOVER
+                    color::ACCENT_HOVER
                 }
             };
             iced::widget::slider::Style {
                 rail: iced::widget::slider::Rail {
                     backgrounds: (
-                        Background::Color(color::PRIMARY),
+                        Background::Color(color::ACCENT),
                         Background::Color(color::BORDER_STRONG),
                     ),
                     width: 4.0,
@@ -217,9 +217,9 @@ pub fn search_box<'a, Message: Clone + 'a>(
     .padding(Padding::from([0.0, 12.0]))
     .width(Length::Fill)
     .style(|_theme| container::Style {
-        background: Some(Background::Color(color::RAISED)),
+        background: Some(Background::Color(color::black(0.3))),
         border: Border {
-            color: color::BORDER_STRONG,
+            color: color::white(0.09),
             width: BORDER_WIDTH,
             radius: RADIUS.into(),
         },

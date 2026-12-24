@@ -14,7 +14,7 @@ use overlan_ui::theme::metrics::{
     SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, TEXT_BASE, TEXT_CAPTION, TEXT_SMALL,
 };
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::avatar;
+use overlan_ui::widget::avatar::{Presence, avatar};
 use overlan_ui::widget::button::{Variant, button};
 use overlan_ui::widget::input::field;
 use overlan_ui::widget::kit::{bordered, page_header};
@@ -188,7 +188,7 @@ fn group_view<'a>(lang: Lang, group: &[&'a ChatMessage], my_id: Option<u32>, now
             text(name.clone())
                 .size(TEXT_BASE)
                 .font(font::MEDIUM)
-                .color(if mine { color::ACCENT } else { color::TEXT }),
+                .color(if mine { color::ACCENT_TEXT } else { color::TEXT }),
             text(when).size(TEXT_SMALL).color(color::MUTED),
         ]
         .spacing(SPACE_SM)
@@ -210,7 +210,7 @@ fn group_view<'a>(lang: Lang, group: &[&'a ChatMessage], my_id: Option<u32>, now
         lines = lines.push(right_click(line, move |_| Msg::Copy(copied.clone())));
     }
     row![
-        container(avatar(&first.from_name, 28.0, None, color::PANEL)).padding(iced::Padding::ZERO.top(1.0)),
+        container(avatar(&first.from_name, 28.0, Presence::Plain)).padding(iced::Padding::ZERO.top(1.0)),
         lines,
         space().width(0),
     ]

@@ -8,9 +8,11 @@ use crate::icon::Icon;
 use crate::style::button as button_style;
 use crate::style::container as shapes;
 use crate::theme::metrics::{
-    BORDER_WIDTH, RADIUS, TABS_HEIGHT, TEXT_BASE, TEXT_CAPTION, TEXT_LARGE, TEXT_SMALL, TEXT_TITLE,
+    BORDER_WIDTH, Metrics, RADIUS, RADIUS_CARD, TABS_HEIGHT, TEXT_BASE, TEXT_CAPTION, TEXT_LARGE, TEXT_SMALL,
+    TEXT_TITLE,
 };
 use crate::theme::{color, font};
+use crate::widget::segmented::{segment, segment_group};
 use crate::widget::tooltip::{Position, tip};
 
 /// The meaning of a pill.
@@ -33,62 +35,101 @@ impl Tone {
     #[must_use]
     pub const fn color(self) -> Color {
         match self {
-            Self::Neutral => color::TEXT_2,
+            Self::Neutral => color::TEXT_SOFT,
             Self::Success => color::SUCCESS,
             Self::Warn => color::WARN,
             Self::Danger => color::DANGER_TEXT,
-            Self::Accent => color::ACCENT,
+            Self::Accent => color::ACCENT_TEXT,
         }
     }
 
     const fn dot(self) -> Color {
         match self {
             Self::Neutral => color::MUTED,
+            Self::Accent => color::ACCENT,
             other => other.color(),
         }
     }
 }
 
 /// A small rounded label in the color of `tone`, with a dot before it when
-/// `dot` is set: "● Online", "Ready".
+/// `dot` is set: "● Open", "Standby".
 pub fn pill<'a, Message: 'a>(tone: Tone, label: impl Into<String>, dot: bool) -> Element<'a, Message> {
-    let hue = tone.color();
-    let mut line = row![].spacing(6).align_y(Alignment::Center);
-    if dot {
-        let mark = tone.dot();
-        line = line.push(
-            container(space())
-                .width(7)
-                .height(7)
-                .style(move |_theme| shapes::filled(mark, 3.5)),
-        );
-    }
-    line = line.push(
-        text(label.into())
-            .size(TEXT_CAPTION)
-            .font(font::MEDIUM)
-            .color(hue)
-            .wrapping(text::Wrapping::None),
-    );
-    container(line)
-        .padding([3.0, 9.0])
-        .style(move |_theme| {
-            let (fill, edge) = if tone == Tone::Neutral {
-                (color::SURFACE, color::BORDER_STRONG)
-            } else {
-                (color::with_alpha(hue, 0.08), color::with_alpha(hue, 0.28))
-            };
-            iced::widget::container::Style {
-                background: Some(fill.into()),
-                border: Border {
-                    color: edge,
-                    width: BORDER_WIDTH,
-                    radius: 999.0.into(),
-                },
-                ..iced::widget::container::Style::default()
-            }
-        })
+    chip(&Metrics::REGULAR, tone, label, dot)
+}
+
+/// A [`pill`] that follows the window's [`Metrics`].
+pub fn chip<'a, Message: 'a>(
+    m: &Metrics,
+    tone: Tone,
+    label: impl Into<String>,
+    dot: bool,
+) -> Element<'a, Message> {
+    chip_frame(
+        row![]
+            .push(dot.then(|| dot_of(tone.dot())))
+            .push(
+                text(label.into())
+                    .size(m.small)
+                    .line_height(1.0)
+                    .font(font::SEMIBOLD)
+                    .color(tone.color())
+                    .wrapping(text::Wrapping::None),
+            )
+            .spacing(6)
+            .align_y(Alignment::Center),
+        9.0,
+    )
+}
+
+/// The dot of a [`pill`] alone, where there is no room for its label. Name
+/// it with a tooltip.
+pub fn chip_dot<'a, Message: 'a>(tone: Tone) -> Element<'a, Message> {
+    chip_frame(row![dot_of(tone.dot())], 8.0)
+}
+
+fn chip_frame<'a, Message: 'a>(
+    content: iced::widget::Row<'a, Message>,
+    padding: f32,
+) -> Element<'a, Message> {
+    container(content)
+        .height(22)
+        .align_y(Alignment::Center)
+        .padding([0.0, padding])
+        .style(|_theme| shapes::raised(11.0))
         .into()
+}
+
+/// A 6px dot of `tone`: the state of something next to its name.
+pub fn dot_of<'a, Message: 'a>(tone: Color) -> Element<'a, Message> {
+    container(space())
+        .width(6)
+        .height(6)
+        .style(move |_theme| shapes::filled(tone, 3.0))
+        .into()
+}
+
+/// A count of new things: unread messages. Nothing for zero.
+pub fn count_badge<'a, Message: 'a>(count: u32) -> Option<Element<'a, Message>> {
+    let label = match count {
+        0 => return None,
+        1..=99 => count.to_string(),
+        _ => "99+".to_owned(),
+    };
+    Some(
+        container(
+            text(label)
+                .size(TEXT_CAPTION)
+                .line_height(1.0)
+                .font(font::BOLD)
+                .color(color::ON_SOLID),
+        )
+        .height(18)
+        .padding([0.0, 6.0])
+        .align_y(Alignment::Center)
+        .style(|_theme| shapes::filled(color::ACCENT, 9.0))
+        .into(),
+    )
 }
 
 /// One tab of a [`tab_bar`].
@@ -117,23 +158,8 @@ pub fn tab_bar<'a, Message: Clone + 'a>(tabs: Vec<Tab<Message>>) -> Element<'a, 
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        if tab.badge > 0 {
-            label = label.push(
-                container(
-                    text(if tab.badge > 99 {
-                        "99+".to_owned()
-                    } else {
-                        tab.badge.to_string()
-                    })
-                    .size(11.0)
-                    .font(font::SEMIBOLD)
-                    .color(color::ON_SOLID),
-                )
-                .padding([1.0, 6.0])
-                .style(|_theme| shapes::filled(color::PRIMARY, 999.0)),
-            );
-        }
-        let line = color::PRIMARY;
+        label = label.push(count_badge(tab.badge));
+        let line = color::ACCENT;
         let underline = container(space())
             .width(Length::Fill)
             .height(2)
@@ -225,11 +251,11 @@ pub fn bordered<'a, Message: 'a>(
         .width(Length::Fill)
         .clip(true)
         .style(|_theme| iced::widget::container::Style {
-            background: Some(color::SURFACE.into()),
+            background: Some(color::white(0.036).into()),
             border: Border {
-                color: color::BORDER,
+                color: color::white(0.08),
                 width: BORDER_WIDTH,
-                radius: 12.0.into(),
+                radius: RADIUS_CARD.into(),
             },
             ..iced::widget::container::Style::default()
         })
@@ -242,7 +268,7 @@ pub fn table_header<'a, Message: 'a>(cells: Element<'a, Message>) -> Element<'a,
         .width(Length::Fill)
         .padding([0.0, 12.0])
         .align_y(Alignment::Center)
-        .style(|_theme| shapes::filled(color::BAND, RADIUS))
+        .style(|_theme| shapes::filled(color::white(0.03), RADIUS))
         .into()
 }
 
@@ -298,40 +324,21 @@ pub struct Choice<Message> {
     pub on_press: Message,
 }
 
-/// Icon buttons joined in one bordered group; the current one is filled.
+/// Icon buttons in one hollow; the current one stands out of it.
 pub fn view_switch<'a, Message: Clone + 'a>(choices: Vec<Choice<Message>>) -> Element<'a, Message> {
-    let mut group = row![].spacing(2);
-    for choice in choices {
-        let selected = choice.selected;
-        let glyph: Element<'a, Message> = choice
-            .icon
-            .view(16.0, if selected { color::TEXT } else { color::MUTED })
-            .into();
-        let item = button(
-            container(glyph)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center(Length::Fill),
+    segment_group(choices.into_iter().map(|choice| {
+        let tone = if choice.selected {
+            color::TEXT
+        } else {
+            color::MUTED
+        };
+        let glyph: Element<'a, Message> = choice.icon.view(16.0, tone).into();
+        tip(
+            segment(glyph, choice.selected, 8.0, choice.on_press),
+            choice.label,
+            Position::Bottom,
         )
-        .width(36)
-        .height(30)
-        .padding(0)
-        .on_press(choice.on_press)
-        .style(move |_theme, status| button_style::row(selected, 6.0, status));
-        group = group.push(tip(item, choice.label, Position::Bottom));
-    }
-    container(group)
-        .padding(2)
-        .style(|_theme| iced::widget::container::Style {
-            background: Some(color::SURFACE.into()),
-            border: Border {
-                color: color::BORDER_STRONG,
-                width: BORDER_WIDTH,
-                radius: RADIUS.into(),
-            },
-            ..iced::widget::container::Style::default()
-        })
-        .into()
+    }))
 }
 
 /// Up to `max` dots, the first `count` lit: how many players a game takes.
@@ -391,14 +398,6 @@ pub fn icon_box<'a, Message: 'a>(icon: Icon, size: f32) -> Element<'a, Message> 
         .width(size)
         .height(size)
         .center(size)
-        .style(|_theme| iced::widget::container::Style {
-            background: Some(color::RAISED.into()),
-            border: Border {
-                color: color::BORDER_STRONG,
-                width: BORDER_WIDTH,
-                radius: 10.0.into(),
-            },
-            ..iced::widget::container::Style::default()
-        })
+        .style(|_theme| shapes::raised(10.0))
         .into()
 }

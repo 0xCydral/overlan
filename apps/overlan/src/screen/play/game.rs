@@ -262,7 +262,7 @@ pub(super) fn view<'a>(
         Stat {
             label: help(lang.t(Key::PropOnline), lang.t(mode_help)),
             value: row![
-                mode_icon.view(18.0, color::ACCENT),
+                mode_icon.view(18.0, color::ACCENT_TEXT),
                 text(lang.t(mode_name))
                     .size(TEXT_BASE + 2.0)
                     .font(font::SEMIBOLD)
@@ -475,7 +475,7 @@ fn flow_view<'a>(flow: Flow) -> Element<'a, Msg> {
         container(space())
             .width(14)
             .height(1.5)
-            .style(move |_theme| shapes::filled(color::ACCENT, 1.0))
+            .style(move |_theme| shapes::filled(color::ACCENT_TEXT, 1.0))
             .into()
     };
     let screen = || -> Element<'a, Msg> { Icon::Monitor.view(18.0, tone).into() };

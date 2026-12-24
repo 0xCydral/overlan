@@ -1,16 +1,18 @@
 //! Segmented control, for example `Espanol | English`.
 
 use iced::widget::{button, container, row};
-use iced::{Alignment, Background, Border, Element, Length, Padding};
+use iced::{Alignment, Border, Element, Length, Padding};
 
-use crate::theme::color;
-use crate::theme::metrics::{BORDER_WIDTH, CONTROL_HEIGHT, RADIUS, TEXT_BASE};
+use crate::style::light::{CONTACT, lit};
+use crate::theme::metrics::{CONTROL_HEIGHT, RADIUS_SMALL, TEXT_BASE};
+use crate::theme::{color, font};
+use crate::widget::plane::well;
 
 const FRAME: f32 = 2.0;
 
 /// A segmented control: a row of mutually exclusive options.
 ///
-/// `selected` is compared with each option's value; pressing an option emits
+/// `current` is compared with each option's value; pressing an option emits
 /// `on_select(value)`.
 ///
 /// ```
@@ -37,7 +39,7 @@ const FRAME: f32 = 2.0;
 /// ```
 pub fn segmented<'a, Message, Value, Label>(
     options: impl IntoIterator<Item = (Label, Value)>,
-    selected: &Value,
+    current: &Value,
     on_select: impl Fn(Value) -> Message,
 ) -> Element<'a, Message>
 where
@@ -45,54 +47,61 @@ where
     Value: Clone + PartialEq,
     Label: Into<String>,
 {
-    let segment_height = CONTROL_HEIGHT - 2.0 * FRAME;
-
-    let segments = options.into_iter().map(|(label, value)| {
-        let is_selected = value == *selected;
-        let label = container(iced::widget::text(label.into()).size(TEXT_BASE))
-            .height(Length::Fill)
-            .align_y(Alignment::Center);
-
-        button(label)
-            .height(segment_height)
-            .padding(Padding::from([0.0, 14.0]))
-            .on_press(on_select(value))
-            .style(move |_theme, status| segment(is_selected, status))
-            .into()
-    });
-
-    container(row(segments).spacing(0))
-        .padding(FRAME)
-        .height(CONTROL_HEIGHT)
-        .style(|_theme| container::Style {
-            background: Some(Background::Color(color::RAISED)),
-            border: Border {
-                color: color::BORDER_STRONG,
-                width: BORDER_WIDTH,
-                radius: RADIUS.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
+    segment_group(options.into_iter().map(|(label, value)| {
+        let selected = value == *current;
+        let label = iced::widget::text(label.into())
+            .size(TEXT_BASE)
+            .font(font::SEMIBOLD)
+            .color(if selected { color::TEXT } else { color::TEXT_2 })
+            .wrapping(iced::widget::text::Wrapping::None);
+        segment(label, selected, 12.0, on_select(value))
+    }))
 }
 
-fn segment(is_selected: bool, status: button::Status) -> button::Style {
-    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    let (background, text_color) = if is_selected {
-        (Some(color::ACTIVE), color::TEXT)
-    } else if hovered {
-        (None, color::TEXT)
-    } else {
-        (None, color::MUTED)
-    };
+/// Puts `segments` side by side in a hollow, as high as a control.
+pub(crate) fn segment_group<'a, Message: 'a>(
+    segments: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    well(container(row(segments)).padding(FRAME).height(CONTROL_HEIGHT)).into()
+}
 
-    button::Style {
-        background: background.map(Background::Color),
-        text_color,
-        border: Border {
-            radius: (RADIUS - 1.0).into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    }
+/// One segment; the `selected` one stands out of the hollow.
+pub(crate) fn segment<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    selected: bool,
+    padding: f32,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let height = CONTROL_HEIGHT - 2.0 * FRAME;
+    button(container(content).height(Length::Fill).align_y(Alignment::Center))
+        .height(height)
+        .padding(Padding::from([0.0, padding]))
+        .on_press(on_press)
+        .style(move |_theme, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if selected {
+                    Some(lit(
+                        color::SEGMENT_TOP,
+                        color::SEGMENT_LOW,
+                        color::SEGMENT_EDGE,
+                        height,
+                    ))
+                } else {
+                    hovered.then(|| color::white(0.04).into())
+                },
+                text_color: color::TEXT,
+                border: Border {
+                    radius: RADIUS_SMALL.into(),
+                    ..Border::default()
+                },
+                shadow: if selected {
+                    CONTACT
+                } else {
+                    iced::Shadow::default()
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
 }

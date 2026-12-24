@@ -35,7 +35,7 @@ use crate::widget::tooltip::{Position, tip};
 /// Width of a menu.
 pub const MENU_WIDTH: f32 = 224.0;
 /// Inner padding of a menu.
-const PADDING: f32 = 4.0;
+const PADDING: f32 = 5.0;
 /// Height of a separator, with its margins.
 const SEPARATOR: f32 = 9.0;
 /// Space between a menu and the button that opened it.
@@ -336,7 +336,7 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                 container(space())
                     .width(Length::Fill)
                     .height(1)
-                    .style(|_theme| shapes::filled(color::BORDER_STRONG, 0.0)),
+                    .style(|_theme| shapes::filled(color::white(0.07), 0.0)),
             )
             .padding([4.0, 0.0])
             .into(),
@@ -364,12 +364,7 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                 .spacing(9)
                 .align_y(Alignment::Center);
                 if let Some(keys) = shortcut {
-                    line = line.push(
-                        text(keys)
-                            .size(TEXT_CAPTION)
-                            .font(font::REGULAR)
-                            .color(color::MUTED),
-                    );
+                    line = line.push(text(keys).size(TEXT_CAPTION).font(font::BODY).color(color::MUTED));
                 }
                 button(line.height(Length::Fill))
                     .height(ITEM_HEIGHT)
@@ -377,9 +372,9 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                     .padding([0.0, 8.0])
                     .on_press_maybe(on_press)
                     .style(|_theme, status| {
-                        let mut style = button_style::row(false, 5.0, status);
+                        let mut style = button_style::row(false, 7.0, status);
                         if status == iced::widget::button::Status::Hovered {
-                            style.background = Some(color::ACTIVE.into());
+                            style.background = Some(color::white(0.1).into());
                         }
                         style
                     })

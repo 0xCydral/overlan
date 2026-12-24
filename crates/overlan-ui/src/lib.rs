@@ -1,8 +1,9 @@
 //! Reusable iced widgets, theme and design tokens for Overlan.
 //!
-//! The design is flat and sober: one accent color, 1px borders, small radii,
-//! no gradients, no glow, no shadows. Everything is derived from a single set
-//! of tokens so the whole application stays consistent.
+//! The design is dark and quiet, lit by one light from above: planes are soft
+//! gradients with a brighter top edge ([`style::light`]), text carries the
+//! hierarchy, and color is kept for people, the route in use and what is
+//! live. Everything is derived from a single set of tokens.
 //!
 //! # Modules
 //!
@@ -63,7 +64,8 @@
 //! ```
 //! use overlan_ui::icon::Icon;
 //! use overlan_ui::widget::button::{self, Variant};
-//! use overlan_ui::widget::section::section_header;
+//! use overlan_ui::theme::metrics::Metrics;
+//! use overlan_ui::widget::section::section;
 //!
 //! #[derive(Clone)]
 //! enum Message {
@@ -71,15 +73,16 @@
 //! }
 //!
 //! fn view<'a>() -> iced::Element<'a, Message> {
-//!     iced::widget::column![
-//!         section_header("Network", None),
+//!     let m = Metrics::default();
+//!     section(
+//!         &m,
+//!         "Network",
 //!         button::button("Connect")
 //!             .icon(Icon::Power)
 //!             .variant(Variant::Primary)
+//!             .metrics(&m)
 //!             .on_press(Message::Connect),
-//!     ]
-//!     .spacing(8)
-//!     .into()
+//!     )
 //! }
 //! ```
 //!
@@ -90,15 +93,16 @@
 //!   `Option` and always return a stack whose first child is the page, so
 //!   the page keeps its widget state (scroll offset, focus) while an overlay
 //!   comes and goes.
-//! - Text that must stay on one line uses [`widget::text::ellipsize`] because
-//!   iced 0.14 has no native ellipsis. Text that may be long wraps at word or
+//! - Widgets that take [`Metrics`](theme::metrics::Metrics) grow with the
+//!   window; build it once per view.
+//! - Text that must stay on one line uses [`widget::truncate::truncate`],
+//!   which measures its room: iced 0.14 has no native ellipsis. Text that may be long wraps at word or
 //!   glyph level and never overflows its card.
 //!
 //! # Animation
 //!
 //! Animated components ([`widget::spinner::spinner`],
-//! [`widget::skeleton::skeleton`], the connecting arc of
-//! [`widget::power::power_button`] and the `loading` state of
+//! [`widget::skeleton::skeleton`] and the `loading` state of
 //! [`widget::button::Button`]) take a time in seconds from the caller. Keep an
 //! [`anim::Clock`] in the application state and tick it from
 //! [`anim::frames`], but only subscribe while something animated is visible.

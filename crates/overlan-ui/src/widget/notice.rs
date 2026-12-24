@@ -26,7 +26,7 @@ pub enum Kind {
 impl Kind {
     const fn color(self) -> Color {
         match self {
-            Self::Info => color::ACCENT,
+            Self::Info => color::ACCENT_TEXT,
             Self::Success => color::SUCCESS,
             Self::Warn => color::WARN,
             Self::Danger => color::DANGER,

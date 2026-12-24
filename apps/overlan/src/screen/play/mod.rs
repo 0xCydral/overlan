@@ -453,11 +453,18 @@ pub(crate) fn drop_zone<'a>(lang: Lang, setup: Setup<'_>) -> Element<'a, Msg> {
     ]
     .spacing(8);
     let content = column![
-        container(Icon::Download.view(26.0, if hovering { color::ACCENT } else { color::TEXT_2 }))
-            .width(56)
-            .height(56)
-            .center(56)
-            .style(|_theme| shapes::filled(color::RAISED, 28.0)),
+        container(Icon::Download.view(
+            26.0,
+            if hovering {
+                color::ACCENT_TEXT
+            } else {
+                color::TEXT_2
+            }
+        ))
+        .width(56)
+        .height(56)
+        .center(56)
+        .style(|_theme| shapes::filled(color::RAISED, 28.0)),
         text(lang.t(Key::EmptyDropTitle))
             .size(TEXT_LARGE + 4.0)
             .font(font::SEMIBOLD)
@@ -486,7 +493,7 @@ pub(crate) fn drop_zone<'a>(lang: Lang, setup: Setup<'_>) -> Element<'a, Msg> {
         .style(move |_theme| iced::widget::container::Style {
             background: Some(
                 if hovering {
-                    color::with_alpha(color::ACCENT, 0.06)
+                    color::with_alpha(color::ACCENT_TEXT, 0.06)
                 } else {
                     color::SURFACE
                 }
@@ -494,7 +501,7 @@ pub(crate) fn drop_zone<'a>(lang: Lang, setup: Setup<'_>) -> Element<'a, Msg> {
             ),
             border: iced::Border {
                 color: if hovering {
-                    color::ACCENT
+                    color::ACCENT_TEXT
                 } else {
                     color::BORDER_STRONG
                 },
@@ -557,7 +564,7 @@ pub(crate) fn import_card<'a>(state: &State, ctx: &Ctx<'_>) -> Option<Element<'a
         .girth(6)
         .style(|_theme| iced::widget::progress_bar::Style {
             background: color::RAISED.into(),
-            bar: color::PRIMARY.into(),
+            bar: color::ACCENT.into(),
             border: iced::Border {
                 radius: 3.0.into(),
                 ..iced::Border::default()
@@ -565,7 +572,7 @@ pub(crate) fn import_card<'a>(state: &State, ctx: &Ctx<'_>) -> Option<Element<'a
         });
     let card = container(
         row![
-            container(Icon::Download.view(18.0, color::ACCENT))
+            container(Icon::Download.view(18.0, color::ACCENT_TEXT))
                 .width(36)
                 .height(36)
                 .center(36)
@@ -631,7 +638,7 @@ pub(crate) const fn mode_look(console: Console) -> (Icon, Key, Key) {
 /// The way a console plays with friends, with its explanation on hover.
 pub(crate) fn mode_mark<'a>(lang: Lang, console: Console, with_label: bool) -> Element<'a, Msg> {
     let (icon, name, help) = mode_look(console);
-    let mut content = row![icon.view(15.0, color::ACCENT)]
+    let mut content = row![icon.view(15.0, color::ACCENT_TEXT)]
         .spacing(8)
         .align_y(Alignment::Center);
     if with_label {

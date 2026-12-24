@@ -16,7 +16,7 @@ use overlan_ui::icon::Icon;
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL, TEXT_TITLE};
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::avatar;
+use overlan_ui::widget::avatar::{Presence, avatar};
 use overlan_ui::widget::button::{Variant, button as ui_button};
 use overlan_ui::widget::field::selectable;
 use overlan_ui::widget::input::field;
@@ -29,7 +29,7 @@ use overlan_ui::widget::menu::{more_button, right_click};
 use overlan_ui::widget::property::{help, label, property, value};
 use overlan_ui::widget::section::divider;
 use overlan_ui::widget::skeleton::skeleton;
-use overlan_ui::widget::status::{Quality, signal_bars};
+use overlan_ui::widget::status::Quality;
 use overlan_ui::widget::text::ellipsize;
 use overlan_ui::widget::tooltip::{Position, explain_with};
 
@@ -311,7 +311,7 @@ fn ping_big<'a>(lang: Lang, ms: Option<u32>) -> Element<'a, Msg> {
     match ms {
         Some(ms) => row![
             stat_value(format!("{ms} ms"), Quality::from_ping_ms(ms).color()),
-            signal_bars(Some(ms))
+            overlan_ui::widget::ping::meter(ms, 44.0)
         ]
         .spacing(10)
         .align_y(Alignment::Center)
@@ -526,7 +526,7 @@ fn member_row<'a>(
 ) -> Element<'a, Msg> {
     let node = member.node_id;
     let mut name = row![
-        avatar(&member.name, 24.0, Some(member.online), color::SURFACE),
+        avatar(&member.name, 24.0, member.online),
         text(ellipsize(&member.name, CELL_CHARS))
             .size(TEXT_BASE)
             .font(font::SEMIBOLD)
@@ -551,7 +551,7 @@ fn member_row<'a>(
     let dash = || -> Element<'a, Msg> { text("\u{2014}").size(TEXT_BASE).color(color::MUTED).into() };
     let ping: Element<'a, Msg> = match (member.online, member.quality.rtt_ms) {
         (true, Some(ms)) => row![
-            signal_bars(Some(ms)),
+            overlan_ui::widget::ping::meter(ms, 44.0),
             text(format!("{ms} ms"))
                 .size(TEXT_BASE)
                 .font(font::MEDIUM)
@@ -690,7 +690,7 @@ fn member_page<'a>(
     actions = actions.push(more_button(lang.t(Key::MenuMore), move |at| Msg::Menu(at, node)));
 
     let head = row![
-        avatar(&member.name, 42.0, Some(member.online), color::BG),
+        avatar(&member.name, 42.0, member.online),
         column![
             text(member.name.as_str())
                 .size(TEXT_TITLE)
@@ -797,7 +797,7 @@ fn version_tone(version: &str) -> iced::Color {
 fn node_box<'a>(name: &str, caption: String) -> Element<'a, Msg> {
     container(
         row![
-            avatar(name, 30.0, None, color::RAISED),
+            avatar(name, 30.0, Presence::Plain),
             column![
                 text(name.to_owned())
                     .size(TEXT_BASE)
@@ -1094,7 +1094,7 @@ const fn route_look(kind: PathKind) -> (Icon, Key) {
 /// The color of a route's icon: the direct ones stand out.
 const fn route_tone(kind: PathKind) -> iced::Color {
     match kind {
-        PathKind::Direct | PathKind::Shortcut => color::ACCENT,
+        PathKind::Direct | PathKind::Shortcut => color::ACCENT_TEXT,
         PathKind::Relay => color::TEXT_2,
     }
 }

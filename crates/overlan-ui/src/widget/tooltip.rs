@@ -129,7 +129,7 @@ pub fn rich_body<'a, Message: 'a>(body: &str) -> Element<'a, Message> {
         let marked = [
             ("+ ", Icon::CheckCircle, color::SUCCESS),
             ("! ", Icon::Alert, color::WARN),
-            ("> ", Icon::Info, color::ACCENT),
+            ("> ", Icon::Info, color::ACCENT_TEXT),
             ("- ", Icon::Dot, color::MUTED),
         ]
         .into_iter()
@@ -171,7 +171,7 @@ pub fn explanation<'a, Message: 'a>(icon: Option<Icon>, title: &str, body: &str)
             container(iced::widget::space())
                 .width(Length::Fill)
                 .height(1)
-                .style(|_theme| shapes::filled(color::BORDER, 0.0)),
+                .style(|_theme| shapes::filled(color::LINE, 0.0)),
             container(rich_body(body)).padding([10.0, 14.0]),
         ]
         .width(Length::Fill),

@@ -14,38 +14,52 @@ use iced::{Alignment, Element, Length, Size, Subscription, Theme};
 use overlan_ui::anim::{self, Clock};
 use overlan_ui::icon::Icon;
 use overlan_ui::style::container as shapes;
+use overlan_ui::theme::metrics::Metrics;
 use overlan_ui::theme::{self, color, font};
-use overlan_ui::widget::badge::badge;
+use overlan_ui::widget::avatar::{Presence, avatar};
 use overlan_ui::widget::button::{Size as ButtonSize, Variant, button, icon_button, link};
-use overlan_ui::widget::copy::{code_box, copy_chip};
+use overlan_ui::widget::cover::{cover, icon_tile, letter_tile};
 use overlan_ui::widget::input;
-use overlan_ui::widget::member::member_row;
+use overlan_ui::widget::keycap::kbd;
+use overlan_ui::widget::kit::{Tone, chip, chip_dot, count_badge};
+use overlan_ui::widget::list::{blank, columns, list_row, rows};
+use overlan_ui::widget::menu::{Entry, menu};
 use overlan_ui::widget::modal::{confirm, dialog, modal};
 use overlan_ui::widget::notice::{self, notice};
-use overlan_ui::widget::power::{self, power_button};
+use overlan_ui::widget::ping::{ping, quantity};
+use overlan_ui::widget::plane::{Material, card, plane, vacant, well};
+use overlan_ui::widget::property::{fact, facts};
+use overlan_ui::widget::route::{End, Middle, RouteMap, Standby, ping_scale, pips, route_map, route_mark};
+use overlan_ui::widget::say;
 use overlan_ui::widget::scroll::scroll;
-use overlan_ui::widget::section::{key_value, key_value_mono, list_title, section_header};
+use overlan_ui::widget::section::{empty, heading as section_heading, rule};
 use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::skeleton::skeleton;
 use overlan_ui::widget::spinner::spinner;
-use overlan_ui::widget::status::{Dot, status_dot};
-use overlan_ui::widget::tag::{Tone, tag};
 use overlan_ui::widget::text::{body, caption, muted, secondary};
 use overlan_ui::widget::toast::{self, toast, toast_layer};
 use overlan_ui::widget::toggle::{toggle, toggle_disabled};
-use overlan_ui::widget::toolbar::toolbar_button;
-use overlan_ui::widget::tooltip::{Position, tip};
+use overlan_ui::widget::tooltip::{Position, explain, tip};
+use overlan_ui::widget::truncate::truncate;
+
+/// The sizes the gallery is drawn with.
+const M: Metrics = Metrics::REGULAR;
 
 /// How long a toast stays on screen, in seconds.
 const TOAST_SECONDS: f32 = 2.5;
 
 fn main() -> iced::Result {
-    iced::application(Gallery::new, Gallery::update, Gallery::view)
+    let mut gallery = iced::application(Gallery::new, Gallery::update, Gallery::view)
+        .default_font(font::BODY)
+        .antialiasing(true)
         .title("Overlan UI gallery")
         .theme(Gallery::theme)
         .subscription(Gallery::subscription)
-        .window_size(Size::new(420.0, 900.0))
-        .run()
+        .window_size(Size::new(760.0, 1000.0));
+    for file in font::FILES {
+        gallery = gallery.font(file);
+    }
+    gallery.run()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +78,6 @@ enum Message {
     Name(String),
     Edit(Action),
     SelectMember(usize),
-    CyclePower,
     OpenDialog(bool),
     ShowToast(toast::Kind),
 }
@@ -77,7 +90,6 @@ struct Gallery {
     name: String,
     notes: Content,
     selected: usize,
-    power: power::State,
     dialog_open: bool,
     toast: Option<(toast::Kind, f32)>,
 }
@@ -91,8 +103,7 @@ impl Gallery {
             language: Language::English,
             name: String::new(),
             notes: Content::new(),
-            selected: 1,
-            power: power::State::Off,
+            selected: 0,
             dialog_open: false,
             toast: None,
         }
@@ -116,13 +127,6 @@ impl Gallery {
             Message::Name(name) => self.name = name,
             Message::Edit(action) => self.notes.perform(action),
             Message::SelectMember(index) => self.selected = index,
-            Message::CyclePower => {
-                self.power = match self.power {
-                    power::State::Off => power::State::Connecting,
-                    power::State::Connecting => power::State::On,
-                    power::State::On => power::State::Off,
-                };
-            }
             Message::OpenDialog(open) => self.dialog_open = open,
             Message::ShowToast(kind) => self.toast = Some((kind, self.clock.seconds() + TOAST_SECONDS)),
         }
@@ -138,9 +142,12 @@ impl Gallery {
             self.buttons(t),
             self.inputs(),
             self.controls(),
-            self.status(t),
-            self.members(),
-            self.sections(),
+            self.planes(),
+            self.people(),
+            self.table(),
+            self.numbers(),
+            self.routes(),
+            self.facts(),
             self.notices(),
             self.overlays(),
             self.misc(t),
@@ -179,6 +186,7 @@ impl Gallery {
     fn colors(&self) -> Element<'_, Message> {
         let swatches = [
             ("bg", color::BG),
+            ("panel", color::PANEL),
             ("surface", color::SURFACE),
             ("raised", color::RAISED),
             ("hover", color::HOVER),
@@ -187,15 +195,15 @@ impl Gallery {
             ("border", color::BORDER),
             ("border-strong", color::BORDER_STRONG),
             ("text", color::TEXT),
+            ("text-soft", color::TEXT_SOFT),
             ("text-2", color::TEXT_2),
             ("muted", color::MUTED),
+            ("primary", color::PRIMARY),
             ("accent", color::ACCENT),
-            ("accent-hover", color::ACCENT_HOVER),
-            ("accent-soft", color::ACCENT_SOFT),
+            ("accent-text", color::ACCENT_TEXT),
             ("success", color::SUCCESS),
             ("warn", color::WARN),
             ("danger", color::DANGER),
-            ("danger-text", color::DANGER_TEXT),
         ];
 
         let tiles = swatches.map(|(name, fill)| {
@@ -228,23 +236,35 @@ impl Gallery {
         section(
             "Typography",
             [
-                body("Body text, 13px regular").into(),
-                overlan_ui::widget::text::strong("Strong text, 13px semibold").into(),
-                secondary("Secondary text, 13px").into(),
-                muted("Muted small text, 12px").into(),
-                caption("Caption, 11.5px").into(),
-                overlan_ui::widget::text::mono("10.8.0.2   fd00::2a:1", 12.0, color::TEXT).into(),
+                say::title(&M, "Title of a page").into(),
+                say::lead(&M, "Lead: the title of a section").into(),
+                say::strong(&M, "Strong: a name, a value").into(),
+                say::plain(&M, "Plain: something to read").into(),
+                say::quiet(&M, "Quiet: an explanation").into(),
+                say::small(&M, "Small: a second line").into(),
+                row![
+                    secondary("body.rs roles for fixed sizes:"),
+                    body("body"),
+                    caption("caption")
+                ]
+                .spacing(8)
+                .into(),
+                container(truncate(
+                    "One line that ends in an ellipsis where its room ends, measured and not guessed",
+                ))
+                .max_width(300)
+                .into(),
             ],
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn buttons(&self, t: f32) -> Element<'_, Message> {
         let variants = [
             ("Primary", Variant::Primary),
             ("Secondary", Variant::Secondary),
             ("Ghost", Variant::Ghost),
             ("Danger", Variant::Danger),
-            ("Solid", Variant::DangerSolid),
         ];
 
         let enabled =
@@ -262,7 +282,7 @@ impl Gallery {
         let loading = row![
             button("Connecting").variant(Variant::Primary).loading(t),
             button("Saving").loading(t),
-            button("Removing").variant(Variant::DangerSolid).loading(t),
+            button("Removing").variant(Variant::Danger).loading(t),
         ]
         .spacing(8);
 
@@ -273,6 +293,21 @@ impl Gallery {
                 .size(ButtonSize::Small)
                 .variant(Variant::Primary)
                 .icon(Icon::Copy)
+                .on_press(Message::Noop),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let folded = row![
+            button("Announce a game")
+                .icon(Icon::Megaphone)
+                .on_press(Message::Noop),
+            button("Announce a game")
+                .icon(Icon::Megaphone)
+                .folded(true)
+                .on_press(Message::Noop),
+            button("On a large screen")
+                .metrics(&Metrics::LARGE)
                 .on_press(Message::Noop),
         ]
         .spacing(8)
@@ -321,6 +356,8 @@ impl Gallery {
                 sizes.into(),
                 caption("With icon").into(),
                 with_icons.into(),
+                caption("Folded where there is no room, larger on a large screen").into(),
+                folded.into(),
                 caption("Icon only").into(),
                 icons.into(),
                 caption("Block").into(),
@@ -389,129 +426,223 @@ impl Gallery {
         )
     }
 
-    fn status(&self, t: f32) -> Element<'_, Message> {
-        let dots = row![
-            status_dot(Dot::Good),
-            caption("good"),
-            status_dot(Dot::Mid),
-            caption("mid"),
-            status_dot(Dot::Bad),
-            caption("bad"),
-            status_dot(Dot::Connecting),
-            caption("connecting"),
-            status_dot(Dot::Offline),
-            caption("offline"),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let power = row![
-            labelled_power("off", power::State::Off, t),
-            labelled_power("connecting", power::State::Connecting, t),
-            labelled_power("on (hover)", power::State::On, t),
-            column![
-                power_button(self.power, t, Message::CyclePower),
-                caption("click to cycle"),
+    fn planes(&self) -> Element<'_, Message> {
+        let on = |label: &'static str| container(caption(label)).padding(14).width(Length::Fill);
+        let inside = column![
+            row![
+                card(on("card")),
+                well(on("well")),
+                vacant(on("vacant")),
+                plane(Material::Block, on("block")),
             ]
-            .spacing(6)
-            .align_x(Alignment::Center),
+            .spacing(10),
+            plane(Material::Tinted(color::ACCENT), on("tinted")),
+            plane(Material::Bar, on("bar")),
         ]
-        .spacing(18)
-        .align_y(Alignment::Start);
+        .spacing(10);
+        section(
+            "Planes: a sheet, a raised panel on it, and what lies on both",
+            [plane(
+                Material::Sheet,
+                container(
+                    column![
+                        caption("sheet"),
+                        plane(Material::Panel, container(inside).padding(14)),
+                        rule(),
+                    ]
+                    .spacing(12),
+                )
+                .padding(14),
+            )
+            .into()],
+        )
+    }
 
-        let tags = row![
-            tag("Neutral", Tone::Neutral),
-            tag("Accent", Tone::Accent),
-            tag("Success", Tone::Success),
-            tag("Warn", Tone::Warn),
-            tag("Danger", Tone::Danger),
+    fn people(&self) -> Element<'_, Message> {
+        let faces = row![
+            avatar("Ana", 52.0, Presence::Online),
+            avatar("Bruno", 36.0, true),
+            avatar("Carla", 32.0, Presence::Plain),
+            avatar("Diego", 32.0, false),
+            avatar("Elena", 28.0, true),
+            avatar("\u{1f3ae}", 28.0, true),
         ]
-        .spacing(8)
+        .spacing(12)
         .align_y(Alignment::Center);
-
-        let copy = column![
-            copy_chip("10.88.0.2", "Copy address", Message::Noop),
-            code_box("OVL1-7QJ3M0X9VBKD2T8WZR4HC6NPEFYGA51S-7QJ3M0X9VBKD2T8WZR4HC6NPEFYGA51S"),
+        let tiles = row![
+            letter_tile("VD", 32.0),
+            icon_tile(Icon::Power, 44.0),
+            cover(None, 36.0, 28.0),
+            kbd("Ctrl K"),
+        ]
+        .push(count_badge(3))
+        .push(count_badge(240))
+        .spacing(12)
+        .align_y(Alignment::Center);
+        let chips = row![
+            chip(&M, Tone::Neutral, "Standby", false),
+            chip(&M, Tone::Success, "Open", true),
+            chip(&M, Tone::Accent, "In use", true),
+            chip(&M, Tone::Warn, "Connecting", true),
+            chip(&M, Tone::Danger, "Not responding", true),
+            chip_dot(Tone::Success),
         ]
         .spacing(8);
-
         section(
-            "Status dot, tags and power button",
-            [dots.into(), tags.into(), power.into(), copy.into()],
+            "Faces, tiles, keycaps, counts and chips",
+            [faces.into(), tiles.into(), chips.into()],
         )
     }
 
-    fn members(&self) -> Element<'_, Message> {
-        let rows: [Element<'_, Message>; 6] = [
-            member_row("Jean")
-                .you("you")
-                .ip("10.8.0.1")
-                .ping(0)
-                .selected(self.selected == 0)
-                .on_press(Message::SelectMember(0))
-                .into(),
-            member_row("Alice")
-                .ip("10.8.0.2")
-                .ping(34)
-                .path("Direct", "Connected peer to peer", Tone::Accent)
-                .game("Minecraft")
-                .port(25565)
-                .selected(self.selected == 1)
-                .on_press(Message::SelectMember(1))
-                .into(),
-            member_row("Bob")
-                .ip("10.8.0.3")
-                .ping(112)
-                .path("Relay", "Routed through the server", Tone::Neutral)
-                .selected(self.selected == 2)
-                .on_press(Message::SelectMember(2))
-                .into(),
-            member_row("Carla with a very long display name that cannot possibly fit")
-                .ip("10.8.0.4")
-                .ping(210)
-                .game("Counter-Strike 2 Global Offensive")
-                .selected(self.selected == 3)
-                .on_press(Message::SelectMember(3))
-                .into(),
-            member_row("Dani")
-                .ip("10.8.0.5")
-                .status(Dot::Connecting)
-                .selected(self.selected == 4)
-                .on_press(Message::SelectMember(4))
-                .into(),
-            member_row("Eli")
-                .ip("10.8.0.6")
-                .note("seen 2 h ago")
-                .selected(self.selected == 5)
-                .on_press(Message::SelectMember(5))
-                .into(),
+    fn table(&self) -> Element<'_, Message> {
+        const PING: f32 = 104.0;
+        let names = columns(
+            &M,
+            16.0,
+            vec![
+                ("Name".to_owned(), Length::Fill, Alignment::Start),
+                ("Ping".to_owned(), Length::Fixed(PING), Alignment::End),
+                (String::new(), Length::Fixed(80.0), Alignment::Start),
+            ],
+        );
+        let people = [
+            ("Ana", Some(12)),
+            (
+                "Bruno with a name far too long for the room it has in this table",
+                Some(47),
+            ),
+            ("Carla", None),
         ];
-
+        let list = people
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, ms))| {
+                let quick = row![
+                    tip(
+                        icon_button(Icon::AtSign)
+                            .size(ButtonSize::Small)
+                            .on_press(Message::Noop),
+                        "Mention",
+                        Position::Top
+                    ),
+                    icon_button(Icon::Copy)
+                        .size(ButtonSize::Small)
+                        .on_press(Message::Noop),
+                ]
+                .spacing(2);
+                list_row(
+                    row![
+                        avatar(name, 32.0, ms.is_some()),
+                        truncate(name).font(font::SEMIBOLD).width(Length::Fill),
+                        container(ms.map_or_else(|| blank(0), |ms| ping(&M, ms, 44.0))).align_right(PING),
+                        blank(80),
+                    ]
+                    .spacing(16)
+                    .align_y(Alignment::Center),
+                )
+                .selected(self.selected == index)
+                .actions(quick)
+                .room_for_actions(true)
+                .on_press(Message::SelectMember(index))
+            })
+            .collect();
         section(
-            "Member rows",
-            [list_title("Online", 4), column(rows).spacing(2).into()],
+            "Table: columns, rows to choose, quick actions on hover",
+            [names, rows(list)],
         )
     }
 
-    fn sections(&self) -> Element<'_, Message> {
+    fn numbers(&self) -> Element<'_, Message> {
+        let figures = row![
+            quantity("12", "ms", M.figure, color::TEXT),
+            quantity("18", "ms", M.lead, color::TEXT),
+            quantity("24", "ms", M.body, color::TEXT),
+            ping(&M, 40, 52.0),
+            pips(4, 8),
+        ]
+        .spacing(20)
+        .align_y(Alignment::End);
+        section("Numbers with a unit, the ping meter and seats", [figures.into()])
+    }
+
+    fn routes(&self) -> Element<'_, Message> {
+        let end = |name: &str, caption: &str| End {
+            name: name.to_owned(),
+            caption: caption.to_owned(),
+        };
+        let map = |middle: Middle, standby: Option<Standby>| RouteMap {
+            me: end("Jean", "This PC"),
+            them: end("Ana", "10.77.0.10"),
+            middle,
+            standby,
+        };
+        let server = Standby {
+            icon: Icon::Server,
+            title: "Through the server".to_owned(),
+            caption: "Standby, 42 ms".to_owned(),
+            legs: [Some("18 ms".to_owned()), Some("24 ms".to_owned())],
+        };
+        let bands = [
+            ("Great for playing", "Under 70 ms"),
+            ("Playable, some delay", "70 to 150 ms"),
+            ("Noticeable lag", "Over 150 ms"),
+        ]
+        .map(|(name, range)| (name.to_owned(), range.to_owned()));
         section(
-            "Section header, list title, key-value",
+            "How two PCs connect, and the scale of pings",
             [
-                section_header("Network", None),
-                section_header(
-                    "Members",
+                route_map(
+                    &M,
+                    map(Middle::Tag(Icon::Route, "Direct".to_owned()), Some(server)),
+                    false,
+                ),
+                route_map(
+                    &M,
+                    map(Middle::Stop(Icon::Server, "Server".to_owned()), None),
+                    false,
+                ),
+                route_map(
+                    &M,
+                    map(Middle::Waiting("Measuring\u{2026}".to_owned()), None),
+                    true,
+                ),
+                ping_scale(&M, 12, vec![19, 26, 40, 47, 54], bands, false),
+                row![route_mark(Icon::Route, true), route_mark(Icon::Server, false)]
+                    .spacing(8)
+                    .into(),
+            ],
+        )
+    }
+
+    fn facts(&self) -> Element<'_, Message> {
+        let list = vec![
+            fact(&M, "Direct route", "Open", ""),
+            fact(&M, "Their router", "Normal", ""),
+            fact(&M, "Their version", "0.23.3", ""),
+        ];
+        section(
+            "Section title, facts and the empty state",
+            [
+                section_heading(
+                    &M,
+                    "Technical details",
+                    Some("2 routes".to_owned()),
+                    Some(link("Copy all", Message::Noop)),
+                ),
+                card(facts(&M, list, 2, 16.0)).into(),
+                card(empty(
+                    &M,
+                    Icon::Power,
+                    "You are offline",
+                    "Press Connect to join the network.",
                     Some(
-                        button("Invite")
-                            .size(ButtonSize::Small)
-                            .icon(Icon::Users)
+                        button("Connect")
+                            .variant(Variant::Primary)
                             .on_press(Message::Noop)
                             .into(),
                     ),
-                ),
-                section_header("Details", Some(link("Copy all", Message::Noop))),
-                key_value("Network", "Friday night"),
-                key_value_mono("Virtual IP", "10.8.0.1/24"),
-                key_value("Latency", "34 ms"),
+                ))
+                .into(),
             ],
         )
     }
@@ -613,8 +744,21 @@ impl Gallery {
                 "Help",
                 Position::Bottom
             ),
+            explain(
+                icon_button(Icon::Info).on_press(Message::Noop),
+                "Route",
+                "How your data reaches this person.\n+ **Direct**: from PC to PC, the fastest.",
+                Position::Bottom
+            ),
         ]
         .spacing(8);
+
+        let entries = menu(vec![
+            Entry::item(Icon::Copy, "Copy IP", Message::Noop),
+            Entry::item(Icon::Info, "View details", Message::Noop),
+            Entry::Separator,
+            Entry::danger(Icon::UserMinus, "Remove from the network", Message::Noop),
+        ]);
 
         let skeletons = column![
             row![
@@ -633,37 +777,15 @@ impl Gallery {
 
         let spinners = row![
             spinner(14.0, color::TEXT_2, t),
-            spinner(18.0, color::ACCENT, t),
+            spinner(18.0, color::ACCENT_TEXT, t),
             spinner(24.0, color::WARN, t),
         ]
         .spacing(14)
         .align_y(Alignment::Center);
 
-        let badges = row![badge(1), badge(12), badge(99), badge(240)]
-            .spacing(10)
-            .align_y(Alignment::Center);
-
-        let toolbar = row![
-            toolbar_button(Icon::Users, "Members", true, None, Message::Noop),
-            toolbar_button(Icon::Chat, "Chat", false, Some(3), Message::Noop),
-            toolbar_button(Icon::Shield, "Security", false, None, Message::Noop),
-            toolbar_button(Icon::Gear, "Settings", false, Some(120), Message::Noop),
-        ]
-        .spacing(4);
-
         section(
-            "Tooltip, skeleton, spinner, badge, toolbar",
-            [
-                tips.into(),
-                skeletons.into(),
-                spinners.into(),
-                badges.into(),
-                container(toolbar)
-                    .padding(6)
-                    .width(Length::Fill)
-                    .style(shapes::panel)
-                    .into(),
-            ],
+            "Tooltips, a menu, skeleton and spinner",
+            [tips.into(), skeletons.into(), spinners.into(), entries],
         )
     }
 
@@ -695,19 +817,15 @@ fn heading<'a>(title: &'a str, subtitle: &'a str) -> Element<'a, Message> {
     .into()
 }
 
-fn labelled_power(label: &str, state: power::State, t: f32) -> Element<'_, Message> {
-    column![power_button(state, t, Message::Noop), caption(label)]
-        .spacing(6)
-        .align_x(Alignment::Center)
-        .into()
-}
-
 /// A titled gallery section.
 fn section<'a>(
     title: &'a str,
     content: impl IntoIterator<Item = Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    column![section_header(title, None), column(content).spacing(10)]
-        .spacing(10)
-        .into()
+    column![
+        section_heading(&M, title, None, None),
+        column(content).spacing(10)
+    ]
+    .spacing(10)
+    .into()
 }

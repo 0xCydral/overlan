@@ -71,7 +71,7 @@ clap = { version = "4.5", features = ["derive"] }
 directories = "6"
 sys-locale = "0.3"
 embed-resource = "3"
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "svg", "image", "advanced", "x11", "wayland", "linux-theme-detection"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "svg", "image", "canvas", "advanced", "x11", "wayland", "linux-theme-detection"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -10,8 +10,9 @@ use overlan_ui::style::button as button_style;
 use overlan_ui::style::container as shapes;
 use overlan_ui::theme::metrics::{CONTENT_WIDTH, GUTTER, RADIUS, SPACE_MD, TEXT_BASE, TEXT_SMALL};
 use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::{avatar, kbd};
+use overlan_ui::widget::avatar::avatar;
 use overlan_ui::widget::button::{Size, Variant, button as ui_button};
+use overlan_ui::widget::keycap::kbd;
 use overlan_ui::widget::kit::{Tab as TabItem, Tone, pill, tab_bar};
 use overlan_ui::widget::menu::anchored;
 use overlan_ui::widget::scroll::scroll;
@@ -254,7 +255,7 @@ fn me(snapshot: &Snapshot) -> Element<'_, Message> {
     let online = snapshot.status == Status::Connected;
     tip(
         anchored(
-            button(avatar(&me.name, 32.0, Some(online), color::BG))
+            button(avatar(&me.name, 32.0, online))
                 .padding(2)
                 .on_press(Message::OpenMenu(iced::Rectangle::default(), MenuTarget::Network))
                 .style(|_theme, status| button_style::row(false, 999.0, status)),
@@ -405,14 +406,14 @@ pub(crate) fn update_ready<'a>(ctx: &Ctx<'_>, update: &UpdateInfo, installing: b
                 .into(),
         ]
     };
-    banner(color::ACCENT, Icon::Download, title, actions)
+    banner(color::ACCENT_TEXT, Icon::Download, title, actions)
 }
 
 /// The one-time notice that diagnostics go to the network's owner.
 pub(crate) fn diagnostics_notice<'a>(ctx: &Ctx<'_>) -> Element<'a, Message> {
     let lang = ctx.lang;
     banner(
-        color::ACCENT,
+        color::ACCENT_TEXT,
         Icon::Stethoscope,
         lang.t(Key::DiagNotice).to_owned(),
         vec![

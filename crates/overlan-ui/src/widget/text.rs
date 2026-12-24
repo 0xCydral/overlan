@@ -41,11 +41,6 @@ pub fn caption<'a>(content: impl IntoFragment<'a>) -> Text<'a> {
     styled(content, TEXT_CAPTION, color::MUTED)
 }
 
-/// Monospace text at `size`, for IP addresses and technical values.
-pub fn mono<'a>(content: impl IntoFragment<'a>, size: f32, tone: Color) -> Text<'a> {
-    styled(content, size, tone).font(font::MONO)
-}
-
 /// Truncates `input` to at most `max_chars` characters, replacing the cut
 /// tail with an ellipsis (`U+2026`).
 ///

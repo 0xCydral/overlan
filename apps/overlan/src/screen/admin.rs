@@ -430,7 +430,7 @@ fn member_row(member: &Member, lang: Lang, now: u64) -> Element<'_, Msg> {
     };
     container(
         row![
-            avatar(&member.name, 24.0, Some(member.online), color::SURFACE),
+            avatar(&member.name, 24.0, member.online),
             column![
                 row![
                     text(member.name.as_str())
