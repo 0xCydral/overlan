@@ -90,6 +90,8 @@ pub(crate) enum MenuTarget {
     Member(u32),
     /// A game of the library, by its index.
     Game(usize),
+    /// What can be added to the library.
+    AddGames,
     /// A pending invite, by id.
     Invite(u32),
     /// The network this device is in (from the sidebar).

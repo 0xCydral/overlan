@@ -495,7 +495,7 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | Wii | Dolphin (`.wbfs`, `.rvz`, `.wia`, `.gcz`, `.iso`) | Screen share | 4 (Wii remotes) |
 | PlayStation Portable | PPSSPP (OpenGL) | Ad hoc over the Overlan network (`.iso`, `.cso`, `.chd`, `.pbp`) | 8 |
 | Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`), or Lichii by choice | Local network; in Lichii, screen share | 8 consoles; in Lichii, 4 |
-| Nintendo Switch 2 (Windows, experimental) | Lichii build 731 (its own program, `.nsp`, `.xci`, `.nup`) | Screen share | 4 |
+| Nintendo Switch 2 (Windows, experimental) | Lichii build 731 (its own program, `.nsp`, `.xci`, `.nup`, unpacked folder) | Screen share | 4 |
 
 The Players column is the console's top. The library shows each game's own
 number when it knows it: the app compiles in libretro-database's max-users
@@ -709,13 +709,22 @@ Overlan reads it from the program NCA with the user's keys. Names say nothing,
 and what cannot be told apart (no keys yet, a damaged file) is a Switch game. A
 `.nup`, Lichii's own container, is not encrypted: it says its console, version
 and icon without keys, and only Lichii opens it. An update whose program is
-a Switch 2 one makes its Switch game a Switch 2 game. Games kept as a loose
-folder are not listed.
+a Switch 2 one makes its Switch game a Switch 2 game.
+
+**Games kept as a folder** (`play/switch/unpacked.rs`). An unpacked Switch 2
+game is a folder with `exefs` (the program) and `romfs` (its files), often as
+`base` and `updates/<version>`. Lichii opens its `exefs/main`, and it needs no
+keys. Overlan lists it as one game, with the newest update that has both
+folders. "Add games > Switch 2 folder" takes the game's folder or any folder
+inside it and copies nothing, since these have hundreds of thousands of files:
+it puts a junction to the folder in the games folder, so the original has to
+stay where it is. Such a game says its id but not its name, so the name comes
+from a short list or from the folder, and there is no cover.
 
 **Its folder.** Lichii keeps everything in `user`, beside its program, when
 that folder exists. The program's folder is deleted by every update and
 removal, so `user` is only a junction there, to `<data>/lichii`
-(`play/switch/lichii/link.rs`): deleting it leaves the saves alone. A real
+(`play/switch/link.rs`): deleting it leaves the saves alone. A real
 `user` folder with files in it is never deleted. Before every start Overlan
 (`play/switch/lichii/`):
 

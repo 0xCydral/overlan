@@ -1,11 +1,15 @@
-//! The `user` folder Lichii looks for beside its program, as a link to a
-//! folder of its own under Overlan's data.
+//! Links from one folder to another, which programs follow without noticing.
 //!
-//! Lichii keeps everything the player has (saves, settings, installed files)
-//! in `user` when there is such a folder beside it. Its program lives in a
-//! folder that every update and every removal deletes, so nothing real may be
-//! in there: deleting a link leaves what it leads to alone. On Windows it is
-//! a junction, which needs no rights.
+//! - Lichii keeps everything the player has (saves, settings, installed files)
+//!   in a folder `user` beside its program when there is one. Its program
+//!   lives in a folder that every update and every removal deletes, so nothing
+//!   real may be in there: `user` leads to a folder under Overlan's data
+//!   ([`ensure`]).
+//! - A game kept as a folder is added to the library without copying its
+//!   hundreds of thousands of files ([`make`]).
+//!
+//! Deleting a link leaves what it leads to alone. On Windows it is a junction,
+//! which needs no rights.
 
 use std::fs;
 use std::io;
@@ -40,21 +44,24 @@ pub(super) fn ensure(link: &Path, target: &Path) -> io::Result<()> {
     make(link, target)
 }
 
-fn leads_to(link: &Path, target: &Path) -> bool {
+/// Whether both are the same folder.
+pub(crate) fn leads_to(link: &Path, target: &Path) -> bool {
     match (link.canonicalize(), target.canonicalize()) {
         (Ok(link), Ok(target)) => link == target,
         _ => false,
     }
 }
 
+/// Makes `link`, which is not there yet, lead to the folder `target`.
 #[cfg(not(windows))]
-fn make(link: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn make(link: &Path, target: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(std::path::absolute(target)?, link)
 }
 
+/// Makes `link`, which is not there yet, lead to the folder `target`.
 #[cfg(windows)]
 #[allow(unsafe_code)] // The system has no safe call for junctions.
-fn make(link: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn make(link: &Path, target: &Path) -> io::Result<()> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::fs::OpenOptionsExt as _;

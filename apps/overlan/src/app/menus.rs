@@ -23,6 +23,18 @@ impl App {
         match target {
             MenuTarget::Member(node) => self.member_menu(node),
             MenuTarget::Game(index) => self.game_menu(index),
+            MenuTarget::AddGames => Some(vec![
+                Entry::item(
+                    Icon::Plus,
+                    self.lang.t(Key::AddGameFiles),
+                    Message::Play(play::Msg::PickGames),
+                ),
+                Entry::item(
+                    Icon::Folder,
+                    self.lang.t(Key::AddGameFolder),
+                    Message::Play(play::Msg::PickGameFolder),
+                ),
+            ]),
             MenuTarget::Invite(id) => Some(vec![Entry::danger(
                 Icon::Trash,
                 self.lang.t(Key::RevokeTip),

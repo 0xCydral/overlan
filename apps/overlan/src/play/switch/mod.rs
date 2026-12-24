@@ -15,12 +15,14 @@ pub(crate) mod firmware;
 pub(crate) mod icon;
 pub(crate) mod keys;
 pub(crate) mod lichii;
+pub(crate) mod link;
 mod nca;
 mod npdm;
 pub(crate) mod nup;
 pub(crate) mod ryubing;
 mod section;
 pub(crate) mod session;
+pub(crate) mod unpacked;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -197,11 +199,16 @@ pub(crate) enum GameError {
     Unreadable,
 }
 
+/// Whether nothing in the game is encrypted: such files are for Lichii alone.
+pub(crate) fn opens_without_keys(game: &Path) -> bool {
+    nup::is_nup(game) || unpacked::is_unpacked(game)
+}
+
 /// Checks the game can start with the keys and firmware in place
 /// (blocking: it reads the game's headers).
 pub(crate) fn check_game(data: &Path, game: &Path) -> Result<(), GameError> {
     // Nothing in it is encrypted.
-    if nup::is_nup(game) {
+    if opens_without_keys(game) {
         return Ok(());
     }
     let status = status(data);

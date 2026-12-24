@@ -17,7 +17,7 @@ use overlan_ui::widget::dropdown::dropdown;
 use overlan_ui::widget::field::search_box;
 use overlan_ui::widget::kit::{Choice as ViewChoice, Tone, dot_of, player_marks, view_switch};
 use overlan_ui::widget::list::{ROW_PADDING, blank, columns, list_row, rows};
-use overlan_ui::widget::menu::{more_button, right_click};
+use overlan_ui::widget::menu::{anchored, more_button, right_click};
 use overlan_ui::widget::plane::card;
 use overlan_ui::widget::say;
 use overlan_ui::widget::scroll::scroll;
@@ -163,12 +163,17 @@ pub(super) fn title_bar<'a>(state: &'a State, ctx: &Ctx<'_>, setup: Setup<'a>) -
         folder_tip(lang, setup),
         Position::Bottom,
     );
+    let add = button(lang.t(Key::AddGames))
+        .icon(Icon::Plus)
+        .metrics(m)
+        .folded(ctx.frame.list < 540.0);
     let add = tip(
-        button(lang.t(Key::AddGames))
-            .icon(Icon::Plus)
-            .metrics(m)
-            .folded(ctx.frame.list < 540.0)
-            .on_press(Msg::PickGames),
+        // Only Windows runs the console whose games are folders.
+        if cfg!(windows) {
+            anchored(add.on_press(Msg::PickGames), Msg::AddMenu)
+        } else {
+            add.on_press(Msg::PickGames).into()
+        },
         lang.t(Key::AddGamesTip),
         Position::Bottom,
     );

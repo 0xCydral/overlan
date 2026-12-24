@@ -39,6 +39,10 @@ pub(crate) fn icon(data: &Path, game: &Path) -> Result<Vec<u8>, IconError> {
     if nup::is_nup(game) {
         return nup::icon(game).ok_or(IconError::Missing);
     }
+    if super::unpacked::is_unpacked(game) {
+        // Its icon is in the package the folder was made from.
+        return Err(IconError::Missing);
+    }
     let root = super::root(data);
     let keys = keys::load(&root).ok_or(IconError::NoKeys)?;
     let titles = keys::load_titles(&root);

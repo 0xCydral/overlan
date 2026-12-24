@@ -27,8 +27,8 @@ use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::launch::Way;
 use crate::play::library::Game;
-use crate::play::switch::Missing;
 use crate::play::switch::content::{Extras, Update};
+use crate::play::switch::{Missing, unpacked};
 use crate::screen::shell::{Subject, inspector, wrapped};
 use crate::screen::{Ctx, tint_of};
 
@@ -748,11 +748,18 @@ fn file_row<'a>(
 fn file_card<'a>(ctx: &Ctx<'_>, index: usize, game: &'a Game, data: Option<&Path>) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let m = &ctx.frame.m;
+    // A game kept as a folder is that folder, not the file that starts it.
+    let kept_as_folder = unpacked::is_unpacked(&game.path);
+    let own = if kept_as_folder {
+        unpacked::folder(&game.path)
+    } else {
+        &game.path
+    };
     let file = game
         .archive
         .as_ref()
         .map_or_else(
-            || game.path.file_name().map(|f| f.to_string_lossy().into_owned()),
+            || own.file_name().map(|f| f.to_string_lossy().into_owned()),
             |inside| Some(inside.entry.clone()),
         )
         .unwrap_or_default();
@@ -767,11 +774,14 @@ fn file_card<'a>(ctx: &Ctx<'_>, index: usize, game: &'a Game, data: Option<&Path
         .padding([7.0, 0.0])
     };
     let label = |key| Element::from(say::quiet(m, lang.t(key)));
-    let mut list = column![
-        line(label(Key::PropFile), file),
-        line(label(Key::PropSize), crate::format::bytes(lang, game.size)),
-        line(label(Key::PropEmulator), game.runs_on().core().name.to_owned()),
-    ];
+    let mut list = column![line(label(Key::PropFile), file)];
+    if !kept_as_folder {
+        list = list.push(line(label(Key::PropSize), crate::format::bytes(lang, game.size)));
+    }
+    list = list.push(line(
+        label(Key::PropEmulator),
+        game.runs_on().core().name.to_owned(),
+    ));
     if game.archive.is_some() {
         let unpacked = data.is_some_and(|data| game.playable(data).is_some());
         let state = if unpacked {

@@ -52,6 +52,8 @@ pub(crate) enum Request {
     PickFolder,
     /// Choose games to copy into the library.
     PickGames,
+    /// Choose the folder of a game kept as a folder.
+    PickGameFolder,
     /// Stop copying games into the library.
     CancelImport,
     /// Scan the games folder again.
@@ -135,6 +137,9 @@ pub(crate) enum Sort {
 pub(crate) enum Msg {
     PickFolder,
     PickGames,
+    PickGameFolder,
+    /// Offer what can be added, in a menu under the button.
+    AddMenu(Rectangle),
     CancelImport,
     Rescan,
     Search(String),
@@ -220,10 +225,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    #[allow(clippy::too_many_lines)] // one short arm for each message
     pub(crate) fn update(&mut self, msg: Msg) -> Option<Action> {
         let request = match msg {
             Msg::PickFolder => Request::PickFolder,
             Msg::PickGames => Request::PickGames,
+            Msg::PickGameFolder => Request::PickGameFolder,
+            Msg::AddMenu(at) => return Some(Action::OpenMenu(at, MenuTarget::AddGames)),
             Msg::CancelImport => Request::CancelImport,
             Msg::Rescan => Request::Rescan,
             Msg::Search(query) => {

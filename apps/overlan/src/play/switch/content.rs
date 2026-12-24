@@ -34,6 +34,7 @@ use super::nca::{self, FULL_HEADER_LEN};
 use super::npdm;
 use super::nup;
 use super::section::{self, Section};
+use super::unpacked;
 use crate::play::archive;
 use crate::play::catalog::Console;
 use crate::play::library::{self, Game};
@@ -272,6 +273,12 @@ fn kind_of(path: &Path, reader: Option<&Reader>) -> Option<Kind> {
             version: nup.version,
             version_name: nup.version_name,
             switch2: nup.switch2,
+        }),
+        _ if unpacked::is_unpacked(path) => unpacked::read(path).map(|program| Kind::Game {
+            id: base_of(program.id),
+            version: unpacked::version(path),
+            version_name: None,
+            switch2: program.switch2,
         }),
         Some(reader) => read(path, reader).or_else(|| named(path)),
         None => named(path),

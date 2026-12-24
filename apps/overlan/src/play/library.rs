@@ -12,7 +12,7 @@ use super::catalog::{Console, Together};
 use super::disc;
 use super::players::{self, Players};
 use super::switch::content::{self, Extras};
-use super::switch::nup;
+use super::switch::{self, unpacked};
 
 /// How deep the scan goes into sub-folders.
 const MAX_DEPTH: usize = 4;
@@ -57,18 +57,18 @@ impl Game {
     /// Whether the user can pick the emulator: a Switch game Ryubing opens
     /// too.
     pub(crate) fn picks_emulator(&self) -> bool {
-        Self::HAS_LICHII && self.console == Console::Switch && !nup::is_nup(&self.path)
+        Self::HAS_LICHII && self.console == Console::Switch && !switch::opens_without_keys(&self.path)
     }
 
     /// Picks Lichii, or Ryubing, for it.
     pub(crate) fn pick_lichii(&mut self, lichii: bool) {
-        self.lichii = lichii || nup::is_nup(&self.path);
+        self.lichii = lichii || switch::opens_without_keys(&self.path);
         self.together = self.runs_on().together();
     }
 
     /// Whether it needs the user's Switch keys and system software to start.
     pub(crate) fn needs_switch_files(&self) -> bool {
-        self.console.is_switch() && !nup::is_nup(&self.path)
+        self.console.is_switch() && !switch::opens_without_keys(&self.path)
     }
 
     /// The most players the game takes (what its room waits for).
@@ -108,10 +108,18 @@ pub(crate) fn scan(
     lichii: &BTreeSet<String>,
 ) -> Vec<Game> {
     let mut games = Vec::new();
-    visit(root, 0, &mut games);
+    match unpacked::find(root) {
+        // The folder chosen is a game itself.
+        Some(main) => games.push(unpacked_game(main)),
+        None => visit(root, 0, &mut games),
+    }
     content::sort_out(&mut games, data);
     for game in &mut games {
-        let stem = game.path.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = if unpacked::is_unpacked(&game.path) {
+            game.title.clone().into()
+        } else {
+            game.path.file_stem().unwrap_or_default().to_string_lossy()
+        };
         let chosen = choices.get(&game.choice_key()).copied();
         game.players = Players::of(game.console, &stem, chosen);
         if game.console == Console::Switch {
@@ -133,6 +141,17 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
         let path = entry.path();
         let Ok(kind) = entry.file_type() else { continue };
         let hidden = entry.file_name().to_string_lossy().starts_with('.');
+        // Links are only followed to a game kept as a folder (how one is added
+        // without copying it), so a scan never goes in circles.
+        if !hidden && (kind.is_dir() || kind.is_symlink() && path.is_dir()) {
+            if let Some(main) = unpacked::find(&path) {
+                games.push(unpacked_game(main));
+                continue;
+            }
+            if kind.is_symlink() {
+                continue;
+            }
+        }
         if kind.is_dir() {
             if depth < MAX_DEPTH && !hidden {
                 visit(&path, depth + 1, games);
@@ -177,6 +196,22 @@ fn visit(dir: &Path, depth: usize, games: &mut Vec<Game>) {
             extras: None,
             lichii: false,
         });
+    }
+}
+
+/// The game that starts with `main`, kept as a folder: a Switch one until its
+/// metadata is read (see [`content::sort_out`]).
+fn unpacked_game(main: PathBuf) -> Game {
+    Game {
+        title: unpacked::title(&main),
+        console: Console::Switch,
+        size: fs::metadata(&main).map(|m| m.len()).unwrap_or_default(),
+        together: Console::Switch.together(),
+        archive: None,
+        players: Players::default(),
+        extras: None,
+        lichii: false,
+        path: main,
     }
 }
 

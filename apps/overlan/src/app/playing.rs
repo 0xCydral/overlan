@@ -236,6 +236,7 @@ impl App {
                 Message::FolderPicked,
             ),
             Request::PickGames => self.pick_games(),
+            Request::PickGameFolder => self.pick_game_folder(),
             Request::CancelImport => self.cancel_import(),
             Request::Rescan => self.scan_games(),
             Request::Install(console) => self.install(console),

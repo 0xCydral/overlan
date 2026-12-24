@@ -21,7 +21,6 @@
 
 mod controls;
 mod ini;
-mod link;
 
 use std::ffi::OsString;
 use std::fs;
@@ -30,8 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use self::ini::Ini;
-use super::firmware;
 use super::ryubing::write_atomic;
+use super::{firmware, link};
 
 pub(crate) use self::controls::{Friends, connected};
 
