@@ -70,6 +70,9 @@ const TRIAL_PICTURES: u32 = 36;
 /// colour channel, of 255): the card scales the colour planes its own way.
 #[cfg(windows)]
 const MOST_DIFFERENCE: f64 = 6.0;
+/// A card that enlarges its pictures may take this long to decode one.
+#[cfg(windows)]
+const WORTH_ENLARGING: Duration = Duration::from_millis(4);
 /// A decoder that gives no picture for more pictures in a row than this is
 /// holding them back (or stuck).
 #[cfg(windows)]
@@ -618,7 +621,8 @@ impl ViewerDecoder {
             times[times.len() / 2]
         };
         let (cpu, hardware) = (median(&mut trial.cpu), median(&mut trial.hardware));
-        let faster = hardware < cpu;
+        let enlarges = self.hardware.as_ref().is_some_and(hardware::Hardware::enlarges);
+        let faster = better(cpu, hardware, enlarges);
         tracing::info!(
             cpu_ms = cpu.as_secs_f64() * 1000.0,
             hardware_ms = hardware.as_secs_f64() * 1000.0,
@@ -635,6 +639,14 @@ impl ViewerDecoder {
             self.stage = Stage::Cpu;
         }
     }
+}
+
+/// Whether the card's decoder is the one to use, from the time each takes for
+/// a picture: the quicker one, but a card that also `enlarges` its pictures
+/// (see `enhance`) is worth a little more time.
+#[cfg(windows)]
+fn better(cpu: Duration, hardware: Duration, enlarges: bool) -> bool {
+    hardware < cpu || (enlarges && hardware < WORTH_ENLARGING)
 }
 
 /// Reads the card's picture back and compares it with the CPU's.
@@ -690,6 +702,16 @@ fn mean_difference(a: &[u32], b: &[u32]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_card_that_enlarges_is_worth_a_little_more_time() {
+        let ms = Duration::from_millis;
+        assert!(better(ms(3), ms(1), false));
+        assert!(!better(ms(1), ms(2), false));
+        assert!(better(ms(1), ms(2), true));
+        assert!(!better(ms(1), ms(9), true), "too slow for any of it");
+    }
 
     #[test]
     fn choices_parse() {

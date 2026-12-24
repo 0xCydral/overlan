@@ -131,6 +131,11 @@ impl Gpu {
         })
     }
 
+    /// Whether the card has RTX Video Super Resolution.
+    pub(super) fn rtx(&self) -> bool {
+        self.rtx
+    }
+
     /// The pictures are for the window from now on, not for comparing: the
     /// card may enlarge them.
     pub(super) fn enhance(&mut self) {
