@@ -259,7 +259,9 @@ impl State {
                 return None;
             }
             Msg::ConfirmPicker => {
-                let picks = self.picks.take().unwrap_or_default();
+                // What the switches show, touched or not.
+                let picks = self.picks();
+                self.picks = None;
                 let mut actions: Vec<Request> = picks
                     .into_iter()
                     .filter(|c| !self.installed.contains(c))
@@ -391,11 +393,12 @@ impl State {
             || checking
     }
 
-    /// The game the inspector shows: the open one, or else the first of the
-    /// list.
-    fn chosen(&self) -> Option<usize> {
+    /// The game the inspector shows: the open one, or else the first of `shown`
+    /// (what [`Self::shown`] gave: a page that draws many games asks for it
+    /// once, not once per game).
+    fn chosen_in(&self, shown: &[usize]) -> Option<usize> {
         self.open
-            .or_else(|| self.shown().first().copied())
+            .or_else(|| shown.first().copied())
             .or_else(|| (!self.games.is_empty()).then_some(0))
     }
 
@@ -427,11 +430,12 @@ impl State {
                     && (query.is_empty() || game.title.to_lowercase().contains(&query))
             })
             .collect();
+        // Lowercasing allocates: once per game, not once per comparison.
         let games = &self.games;
         match self.sort {
-            Sort::Name => shown.sort_by_key(|&i| games[i].title.to_lowercase()),
-            Sort::Console => shown.sort_by_key(|&i| (games[i].console, games[i].title.to_lowercase())),
-            Sort::Players => shown.sort_by_key(|&i| {
+            Sort::Name => shown.sort_by_cached_key(|&i| games[i].title.to_lowercase()),
+            Sort::Console => shown.sort_by_cached_key(|&i| (games[i].console, games[i].title.to_lowercase())),
+            Sort::Players => shown.sort_by_cached_key(|&i| {
                 (
                     std::cmp::Reverse(games[i].max_players()),
                     games[i].title.to_lowercase(),
@@ -462,16 +466,29 @@ pub(crate) fn view<'a>(
         && state.importing.is_none()
         && state.open.is_none();
     let empty = setup.folder.is_none() || (state.games.is_empty() && !state.scanning);
+    // Worked out once: every card of a long library asks which is chosen.
+    let shown = if picking || empty {
+        Vec::new()
+    } else {
+        state.shown()
+    };
+    let chosen_index = state.chosen_in(&shown);
     let list = if picking {
         consoles::picker(state, ctx)
     } else if empty {
         adding::view(state, ctx, setup)
     } else {
-        library::view(state, ctx, snapshot, setup)
+        // Narrow, the list is alone: nothing in it is the chosen game.
+        library::view(
+            state,
+            ctx,
+            snapshot,
+            setup,
+            &shown,
+            chosen_index.filter(|_| !ctx.frame.narrow),
+        )
     };
-    let chosen = state
-        .chosen()
-        .and_then(|index| Some((index, state.games.get(index)?)));
+    let chosen = chosen_index.and_then(|index| Some((index, state.games.get(index)?)));
     let subject = if picking {
         state
             .looked_at()
@@ -655,6 +672,38 @@ mod tests {
     }
 
     #[test]
+    fn confirming_an_untouched_picker_installs_the_consoles_it_shows_on() {
+        let mut state = State::default();
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Zelda", Console::Snes),
+            game("Emerald", Console::Gba),
+        ])));
+        assert_eq!(
+            state.update(Msg::ConfirmPicker),
+            Some(Action::Play(vec![
+                Request::Install(Console::Snes),
+                Request::Install(Console::Gba),
+                Request::FinishSetup
+            ]))
+        );
+    }
+
+    #[test]
+    fn the_inspector_follows_the_order_of_the_list() {
+        let mut state = State::default();
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Zelda", Console::Snes),
+            game("Contra", Console::Nes),
+        ])));
+        state.update(Msg::Sort(Sort::Console));
+        assert_eq!(
+            state.chosen_in(&state.shown()),
+            Some(1),
+            "the NES comes before the SNES"
+        );
+    }
+
+    #[test]
     fn a_game_page_opens_follows_a_rescan_and_closes() {
         let mut state = State::default();
         state.update(Msg::Event(Event::Scanned(vec![
@@ -693,17 +742,24 @@ mod tests {
     #[test]
     fn the_inspector_shows_the_first_game_until_one_is_chosen() {
         let mut state = State::default();
-        assert_eq!(state.chosen(), None);
+        assert_eq!(state.chosen_in(&state.shown()), None);
         state.update(Msg::Event(Event::Scanned(vec![
             game("Zelda", Console::Snes),
             game("Contra", Console::Nes),
         ])));
-        assert_eq!(state.chosen(), Some(1), "the first of the list as ordered");
+        assert_eq!(
+            state.chosen_in(&state.shown()),
+            Some(1),
+            "the first of the list as ordered"
+        );
         state.update(Msg::Open(0));
-        assert_eq!(state.chosen(), Some(0));
+        assert_eq!(state.chosen_in(&state.shown()), Some(0));
         state.update(Msg::Back);
         state.update(Msg::Search("nothing like it".into()));
-        assert!(state.chosen().is_some(), "a search without results keeps a game");
+        assert!(
+            state.chosen_in(&state.shown()).is_some(),
+            "a search without results keeps a game"
+        );
     }
 
     #[test]

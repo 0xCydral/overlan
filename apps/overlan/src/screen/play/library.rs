@@ -101,6 +101,8 @@ pub(super) fn view<'a>(
     ctx: &Ctx<'_>,
     snapshot: &'a Snapshot,
     setup: Setup<'a>,
+    shown: &[usize],
+    chosen: Option<usize>,
 ) -> Element<'a, Msg> {
     let m = &ctx.frame.m;
     let aside = |content: Element<'a, Msg>| {
@@ -108,15 +110,14 @@ pub(super) fn view<'a>(
             .padding(Padding::from([0.0, m.pad]).bottom(SPACE_LG))
             .width(Length::Fill)
     };
-    let shown = state.shown();
     let games: Element<'a, Msg> = if state.scanning && state.games.is_empty() {
         waiting(ctx)
     } else if shown.is_empty() {
         no_match(ctx)
     } else if state.view == View::Cards {
-        cards(state, ctx, &shown)
+        cards(state, ctx, shown, chosen)
     } else {
-        table(state, ctx, setup, &shown)
+        table(state, ctx, setup, shown, chosen)
     };
     column![title_bar(state, ctx, setup), aside(tools(state, ctx))]
         .push(import_card(state, ctx).map(aside))
@@ -386,7 +387,13 @@ fn name<'a>(state: &'a State, ctx: &Ctx<'_>, game: &'a Game, compact: bool) -> E
 }
 
 /// The covers of the games and what each one is, in rows.
-fn table<'a>(state: &'a State, ctx: &Ctx<'_>, setup: Setup<'_>, shown: &[usize]) -> Element<'a, Msg> {
+fn table<'a>(
+    state: &'a State,
+    ctx: &Ctx<'_>,
+    setup: Setup<'_>,
+    shown: &[usize],
+    chosen: Option<usize>,
+) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let frame = &ctx.frame;
     let m = &frame.m;
@@ -426,7 +433,6 @@ fn table<'a>(state: &'a State, ctx: &Ctx<'_>, setup: Setup<'_>, shown: &[usize])
     if roomy {
         names.push((String::new(), 84.0.into(), Alignment::Start));
     }
-    let chosen = state.chosen();
     let list = shown.iter().map(|&index| {
         let game = &state.games[index];
         let art = state.covers.get(&game.path).map(|cover| cover.art.as_path());
@@ -535,7 +541,7 @@ impl Grid {
 }
 
 /// The cards view: large covers in as many columns as fit.
-fn cards<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Msg> {
+fn cards<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize], chosen: Option<usize>) -> Element<'a, Msg> {
     let side = ctx.frame.m.pad - ROW_PADDING;
     let grid = Grid::new(&ctx.frame.m, ctx.frame.list - side * 2.0);
     let lines = shown.chunks(grid.columns).map(|chunk| {
@@ -548,7 +554,7 @@ fn cards<'a>(state: &'a State, ctx: &Ctx<'_>, shown: &[usize]) -> Element<'a, Ms
         row(chunk
             .iter()
             .zip(texts)
-            .map(|(&index, texts)| card_view(state, ctx, index, grid, texts, height)))
+            .map(|(&index, texts)| card_view(state, ctx, index, grid, texts, height, chosen == Some(index))))
         .spacing(GAP)
         .into()
     });
@@ -614,6 +620,7 @@ fn card_view<'a>(
     grid: Grid,
     texts: CardText,
     height: f32,
+    selected: bool,
 ) -> Element<'a, Msg> {
     let m = &ctx.frame.m;
     let game = &state.games[index];
@@ -641,7 +648,7 @@ fn card_view<'a>(
     ))
     .height(height)
     .divider(false)
-    .selected(state.chosen() == Some(index))
+    .selected(selected)
     .on_press(Msg::Open(index));
     let item = container(item).width(grid.card);
     if texts.cut {

@@ -127,6 +127,16 @@ impl State {
         (self.invite, self.member, self.figure, self.reports.open_id())
     }
 
+    /// The inspector of a member is open and the member is still in the
+    /// network (`nodes`): one who was removed leaves the list, not the page of
+    /// a neighbour.
+    fn member_open(&self, nodes: impl IntoIterator<Item = u32>) -> bool {
+        self.detail
+            && self
+                .member
+                .is_some_and(|id| nodes.into_iter().any(|node| node == id))
+    }
+
     /// Leaves the inspector for the list, where only one of them fits.
     pub(crate) fn close_detail(&mut self) {
         self.detail = false;
@@ -338,7 +348,8 @@ pub(crate) fn view<'a>(
     let head = head(frame, lang.t(Key::NavManage), String::new(), vec![views]).map(Message::Admin);
     let open = match state.view {
         View::Reports => state.reports.open_id().is_some(),
-        View::Invites | View::Members | View::Server => state.detail,
+        View::Members => state.member_open(snapshot.members.iter().map(|member| member.node_id)),
+        View::Invites | View::Server => state.detail,
     };
     split(frame, column![head, list], Some(detail.map(Message::Admin)), open)
 }
@@ -443,6 +454,19 @@ mod tests {
         state.update(Msg::ChooseInvite(4), Lang::En);
         state.set_invites(Vec::new());
         assert!(!state.detail && state.invite.is_none());
+    }
+
+    #[test]
+    fn the_inspector_of_a_removed_member_gives_way_to_the_list() {
+        let mut state = State::default();
+        state.update(Msg::ChooseMember(7), Lang::En);
+        assert!(state.member_open([3, 7]));
+        assert!(
+            !state.member_open([3]),
+            "gone: the list shows, not another member"
+        );
+        state.update(Msg::Back, Lang::En);
+        assert!(!state.member_open([3, 7]));
     }
 
     #[test]
