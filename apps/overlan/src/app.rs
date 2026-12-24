@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, key::Named};
-use iced::widget::{column, container};
+use iced::widget::container;
 use iced::{Element, Event, Length, Rectangle, Size, Subscription, Task, Theme, clipboard, event, window};
 use overlan_ipc::{
     AdminCommand, ChatMessage, Endpoint, Event as ServiceEvent, Failure, FailureCode, InviteInfo,
@@ -23,6 +23,7 @@ use overlan_ipc::{
 };
 use overlan_ui::anim::{self, Clock};
 use overlan_ui::theme;
+use overlan_ui::theme::color;
 use overlan_ui::widget::menu::menu_layer;
 use overlan_ui::widget::modal::{confirm, modal};
 use overlan_ui::widget::toast::{self, toast_layer};
@@ -429,17 +430,19 @@ impl App {
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         let before = self.page_key();
         let task = self.handle(message);
-        if self.page_key() == before {
-            task
-        } else {
-            Task::batch([
-                task,
-                iced::widget::operation::snap_to(
-                    screen::shell::PAGE,
-                    iced::widget::scrollable::RelativeOffset::START,
-                ),
-            ])
+        let now = self.page_key();
+        if now == before {
+            return task;
         }
+        let to_top =
+            |id| iced::widget::operation::snap_to(id, iced::widget::scrollable::RelativeOffset::START);
+        // Choosing something in a list leaves the list where it is.
+        let page = if now.0 == before.0 {
+            Task::none()
+        } else {
+            to_top(screen::shell::PAGE)
+        };
+        Task::batch([task, page, to_top(screen::shell::INSPECTOR)])
     }
 
     /// Which page is shown: the tab and the open game or member.
@@ -1231,7 +1234,7 @@ impl App {
             None => base,
         };
         let base = match (self.hovering, self.route()) {
-            (true, Route::Main) => iced::widget::stack![base, drop_overlay(self.lang)].into(),
+            (true, Route::Main) => iced::widget::stack![base, play::drop_overlay(&self.ctx())].into(),
             _ => base,
         };
         if let Some(dialog) = self.dialog_view() {
@@ -1245,10 +1248,7 @@ impl App {
                 Some(Message::Problem(play::problem::Msg::Close)),
             );
         }
-        let choose = self
-            .choosing
-            .as_ref()
-            .map(|choice| play::choose::view(choice, self.lang).map(Message::Choose));
+        let choose = self.choosing.as_ref().map(|choice| play::choose::view(choice, self.lang).map(Message::Choose));
         modal(base, choose, Some(Message::Choose(play::choose::Msg::Close)))
     }
 
@@ -1306,8 +1306,10 @@ impl App {
                 snapshot,
                 self.play_setup(),
                 self.play_data.as_deref(),
-            )
-            .map(Message::Play),
+                ctx.frame
+                    .tall()
+                    .then(|| chat::dock(&self.chat, ctx, snapshot, color::PANEL_LOW).map(Message::Chat)),
+            ),
             Tab::Members => members::view(&self.members, ctx, snapshot).map(Message::Members),
             Tab::Chat => chat::view(&self.chat, ctx, snapshot).map(Message::Chat),
             Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
@@ -1447,44 +1449,6 @@ fn file_event(event: Event, _status: event::Status, _window: window::Id) -> Opti
         Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
         _ => None,
     }
-}
-
-/// What the window shows while files are dragged over it.
-fn drop_overlay<'a>(lang: Lang) -> Element<'a, Message> {
-    use overlan_ui::theme::color;
-    use overlan_ui::theme::metrics::TEXT_BASE;
-    let card = container(
-        column![
-            overlan_ui::icon::Icon::Download.view(32.0, color::ACCENT_TEXT),
-            iced::widget::text(lang.t(Key::DropTitle))
-                .size(22)
-                .font(theme::font::SEMIBOLD)
-                .color(color::TEXT),
-            iced::widget::text(lang.t(Key::DropText))
-                .size(TEXT_BASE)
-                .color(color::TEXT_2)
-                .align_x(iced::Alignment::Center)
-                .width(Length::Fill),
-        ]
-        .spacing(12)
-        .max_width(420)
-        .align_x(iced::Alignment::Center),
-    )
-    .center(Length::Fill)
-    .style(|_theme| container::Style {
-        background: Some(color::with_alpha(color::BG, 0.97).into()),
-        border: iced::Border {
-            color: color::ACCENT_TEXT,
-            width: 2.0,
-            radius: 14.0.into(),
-        },
-        ..container::Style::default()
-    });
-    container(card)
-        .padding(16)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
 }
 
 fn admin_command(request: AdminCommand) -> RequestKind {

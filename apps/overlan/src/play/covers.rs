@@ -111,6 +111,20 @@ pub(crate) fn cached(data: &Path, game: &Game) -> Option<Cover> {
     (cover.art.is_file() && cover.backdrop.is_file()).then_some(cover)
 }
 
+/// The color `cover` shines with on what lies around it: the average of its
+/// backdrop (a small file), as bright as it goes. `None` without a backdrop.
+pub(crate) fn tint(cover: &Cover) -> Option<[u8; 3]> {
+    let pixels = image::open(&cover.backdrop).ok()?.to_rgb8();
+    let mut sums = [0_u64; 3];
+    for pixel in pixels.pixels() {
+        for (sum, channel) in sums.iter_mut().zip(pixel.0) {
+            *sum += u64::from(channel);
+        }
+    }
+    let top = sums.iter().copied().max().filter(|top| *top > 0)?;
+    Some(sums.map(|sum| u8::try_from(sum * 255 / top).unwrap_or(u8::MAX)))
+}
+
 /// Whether `game` should be looked up: no cover yet, and no recent
 /// "not found".
 pub(crate) fn wanted(data: &Path, game: &Game) -> bool {

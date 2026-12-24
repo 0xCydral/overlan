@@ -8,6 +8,7 @@ pub mod anchor;
 pub mod avatar;
 pub mod button;
 pub mod cover;
+pub mod dropdown;
 pub mod field;
 pub mod input;
 pub mod keycap;
