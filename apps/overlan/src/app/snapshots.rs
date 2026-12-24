@@ -16,6 +16,8 @@
 // Panicking is how tests fail.
 #![allow(clippy::expect_used)]
 
+mod start;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1131,6 +1133,7 @@ fn scenes() -> Vec<Scene> {
             app
         }),
     ]);
+    list.extend(start::scenes());
     list
 }
 
