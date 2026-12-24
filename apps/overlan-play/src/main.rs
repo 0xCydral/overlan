@@ -127,6 +127,16 @@ fn main() -> ExitCode {
         };
     }
     let args = Args::parse();
+    if args.list_pads {
+        let settings = Settings::load(args.settings.as_deref());
+        return match gamepad::list::print(&settings.pad_mappings) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     i18n::init(args.lang);
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -207,6 +217,7 @@ fn run(args: &Args) -> Result<()> {
         let shared = share::external::Shared {
             program,
             args: &args.external_arguments,
+            pads_port: args.external_pads,
             game,
             title: &title,
             console: args.console.as_deref(),
