@@ -136,11 +136,33 @@ pub fn facts<'a, Message: 'a>(
         if !std::mem::take(&mut first) {
             table = table.push(row((0..columns).map(|_| divider())).spacing(padding * 2.0));
         }
-        table = table.push(row(line).spacing(padding * 2.0));
+        let mut cells = row![].spacing(padding);
+        for (index, cell) in line.into_iter().enumerate() {
+            if index > 0 {
+                cells = cells.push(
+                    container(upright())
+                        .padding([SPACE_MD, 0.0])
+                        // A fixed width: the row then stretches it at the end.
+                        .width(1)
+                        .height(Length::Fill),
+                );
+            }
+            cells = cells.push(cell);
+        }
+        table = table.push(cells);
     }
     container(table)
         .padding([0.0, padding])
         .width(Length::Fill)
+        .into()
+}
+
+/// The thin line between two columns.
+fn upright<'a, Message: 'a>() -> Element<'a, Message> {
+    container(space())
+        .width(1)
+        .height(Length::Fill)
+        .style(|_theme| shapes::filled(color::LINE, 0.0))
         .into()
 }
 
