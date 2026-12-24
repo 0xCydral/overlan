@@ -19,6 +19,7 @@ pub(crate) mod library;
 pub(crate) mod players;
 pub(crate) mod settings;
 pub(crate) mod switch;
+mod tint;
 
 use std::path::PathBuf;
 

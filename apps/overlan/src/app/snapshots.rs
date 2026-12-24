@@ -317,6 +317,7 @@ fn with_covers(app: &mut App) {
             let cover = crate::play::covers::Cover {
                 backdrop: art.clone(),
                 art,
+                tint,
             };
             app.play.covers.insert(path, cover);
         }
