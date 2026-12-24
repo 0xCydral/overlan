@@ -30,6 +30,7 @@ use crate::theme::metrics::{ICON_SMALL, ITEM_HEIGHT, TEXT_BASE, TEXT_CAPTION};
 use crate::theme::{color, font};
 use crate::widget::anchor::{self, Align, Side};
 use crate::widget::button::icon_button;
+use crate::widget::toggle::toggle;
 use crate::widget::tooltip::{Position, tip};
 
 /// Width of a menu.
@@ -276,6 +277,8 @@ pub enum Entry<Message> {
         on_press: Option<Message>,
         /// A destructive action, drawn in red.
         danger: bool,
+        /// The action turns something on and off: whether it is on.
+        switch: Option<bool>,
     },
     /// A line between groups of actions.
     Separator,
@@ -290,6 +293,7 @@ impl<Message> Entry<Message> {
             shortcut: None,
             on_press: Some(on_press),
             danger: false,
+            switch: None,
         }
     }
 
@@ -301,6 +305,19 @@ impl<Message> Entry<Message> {
             shortcut: None,
             on_press: Some(on_press),
             danger: true,
+            switch: None,
+        }
+    }
+
+    /// Something to turn on and off, now `on`, with a switch at the right.
+    pub fn switch(icon: Icon, label: impl Into<String>, on: bool, on_press: Message) -> Self {
+        Self::Item {
+            icon,
+            label: label.into(),
+            shortcut: None,
+            on_press: Some(on_press),
+            danger: false,
+            switch: Some(on),
         }
     }
 
@@ -346,6 +363,7 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                 shortcut,
                 on_press,
                 danger,
+                switch,
             } => {
                 let enabled = on_press.is_some();
                 let (tone, icon_tone) = match (enabled, danger) {
@@ -365,6 +383,10 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                 .align_y(Alignment::Center);
                 if let Some(keys) = shortcut {
                     line = line.push(text(keys).size(TEXT_CAPTION).font(font::BODY).color(color::MUTED));
+                }
+                if let Some((on, message)) = switch.zip(on_press.clone()) {
+                    // The whole line does the same as the switch in it.
+                    line = line.push(toggle(on, move |_| message.clone()));
                 }
                 button(line.height(Length::Fill))
                     .height(ITEM_HEIGHT)
