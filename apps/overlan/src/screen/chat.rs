@@ -133,7 +133,6 @@ pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) 
 /// title, the last messages and the box to write. It fills the room it
 /// gets. `ground` is the color of the plane it lies on, into which the
 /// messages fade at the top.
-#[allow(dead_code)]
 pub(crate) fn dock<'a>(
     state: &'a State,
     ctx: &Ctx<'_>,
@@ -147,13 +146,26 @@ pub(crate) fn dock<'a>(
         Some(who_reads(ctx.lang, snapshot)),
         None,
     );
-    let log = scroll(
-        container(history(ctx, snapshot))
-            .padding(Padding::from([SPACE_LG, m.pad]))
-            .width(Length::Fill),
-    )
-    .anchor_bottom()
-    .height(Length::Fill);
+    let log: Element<'a, Msg> = if snapshot.chat.is_empty() {
+        // Small enough for the least room a dock gets.
+        let words = column![
+            say::strong(m, ctx.lang.t(Key::ChatEmptyTitle)),
+            say::quiet(m, ctx.lang.t(Key::ChatEmptyText))
+                .align_x(Alignment::Center)
+                .wrapping(Wrapping::WordOrGlyph),
+        ]
+        .align_x(Alignment::Center);
+        container(words).padding([0.0, m.pad]).center(Length::Fill).into()
+    } else {
+        scroll(
+            container(history(ctx, snapshot))
+                .padding(Padding::from([SPACE_LG, m.pad]))
+                .width(Length::Fill),
+        )
+        .anchor_bottom()
+        .height(Length::Fill)
+        .into()
+    };
     let fade = container(space())
         .width(Length::Fill)
         .height(FADE)

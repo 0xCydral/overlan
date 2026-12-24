@@ -38,6 +38,28 @@ pub fn help<'a, Message: 'a>(
     .into()
 }
 
+/// The label of a [`Fact`] with a help mark, as large as its value.
+pub fn help_fact<'a, Message: 'a>(
+    m: &Metrics,
+    label: impl Into<String>,
+    explanation: impl Into<String>,
+) -> Element<'a, Message> {
+    let label = label.into();
+    row![
+        say::quiet(m, label.clone()),
+        crate::widget::tooltip::explain_with(
+            Icon::Help.glyph(13.0, color::MUTED),
+            Some(Icon::Info),
+            label,
+            explanation,
+            Position::Top
+        ),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 /// A property: a muted label on the left and `value` next to it.
 pub fn property<'a, Message: 'a>(
     label: impl Into<Element<'a, Message>>,

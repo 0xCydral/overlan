@@ -129,7 +129,13 @@ pub fn route_map<'a, Message: 'a>(m: &Metrics, map: RouteMap, compact: bool) -> 
     )
     .padding(Padding::from([MARGIN, plan.side]));
 
-    let mut layers = stack![lines, ends].width(Length::Fill).height(height);
+    let ports = Canvas::new(Ports {
+        from: plan.side + plan.node,
+        live,
+    })
+    .width(Length::Fill)
+    .height(height);
+    let mut layers = stack![lines, ends, ports].width(Length::Fill).height(height);
     if let Some(standby) = map.standby {
         layers = layers.push(
             container(stop(m, standby.icon, standby.title, Some(standby.caption)))
@@ -342,10 +348,6 @@ impl Lines {
             .add_stop(0.82, tone)
             .add_stop(1.0, deep);
         frame.fill_rectangle(Point::new(from, y - 1.0), Size::new(to - from, 2.0), fade);
-        for x in [from, to] {
-            frame.fill(&Path::circle(Point::new(x, y), 7.0), color::PORT_RING);
-            frame.fill(&Path::circle(Point::new(x, y), 4.0), tone);
-        }
     }
 }
 
@@ -373,6 +375,39 @@ impl<Message> canvas::Program<Message> for Lines {
                 self.leg(frame, true, theirs.as_deref());
             }
             self.wire(frame);
+        })]
+    }
+}
+
+/// The ends of the line in use, over the edges of the two boxes.
+struct Ports {
+    from: f32,
+    live: bool,
+}
+
+impl<Message> canvas::Program<Message> for Ports {
+    type State = Kept;
+
+    fn draw(
+        &self,
+        kept: &Kept,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let of = (self.from.to_bits(), self.live);
+        vec![kept.draw(&of, renderer, bounds.size(), |frame| {
+            let tone = if self.live {
+                color::ACCENT
+            } else {
+                color::BORDER_STRONGER
+            };
+            for x in [self.from, frame.width() - self.from] {
+                let at = Point::new(x, MARGIN + NODE_HEIGHT / 2.0);
+                frame.fill(&Path::circle(at, 7.0), color::PORT_RING);
+                frame.fill(&Path::circle(at, 4.0), tone);
+            }
         })]
     }
 }

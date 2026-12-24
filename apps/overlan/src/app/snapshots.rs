@@ -289,6 +289,77 @@ fn hosting_game(app: &mut App, names: &[&str]) {
     app.running = Some(running);
 }
 
+/// A library with a cover for Mario Kart 64 and Super Smash Bros. Melee: a
+/// wide and a square picture, drawn here.
+fn with_covers(app: &mut App) {
+    // Scenes are drawn in parallel: one of them writes the pictures.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITING.lock().expect("no scene failed to write a cover");
+    with_library(app);
+    app.tab = Tab::Members;
+    for (title, width, height, tint) in [
+        ("Mario Kart 64", 512, 360, [190, 60, 60]),
+        ("Super Smash Bros. Melee", 400, 400, [210, 140, 60]),
+    ] {
+        let art = std::env::temp_dir().join(format!("overlan-snapshot-{}-{title}.png", std::process::id()));
+        if !art.exists() {
+            image::RgbImage::from_fn(width, height, |x, y| {
+                let light = u8::try_from((x + y) * 90 / (width + height)).unwrap_or(0);
+                image::Rgb(tint.map(|channel: u8| channel.saturating_sub(light)))
+            })
+            .save(&art)
+            .expect("the cover is written");
+        }
+        let game = app.play.games.iter().find(|game| game.title == title);
+        if let Some(path) = game.map(|game| game.path.clone()) {
+            let cover = crate::play::covers::Cover {
+                backdrop: art.clone(),
+                art,
+            };
+            app.play.covers.insert(path, cover);
+        }
+    }
+}
+
+/// The network of the design: seven people, two games and a chat.
+fn friday(lang: Lang) -> App {
+    let mut app = main_app(lang, 7);
+    with_covers(&mut app);
+    if let Some(s) = &mut app.snapshot {
+        s.server_quality.rtt_ms = Some(18);
+        s.chat = chat(9);
+        let [ana, bruno, ..] = s.members.as_mut_slice() else {
+            return app;
+        };
+        ana.hosting = Some(Hosting {
+            game: "Mario Kart 64".into(),
+            port: Some(overlan_lobby::ROOM_PORT),
+        });
+        bruno.hosting = Some(Hosting {
+            game: "Minecraft".into(),
+            port: Some(25_565),
+        });
+    }
+    app
+}
+
+/// The network of the design while this device hosts a room.
+fn friday_hosting(lang: Lang, names: &[&str]) -> App {
+    let mut app = friday(lang);
+    if let Some(s) = &mut app.snapshot {
+        s.members[0].hosting = None;
+        s.members[1].hosting = None;
+    }
+    hosting_game(&mut app, names);
+    if let Some(running) = &mut app.running {
+        running.title = "Super Smash Bros. Melee".into();
+        if let Some(last) = running.players.last_mut() {
+            last.screen = true;
+        }
+    }
+    app
+}
+
 /// The box that asks how to join a friend's game, for a room of `mode`
 /// with the game of `console` (with `copy` of it in the library).
 fn joining(lang: Lang, console: &str, mode: Mode, screens: bool, copy: bool) -> App {
@@ -497,6 +568,58 @@ fn scenes() -> Vec<Scene> {
             }
             app
         }),
+        scene("friday", || friday(Lang::En)),
+        scene("friday-es", || friday(Lang::Es)),
+        scene("friday-person", || {
+            let mut app = friday(Lang::En);
+            app.members.open(10);
+            app
+        }),
+        scene("friday-person-relay", || {
+            let mut app = friday(Lang::Es);
+            app.members.open(12);
+            app
+        }),
+        scene("friday-person-measuring", || {
+            let mut app = friday(Lang::Es);
+            if let Some(s) = &mut app.snapshot {
+                let gabi = &mut s.members[6];
+                gabi.path = None;
+                gabi.paths.clear();
+                gabi.route = None;
+                gabi.quality = Quality::default();
+            }
+            app.members.open(16);
+            app
+        }),
+        scene("friday-room", || {
+            friday_hosting(Lang::En, &["Jean", "Ana", "Bruno"])
+        }),
+        scene("friday-room-page", || {
+            let mut app = friday_hosting(Lang::Es, &["Jean", "Ana", "Bruno"]);
+            app.members.show_room();
+            app
+        }),
+        scene("friday-room-opening", || friday_hosting(Lang::Es, &[])),
+        scene("friday-form", || {
+            let mut app = friday(Lang::Es);
+            let _ = app.update(Message::Members(crate::screen::members::Msg::OpenForm));
+            let _ = app.update(Message::Members(crate::screen::members::Msg::Announce));
+            app
+        }),
+        hover("friday-hover", Point::new(560.0, 215.0), || friday(Lang::En)),
+        scene("members-long-name-page", || {
+            let mut app = friday(Lang::Es);
+            if let Some(s) = &mut app.snapshot {
+                s.members[0].name = "Maximiliano Alejandro de la Fuente Rodríguez".into();
+                s.members[0].hosting = Some(Hosting {
+                    game: "Tekken Tag Tournament: Edición Especial Extendida para Coleccionistas".into(),
+                    port: Some(overlan_lobby::ROOM_PORT),
+                });
+            }
+            app.members.open(10);
+            app
+        }),
         scene("members-hosting", || {
             let mut app = main_app(Lang::Es, 7);
             if let Some(s) = &mut app.snapshot {
@@ -532,7 +655,7 @@ fn scenes() -> Vec<Scene> {
         }),
         scene("members-detail", || {
             let mut app = main_app(Lang::Es, 7);
-            app.members.select(Some(10));
+            app.members.open(10);
             app
         }),
         scene("members-empty-offline", || {
@@ -552,12 +675,12 @@ fn scenes() -> Vec<Scene> {
                 });
                 s.members[2].note = Some(PathNote::DirectBothStrict);
             }
-            app.members.select(Some(12));
+            app.members.open(12);
             app
         }),
         scene("members-detail-offline", || {
             let mut app = main_app(Lang::Es, 7);
-            app.members.select(Some(13));
+            app.members.open(13);
             app
         }),
         scene("members-host-form", || {
@@ -1348,4 +1471,31 @@ fn escape_closes_the_box_that_asks_how_to_join() {
     assert!(app.choosing.is_some());
     press(&mut app, Named::Escape);
     assert!(app.choosing.is_none());
+}
+
+#[test]
+fn a_message_seen_under_the_members_does_not_count_as_unread() {
+    let unread = |height: f32| {
+        let mut app = main_app(Lang::En, 3);
+        app.window = Size::new(1296.0, height);
+        app.on_chat(ChatMessage {
+            from: 10,
+            ..chat(1).remove(0)
+        });
+        app.unread_chat
+    };
+    assert_eq!(unread(859.0), 0, "the chat shows under the list");
+    assert_eq!(unread(700.0), 1, "no room for the chat");
+}
+
+#[test]
+fn mentioning_someone_stays_where_the_chat_already_shows() {
+    let tab = |height: f32| {
+        let mut app = main_app(Lang::En, 3);
+        app.window = Size::new(1296.0, height);
+        let _ = app.update(Message::Chat(crate::screen::chat::Msg::Mention("Ana".into())));
+        app.current_tab()
+    };
+    assert_eq!(tab(859.0), Tab::Members);
+    assert_eq!(tab(700.0), Tab::Chat);
 }

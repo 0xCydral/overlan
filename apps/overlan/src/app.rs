@@ -427,24 +427,31 @@ impl App {
     // ----- update -------------------------------------------------------
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
-        let before = self.page_key();
+        let (page, subject, hosting) = (self.page_key(), self.subject_key(), self.hosts_room());
         let task = self.handle(message);
-        if self.page_key() == before {
-            task
-        } else {
-            Task::batch([
-                task,
-                iced::widget::operation::snap_to(
-                    screen::shell::PAGE,
-                    iced::widget::scrollable::RelativeOffset::START,
-                ),
-            ])
+        if self.hosts_room() != hosting {
+            self.members.room_changed();
         }
+        let top =
+            |area| iced::widget::operation::snap_to(area, iced::widget::scrollable::RelativeOffset::START);
+        let mut tasks = vec![task];
+        if self.page_key() != page {
+            tasks.push(top(screen::shell::PAGE));
+        }
+        if self.subject_key() != subject {
+            tasks.push(top(screen::shell::INSPECTOR));
+        }
+        Task::batch(tasks)
     }
 
-    /// Which page is shown: the tab and the open game or member.
-    fn page_key(&self) -> (Tab, Option<usize>, Option<u32>) {
-        (self.current_tab(), self.play.open_game(), self.members.selected())
+    /// Which page is shown: the tab and the open game.
+    fn page_key(&self) -> (Tab, Option<usize>) {
+        (self.current_tab(), self.play.open_game())
+    }
+
+    /// What the inspector is about.
+    fn subject_key(&self) -> (Tab, Option<u32>, bool) {
+        (self.current_tab(), self.members.selected(), self.hosts_room())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -570,11 +577,11 @@ impl App {
             Message::Navigate(tab) if tab == self.current_tab() => self.go_back(),
             Message::Navigate(tab) => self.navigate(tab),
             Message::ShowMember(node) => {
-                self.members.select(Some(node));
+                self.members.open(node);
                 self.navigate(Tab::Members)
             }
             Message::ShowRoom => {
-                self.members.select(None);
+                self.members.show_room();
                 self.navigate(Tab::Members)
             }
             Message::CopyText(text) => self.perform(Action::Copy(text)),
@@ -713,7 +720,7 @@ impl App {
             Tab::Library => {
                 self.play.update(play::Msg::Back);
             }
-            Tab::Members => self.members.select(None),
+            Tab::Members => self.members.close(),
             Tab::Chat | Tab::Manage | Tab::Settings => {}
         }
         Task::none()
@@ -769,7 +776,7 @@ impl App {
                 self.navigate(Tab::Library)
             }
             palette::Target::Member(node) => {
-                self.members.select(Some(node));
+                self.members.open(node);
                 self.navigate(Tab::Members)
             }
             palette::Target::Settings(page) => {
@@ -855,8 +862,28 @@ impl App {
     /// Starts a message to someone.
     fn mention(&mut self, name: String) -> Task<Message> {
         let action = self.chat.update(chat::Msg::Mention(name));
-        let task = self.perform_all(action);
+        // In the chat on this page when there is one.
+        let task = if self.chat_docked() {
+            Task::none()
+        } else {
+            self.perform_all(action)
+        };
         Task::batch([task, iced::widget::operation::focus(chat::INPUT)])
+    }
+
+    /// The page of members shows the chat beside its own content.
+    fn chat_docked(&self) -> bool {
+        self.current_tab() == Tab::Members
+            && members::docks_chat(
+                &self.members,
+                &screen::shell::Frame::new(self.window),
+                self.snapshot.as_ref(),
+            )
+    }
+
+    /// This app runs a game friends can join.
+    fn hosts_room(&self) -> bool {
+        self.running.as_ref().is_some_and(|running| running.hosting)
     }
 
     fn set_language(&mut self, lang: Lang) {
@@ -889,7 +916,13 @@ impl App {
                 }
                 Task::none()
             }
-            Tab::Members | Tab::Library => Task::none(),
+            Tab::Members => {
+                if self.chat_docked() {
+                    self.unread_chat = 0;
+                }
+                Task::none()
+            }
+            Tab::Library => Task::none(),
         }
     }
 
@@ -1164,7 +1197,7 @@ impl App {
         }
         let mine = snapshot.me.as_ref().is_some_and(|me| me.node_id == message.from);
         snapshot.chat.push(message);
-        if !mine && self.current_tab() != Tab::Chat {
+        if !mine && self.current_tab() != Tab::Chat && !self.chat_docked() {
             self.unread_chat = self.unread_chat.saturating_add(1);
         }
     }
@@ -1308,7 +1341,16 @@ impl App {
                 self.play_data.as_deref(),
             )
             .map(Message::Play),
-            Tab::Members => members::view(&self.members, ctx, snapshot).map(Message::Members),
+            Tab::Members => members::view(
+                &self.members,
+                members::View {
+                    ctx: self.ctx(),
+                    snapshot,
+                    library: &self.play,
+                    chat: &self.chat,
+                    room: self.running_room(),
+                },
+            ),
             Tab::Chat => chat::view(&self.chat, ctx, snapshot).map(Message::Chat),
             Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
             Tab::Settings => settings::view(

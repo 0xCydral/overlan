@@ -1,51 +1,46 @@
 //! Members: who is in the network and how each one is reached.
 //!
-//! The page starts with this device's own connection, then a table of
-//! everyone. Pressing a member opens their own page (with a back button)
-//! where the connection is drawn rather than described, and the numbers
-//! behind it sit under "Technical details". Every term that is not obvious
-//! explains itself on hover.
+//! The list has this device's own connection and everyone in the network,
+//! with the chat under them on a tall window. The inspector is about the
+//! chosen person (the first one until another is chosen), or about the room
+//! while this device hosts one. In a narrow window the inspector is a page
+//! of its own.
 
-use iced::widget::{column, container, row, space, stack, text};
-use iced::{Alignment, Element, Length, Rectangle};
+mod list;
+mod person;
+mod room;
+
+use iced::{Element, Rectangle};
 use overlan_ipc::{
-    DirectState, Hosting, Member, PathChoice, PathInfo, PathKind, PathNote, PathRole, Quality as LinkQuality,
-    RequestKind, Role, RouteInfo, RouteReason, Snapshot, Status, Transport, TransportChoice,
+    DirectState, Hosting, Member, PathInfo, PathKind, PathNote, Quality as LinkQuality, RequestKind, Role,
+    RouteInfo, RouteReason, Snapshot, Status,
 };
 use overlan_ui::icon::Icon;
-use overlan_ui::style::container as shapes;
-use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL, TEXT_TITLE};
-use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::{Presence, avatar};
-use overlan_ui::widget::button::{Variant, button as ui_button};
-use overlan_ui::widget::field::selectable;
-use overlan_ui::widget::input::field;
-use overlan_ui::widget::kit::{
-    Stat, Tone, back_button, bordered, column_name, page_header, pill, section_title, stat_label, stat_strip,
-    stat_value, table_frame, table_header,
-};
-use overlan_ui::widget::list::list_row;
-use overlan_ui::widget::menu::{more_button, right_click};
-use overlan_ui::widget::property::{help, label, property, value};
-use overlan_ui::widget::section::divider;
-use overlan_ui::widget::skeleton::skeleton;
-use overlan_ui::widget::status::Quality;
-use overlan_ui::widget::text::ellipsize;
-use overlan_ui::widget::tooltip::{Position, explain_with};
+use overlan_ui::theme::color;
+use overlan_ui::widget::button::{Variant, button};
+use overlan_ui::widget::plane::card;
+use overlan_ui::widget::section::empty;
 
-use super::shell::{centered_page, status_key};
-use super::{Ctx, empty_state};
+use super::shell::{self, Room, Subject};
+use super::{Ctx, chat, play};
 use crate::action::{Action, MenuTarget, Purpose, Tab};
-use crate::format;
+use crate::app::Message;
 use crate::i18n::{Key, Lang};
 use crate::roster;
 use crate::validate;
 
-/// The open member and the "announce a game" form.
+/// This app's version: a member running another one shows in amber.
+const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What the inspector is about, and the "announce a game" form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct State {
-    /// The member whose page is open; `None` shows the list.
+    /// The chosen person. `None` is the room while this device hosts one,
+    /// and the first person of the list otherwise.
     selected: Option<u32>,
+    /// The inspector was opened on purpose: the page itself in a narrow
+    /// window, the larger part in a wide one.
+    open: bool,
     form_open: bool,
     game: String,
     port: String,
@@ -54,8 +49,14 @@ pub(crate) struct State {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Msg {
-    /// Open a member's page, or go back to the list.
-    Select(Option<u32>),
+    /// Show someone in the inspector beside the list.
+    Select(u32),
+    /// Open someone's page.
+    Open(u32),
+    /// Show the room this device hosts.
+    Room,
+    /// Go back to the list.
+    Back,
     Menu(Rectangle, u32),
     Copy(String),
     OpenForm,
@@ -75,20 +76,51 @@ pub(crate) enum Msg {
 }
 
 impl State {
-    /// The member whose page is open.
+    /// The chosen person.
     pub(crate) fn selected(&self) -> Option<u32> {
         self.selected
     }
 
-    /// Opens `node`'s page, or the list with `None`.
-    pub(crate) fn select(&mut self, node: Option<u32>) {
-        self.selected = node;
+    /// Opens the page of `node`.
+    pub(crate) fn open(&mut self, node: u32) {
+        self.selected = Some(node);
+        self.open = true;
+    }
+
+    /// Shows the room this device hosts.
+    pub(crate) fn show_room(&mut self) {
+        self.selected = None;
+        self.open = true;
+    }
+
+    /// Back to the list; the chosen person stays chosen.
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// A room opened or closed: the inspector starts over with what matters
+    /// now.
+    pub(crate) fn room_changed(&mut self) {
+        self.selected = None;
+        self.open = false;
     }
 
     pub(crate) fn update(&mut self, msg: Msg) -> Option<Action> {
         match msg {
             Msg::Select(node) => {
-                self.selected = node;
+                self.selected = Some(node);
+                None
+            }
+            Msg::Open(node) => {
+                self.open(node);
+                None
+            }
+            Msg::Room => {
+                self.show_room();
+                None
+            }
+            Msg::Back => {
+                self.close();
                 None
             }
             Msg::Menu(at, node) => Some(Action::OpenMenu(at, MenuTarget::Member(node))),
@@ -151,642 +183,158 @@ pub(crate) fn copy_text(member: &Member) -> String {
     }
 }
 
-/// The page: a member's page when one is open, otherwise the list.
-pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
-    match state
+/// The address friends type to join what `member` hosts.
+fn hosted_address(member: &Member) -> String {
+    match member.hosting.as_ref().and_then(|hosting| hosting.port) {
+        Some(port) => format!("{}:{port}", member.address),
+        None => member.address.to_string(),
+    }
+}
+
+/// Everything the page draws from.
+#[derive(Clone, Copy)]
+pub(crate) struct View<'a> {
+    pub(crate) ctx: Ctx<'a>,
+    pub(crate) snapshot: &'a Snapshot,
+    /// The library, for the covers of what people play.
+    pub(crate) library: &'a play::State,
+    /// The chat under the list.
+    pub(crate) chat: &'a chat::State,
+    /// The game running from this app.
+    pub(crate) room: Option<Room<'a>>,
+}
+
+impl<'a> View<'a> {
+    fn is_owner(&self) -> bool {
+        self.snapshot.me.as_ref().is_some_and(|me| me.role == Role::Owner)
+    }
+
+    /// Everyone online.
+    fn online(&self) -> impl Iterator<Item = &'a Member> + use<'a> {
+        self.snapshot.members.iter().filter(|member| member.online)
+    }
+
+    /// They play in the room this device hosts.
+    fn in_my_room(&self, member: &Member) -> bool {
+        member.online
+            && self
+                .room
+                .filter(|room| room.hosting)
+                .is_some_and(|room| room.players.iter().any(|player| player.name == member.name))
+    }
+
+    /// The game someone plays, as far as the network knows.
+    fn plays(&self, member: &'a Member) -> Option<&'a str> {
+        if self.in_my_room(member) {
+            return self.room.map(|room| room.title);
+        }
+        let hosting = member.hosting.as_ref().filter(|_| member.online)?;
+        Some(&hosting.game)
+    }
+
+    /// The width of the ping meters in the list.
+    fn meter(&self) -> f32 {
+        match self.ctx.frame.list {
+            width if width < 740.0 => 32.0,
+            width if width < 960.0 => 44.0,
+            _ => 52.0,
+        }
+    }
+
+    /// The chat shows under the list.
+    fn docks_chat(&self) -> bool {
+        self.ctx.frame.tall() && self.snapshot.status != Status::Disconnected
+    }
+}
+
+/// What the inspector is about.
+enum Shown<'a> {
+    Room(Room<'a>),
+    Person(&'a Member),
+    /// Nobody else is in the network yet.
+    Nobody,
+}
+
+fn shown<'a>(state: &State, v: &View<'a>) -> Shown<'a> {
+    let members = &v.snapshot.members;
+    let chosen = state
         .selected
-        .and_then(|node| snapshot.members.iter().find(|m| m.node_id == node))
-    {
-        Some(member) => member_page(
-            ctx,
-            snapshot.me.as_ref().map_or("?", |me| me.name.as_str()),
-            member,
-            &snapshot.members,
-            snapshot.connection.unwrap_or_default().path,
-        ),
-        None => list_page(state, ctx, snapshot),
+        .and_then(|node| members.iter().find(|member| member.node_id == node));
+    match (chosen, v.room.filter(|room| room.hosting)) {
+        (Some(member), _) => Shown::Person(member),
+        (None, Some(room)) => Shown::Room(room),
+        (None, None) => roster::sorted(members)
+            .first()
+            .map_or(Shown::Nobody, |member| Shown::Person(member)),
     }
 }
 
-// ----- the list ------------------------------------------------------------
+/// Whether the page of members in a window divided by `frame` shows the
+/// chat, so a message there has been seen.
+pub(crate) fn docks_chat(state: &State, frame: &shell::Frame, snapshot: Option<&Snapshot>) -> bool {
+    frame.tall()
+        && !(frame.narrow && state.open)
+        && snapshot.is_some_and(|snapshot| snapshot.status != Status::Disconnected)
+}
 
-fn list_page<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let owner = snapshot.me.as_ref().is_some_and(|me| me.role == Role::Owner);
-    let connected = snapshot.status == Status::Connected;
-    let online = snapshot.members.iter().filter(|m| m.online).count();
-
-    let mut actions: Vec<Element<'a, Msg>> = Vec::new();
-    if snapshot.hosting.is_none() && !state.form_open {
-        actions.push(explain_with(
-            ui_button(lang.t(Key::HostCta))
-                .icon(Icon::Play)
-                .on_press_maybe(connected.then_some(Msg::OpenForm)),
-            Some(Icon::Play),
-            lang.t(Key::HostCta),
-            lang.t(if connected {
-                Key::HostCtaTip
-            } else {
-                Key::HostNeedsConnection
-            }),
-            Position::Bottom,
-        ));
+/// The page: the list, and the inspector about what is chosen in it.
+pub(crate) fn view<'a>(state: &'a State, mut v: View<'a>) -> Element<'a, Message> {
+    let shown = shown(state, &v);
+    if state.open && matches!(shown, Shown::Person(_)) {
+        v.ctx.frame = v.ctx.frame.focused();
     }
-    if owner {
-        actions.push(
-            ui_button(lang.t(Key::InviteAction))
-                .icon(Icon::UserPlus)
-                .variant(Variant::Primary)
-                .on_press(Msg::Invite)
-                .into(),
-        );
-    }
-
-    let summary = if snapshot.members.is_empty() {
-        lang.t(Key::MembersSummaryAlone).to_owned()
+    let v = v;
+    let marked = match &shown {
+        // A list alone in the window has nothing to point at.
+        Shown::Person(member) if !v.ctx.frame.narrow => Some(member.node_id),
+        _ => None,
+    };
+    let inspector = if v.snapshot.status == Status::Disconnected {
+        None
     } else {
-        lang.tf(
-            Key::MembersSummary,
-            &[
-                ("online", &online.to_string()),
-                ("total", &snapshot.members.len().to_string()),
-            ],
-        )
-    };
-    let mut blocks = vec![page_header(lang.t(Key::NavMembers), summary, actions)];
-    if let Some(hosting) = &snapshot.hosting {
-        blocks.push(hosting_card(lang, hosting, snapshot));
-    } else if state.form_open {
-        blocks.push(hosting_form(state, lang));
-    }
-    blocks.push(
-        column![
-            section_title(lang.t(Key::YourConnection)),
-            self_strip(ctx, snapshot)
-        ]
-        .spacing(12)
-        .into(),
-    );
-    blocks.push(
-        column![
-            section_title(lang.t(Key::MembersTitle)),
-            member_table(ctx, snapshot)
-        ]
-        .spacing(12)
-        .into(),
-    );
-    centered_page(blocks)
-}
-
-/// A label with its help mark, for a stat.
-fn stat_help<'a>(label: &str, explanation: &str) -> Element<'a, Msg> {
-    help(label.to_owned(), explanation.to_owned())
-}
-
-/// This device's connection, as a strip of big values.
-fn self_strip<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let Some(me) = &snapshot.me else {
-        return space().into();
-    };
-    let quality = snapshot.server_quality;
-    let mut stats = vec![
-        Stat {
-            label: stat_label(lang.t(Key::ColumnStatus)),
-            value: container(pill(
-                match snapshot.status {
-                    Status::Connected => Tone::Success,
-                    Status::Connecting | Status::Joining => Tone::Warn,
-                    _ => Tone::Neutral,
-                },
-                lang.t(status_key(snapshot.status)),
-                true,
-            ))
-            .padding([2.0, 0.0])
-            .into(),
-        },
-        Stat {
-            label: stat_help(lang.t(Key::PropAddress), lang.t(Key::PropAddressHelp)),
-            value: selectable(&me.address.to_string(), 17.0, true, Msg::Noop).into(),
-        },
-    ];
-    if matches!(snapshot.status, Status::Connected | Status::Connecting) {
-        // While reconnecting the last ping is stale: the server is not
-        // answering, so no number is shown.
-        let ping = if snapshot.status == Status::Connected {
-            ping_big(lang, quality.rtt_ms)
-        } else {
-            stat_value("\u{2014}", color::MUTED)
-        };
-        stats.push(Stat {
-            label: stat_help(lang.t(Key::ServerLabel), lang.t(Key::QualityTip)),
-            value: ping,
-        });
-        if let Some(transport) = snapshot.transport {
-            let tcp_chosen = snapshot
-                .connection
-                .is_some_and(|c| c.transport == TransportChoice::Tcp);
-            let (key, explanation, tone) = match transport {
-                Transport::Udp => (Key::TransportUdp, Key::TransportUdpTip, color::TEXT),
-                Transport::Tcp if tcp_chosen => {
-                    (Key::TransportTcpChosen, Key::TransportTcpChosenTip, color::TEXT)
-                }
-                Transport::Tcp => (Key::TransportTcp, Key::TransportTcpTip, color::WARN),
-            };
-            stats.push(Stat {
-                label: stat_help(lang.t(Key::StatTransport), lang.t(explanation)),
-                value: stat_value(lang.t(key), tone),
-            });
+        match shown {
+            Shown::Person(member) => Some(person::inspector(state, v, member)),
+            Shown::Room(room) => Some(room::inspector(state, v, room)),
+            Shown::Nobody => nobody(v),
         }
-        let strict = snapshot.nat_strict == Some(true);
-        stats.push(Stat {
-            label: stat_help(lang.t(Key::YourRouter), lang.t(Key::RouterHelp)),
-            value: stat_value(
-                lang.t(nat_key(snapshot.nat_strict)),
-                if strict { color::WARN } else { color::TEXT },
-            ),
-        });
-    }
-    stat_strip(stats)
-}
-
-/// A ping as a big colored value with its bars.
-fn ping_big<'a>(lang: Lang, ms: Option<u32>) -> Element<'a, Msg> {
-    match ms {
-        Some(ms) => row![
-            stat_value(format!("{ms} ms"), Quality::from_ping_ms(ms).color()),
-            overlan_ui::widget::ping::meter(ms, 44.0)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into(),
-        None => stat_value(lang.t(Key::Measuring), color::TEXT_2),
-    }
-}
-
-/// The game this device announces, with the address friends use.
-fn hosting_card<'a>(lang: Lang, hosting: &Hosting, snapshot: &Snapshot) -> Element<'a, Msg> {
-    let address = snapshot.me.as_ref().map(|me| match hosting.port {
-        Some(port) => format!("{}:{port}", me.address),
-        None => me.address.to_string(),
-    });
-    // The address right after "friends connect to", as one sentence.
-    let mut share = row![
-        text(lang.t(Key::HostingShareShort))
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2)
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    if let Some(address) = address {
-        share = share.push(selectable(&address, TEXT_SMALL, true, Msg::Noop));
-    }
-    let line = row![
-        overlan_ui::widget::kit::icon_box(Icon::Play, 40.0),
-        column![
-            text(lang.tf(Key::HostingNow, &[("game", &hosting.game)]))
-                .size(TEXT_BASE)
-                .font(font::SEMIBOLD)
-                .color(color::TEXT),
-            share,
-        ]
-        .spacing(4)
-        .width(Length::Fill),
-    ]
-    .spacing(SPACE_MD)
-    .align_y(Alignment::Center)
-    .push(ui_button(lang.t(Key::HostStop)).on_press(Msg::StopHosting));
-    bordered(container(line).padding([14.0, 16.0])).into()
-}
-
-/// The form that announces a game played over the network.
-fn hosting_form(state: &State, lang: Lang) -> Element<'_, Msg> {
-    let feedback = match state.error {
-        Some(key) => text(lang.t(key)).size(TEXT_SMALL).color(color::DANGER_TEXT),
-        None => text(lang.t(Key::HostPortHint))
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2),
     };
-    let fields = row![
-        field(lang.t(Key::HostGamePlaceholder), &state.game)
-            .on_input(Msg::Game)
-            .on_submit(Msg::Announce)
-            .width(Length::FillPortion(3)),
-        field(lang.t(Key::HostPortPlaceholder), &state.port)
-            .on_input(Msg::Port)
-            .on_submit(Msg::Announce)
-            .width(Length::Fixed(130.0)),
-        ui_button(lang.t(Key::Cancel))
-            .variant(Variant::Ghost)
-            .on_press(Msg::CloseForm),
-        ui_button(lang.t(Key::HostAnnounce))
-            .variant(Variant::Primary)
-            .on_press(Msg::Announce),
-    ]
-    .spacing(SPACE_SM)
-    .align_y(Alignment::Center);
-    bordered(
-        container(
-            column![
-                text(lang.t(Key::HostCta))
-                    .size(TEXT_BASE)
-                    .font(font::SEMIBOLD)
-                    .color(color::TEXT),
-                fields,
-                feedback
-            ]
-            .spacing(10),
-        )
-        .padding([16.0, 16.0]),
+    let open = state.open && !matches!(shown, Shown::Nobody);
+    shell::split(
+        &v.ctx.frame,
+        list::pane(state, v, marked),
+        inspector.map(|inspector| inspector.map(Message::Members)),
+        open,
     )
-    .into()
 }
 
-/// Widths of the fixed columns of the member table.
-const STATUS_WIDTH: f32 = 170.0;
-const PING_WIDTH: f32 = 110.0;
-const ROUTE_WIDTH: f32 = 130.0;
-const ADDRESS_WIDTH: f32 = 120.0;
-const END_WIDTH: f32 = 20.0;
-/// The most characters of a name or game shown in a cell of the table:
-/// wide enough for most, cut with an ellipsis rather than clipped.
-const CELL_CHARS: usize = 22;
-
-/// Which optional columns fit the window. What friends play stays at every
-/// size; the technical route goes first.
-#[derive(Debug, Clone, Copy)]
-struct Columns {
-    route: bool,
-    address: bool,
-}
-
-impl Columns {
-    fn for_width(width: f32) -> Self {
-        Self {
-            route: width >= 1000.0,
-            address: width >= 1150.0,
-        }
+/// With nobody to choose, the owner gets help to bring the first friend.
+fn nobody(v: View<'_>) -> Option<Element<'_, Msg>> {
+    let lang = v.ctx.lang;
+    let m = &v.ctx.frame.m;
+    if !v.is_owner() || v.snapshot.status != Status::Connected {
+        return None;
     }
-}
-
-/// The table of members: online first.
-fn member_table<'a>(ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let cols = Columns::for_width(ctx.window.width);
-    if snapshot.status == Status::Connecting && snapshot.members.is_empty() {
-        let mut rows = column![];
-        for _ in 0..4 {
-            rows = rows.push(
-                list_row(
-                    row![
-                        skeleton(32, 32, ctx.seconds),
-                        skeleton(160, 14, ctx.seconds),
-                        space::horizontal(),
-                        skeleton(80, 14, ctx.seconds)
-                    ]
-                    .spacing(SPACE_MD)
-                    .align_y(Alignment::Center),
-                )
-                .view(),
-            );
-        }
-        return table_frame(rows);
-    }
-    let members = roster::sorted(&snapshot.members);
-    if members.is_empty() {
-        let (title, body, action) = if snapshot.status == Status::Connected {
-            (Key::EmptyAloneTitle, Key::EmptyAloneText, None)
-        } else {
-            let connecting = ctx.loading(|p| *p == Purpose::Connect);
-            let connect = ui_button(lang.t(Key::PowerConnect))
-                .icon(Icon::Power)
-                .variant(Variant::Primary)
-                .loading_maybe(connecting)
-                .on_press_maybe(connecting.is_none().then_some(Msg::Connect));
-            (
-                Key::EmptyOfflineTitle,
-                Key::EmptyOfflineText,
-                Some(connect.into()),
-            )
-        };
-        return bordered(empty_state(Icon::Users, lang.t(title), lang.t(body), action)).into();
-    }
-
-    let mut head = row![
-        container(column_name(lang.t(Key::ColumnName))).width(Length::FillPortion(3)),
-        container(column_name(lang.t(Key::ColumnStatus))).width(STATUS_WIDTH),
-    ]
-    .spacing(SPACE_LG)
-    .align_y(Alignment::Center);
-    head = head.push(container(column_name(lang.t(Key::ColumnActivity))).width(Length::FillPortion(2)));
-    let route_head: Element<'a, Msg> = explain_with(
-        row![
-            column_name(lang.t(Key::ColumnRoute)),
-            Icon::Help.view(13.0, color::MUTED)
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-        Some(Icon::Route),
-        lang.t(Key::ColumnRoute),
-        lang.t(Key::RouteHelp),
-        Position::Bottom,
-    );
-    head = head.push(container(column_name(lang.t(Key::ColumnPing))).width(PING_WIDTH));
-    if cols.route {
-        head = head.push(container(route_head).width(ROUTE_WIDTH));
-    }
-    if cols.address {
-        head = head.push(container(column_name(lang.t(Key::PropAddress))).width(ADDRESS_WIDTH));
-    }
-    head = head.push(space().width(END_WIDTH));
-
-    let now = format::unix_now();
-    let connecting = snapshot.status == Status::Connecting;
-    let mut table = column![table_header(head.into())].spacing(2);
-    let count = members.len();
-    for (position, member) in members.into_iter().enumerate() {
-        table = table.push(member_row(
-            lang,
-            cols,
-            member,
-            now,
-            position + 1 == count,
-            connecting,
-        ));
-    }
-    table_frame(table)
-}
-
-/// One member: avatar and name, status, activity, ping, route, address.
-/// While this device is still connecting, nobody's state is known yet:
-/// `connecting` shows that instead of a stale "seen" time.
-fn member_row<'a>(
-    lang: Lang,
-    cols: Columns,
-    member: &'a Member,
-    now: u64,
-    last: bool,
-    connecting: bool,
-) -> Element<'a, Msg> {
-    let node = member.node_id;
-    let mut name = row![
-        avatar(&member.name, 24.0, member.online),
-        text(ellipsize(&member.name, CELL_CHARS))
-            .size(TEXT_BASE)
-            .font(font::SEMIBOLD)
-            .color(if member.online { color::TEXT } else { color::TEXT_2 })
-            .wrapping(text::Wrapping::None),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
-    if member.role == Role::Owner {
-        name = name.push(pill(Tone::Accent, lang.t(Key::RoleOwner), false));
-    }
-
-    let status: Element<'a, Msg> = if connecting && !member.online {
-        pill(Tone::Neutral, lang.t(Key::StatusConnecting), true)
-    } else if member.online {
-        pill(Tone::Success, lang.t(Key::StatusOnline), true)
-    } else {
-        let ago = format::ago(lang, now, member.last_seen);
-        pill(Tone::Neutral, lang.tf(Key::LastSeen, &[("ago", &ago)]), true)
+    let invite = button(lang.t(Key::InviteCreate))
+        .icon(Icon::UserPlus)
+        .variant(Variant::Primary)
+        .metrics(m)
+        .on_press(Msg::Invite);
+    let subject = Subject {
+        mark: None,
+        title: lang.t(Key::InviteSection).to_owned(),
+        line: vec![(lang.t(Key::MembersSummaryAlone).to_owned(), color::TEXT_2)],
+        actions: Vec::new(),
+        back: None,
     };
-
-    let dash = || -> Element<'a, Msg> { text("\u{2014}").size(TEXT_BASE).color(color::MUTED).into() };
-    let ping: Element<'a, Msg> = match (member.online, member.quality.rtt_ms) {
-        (true, Some(ms)) => row![
-            overlan_ui::widget::ping::meter(ms, 44.0),
-            text(format!("{ms} ms"))
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(Quality::from_ping_ms(ms).color()),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into(),
-        (true, None) => text(lang.t(Key::Measuring))
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2)
-            .into(),
-        _ => dash(),
-    };
-    let route: Element<'a, Msg> = match (member.online, member.path) {
-        (true, Some(kind)) => {
-            let (icon, key) = route_look(kind);
-            row![
-                icon.view(15.0, route_tone(kind)),
-                text(lang.t(key)).size(TEXT_BASE).color(color::TEXT_2)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
-        }
-        _ => dash(),
-    };
-
-    let activity: Element<'a, Msg> = match (&member.hosting, member.online) {
-        (Some(hosting), true) => row![
-            Icon::Gamepad.view(15.0, color::SUCCESS),
-            text(ellipsize(&hosting.game, CELL_CHARS))
-                .size(TEXT_BASE)
-                .color(color::TEXT)
-                .wrapping(text::Wrapping::None),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into(),
-        _ => dash(),
-    };
-
-    let mut line = row![
-        container(name).width(Length::FillPortion(3)).clip(true),
-        container(status).width(STATUS_WIDTH),
-        container(activity).width(Length::FillPortion(2)).clip(true),
-        container(ping).width(PING_WIDTH),
-    ]
-    .spacing(SPACE_LG)
-    .align_y(Alignment::Center);
-    if cols.route {
-        line = line.push(container(route).width(ROUTE_WIDTH));
-    }
-    if cols.address {
-        line = line.push(
-            container(
-                text(member.address.to_string())
-                    .size(TEXT_SMALL)
-                    .font(font::MONO)
-                    .color(color::TEXT_2),
-            )
-            .width(ADDRESS_WIDTH),
-        );
-    }
-    let chevron: Element<'a, Msg> = Icon::ChevronRight.view(16.0, color::MUTED).into();
-    line = line.push(container(chevron).width(END_WIDTH));
-    let item = list_row(line)
-        .divider(!last)
-        .height(44.0)
-        .on_press(Msg::Select(Some(node)))
-        .view();
-    right_click(item, move |at| Msg::Menu(at, node)).into()
-}
-
-// ----- a member's page ----------------------------------------------------
-
-#[allow(clippy::too_many_lines)]
-fn member_page<'a>(
-    ctx: &Ctx<'_>,
-    me: &str,
-    member: &'a Member,
-    members: &'a [Member],
-    chosen: PathChoice,
-) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let node = member.node_id;
-    let now = format::unix_now();
-
-    let mut pills = row![].spacing(8).align_y(Alignment::Center);
-    pills = pills.push(if member.online {
-        pill(Tone::Success, lang.t(Key::StatusOnline), true)
-    } else {
-        let ago = format::ago(lang, now, member.last_seen);
-        pill(Tone::Neutral, lang.tf(Key::LastSeen, &[("ago", &ago)]), true)
-    });
-    pills = pills.push(pill(
-        if member.role == Role::Owner {
-            Tone::Accent
-        } else {
-            Tone::Neutral
-        },
-        lang.t(match member.role {
-            Role::Owner => Key::RoleOwner,
-            Role::Member => Key::RoleMember,
-        }),
-        false,
+    let body = card(empty(
+        m,
+        Icon::UserPlus,
+        lang.t(Key::AdminNoMembersText),
+        lang.t(Key::InviteHint),
+        Some(invite.into()),
     ));
-    pills = pills.push(selectable(
-        &member.address.to_string(),
-        TEXT_SMALL,
-        true,
-        Msg::Noop,
-    ));
-
-    let mut actions = row![].spacing(8).align_y(Alignment::Center);
-    actions = actions.push(
-        ui_button(lang.t(Key::MenuMention))
-            .icon(Icon::Chat)
-            .on_press(Msg::Mention(member.name.clone())),
-    );
-    actions = actions.push(
-        ui_button(lang.t(Key::CopyAddress))
-            .icon(Icon::Copy)
-            .on_press(Msg::Copy(copy_text(member))),
-    );
-    if super::play::has_room(member)
-        && let Some(hosting) = &member.hosting
-    {
-        actions = actions.push(
-            ui_button(lang.tf(Key::PlayJoinGame, &[("game", &hosting.game)]))
-                .variant(Variant::Primary)
-                .icon(Icon::Gamepad)
-                .on_press(Msg::Join(std::net::IpAddr::V4(member.address))),
-        );
-    }
-    actions = actions.push(more_button(lang.t(Key::MenuMore), move |at| Msg::Menu(at, node)));
-
-    let head = row![
-        avatar(&member.name, 42.0, member.online),
-        column![
-            text(member.name.as_str())
-                .size(TEXT_TITLE)
-                .font(font::BOLD)
-                .color(color::TEXT),
-            pills
-        ]
-        .spacing(8)
-        .width(Length::Fill),
-        actions,
-    ]
-    .spacing(SPACE_LG)
-    .align_y(Alignment::Center);
-
-    let mut blocks: Vec<Element<'a, Msg>> = vec![
-        back_button(lang.t(Key::NavMembers), Msg::Select(None)),
-        head.into(),
-    ];
-
-    let version: Element<'a, Msg> = match member.version.as_deref() {
-        Some(version) => stat_value(version.to_owned(), version_tone(version)),
-        None => stat_value(lang.t(Key::AppUnknown), color::TEXT_2),
-    };
-    let mut stats = Vec::new();
-    if member.online {
-        stats.push(Stat {
-            label: stat_label(lang.t(Key::ColumnPing)),
-            value: ping_big(lang, member.quality.rtt_ms),
-        });
-        let (stability_text, stability_tone) = stability(member.quality)
-            .map_or((lang.t(Key::Measuring), color::TEXT_2), |(key, tone)| {
-                (lang.t(key), tone)
-            });
-        stats.push(Stat {
-            label: stat_help(lang.t(Key::PropStability), lang.t(Key::PropStabilityHelp)),
-            value: stat_value(stability_text, stability_tone),
-        });
-        stats.push(Stat {
-            label: stat_label(lang.t(Key::StatLoss)),
-            value: stat_value(
-                member
-                    .quality
-                    .loss_pct
-                    .map_or_else(|| "\u{2014}".to_owned(), |loss| format!("{loss}%")),
-                if member.quality.loss_pct.unwrap_or(0) > 0 {
-                    color::WARN
-                } else {
-                    color::TEXT
-                },
-            ),
-        });
-    }
-    stats.push(Stat {
-        label: stat_help(lang.t(Key::TheirApp), lang.t(Key::AppOlderTip)),
-        value: version,
-    });
-    blocks.push(stat_strip(stats));
-
-    if member.online {
-        blocks.push(
-            column![
-                section_title(lang.t(Key::HowYouConnect)),
-                route_card(lang, me, member, members, chosen),
-            ]
-            .spacing(12)
-            .into(),
-        );
-        blocks.push(
-            column![
-                section_title(lang.t(Key::DetailsTechnical)),
-                technical(lang, member, members),
-            ]
-            .spacing(12)
-            .into(),
-        );
-    } else {
-        blocks.push(
-            bordered(empty_state(
-                Icon::Clock,
-                lang.t(Key::MemberOfflineTitle),
-                lang.t(Key::MemberOfflineText),
-                None,
-            ))
-            .into(),
-        );
-    }
-    centered_page(blocks)
+    Some(shell::inspector(&v.ctx.frame, subject, body))
 }
-
-/// A box standing for one end of a connection.
-/// This app's version: a member running another one shows in amber.
-const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Green for the same version as this app's, amber for any other: games
 /// together need the same one.
@@ -798,308 +346,12 @@ fn version_tone(version: &str) -> iced::Color {
     }
 }
 
-fn node_box<'a>(name: &str, caption: String) -> Element<'a, Msg> {
-    container(
-        row![
-            avatar(name, 30.0, Presence::Plain),
-            column![
-                text(name.to_owned())
-                    .size(TEXT_BASE)
-                    .font(font::SEMIBOLD)
-                    .color(color::TEXT)
-                    .wrapping(text::Wrapping::None),
-                text(caption).size(TEXT_SMALL).color(color::TEXT_2),
-            ]
-            .spacing(2),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([10.0, 14.0])
-    .width(Length::Fixed(190.0))
-    .style(|_theme| iced::widget::container::Style {
-        background: Some(color::RAISED.into()),
-        border: iced::Border {
-            color: color::BORDER_STRONG,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..iced::widget::container::Style::default()
-    })
-    .into()
-}
-
-/// A line between the two ends, solid or dashed, with a label in the middle.
-fn link_line<'a>(tone: iced::Color, label: String, dashed: bool, icon: Icon) -> Element<'a, Msg> {
-    // A backup route is a thinner, fainter line.
-    let (thickness, line_tone) = if dashed {
-        (1.0, color::with_alpha(tone, 0.45))
-    } else {
-        (2.0, tone)
-    };
-    let line: Element<'a, Msg> = container(space())
-        .width(Length::Fill)
-        .height(thickness)
-        .style(move |_theme| shapes::filled(line_tone, 1.0))
-        .into();
-    let tag = container(
-        row![
-            icon.view(14.0, tone),
-            text(label).size(TEXT_SMALL).font(font::SEMIBOLD).color(tone)
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([4.0, 12.0])
-    .style(move |_theme| iced::widget::container::Style {
-        background: Some(color::SURFACE.into()),
-        border: iced::Border {
-            color: color::with_alpha(tone, 0.4),
-            width: 1.0,
-            radius: 999.0.into(),
-        },
-        ..iced::widget::container::Style::default()
-    });
-    stack![
-        container(line).height(30).width(Length::Fill).center_y(30),
-        container(tag).height(30).width(Length::Fill).center(Length::Fill),
-    ]
-    .height(30)
-    .width(Length::Fill)
-    .into()
-}
-
-/// How this device reaches the member: the route in use, and the backup
-/// that receives a copy, drawn between the two ends.
-fn route_card<'a>(
-    lang: Lang,
-    me: &str,
-    member: &'a Member,
-    members: &'a [Member],
-    chosen: PathChoice,
-) -> Element<'a, Msg> {
-    let main = member.paths.iter().find(|p| p.role == PathRole::Main && !p.dead);
-    let backup = member
-        .paths
-        .iter()
-        .find(|p| p.role == PathRole::Copies && !p.dead);
-    let mut lines = column![].spacing(10).width(Length::Fill);
-    match (member.path, main) {
-        (Some(kind), main) => {
-            let (icon, key) = route_look(kind);
-            let ping = main
-                .and_then(|p| p.quality.rtt_ms)
-                .or(member.quality.rtt_ms)
-                .map(|ms| format!(" \u{b7} {ms} ms"))
-                .unwrap_or_default();
-            lines = lines.push(link_line(
-                color::SUCCESS,
-                format!("{}{ping}", lang.t(key)),
-                false,
-                icon,
-            ));
-        }
-        (None, _) => {
-            lines = lines.push(link_line(
-                color::MUTED,
-                lang.t(Key::Measuring).to_owned(),
-                true,
-                Icon::Clock,
-            ));
-        }
-    }
-    if let Some(backup) = backup {
-        let ping = backup
-            .quality
-            .rtt_ms
-            .map(|ms| format!(" \u{b7} {ms} ms"))
-            .unwrap_or_default();
-        lines = lines.push(link_line(
-            color::TEXT_2,
-            format!(
-                "{} \u{b7} {}{ping}",
-                lang.t(Key::PropBackup),
-                path_name(lang, backup, members)
-            ),
-            true,
-            Icon::Server,
-        ));
-    }
-    let diagram = row![
-        node_box(me, lang.t(Key::ThisDevice).to_owned()),
-        container(lines).width(Length::Fill).padding([0.0, 4.0]),
-        node_box(&member.name, member.address.to_string()),
-    ]
-    .spacing(0)
-    .align_y(Alignment::Center);
-
-    let mut why = column![].spacing(6);
-    if let Some(note) = member.note {
-        why = why.push(reason_line(Icon::Alert, note_text(lang, member, note)));
-    } else if chosen != PathChoice::Auto && member.path.is_some() {
-        why = why.push(reason_line(Icon::Info, lang.t(Key::PathChosenByYou).to_owned()));
-    } else if let Some(route) = &member.route {
-        why = why.push(reason_line(Icon::Info, reason_text(lang, route)));
-    }
-    if member.racing {
-        why = why.push(reason_line(Icon::Server, lang.t(Key::RacingNote).to_owned()));
-    }
-    bordered(container(column![diagram, why].spacing(18)).padding([22.0, 22.0])).into()
-}
-
-fn reason_line<'a>(icon: Icon, body: String) -> Element<'a, Msg> {
-    row![
-        icon.view(15.0, color::TEXT_2),
-        text(body)
-            .size(TEXT_BASE)
-            .color(color::TEXT_2)
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .width(Length::Fill)
-    ]
-    .spacing(10)
-    .align_y(Alignment::Start)
-    .into()
-}
-
-/// The numbers behind the route, in two bordered columns.
-fn technical<'a>(lang: Lang, member: &'a Member, members: &'a [Member]) -> Element<'a, Msg> {
-    let mut paths = column![];
-    let count = member.paths.len();
-    for (index, path) in member.paths.iter().enumerate() {
-        paths = paths.push(path_line(path, members, lang));
-        if index + 1 < count {
-            paths = paths.push(divider());
-        }
-    }
-    let mut facts: Vec<Element<'a, Msg>> = vec![
-        property(
-            label(lang.t(Key::DetailDirect)),
-            value(direct_text(lang, member.direct)),
-        ),
-        property(
-            help(lang.t(Key::TheirRouter), lang.t(Key::RouterHelp)),
-            value(lang.t(nat_key(member.nat_strict))),
-        ),
-    ];
-    if let Some(ms) = member.server_rtt_ms {
-        facts.push(property(
-            label(lang.t(Key::TheirServerPing)),
-            value(format!("{ms} ms")),
-        ));
-    }
-    if let Some(jitter) = member.quality.jitter_ms {
-        facts.push(property(
-            help(lang.t(Key::StatJitter), lang.t(Key::JitterHelp)),
-            value(format!("{jitter} ms")),
-        ));
-    }
-    if let Some(route) = &member.route {
-        facts.push(property(
-            label(lang.t(Key::PathChanges)),
-            value(route.recent_switches.to_string()),
-        ));
-        if let Some(secs) = route.since_switch_secs {
-            facts.push(property(
-                label(lang.t(Key::OnPathFor)),
-                value(format::span(u64::from(secs))),
-            ));
-        }
-        let next = if route.hold_left_secs == 0 {
-            lang.t(Key::NextSwitchNow).to_owned()
-        } else {
-            lang.tf(Key::Seconds, &[("n", &route.hold_left_secs.to_string())])
-        };
-        facts.push(property(
-            help(lang.t(Key::NextSwitch), lang.t(Key::NextSwitchHelp)),
-            value(next),
-        ));
-    }
-    // Two columns, filled top to bottom.
-    let half = facts.len().div_ceil(2);
-    let right_half = facts.split_off(half);
-    let facts = row![
-        column(facts).width(Length::Fill),
-        column(right_half).width(Length::Fill)
-    ]
-    .spacing(32);
-    column![
-        bordered(container(paths).padding([2.0, 18.0])),
-        bordered(container(facts).padding([6.0, 18.0])),
-    ]
-    .spacing(12)
-    .into()
-}
-
-/// One measured path: its name, what it does and its ping.
-fn path_line<'a>(path: &PathInfo, members: &[Member], lang: Lang) -> Element<'a, Msg> {
-    let (role, tone) = if path.dead {
-        (Key::PathDead, Tone::Danger)
-    } else {
-        match path.role {
-            PathRole::Main => (Key::RoleInUse, Tone::Success),
-            PathRole::Copies => (Key::RoleCopies, Tone::Accent),
-            PathRole::Standby => (Key::RoleStandby, Tone::Neutral),
-        }
-    };
-    let ping = match (path.dead, path.quality.rtt_ms) {
-        (false, Some(ms)) => format!("{ms} ms"),
-        _ => "\u{2014}".to_owned(),
-    };
-    let mut detail = Vec::new();
-    if let Some(loss) = path.quality.loss_pct {
-        detail.push(format!("{} {loss}%", lang.t(Key::StatLoss)));
-    }
-    if let Some(score) = path.score_ms {
-        detail.push(format!("{} {score}", lang.t(Key::StatScore)));
-    }
-    let (icon, _) = route_look(path.kind);
-    let mut name = column![
-        text(path_name(lang, path, members))
-            .size(TEXT_BASE)
-            .font(font::MEDIUM)
-            .color(color::TEXT)
-    ]
-    .spacing(2);
-    if !detail.is_empty() {
-        name = name.push(
-            text(detail.join(" \u{b7} "))
-                .size(TEXT_SMALL)
-                .color(color::TEXT_2),
-        );
-    }
-    container(
-        row![
-            icon.view(16.0, color::TEXT_2),
-            name.width(Length::Fill),
-            pill(tone, lang.t(role), true),
-            text(ping)
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(color::TEXT)
-                .width(64)
-                .align_x(Alignment::End),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding([12.0, 0.0])
-    .into()
-}
-
 /// The icon and short name of a kind of route.
 const fn route_look(kind: PathKind) -> (Icon, Key) {
     match kind {
         PathKind::Direct => (Icon::Route, Key::PathDirect),
         PathKind::Relay => (Icon::Server, Key::RouteServer),
         PathKind::Shortcut => (Icon::Link, Key::PathShortcut),
-    }
-}
-
-/// The color of a route's icon: the direct ones stand out.
-const fn route_tone(kind: PathKind) -> iced::Color {
-    match kind {
-        PathKind::Direct | PathKind::Shortcut => color::ACCENT_TEXT,
-        PathKind::Relay => color::TEXT_2,
     }
 }
 
@@ -1115,7 +367,7 @@ fn stability(quality: LinkQuality) -> Option<(Key, iced::Color)> {
             } else if loss > 0 || jitter >= 10 {
                 (Key::StabilityGood, color::TEXT)
             } else {
-                (Key::StabilityExcellent, color::SUCCESS)
+                (Key::StabilityExcellent, color::TEXT)
             })
         }
     }
@@ -1165,7 +417,6 @@ pub(crate) fn reason_text(lang: Lang, route: &RouteInfo) -> String {
     }
 }
 
-/// The state of the direct connection, in plain words.
 /// Why the path chosen in the settings is not the one in use with
 /// `member`, and what is used instead.
 pub(crate) fn note_text(lang: Lang, member: &Member, note: PathNote) -> String {
@@ -1277,12 +528,30 @@ mod tests {
     #[test]
     fn pressing_a_member_opens_their_page_and_back_closes_it() {
         let mut state = State::default();
-        state.update(Msg::Select(Some(3)));
-        assert_eq!(state.selected, Some(3));
-        state.update(Msg::Select(Some(4)));
-        assert_eq!(state.selected, Some(4));
-        state.update(Msg::Select(None));
-        assert_eq!(state.selected, None);
+        state.update(Msg::Open(3));
+        assert_eq!((state.selected, state.open), (Some(3), true));
+        state.update(Msg::Open(4));
+        assert_eq!((state.selected, state.open), (Some(4), true));
+        // The list comes back with the same person chosen.
+        state.update(Msg::Back);
+        assert_eq!((state.selected, state.open), (Some(4), false));
+    }
+
+    #[test]
+    fn choosing_someone_beside_the_list_does_not_open_their_page() {
+        let mut state = State::default();
+        state.update(Msg::Select(3));
+        assert_eq!((state.selected, state.open), (Some(3), false));
+    }
+
+    #[test]
+    fn a_new_room_takes_the_inspector_back() {
+        let mut state = State::default();
+        state.update(Msg::Open(3));
+        state.room_changed();
+        assert_eq!((state.selected, state.open), (None, false));
+        state.update(Msg::Room);
+        assert_eq!((state.selected, state.open), (None, true));
     }
 
     #[test]

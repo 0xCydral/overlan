@@ -3,7 +3,6 @@
 //! of the running game. [`mod@frame`] has what a page is made of.
 
 mod banner;
-#[allow(dead_code)]
 mod frame;
 mod room;
 mod sidebar;
@@ -20,12 +19,12 @@ use crate::app::Message;
 use crate::i18n::Key;
 
 pub(crate) use banner::{diagnostics_notice, problem, update_ready};
-// Screens move into the frame one by one.
-#[allow(unused_imports)]
 pub(crate) use frame::{
-    Frame, INSPECTOR, PAGE, Subject, centered_fill, centered_page, head, inspector, panel, split, wrapped,
+    Frame, INSPECTOR, PAGE, Subject, centered_fill, centered_page, head, inspector, split, wrapped,
 };
+// For the screens with the chat under their inspector.
 #[allow(unused_imports)]
+pub(crate) use frame::panel;
 pub(crate) use room::{Room, bar, player_name};
 pub(crate) use sidebar::{Sidebar, sidebar};
 

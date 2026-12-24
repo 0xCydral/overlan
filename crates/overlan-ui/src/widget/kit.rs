@@ -205,16 +205,6 @@ pub fn stat_label<'a, Message: 'a>(label: impl Into<String>) -> Element<'a, Mess
         .into()
 }
 
-/// A large value for a [`Stat`], in `tone`.
-pub fn stat_value<'a, Message: 'a>(value: impl Into<String>, tone: Color) -> Element<'a, Message> {
-    text(value.into())
-        .size(TEXT_LARGE + 1.0)
-        .font(font::SEMIBOLD)
-        .color(tone)
-        .wrapping(text::Wrapping::None)
-        .into()
-}
-
 /// Height of a [`stat_strip`]: cells and their dividers share it, so the
 /// dividers run from edge to edge.
 const STRIP_HEIGHT: f32 = 56.0;

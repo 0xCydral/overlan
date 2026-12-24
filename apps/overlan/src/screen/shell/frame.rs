@@ -248,6 +248,8 @@ pub(crate) fn inspector<'a, M: Clone + 'a>(
 }
 
 /// A second panel under the inspector, such as the chat.
+// The Library and the administration are the first to need it.
+#[allow(dead_code)]
 pub(crate) fn panel<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     plane(
         Material::Panel,
