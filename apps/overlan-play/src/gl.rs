@@ -460,6 +460,7 @@ impl GlPresenter {
             }
         };
         let (width, height) = surface.size();
+        let mut old = false;
         // SAFETY: the context is current; the names are this module's own
         // and the texture is locked for OpenGL.
         unsafe {
@@ -472,6 +473,16 @@ impl GlPresenter {
                 Some(texture),
                 0,
             );
+            old |= interop.shows_old(&self.gl, surface);
+        }
+        if old {
+            tracing::warn!("this graphics driver shows old pictures: they are copied from now on");
+            set_interop(false);
+            interop.release();
+            // Left as it is until the window closes: a driver in this state
+            // crashes when its textures are taken back (NVIDIA's does).
+            std::mem::forget(std::mem::replace(&mut self.link, Link::Failed));
+            return None;
         }
         Some((
             framebuffer,
@@ -911,12 +922,15 @@ mod tests {
     #[cfg(windows)]
     struct Shown {
         outcome: Result<Vec<String>>,
+        /// See [`noticed`].
+        fooled: Result<Option<(u32, u32)>>,
     }
 
     #[cfg(windows)]
     impl winit::application::ApplicationHandler for Shown {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             self.outcome = stale_pictures(event_loop);
+            self.fooled = noticed(event_loop);
             event_loop.exit();
         }
 
@@ -930,12 +944,42 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn hidden() -> WindowAttributes {
+        WindowAttributes::default().with_visible(false)
+    }
+
+    #[cfg(windows)]
+    impl GlPresenter {
+        /// Whether OpenGL sees the grey picture of `luma` that is locked now.
+        fn shows(&self, luma: u8, (width, height): (i32, i32)) -> bool {
+            let mut pixel = [0u8; 4];
+            // SAFETY: the picture is attached to the bound framebuffer.
+            unsafe {
+                self.gl.read_pixels(
+                    width / 2,
+                    height / 2,
+                    1,
+                    1,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut pixel)),
+                );
+            }
+            let wanted = (f64::from(luma) - 16.0) * 255.0 / 219.0;
+            (f64::from(pixel[0]) - wanted).abs() <= 6.0
+        }
+    }
+
+    #[cfg(windows)]
     fn stale_pictures(event_loop: &ActiveEventLoop) -> Result<Vec<String>> {
         use crate::share::decoder::Greys;
 
-        let hidden = WindowAttributes::default().with_visible(false);
-        let (_window, mut presenter) = GlPresenter::open_plain(event_loop, hidden, (64, 64))?;
+        let (_window, mut presenter) = GlPresenter::open_plain(event_loop, hidden(), (64, 64))?;
         let mut card = Greys::new()?;
+        // Which drivers this run is about: a PC may have two.
+        // SAFETY: the context is current.
+        let renderer = unsafe { presenter.gl.get_parameter_string(glow::RENDERER) };
+        eprintln!("decoder on {}, window on {renderer}", card.name());
         let mut stale = Vec::new();
         // Sizes change as the window does; NVIDIA's driver also crashed there.
         let sizes = [
@@ -954,25 +998,12 @@ mod tests {
                 let (_, _, (width, height)) = presenter
                     .lock_surface(&surface)
                     .context("the card's picture cannot be shown")?;
-                let mut pixel = [0u8; 4];
-                // SAFETY: the picture is attached to the bound framebuffer.
-                unsafe {
-                    presenter.gl.read_pixels(
-                        width / 2,
-                        height / 2,
-                        1,
-                        1,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelPackData::Slice(Some(&mut pixel)),
-                    );
-                }
+                let right = presenter.shows(luma, (width, height));
                 if let Link::Open(interop, _) = &mut presenter.link {
                     interop.release();
                 }
-                let wanted = (f64::from(luma) - 16.0) * 255.0 / 219.0;
-                if (f64::from(pixel[0]) - wanted).abs() > 6.0 {
-                    stale.push(format!("{larger:?} {n}: {} instead of {wanted:.0}", pixel[0]));
+                if !right {
+                    stale.push(format!("{larger:?} {n}"));
                 }
                 held = Some(surface);
             }
@@ -991,6 +1022,7 @@ mod tests {
             .build()?;
         let mut shown = Shown {
             outcome: Err(anyhow!("no window")),
+            fooled: Err(anyhow!("no window")),
         };
         event_loop.run_app(&mut shown)?;
         match shown.outcome {
@@ -998,7 +1030,47 @@ mod tests {
             // A PC without a graphics card (a build server) has nothing to check.
             Err(error) => eprintln!("not checked: {error:#}"),
         }
+        // And a driver that does is found out: the pictures are made in the
+        // way that at least NVIDIA's misses.
+        match shown.fooled {
+            Ok(Some((at, old))) => {
+                assert!(old > 0, "nothing was wrong");
+                assert!(at < 60, "a second at most, not {at} pictures");
+            }
+            Ok(None) => eprintln!("this driver misses nothing"),
+            Err(error) if error.to_string().contains("nobody noticed") => return Err(error),
+            Err(error) => eprintln!("not checked: {error:#}"),
+        }
         Ok(())
+    }
+
+    /// The picture at which the window gave the textures up, and how many old
+    /// ones it had shown; `None` when this PC's driver misses none.
+    #[cfg(windows)]
+    fn noticed(event_loop: &ActiveEventLoop) -> Result<Option<(u32, u32)>> {
+        use crate::share::decoder::Greys;
+
+        let (_window, mut presenter) = GlPresenter::open_plain(event_loop, hidden(), (64, 64))?;
+        let mut card = Greys::new()?.without_detour();
+        let (mut held, mut old) = (None, 0);
+        for n in 0..300u32 {
+            let luma = u8::try_from(20 + (n * 37) % 200)?;
+            let surface = card.picture(luma, None)?;
+            let Some((_, _, size)) = presenter.lock_surface(&surface) else {
+                anyhow::ensure!(n > 0, "the card's picture cannot be shown");
+                return Ok(Some((n, old)));
+            };
+            if !presenter.shows(luma, size) {
+                old += 1;
+            }
+            if let Link::Open(interop, _) = &mut presenter.link {
+                interop.release();
+            }
+            held = Some(surface);
+        }
+        drop(held);
+        anyhow::ensure!(old == 0, "{old} old pictures of 300 and nobody noticed");
+        Ok(None)
     }
 
     #[test]
