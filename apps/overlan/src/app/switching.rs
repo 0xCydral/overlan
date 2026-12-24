@@ -417,6 +417,79 @@ pub(super) fn setup_error(lang: Lang, error: SetupError) -> String {
 mod tests {
     use super::*;
 
+    /// Starts a real game in the Lichii installed in `OVERLAN_TEST_DATA` the way
+    /// the app does (`OVERLAN_TEST_GAME`, a `.nup` or homebrew renamed to
+    /// one) and closes it. Run it on a desktop where a window may open.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs Lichii installed and a game"]
+    #[allow(clippy::print_stdout)] // a report for the person running it
+    fn real_start_and_close() {
+        use std::time::{Duration, Instant};
+
+        use iced::futures::StreamExt as _;
+        use iced_runtime::Action;
+
+        use crate::app::snapshots::app_with;
+        use crate::screen::play::Request;
+
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("set {name}"))
+        };
+        let (data, path) = (var("OVERLAN_TEST_DATA"), var("OVERLAN_TEST_GAME"));
+        let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"));
+        let _inside = runtime.enter();
+        let folder = path.parent().unwrap_or(&path);
+        let games = crate::play::library::scan(
+            folder,
+            Some(&data),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+        );
+        let game = games
+            .into_iter()
+            .find(|game| game.path == path)
+            .unwrap_or_else(|| panic!("the library does not list it"));
+        println!("listed as {:?}, runs on {:?}", game.console, game.runs_on());
+        let mut app = app_with(Lang::Es, None);
+        app.play_data = Some(data.clone());
+        app.play_settings.volume = 0;
+        app.play.installed = [Console::Switch2].into();
+        let mut tasks = vec![app.start_game(&game, Way::Alone)];
+        // Runs what the app asks for, and what comes of it.
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = runtime.block_on(stream.next()) {
+                if let Action::Output(message @ Message::SwitchPrepared(..)) = action {
+                    tasks.push(app.update(message));
+                }
+            }
+        }
+        assert_eq!(app.problem, None);
+        assert!(app.running.is_some(), "it started");
+        std::thread::sleep(Duration::from_secs(8));
+        drop(app.play_tick());
+        assert!(app.running.is_some(), "it still runs");
+        let start = Instant::now();
+        drop(app.play_request(Request::Stop));
+        while app.running.is_some() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(app.play_tick());
+        }
+        assert!(app.running.is_none(), "it closed");
+        assert_eq!(app.problem, None, "closing it is no crash");
+        println!("closed in {:.1} s", start.elapsed().as_secs_f32());
+        let log = std::fs::read_to_string(lichii::log_file(&data)).unwrap_or_default();
+        assert!(
+            log.contains("Closing frontend after emulation cleanup"),
+            "by itself"
+        );
+    }
+
     #[test]
     fn too_old_keys_say_which_generations() {
         let text = setup_error(

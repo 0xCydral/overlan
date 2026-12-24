@@ -271,6 +271,10 @@ impl App {
                 self.set_players(key, players);
                 Task::none()
             }
+            Request::Lichii { key, on } => {
+                self.set_lichii(key, on);
+                Task::none()
+            }
             Request::DisabledDlc(disabled) => {
                 self.set_disabled_dlc(disabled);
                 Task::none()
@@ -310,6 +314,24 @@ impl App {
         self.play_settings.game_players = settings.game_players;
     }
 
+    /// Keeps which emulator the user picked for a Switch game (the file is
+    /// read again first, as for the number of players).
+    fn set_lichii(&mut self, key: String, on: bool) {
+        let Some(data) = &self.play_data else {
+            return;
+        };
+        let mut settings = PlaySettings::load(data);
+        if on {
+            settings.lichii_games.insert(key);
+        } else {
+            settings.lichii_games.remove(&key);
+        }
+        if let Err(error) = settings.store(data) {
+            tracing::warn!(%error, "cannot save the emulator of a game");
+        }
+        self.play_settings.lichii_games = settings.lichii_games;
+    }
+
     /// Keeps the Switch DLCs the user switched off (the file is read again
     /// first, as for the number of players). Ryubing is told at the next
     /// start.
@@ -332,9 +354,10 @@ impl App {
         let scan = self.scan;
         self.play.update(screen::Msg::Event(Event::Scanning));
         let choices = self.play_settings.game_players.clone();
+        let lichii = self.play_settings.lichii_games.clone();
         let data = self.play_data.clone();
         Task::perform(
-            blocking(move || library::scan(&folder, data.as_deref(), &choices)),
+            blocking(move || library::scan(&folder, data.as_deref(), &choices, &lichii)),
             move |games| Message::LibraryScanned(scan, games.unwrap_or_default()),
         )
     }
@@ -1267,6 +1290,7 @@ mod tests {
             archive: None,
             players: crate::play::players::Players::default(),
             extras: None,
+            lichii: false,
         }
     }
 
@@ -1311,7 +1335,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("Kart.sfc"), b"kart")?;
         std::fs::write(dir.join("Other.sfc"), b"else")?;
-        let games = library::scan(&dir, None, &BTreeMap::new());
+        let games = library::scan(&dir, None, &BTreeMap::new(), &BTreeSet::new());
         let table = Table {
             title: "Super Mario Kart".into(),
             console: Some("snes".into()),

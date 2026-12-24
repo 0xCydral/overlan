@@ -551,6 +551,7 @@ mod tests {
             archive: None,
             players: crate::play::players::Players::default(),
             extras: None,
+            lichii: false,
         };
         let recorder = Recorder::lichii(&game, &program, log);
         let report = recorder.report(recorder.read_log(), Machine::default());

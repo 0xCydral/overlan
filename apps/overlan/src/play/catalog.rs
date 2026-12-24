@@ -353,7 +353,7 @@ impl Console {
             Self::Switch => "NSW",
             Self::Psp => "PSP",
             Self::Wii => "WII",
-            Self::Switch2 => "NSW2",
+            Self::Switch2 => "NS2",
         }
     }
 

@@ -296,6 +296,7 @@ mod tests {
             archive: None,
             players: crate::play::players::Players::default(),
             extras: None,
+            lichii: false,
         }
     }
 

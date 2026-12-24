@@ -197,6 +197,7 @@ fn game(title: &str, console: Console) -> Game {
         archive: None,
         players: crate::play::players::Players::default(),
         extras: None,
+        lichii: false,
     }
 }
 
@@ -219,6 +220,8 @@ fn library() -> Vec<Game> {
             Console::Ps2,
         ),
         game("Mario Kart 8 Deluxe", Console::Switch),
+        #[cfg(windows)]
+        game("Mario Kart World", Console::Switch2),
     ]
 }
 
@@ -1111,6 +1114,23 @@ fn scenes() -> Vec<Scene> {
             with_library(&mut app);
             app.play.switch = switch::Status::default();
             open_game(&mut app, Console::Switch);
+            app
+        }),
+        #[cfg(windows)]
+        scene("game-nsw2-not-installed", || {
+            let mut app = main_app(Lang::En, 7);
+            with_library(&mut app);
+            app.play.installed.remove(&Console::Switch2);
+            open_game(&mut app, Console::Switch2);
+            app
+        }),
+        #[cfg(windows)]
+        scene("game-switch-lichii", || {
+            let mut app = main_app(Lang::Es, 7);
+            with_library(&mut app);
+            open_game(&mut app, Console::Switch);
+            let index = app.play.open_game().unwrap_or_default();
+            app.play.update(play::Msg::Lichii(index, true));
             app
         }),
         scene("game-n64-not-installed", || {

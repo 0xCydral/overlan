@@ -279,13 +279,16 @@ pub(crate) fn share_program_arguments(
         game.path.clone().into(),
         "--title".into(),
         game.title.clone().into(),
-        "--console".into(),
-        game.console.id().into(),
         "--settings".into(),
         settings_file(data).into(),
         "--players".into(),
         game.share_players().max(2).to_string().into(),
     ];
+    // Friends in a room of the Switch are told they can also play in their
+    // own Ryubing, which would never find a game that runs in Lichii.
+    if game.runs_on() == game.console {
+        args.extend(["--console".into(), game.console.id().into()]);
+    }
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
@@ -368,6 +371,7 @@ mod tests {
             archive: None,
             players: crate::play::players::Players::default(),
             extras: None,
+            lichii: false,
         }
     }
 
@@ -655,6 +659,27 @@ mod tests {
             args[args.len() - 4..],
             ["--external", "lichii.exe", "--", "Kart.nup"]
         );
+        assert!(args.windows(2).any(|w| w == ["--console", "nsw2"]));
+        // A Switch game in Lichii does not offer friends their own Ryubing.
+        let picked = Game {
+            console: Console::Switch,
+            lichii: true,
+            ..game
+        };
+        let program = Program {
+            path: Path::new("lichii.exe"),
+            arguments: Vec::new(),
+            pads: Some(40_123),
+        };
+        let args = text(&share_program_arguments(
+            Path::new("data"),
+            &picked,
+            None,
+            program,
+            ME,
+        ));
+        assert!(!args.iter().any(|a| a == "--console"));
+        assert!(args.windows(2).any(|w| w == ["--players", "4"]));
     }
 
     #[test]

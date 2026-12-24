@@ -182,10 +182,13 @@ pub(super) fn view<'a>(
     let console = game.console;
     let mut body = column![summary(state, ctx, game)]
         .push(missing(state, ctx, game.runs_on(), state.files_missing(game)))
-        .push((game.runs_on() == Console::Switch2).then(|| experimental(ctx)))
+        .push((game.runs_on() == Console::Switch2).then(|| experimental(ctx, game.console)))
         .spacing(m.gap);
     if console.max_players() > 1 {
         body = body.push(players_picker(ctx, game, index));
+    }
+    if game.picks_emulator() {
+        body = body.push(emulator_picker(ctx, game, index));
     }
     body = body.push(section(
         m,
@@ -411,9 +414,14 @@ pub(super) fn missing<'a>(
     ))
 }
 
-/// Says what to expect of the Switch 2's emulator.
-pub(super) fn experimental<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    note_line(ctx, ctx.lang.t(Key::Switch2Experimental))
+/// Says what to expect of Lichii for a game of `console`.
+fn experimental<'a>(ctx: &Ctx<'_>, console: Console) -> Element<'a, Msg> {
+    let text = if console == Console::Switch2 {
+        Key::Switch2Experimental
+    } else {
+        Key::LichiiExperimental
+    };
+    note_line(ctx, ctx.lang.t(text))
 }
 
 /// A card tinted in amber: what is missing, and its button.
@@ -448,26 +456,56 @@ fn prerequisite<'a>(
     .into()
 }
 
+/// The emulator a Switch game runs in.
+fn emulator_picker<'a>(ctx: &Ctx<'_>, game: &Game, index: usize) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let choices = [Console::Switch, Console::Switch2]
+        .map(|console| (console.core().name.to_owned(), console == Console::Switch2));
+    picker(
+        ctx,
+        Key::PropEmulator,
+        lang.t(Key::EmulatorPickHelp),
+        segmented(choices, &game.lichii, move |lichii| Msg::Lichii(index, lichii)),
+    )
+}
+
 /// Lets the user say how many players this game takes, when the app does not
 /// know or is wrong: automatic, or a number up to the console's top.
 fn players_picker<'a>(ctx: &Ctx<'_>, game: &Game, index: usize) -> Element<'a, Msg> {
     let lang = ctx.lang;
     let choices = std::iter::once((lang.t(Key::PlayersAuto).to_owned(), None))
-        .chain((1..=game.console.max_players()).map(|n| (n.to_string(), Some(n))));
+        .chain((1..=game.runs_on().max_players()).map(|n| (n.to_string(), Some(n))));
+    picker(
+        ctx,
+        Key::PropPlayers,
+        lang.t(Key::PlayersPickHelp),
+        segmented(choices, &game.players.chosen(), move |n| Msg::Players(index, n)),
+    )
+}
+
+/// A choice on a line: what it is about, with its explanation, and the
+/// options.
+fn picker<'a>(
+    ctx: &Ctx<'_>,
+    name: Key,
+    help: &'a str,
+    options: impl Into<Element<'a, Msg>>,
+) -> Element<'a, Msg> {
+    let name = ctx.lang.t(name);
     row![
         row![
-            say::quiet(&ctx.frame.m, lang.t(Key::PropPlayers)),
+            say::quiet(&ctx.frame.m, name),
             explain_with(
                 Icon::Help.view(13.0, color::MUTED),
                 Some(Icon::Info),
-                lang.t(Key::PropPlayers),
-                lang.t(Key::PlayersPickHelp),
+                name,
+                help,
                 Position::Top,
             ),
         ]
         .spacing(SPACE_SM)
         .align_y(Alignment::Center),
-        segmented(choices, &game.players.chosen(), move |n| Msg::Players(index, n)),
+        options.into(),
     ]
     .spacing(SPACE_LG)
     .align_y(Alignment::Center)
@@ -781,6 +819,7 @@ mod tests {
             archive: None,
             players: Players::default(),
             extras: None,
+            lichii: false,
         }
     }
 

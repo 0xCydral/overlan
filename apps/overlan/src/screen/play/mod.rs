@@ -79,6 +79,11 @@ pub(crate) enum Request {
         key: String,
         players: Option<u8>,
     },
+    /// Keep that the Switch game under `key` runs in Lichii, or in Ryubing.
+    Lichii {
+        key: String,
+        on: bool,
+    },
     /// Keep the Switch DLCs the user switched off (see
     /// `switch::content::addon_key`).
     DisabledDlc(BTreeSet<String>),
@@ -154,6 +159,8 @@ pub(crate) enum Msg {
     /// The user's own number of players for a game, or `None` for the
     /// app's.
     Players(usize, Option<u8>),
+    /// Run a Switch game in Lichii, or in Ryubing.
+    Lichii(usize, bool),
     /// Switch a game's DLC (by title id) on or off.
     Dlc(u64, bool),
     /// Show or hide the list of a Switch game's updates and DLCs.
@@ -286,6 +293,14 @@ impl State {
                 Request::Players {
                     key: game.choice_key(),
                     players: game.players.chosen(),
+                }
+            }
+            Msg::Lichii(index, on) => {
+                let game = self.games.get_mut(index).filter(|game| game.picks_emulator())?;
+                game.pick_lichii(on);
+                Request::Lichii {
+                    key: game.choice_key(),
+                    on,
                 }
             }
             Msg::Dlc(id, on) => {
@@ -641,6 +656,7 @@ mod tests {
             archive: None,
             players: crate::play::players::Players::default(),
             extras: None,
+            lichii: false,
         }
     }
 
@@ -773,6 +789,35 @@ mod tests {
             state.update(Msg::SetUpSwitch),
             Some(Action::Play(vec![Request::SetUpSwitch]))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn picking_an_emulator_changes_what_the_game_needs_and_is_kept() {
+        let mut state = State::default();
+        state.installed.insert(Console::Switch);
+        state.switch.keys = Some(0x13);
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Kart", Console::Switch),
+            game("Zelda", Console::Snes),
+        ])));
+        assert_eq!(
+            state.update(Msg::Lichii(0, true)),
+            Some(Action::Play(vec![Request::Lichii {
+                key: "switch/kart".into(),
+                on: true
+            }]))
+        );
+        let kart = state.games[0].clone();
+        assert_eq!(kart.runs_on(), Console::Switch2);
+        assert_eq!(
+            game_readiness(&state, &kart).1,
+            Key::StatusNotInstalled,
+            "Lichii is not here"
+        );
+        state.update(Msg::Lichii(0, false));
+        assert_eq!(state.games[0], game("Kart", Console::Switch), "as it was");
+        assert_eq!(state.update(Msg::Lichii(1, true)), None, "a SNES game has one");
     }
 
     #[test]

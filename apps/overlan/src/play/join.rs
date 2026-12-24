@@ -234,6 +234,7 @@ mod tests {
             archive: None,
             players: Players::default(),
             extras: None,
+            lichii: false,
         }
     }
 

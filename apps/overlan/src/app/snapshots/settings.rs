@@ -350,6 +350,8 @@ fn settings_scenes() -> Vec<Scene> {
         scene("ws-settings-consoles-switch", || {
             console(Console::Switch, |app| app.play.switch = switch::Status::default())
         }),
+        #[cfg(windows)]
+        scene("ws-settings-consoles-nsw2", || console(Console::Switch2, |_| {})),
         scene("ws-settings-consoles-switch-setup", || {
             console(Console::Switch, |app| {
                 app.play.switch = switch::Status::default();

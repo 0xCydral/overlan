@@ -724,6 +724,7 @@ mod tests {
             archive: None,
             players: Players::default(),
             extras: None,
+            lichii: false,
         }
     }
 
@@ -1059,7 +1060,7 @@ mod tests {
                 vec![(1, crate::play::switch::npdm::tests::npdm(true))],
             )]),
         )?;
-        let games = library::scan(&games_dir, Some(&dir), &BTreeMap::new());
+        let games = library::scan(&games_dir, Some(&dir), &BTreeMap::new(), &BTreeSet::new());
         let found: BTreeMap<String, Console> = games
             .iter()
             .map(|game| (game.title.clone(), game.console))
@@ -1083,7 +1084,7 @@ mod tests {
         assert!(is_switch2(&dir, &games_dir.join("A Switch game.nsp")));
         // Without the keys nothing tells them apart but a NUP, which needs none.
         fs::remove_file(system.join("prod.keys"))?;
-        let games = library::scan(&games_dir, Some(&dir), &BTreeMap::new());
+        let games = library::scan(&games_dir, Some(&dir), &BTreeMap::new(), &BTreeSet::new());
         let still: Vec<&str> = games
             .iter()
             .filter(|game| game.console != Console::Switch)
