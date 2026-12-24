@@ -16,6 +16,7 @@
 // Panicking is how tests fail.
 #![allow(clippy::expect_used)]
 
+mod effects;
 mod start;
 
 use std::net::{Ipv4Addr, SocketAddr};
