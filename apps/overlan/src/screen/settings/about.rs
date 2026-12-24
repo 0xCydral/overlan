@@ -29,6 +29,8 @@ fn credits(lang: Lang) -> Vec<(&'static str, &'static str, &'static str)> {
     list.extend([
         ("Manrope, Geist Mono", lang.t(Key::CreditsFonts), "OFL-1.1"),
         ("Lucide", lang.t(Key::CreditsIcons), "ISC"),
+        ("ArtCNN", lang.t(Key::CreditsArtCnn), "MIT"),
+        ("AMD FidelityFX FSR 1.0", lang.t(Key::CreditsFsr), "MIT"),
         ("libretro-thumbnails", lang.t(Key::CreditsCovers), ""),
     ]);
     list

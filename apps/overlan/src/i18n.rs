@@ -796,6 +796,8 @@ catalog! {
     CreditsMgba => ("The linked Game Boy Advances", "Las Game Boy Advance enlazadas"),
     CreditsFonts => ("Fonts", "Tipograf\u{ed}as"),
     CreditsIcons => ("Icons", "Iconos"),
+    CreditsArtCnn => ("Neural network that enlarges a friend's game", "Red neuronal que ampl\u{ed}a el juego de un amigo"),
+    CreditsFsr => ("Edge-directed scaling of a friend's game", "Escalado por bordes del juego de un amigo"),
     CreditsCovers => ("Game covers, downloaded when enabled", "Portadas de los juegos, descargadas si est\u{e1}n activadas"),
     PalettePlaceholder => ("Search games, members, settings\u{2026}", "Busca juegos, miembros, ajustes\u{2026}"),
     PaletteGames => ("Games", "Juegos"),
