@@ -590,7 +590,10 @@ impl App {
                 GlPresenter::open_plain(event_loop, attributes.clone(), max)
             };
             match plain {
-                Ok((window, presenter)) => {
+                Ok((window, mut presenter)) => {
+                    if self.core.is_none() {
+                        presenter.set_viewer();
+                    }
                     self.screen = Some(Screen::Gl(Box::new(presenter)));
                     self.window = Some(window);
                 }
@@ -1010,10 +1013,7 @@ impl App {
         overlay::items(overlay::Offers {
             screen,
             seats: !self.session.seat_rows().is_empty(),
-            #[cfg(windows)]
-            enhance: crate::share::decoder::enhance::available(),
-            #[cfg(not(windows))]
-            enhance: false,
+            enhance: matches!(&self.screen, Some(Screen::Gl(presenter)) if presenter.enhances()),
             filters: self.filters_available(),
             reporting: self.diag.is_some(),
             wiimotes: self.wiimote_count(),
@@ -1594,7 +1594,7 @@ impl App {
         } else {
             self.console.as_deref().unwrap_or_default()
         });
-        let enhance = self.settings.enhance;
+        let enhance = self.settings.enhance && enhance_on();
         let mut fresh = false;
         let result = host::with(|h| {
             fresh = h.frame_ready;
@@ -1603,10 +1603,7 @@ impl App {
             match screen {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
                 Screen::Gl(presenter) => {
-                    #[cfg(windows)]
-                    crate::share::decoder::enhance::set_on(enhance);
-                    #[cfg(not(windows))]
-                    let _ = enhance;
+                    presenter.set_enhance(enhance);
                     presenter.set_filter(filter);
                     presenter.present(window, &h.frame, h.serial, h.surface.as_ref(), aspect, layer)
                 }
@@ -1811,6 +1808,12 @@ fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
 /// run the software presenter.
 fn no_gl() -> bool {
     std::env::var_os("OVERLAN_PLAY_TEST_NO_GL").is_some_and(|v| v == "1")
+}
+
+/// Knob `OVERLAN_PLAY_ENHANCE=off`: a friend's game is shown as it arrives.
+fn enhance_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OVERLAN_PLAY_ENHANCE").is_none_or(|v| v != "off"))
 }
 
 /// Test knob `OVERLAN_PLAY_RATE_WATCH=off`: pace by what the core reports.

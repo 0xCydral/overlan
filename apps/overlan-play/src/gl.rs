@@ -12,6 +12,7 @@
 
 #![allow(unsafe_code)]
 
+mod enhance;
 mod shader;
 
 use std::ffi::CStr;
@@ -30,6 +31,7 @@ use raw_window_handle::HasWindowHandle;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+use self::enhance::Enhance;
 use self::shader::{Job, Program};
 use crate::filter::Filter;
 use crate::libretro::host::{self, Frame};
@@ -37,7 +39,7 @@ use crate::libretro::{HwRenderCallback, hw_kind};
 use crate::overlay::Layer;
 use crate::share::decoder::Surface as GpuPicture;
 #[cfg(windows)]
-use crate::share::decoder::enhance;
+use crate::share::decoder::enhance as rtx;
 #[cfg(windows)]
 use crate::share::decoder::interop::Interop;
 #[cfg(windows)]
@@ -81,6 +83,8 @@ pub(crate) struct GlPresenter {
     filter: Filter,
     /// The filters' shader, when the graphics card took it.
     shader: Option<Program>,
+    /// Cleans and redraws a friend's game on a window bigger than it.
+    enhance: Enhance,
     /// Shows the card's decoder pictures without a copy (see `decoder::interop`).
     #[cfg(windows)]
     link: Link,
@@ -193,6 +197,7 @@ impl GlPresenter {
                 grows: false,
                 filter: Filter::Original,
                 shader,
+                enhance: Enhance::default(),
                 #[cfg(windows)]
                 link: Link::Unknown,
                 #[cfg(windows)]
@@ -246,9 +251,33 @@ impl GlPresenter {
         self.filter = filter;
     }
 
+    /// Says that this window shows a friend's game.
+    pub(crate) fn set_viewer(&mut self) {
+        self.enhance.set_viewer();
+    }
+
+    /// Whether a friend's game can be enhanced here, by the decoder's card or
+    /// by this window: the menu only offers it then.
+    pub(crate) fn enhances(&self) -> bool {
+        #[cfg(windows)]
+        if rtx::available() {
+            return true;
+        }
+        self.enhance.available()
+    }
+
+    /// Whether a friend's game is enhanced when shown bigger (it is, unless
+    /// turned off or the graphics card cannot).
+    pub(crate) fn set_enhance(&mut self, on: bool) {
+        #[cfg(windows)]
+        rtx::set_on(on);
+        self.enhance.set(&self.gl, on);
+    }
+
     /// Shows the core's last picture at `aspect`: the framebuffer, or the
     /// plain pixels in `frame` when the core handed over a software picture.
     /// `serial` is the picture's number (`Host::serial`).
+    #[allow(clippy::too_many_lines)] // one picture, from the lock to the swap
     pub(crate) fn present(
         &mut self,
         window: &Window,
@@ -303,7 +332,7 @@ impl GlPresenter {
             if src_w > 0 && src_h > 0 {
                 let (x, y, w, h) = fit(out_w, out_h, aspect);
                 #[cfg(windows)]
-                enhance::set_window(match (u32::try_from(w), u32::try_from(h)) {
+                rtx::set_window(match (u32::try_from(w), u32::try_from(h)) {
                     (Ok(w), Ok(h)) if matches!(self.filter, Filter::Original | Filter::Smooth) => {
                         Some((w, h))
                     }
@@ -312,7 +341,21 @@ impl GlPresenter {
                 // Window coordinates grow upwards: a top-left picture is flipped.
                 let upright = self.bottom_left && !software && card.is_none();
                 let program = self.shader.as_ref().filter(|_| self.filter != Filter::Original);
-                if let Some(program) = program {
+                let picture = enhance::Job {
+                    texture: card.map_or(self.texture, |(_, texture, _)| texture),
+                    src: (src_w, src_h),
+                    rect: (x, y, w, h),
+                    top_first: !upright,
+                };
+                // The card's decoder has a way of its own (it starts a moment
+                // after the window rests): the picture is left to it.
+                #[cfg(windows)]
+                let theirs = card.is_some() && rtx::available();
+                #[cfg(not(windows))]
+                let theirs = false;
+                if !theirs && self.enhance.show(gl, self.filter, &picture) {
+                    // Shown.
+                } else if let Some(program) = program {
                     let job = Job {
                         filter: self.filter,
                         texture: card.map_or(self.texture, |(_, texture, _)| texture),
