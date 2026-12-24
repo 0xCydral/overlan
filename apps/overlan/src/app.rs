@@ -397,7 +397,19 @@ impl App {
     fn animating(&self) -> bool {
         let busy_status = matches!(self.status(), Some(Status::Connecting | Status::Joining));
         let screen_animates = matches!(self.route(), Route::Loading | Route::Unavailable(_));
-        screen_animates || busy_status || self.pending.any(|_| true) || self.play.busy() || self.unpacking
+        let downloading = self.current_tab() == Tab::Settings
+            && self.settings.page() == settings::Page::Updates
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.update.as_ref())
+                .is_some_and(|update| !update.ready);
+        screen_animates
+            || busy_status
+            || downloading
+            || self.pending.any(|_| true)
+            || self.play.busy()
+            || self.unpacking
     }
 
     fn status(&self) -> Option<Status> {
@@ -428,23 +440,37 @@ impl App {
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         let before = self.page_key();
+        let subject = self.subject_key();
         let task = self.handle(message);
-        if self.page_key() == before {
-            task
-        } else {
-            Task::batch([
-                task,
-                iced::widget::operation::snap_to(
-                    screen::shell::PAGE,
-                    iced::widget::scrollable::RelativeOffset::START,
-                ),
-            ])
+        let to_top =
+            |id| iced::widget::operation::snap_to(id, iced::widget::scrollable::RelativeOffset::START);
+        let mut tasks = vec![task];
+        if self.page_key() != before {
+            tasks.push(to_top(screen::shell::PAGE));
         }
+        if self.subject_key() != subject {
+            tasks.push(to_top(screen::shell::INSPECTOR));
+        }
+        Task::batch(tasks)
     }
 
-    /// Which page is shown: the tab and the open game or member.
-    fn page_key(&self) -> (Tab, Option<usize>, Option<u32>) {
-        (self.current_tab(), self.play.open_game(), self.members.selected())
+    /// What the inspectors of the settings and the owner tools are about.
+    fn subject_key(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.settings.item().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Which page is shown: the tab and the open game, member, settings or
+    /// view of the owner tools.
+    fn page_key(&self) -> (Tab, Option<usize>, Option<u32>, settings::Page) {
+        (
+            self.current_tab(),
+            self.play.open_game(),
+            self.members.selected(),
+            self.settings.page(),
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -714,7 +740,8 @@ impl App {
                 self.play.update(play::Msg::Back);
             }
             Tab::Members => self.members.select(None),
-            Tab::Chat | Tab::Manage | Tab::Settings => {}
+            Tab::Settings => self.settings.close_detail(),
+            Tab::Chat | Tab::Manage => {}
         }
         Task::none()
     }
@@ -832,6 +859,7 @@ impl App {
                 Task::none()
             }
             Action::Navigate(tab) => self.navigate(tab),
+            Action::ShowGame(index) => self.run_palette(palette::Target::Game(index)),
             Action::Mention(name) => self.mention(name),
             Action::ReportProblem(description) => self.report_problem(&description),
             Action::SaveReport { id, json, dump } => Self::save_report(id, json, dump),
@@ -1318,8 +1346,8 @@ impl App {
                 &self.play,
                 &self.play_settings,
                 &self.prefs,
-            )
-            .map(Message::Settings),
+                &self.chat,
+            ),
         }
     }
 
