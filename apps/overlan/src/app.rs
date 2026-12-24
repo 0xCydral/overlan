@@ -1248,7 +1248,9 @@ impl App {
                 Some(Message::Problem(play::problem::Msg::Close)),
             );
         }
-        let choose = self.choosing.as_ref().map(|choice| play::choose::view(choice, self.lang).map(Message::Choose));
+        let choose = self.choosing.as_ref().map(|choice| {
+            play::choose::view(choice, self.play.art_of(&choice.title), self.lang).map(Message::Choose)
+        });
         modal(base, choose, Some(Message::Choose(play::choose::Msg::Close)))
     }
 
