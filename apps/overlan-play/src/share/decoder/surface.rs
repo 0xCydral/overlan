@@ -46,16 +46,21 @@ pub(crate) struct Image {
 /// The textures of one picture size.
 pub(super) struct Pool {
     pub(super) device: ID3D11Device,
+    /// The textures' size.
     pub(super) size: (u32, u32),
+    /// The size of the stream's pictures in them: smaller when the card
+    /// enlarged them (see `enhance`).
+    picture: (u32, u32),
     free: Mutex<Vec<Arc<Image>>>,
     made: Mutex<usize>,
 }
 
 impl Pool {
-    pub(super) fn new(device: ID3D11Device, size: (u32, u32)) -> Arc<Self> {
+    pub(super) fn new(device: ID3D11Device, size: (u32, u32), picture: (u32, u32)) -> Arc<Self> {
         Arc::new(Self {
             device,
             size,
+            picture,
             free: Mutex::new(Vec::new()),
             made: Mutex::new(0),
         })
@@ -125,9 +130,14 @@ impl Surface {
         self.0.image.as_ref().unwrap_or_else(|| unreachable_image())
     }
 
-    /// Width and height.
+    /// The texture's width and height.
     pub(crate) fn size(&self) -> (u32, u32) {
         self.0.pool.size
+    }
+
+    /// The width and height the picture came with.
+    pub(crate) fn picture(&self) -> (u32, u32) {
+        self.0.pool.picture
     }
 
     pub(super) fn image_of(&self) -> &Arc<Image> {

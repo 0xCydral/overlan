@@ -1010,6 +1010,10 @@ impl App {
         overlay::items(overlay::Offers {
             screen,
             seats: !self.session.seat_rows().is_empty(),
+            #[cfg(windows)]
+            enhance: crate::share::decoder::enhance::available(),
+            #[cfg(not(windows))]
+            enhance: false,
             filters: self.filters_available(),
             reporting: self.diag.is_some(),
             wiimotes: self.wiimote_count(),
@@ -1222,6 +1226,10 @@ impl App {
                 } else {
                     self.choose_preference(self.settings.watch_quality.step(forward));
                 }
+            }
+            Item::Enhance => {
+                self.settings.enhance = !self.settings.enhance;
+                self.settings_changed();
             }
             Item::ShowPlayers => {
                 self.settings.show_players = !self.settings.show_players;
@@ -1586,6 +1594,7 @@ impl App {
         } else {
             self.console.as_deref().unwrap_or_default()
         });
+        let enhance = self.settings.enhance;
         let mut fresh = false;
         let result = host::with(|h| {
             fresh = h.frame_ready;
@@ -1594,6 +1603,10 @@ impl App {
             match screen {
                 Screen::Soft(presenter) => presenter.draw(window, &h.frame, aspect, layer),
                 Screen::Gl(presenter) => {
+                    #[cfg(windows)]
+                    crate::share::decoder::enhance::set_on(enhance);
+                    #[cfg(not(windows))]
+                    let _ = enhance;
                     presenter.set_filter(filter);
                     presenter.present(window, &h.frame, h.serial, h.surface.as_ref(), aspect, layer)
                 }

@@ -37,7 +37,9 @@ use crate::libretro::{HwRenderCallback, hw_kind};
 use crate::overlay::Layer;
 use crate::share::decoder::Surface as GpuPicture;
 #[cfg(windows)]
-use crate::share::decoder::interop::{self, Interop};
+use crate::share::decoder::enhance;
+#[cfg(windows)]
+use crate::share::decoder::interop::Interop;
 #[cfg(windows)]
 use crate::share::decoder::set_interop;
 
@@ -82,10 +84,6 @@ pub(crate) struct GlPresenter {
     /// Shows the card's decoder pictures without a copy (see `decoder::interop`).
     #[cfg(windows)]
     link: Link,
-    /// The OpenGL driver's vendor: some show stale decoder pictures without
-    /// a copy (see `interop::trusted`).
-    #[cfg(windows)]
-    vendor: String,
     #[cfg(windows)]
     display: glutin::display::Display,
 }
@@ -157,13 +155,12 @@ impl GlPresenter {
         let gl =
             unsafe { glow::Context::from_loader_function_cstr(|name| loader.get_proc_address(name).cast()) };
         // SAFETY: the context is current on this thread; two string queries.
-        let vendor = unsafe {
-            let vendor = gl.get_parameter_string(glow::VENDOR);
-            crate::diag::note_renderer(&gl.get_parameter_string(glow::RENDERER), &vendor);
-            vendor
-        };
-        #[cfg(not(windows))]
-        let _ = vendor;
+        unsafe {
+            crate::diag::note_renderer(
+                &gl.get_parameter_string(glow::RENDERER),
+                &gl.get_parameter_string(glow::VENDOR),
+            );
+        }
         let lookup = display.clone();
         host::set_gl_loader(Box::new(move |name: &CStr| lookup.get_proc_address(name).cast()));
 
@@ -198,8 +195,6 @@ impl GlPresenter {
                 shader,
                 #[cfg(windows)]
                 link: Link::Unknown,
-                #[cfg(windows)]
-                vendor,
                 #[cfg(windows)]
                 display,
             },
@@ -307,6 +302,13 @@ impl GlPresenter {
             gl.clear(glow::COLOR_BUFFER_BIT);
             if src_w > 0 && src_h > 0 {
                 let (x, y, w, h) = fit(out_w, out_h, aspect);
+                #[cfg(windows)]
+                enhance::set_window(match (u32::try_from(w), u32::try_from(h)) {
+                    (Ok(w), Ok(h)) if matches!(self.filter, Filter::Original | Filter::Smooth) => {
+                        Some((w, h))
+                    }
+                    _ => None,
+                });
                 // Window coordinates grow upwards: a top-left picture is flipped.
                 let upright = self.bottom_left && !software && card.is_none();
                 let program = self.shader.as_ref().filter(|_| self.filter != Filter::Original);
@@ -371,14 +373,6 @@ impl GlPresenter {
         &mut self,
         surface: &GpuPicture,
     ) -> Option<(glow::Framebuffer, glow::Texture, (i32, i32))> {
-        if matches!(self.link, Link::Unknown) && !interop::trusted(&self.vendor) {
-            tracing::info!(
-                vendor = self.vendor,
-                "pictures of the video decoder are copied: this driver shows stale pictures without a copy"
-            );
-            set_interop(false);
-            self.link = Link::Failed;
-        }
         if matches!(self.link, Link::Unknown) {
             let display = self.display.clone();
             let loader = move |name: &CStr| display.get_proc_address(name).cast();
@@ -858,6 +852,101 @@ mod tests {
         assert!(plain_picture(&filled, 7, None), "drawn in memory");
         assert!(!plain_picture(&filled, 7, Some(7)), "read back from the card");
         assert!(plain_picture(&filled, 8, Some(7)), "a later one, drawn in memory");
+    }
+
+    /// Shows pictures of the card's decoder in an invisible window and reads
+    /// each back through OpenGL: every one must be the newest.
+    #[cfg(windows)]
+    struct Shown {
+        outcome: Result<Vec<String>>,
+    }
+
+    #[cfg(windows)]
+    impl winit::application::ApplicationHandler for Shown {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            self.outcome = stale_pictures(event_loop);
+            event_loop.exit();
+        }
+
+        fn window_event(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: winit::window::WindowId,
+            _: winit::event::WindowEvent,
+        ) {
+        }
+    }
+
+    #[cfg(windows)]
+    fn stale_pictures(event_loop: &ActiveEventLoop) -> Result<Vec<String>> {
+        use crate::share::decoder::Greys;
+
+        let hidden = WindowAttributes::default().with_visible(false);
+        let (_window, mut presenter) = GlPresenter::open_plain(event_loop, hidden, (64, 64))?;
+        let mut card = Greys::new()?;
+        let mut stale = Vec::new();
+        // Sizes change as the window does; NVIDIA's driver also crashed there.
+        let sizes = [
+            None,
+            Some((2560, 1440)),
+            Some((1920, 1080)),
+            None,
+            Some((3840, 2160)),
+        ];
+        for larger in sizes.map(|size| size.filter(|_| card.rtx())) {
+            // The window holds one picture while the next is made, as in a game.
+            let mut held = None;
+            for n in 0..20u32 {
+                let luma = u8::try_from(20 + (n * 37) % 200)?;
+                let surface = card.picture(luma, larger)?;
+                let (_, _, (width, height)) = presenter
+                    .lock_surface(&surface)
+                    .context("the card's picture cannot be shown")?;
+                let mut pixel = [0u8; 4];
+                // SAFETY: the picture is attached to the bound framebuffer.
+                unsafe {
+                    presenter.gl.read_pixels(
+                        width / 2,
+                        height / 2,
+                        1,
+                        1,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(&mut pixel)),
+                    );
+                }
+                if let Link::Open(interop, _) = &mut presenter.link {
+                    interop.release();
+                }
+                let wanted = (f64::from(luma) - 16.0) * 255.0 / 219.0;
+                if (f64::from(pixel[0]) - wanted).abs() > 6.0 {
+                    stale.push(format!("{larger:?} {n}: {} instead of {wanted:.0}", pixel[0]));
+                }
+                held = Some(surface);
+            }
+            drop(held);
+        }
+        Ok(stale)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_window_never_shows_an_old_picture_of_the_card() -> Result<()> {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        let event_loop = winit::event_loop::EventLoop::builder()
+            .with_any_thread(true)
+            .build()?;
+        let mut shown = Shown {
+            outcome: Err(anyhow!("no window")),
+        };
+        event_loop.run_app(&mut shown)?;
+        match shown.outcome {
+            Ok(stale) => assert!(stale.is_empty(), "{} old: {stale:?}", stale.len()),
+            // A PC without a graphics card (a build server) has nothing to check.
+            Err(error) => eprintln!("not checked: {error:#}"),
+        }
+        Ok(())
     }
 
     #[test]

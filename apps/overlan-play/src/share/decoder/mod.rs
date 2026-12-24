@@ -29,6 +29,8 @@ use crate::libretro::host::Frame;
 #[cfg(windows)]
 pub(crate) mod d3d11_hevc;
 #[cfg(windows)]
+pub(crate) mod enhance;
+#[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
 mod hardware;
@@ -42,6 +44,8 @@ pub(crate) mod stream;
 #[cfg(windows)]
 mod surface;
 
+#[cfg(all(windows, test))]
+pub(crate) use self::gpu::Greys;
 #[cfg(windows)]
 pub(crate) use self::surface::Surface;
 #[cfg(windows)]
@@ -180,7 +184,7 @@ impl Hevc {
 /// Hands a picture the card holds to the window: `frame` has only its size.
 #[cfg(windows)]
 fn show(picture: Surface, frame: &mut Frame, surface: &mut Option<Surface>) {
-    let (width, height) = picture.size();
+    let (width, height) = picture.picture();
     frame.width = width;
     frame.height = height;
     frame.pixels.clear();
@@ -348,8 +352,11 @@ impl ViewerDecoder {
         #[cfg(windows)]
         if self.choice != Choice::Cpu {
             match hardware::Hardware::new() {
-                Ok(hardware) => {
+                Ok(mut hardware) => {
                     tracing::info!(card = hardware.name(), "hardware video decoder ready");
+                    if self.choice == Choice::Hardware {
+                        hardware.enhance();
+                    }
                     self.hardware = Some(hardware);
                     self.stage = match self.choice {
                         Choice::Hardware => Stage::Hardware,
@@ -619,6 +626,9 @@ impl ViewerDecoder {
             "video decoders compared"
         );
         if faster {
+            if let Some(hardware) = &mut self.hardware {
+                hardware.enhance();
+            }
             self.stage = Stage::Hardware;
         } else {
             self.hardware = None;

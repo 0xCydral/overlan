@@ -196,7 +196,8 @@ impl HevcDecoder {
     }
 
     fn on(adapter: Option<&IDXGIAdapter>) -> Result<Self> {
-        let gpu = Gpu::new(adapter)?;
+        let mut gpu = Gpu::new(adapter)?;
+        gpu.enhance();
         configuration(&gpu, USUAL_SIZE)?;
         Ok(Self {
             gpu,
