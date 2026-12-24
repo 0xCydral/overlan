@@ -585,10 +585,11 @@ fn pressing_a_game_opens_it_and_its_quick_actions_start_it() {
         matches!(messages[..], [Message::Play(Msg::Open(0))]),
         "{messages:?}"
     );
-    // Play, in the actions that show over the end of the row.
-    let messages = press(&app, &[Point::new(800.0, row)]);
-    assert!(
-        matches!(messages[..], [Message::Play(Msg::Start(0, _))]),
-        "{messages:?}"
-    );
+    // Play, among the actions that show over the end of the row. Its place
+    // depends on how many there are: off Windows a Switch game is not shared.
+    let started = (0_u8..14).any(|step| {
+        let at = Point::new(760.0 + f32::from(step) * 8.0, row);
+        matches!(press(&app, &[at])[..], [Message::Play(Msg::Start(0, _))])
+    });
+    assert!(started, "no action of the row starts the game");
 }
