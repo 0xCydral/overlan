@@ -38,6 +38,15 @@ pub fn input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
+/// Style of a single-line field whose value is not valid: a red ring.
+#[must_use]
+pub fn invalid(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        border: border(color::DANGER),
+        ..input(theme, status)
+    }
+}
+
 /// Style of a multiline [`text_editor()`], identical to [`input`].
 #[must_use]
 pub fn editor(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
