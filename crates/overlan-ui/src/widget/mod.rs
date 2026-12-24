@@ -41,3 +41,6 @@ pub mod toast;
 pub mod toggle;
 pub mod tooltip;
 pub mod truncate;
+
+#[cfg(test)]
+mod robust;

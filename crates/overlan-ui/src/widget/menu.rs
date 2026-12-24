@@ -382,7 +382,12 @@ pub fn menu<'a, Message: Clone + 'a>(entries: Vec<Entry<Message>>) -> Element<'a
                 .spacing(9)
                 .align_y(Alignment::Center);
                 if let Some(keys) = shortcut {
-                    line = line.push(text(keys).size(TEXT_CAPTION).font(font::BODY).color(color::MUTED));
+                    line = line.push(
+                        text(keys)
+                            .size(TEXT_CAPTION)
+                            .font(font::BODY)
+                            .color(color::TEXT_SOFT),
+                    );
                 }
                 if let Some((on, message)) = switch.zip(on_press.clone()) {
                     // The whole line does the same as the switch in it.

@@ -198,7 +198,8 @@ pub const CHOSEN_BACKING: Color = hex(0x222324);
 pub const METER_FROM: Color = hex(0x7E848E);
 /// A mark on a scale that is not the one meant.
 pub const PIN: Color = hex(0x80858F);
-/// The ends of the line in use, a shade under [`ACCENT`].
+/// The ends of the line in use, a shade under [`ACCENT`]; also the fill that
+/// white text sits on, which [`ACCENT`] is too light for.
 pub const ACCENT_DEEP: Color = hex(0x2F62C8);
 /// The gap around the ends of a line.
 pub const PORT_RING: Color = hex(0x1B1C1E);
@@ -242,6 +243,63 @@ mod tests {
         ] {
             assert_eq!(parse_hex(bad), None, "{bad:?} must be rejected");
         }
+    }
+
+    /// The WCAG contrast ratio of `text` over `ground`.
+    fn contrast(text: Color, ground: Color) -> f32 {
+        let light = |c: Color| {
+            let linear = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+        };
+        let (a, b) = (light(text), light(ground));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// `tone` laid over `ground` at its alpha.
+    fn laid(tone: Color, ground: Color) -> Color {
+        let mix = |t: f32, g: f32| t * tone.a + g * (1.0 - tone.a);
+        Color::from_rgb(
+            mix(tone.r, ground.r),
+            mix(tone.g, ground.g),
+            mix(tone.b, ground.b),
+        )
+    }
+
+    #[test]
+    fn text_that_carries_information_meets_aa_on_its_planes() {
+        let texts = [
+            TEXT,
+            TEXT_SOFT,
+            TEXT_2,
+            MUTED,
+            ACCENT_TEXT,
+            DANGER_TEXT,
+            SUCCESS,
+            WARN,
+        ];
+        for ground in [BG, PANEL, SURFACE, RAISED] {
+            for text in texts {
+                assert!(contrast(text, ground) >= 4.5, "{text:?} on {ground:?}");
+            }
+        }
+        // Raised planes carry the brighter texts only.
+        for ground in [POPOVER_TOP, BLOCK_TOP, ACTIVE] {
+            for text in [TEXT, TEXT_SOFT, TEXT_2, ACCENT_TEXT, DANGER_TEXT] {
+                assert!(contrast(text, ground) >= 4.5, "{text:?} on {ground:?}");
+            }
+        }
+        // The line of a menu under the pointer.
+        let hovered = laid(white(0.1), POPOVER_TOP);
+        assert!(contrast(TEXT_SOFT, hovered) >= 4.5);
+        // The count badge, and the main button.
+        assert!(contrast(ON_SOLID, ACCENT_DEEP) >= 4.5);
+        assert!(contrast(ON_PRIMARY, PRIMARY) >= 4.5);
     }
 
     #[test]
