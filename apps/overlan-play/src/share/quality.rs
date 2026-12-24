@@ -1,6 +1,9 @@
-//! How good the shared picture is: a choice of the host, and in automatic
-//! mode a bitrate that backs off when viewers lose pictures and climbs back
-//! while they don't.
+//! How good the shared picture is: a choice of the host, and a bitrate that
+//! backs off when the connection is full and climbs back while it is not. In
+//! automatic mode lost pictures lower it too; the other choices say where it
+//! starts and the most it may be. A connection that is full loses pictures at
+//! any quality, so none of them insists: over a slow upload a friend would
+//! see nothing at all.
 
 use std::time::{Duration, Instant};
 
@@ -22,7 +25,22 @@ pub(crate) enum Quality {
 }
 
 impl Quality {
+    /// The scale of the base bitrate it starts at, and the highest it uses.
+    const fn range(self) -> (f64, f64) {
+        match self {
+            Self::Auto => (1.0, MAX_SCALE),
+            Self::High => (MAX_SCALE, MAX_SCALE),
+            Self::Medium => (1.0, 1.0),
+            Self::Low => (0.5, 0.5),
+        }
+    }
+
     pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::High, Self::Medium, Self::Low];
+
+    /// Send one picture out of this many, whatever the connection.
+    pub(crate) const fn send_every(self) -> u32 {
+        if matches!(self, Self::Low) { 2 } else { 1 }
+    }
 
     /// Name for the menu, in the language in use.
     pub(crate) fn label(self) -> &'static str {
@@ -35,8 +53,24 @@ impl Quality {
     }
 }
 
-/// The lowest and highest automatic scale of the base bitrate.
-const AUTO_RANGE: (f64, f64) = (0.4, MAX_SCALE);
+/// The lowest scale of the base bitrate lost pictures alone lead to: a
+/// connection that just loses some of what it carries loses as much of less.
+const LEAST: f64 = 0.4;
+/// The lowest for a connection that is full.
+const LEAST_FULL: f64 = 0.2;
+/// Below the first of these the pictures are made smaller, and from the
+/// second on they have their own size again: few bits look better on a
+/// smaller picture.
+const SMALLER: (f64, f64) = (0.4, 0.5);
+/// The same for sending every other picture.
+const FEWER: (f64, f64) = (0.28, 0.4);
+/// Pictures of another size are not judged for this long (and [`LOSS_GAP`]).
+const SIZE_SETTLES: Duration = Duration::from_secs(1);
+/// Loss (per thousand) in one report that means far too much is sent.
+const FLOODED: u16 = 250;
+/// How long what a full connection carried is remembered: the way back up to
+/// it is quick, and beyond it slow, as each try costs some pictures.
+const REMEMBER: Duration = Duration::from_mins(3);
 
 /// The highest scale of the base bitrate any quality uses (the encoder is
 /// set up for it, so the bitrate can always go back up in place).
@@ -81,8 +115,13 @@ pub(crate) fn parity_group(loss_permille: u16) -> usize {
 #[derive(Debug)]
 pub(crate) struct Rate {
     quality: Quality,
-    /// Automatic mode's current scale.
+    /// The current scale.
     auto: f64,
+    /// The scale the connection carried when it was last full, and when.
+    full: Option<(f64, Instant)>,
+    /// See [`SMALLER`] and [`FEWER`].
+    smaller: bool,
+    fewer: bool,
     last_loss: Option<Instant>,
     last_change: Instant,
     /// Loss the viewers report, smoothed (per thousand).
@@ -99,7 +138,10 @@ impl Rate {
     pub(crate) fn new(quality: Quality) -> Self {
         Self {
             quality,
-            auto: 1.0,
+            auto: quality.range().0,
+            full: None,
+            smaller: false,
+            fewer: false,
             last_loss: None,
             last_change: Instant::now(),
             loss_average: 0.0,
@@ -115,12 +157,39 @@ impl Rate {
 
     /// A viewer lost a picture.
     pub(crate) fn loss(&mut self, now: Instant) {
-        if self.quality != Quality::Auto || self.last_loss.is_some_and(|t| now.duration_since(t) < LOSS_GAP) {
-            return;
+        if self.quality == Quality::Auto {
+            self.back_off(0.75, LEAST, now);
+        }
+    }
+
+    /// Sends `step` of what was sent, but no less than `least`.
+    fn back_off(&mut self, step: f64, least: f64, now: Instant) -> bool {
+        if self.last_loss.is_some_and(|t| now < t + LOSS_GAP) {
+            return false;
         }
         self.last_loss = Some(now);
         self.last_change = now;
-        self.auto = (self.auto * 0.75).max(AUTO_RANGE.0);
+        self.auto = self.auto.min((self.auto * step).max(least));
+        if self.settle_size() {
+            // Another size starts with key pictures, which fill the
+            // connection for a moment: not to be judged by.
+            self.last_loss = Some(now + SIZE_SETTLES);
+        }
+        true
+    }
+
+    /// Follows the scale with the size and the number of the pictures.
+    /// Whether the size changed.
+    fn settle_size(&mut self) -> bool {
+        let was = self.smaller;
+        let follow = |was: bool, (below, from): (f64, f64)| self.auto < if was { from } else { below };
+        (self.smaller, self.fewer) = (follow(self.smaller, SMALLER), follow(self.fewer, FEWER));
+        self.smaller != was
+    }
+
+    /// Whether the pictures are to be made smaller.
+    pub(crate) fn smaller(&self) -> bool {
+        self.smaller
     }
 
     /// A viewer's report: fragments lost per thousand and how much the
@@ -152,8 +221,20 @@ impl Rate {
         if late {
             self.last_late = Some(now);
         }
-        if dropping || self.loss_average >= CONGESTED_LOSS || self.queued_reports >= 2 {
-            self.loss(now);
+        let full = dropping || self.queued_reports >= 2 || loss_permille >= FLOODED;
+        if full || self.loss_average >= CONGESTED_LOSS {
+            // What got through is what the connection carries: a little less
+            // than that empties its queue.
+            let through = 1.0 - f64::from(loss_permille.min(1000)) / 1000.0;
+            let carried = self.auto * through;
+            let (step, least) = if full {
+                ((through * 0.85).clamp(0.4, 0.75), LEAST_FULL)
+            } else {
+                (0.75, LEAST)
+            };
+            if self.back_off(step, least, now) && full {
+                self.full = Some((carried.max(LEAST_FULL), now));
+            }
         } else if self.loss_average >= f64::from(FULL_LOSS) || stays_late {
             // Not calm: no climbing for now.
             self.last_change = now;
@@ -173,24 +254,32 @@ impl Rate {
 
     /// The scale of the base bitrate to use now.
     pub(crate) fn scale(&mut self, now: Instant) -> f64 {
-        match self.quality {
-            Quality::Auto => {
-                if now.duration_since(self.last_change) >= CALM && self.auto < AUTO_RANGE.1 {
-                    self.last_change = now;
-                    self.auto = (self.auto * 1.15).min(AUTO_RANGE.1);
+        let most = self.quality.range().1;
+        let up = (self.auto * 1.15).min(most);
+        let calm = match self.full {
+            Some((carried, when)) if now.duration_since(when) < REMEMBER => {
+                if up < carried * 0.9 {
+                    CALM / 2
+                } else {
+                    CALM * 2
                 }
-                // Steps of 5%, so tiny changes do not restart the encoder.
-                (self.auto * 20.0).round() / 20.0
             }
-            Quality::High => MAX_SCALE,
-            Quality::Medium => 1.0,
-            Quality::Low => 0.5,
+            _ => CALM,
+        };
+        if self.auto < most && now.duration_since(self.last_change) >= calm {
+            self.last_change = now;
+            self.auto = up;
+            if self.settle_size() {
+                self.last_loss = Some(now + SIZE_SETTLES);
+            }
         }
+        // Steps of 5%, so tiny changes do not restart the encoder.
+        (self.auto * 20.0).round() / 20.0
     }
 
     /// Send one picture out of this many.
     pub(crate) fn send_every(&self) -> u32 {
-        if self.quality == Quality::Low { 2 } else { 1 }
+        self.quality.send_every().max(if self.fewer { 2 } else { 1 })
     }
 }
 
@@ -211,7 +300,7 @@ mod tests {
         for step in 0..100 {
             rate.loss(start + LOSS_GAP * (step + 2));
         }
-        assert!(rate.scale(start) >= AUTO_RANGE.0 - 0.03);
+        assert!(rate.scale(start) >= LEAST - 0.03);
     }
 
     #[test]
@@ -241,7 +330,7 @@ mod tests {
     fn after_two_minutes<const N: usize>(reports: impl Fn(u64) -> [(u16, u16); N]) -> f64 {
         let start = Instant::now();
         let mut rate = Rate::new(Quality::Auto);
-        rate.auto = AUTO_RANGE.0;
+        rate.auto = LEAST;
         for half in 0..240 {
             let now = start + Duration::from_millis(500 * half);
             for (loss, queued) in reports(half) {
@@ -264,12 +353,50 @@ mod tests {
     }
 
     #[test]
-    fn fixed_qualities_ignore_losses() {
-        let now = Instant::now();
+    fn a_chosen_quality_only_gives_way_to_a_full_connection() {
+        let start = Instant::now();
         let mut rate = Rate::new(Quality::High);
-        rate.loss(now);
-        assert!((rate.scale(now) - 1.8).abs() < f64::EPSILON);
+        rate.loss(start);
+        rate.report(60, 0, start);
+        assert!(
+            (rate.scale(start) - 1.8).abs() < f64::EPSILON,
+            "lost pictures alone"
+        );
+        rate.report(60, 30, start);
+        assert!(rate.scale(start) < 1.4);
+        // It comes back by itself, and no higher than was chosen.
+        for (quality, most) in [(Quality::High, 1.8), (Quality::Medium, 1.0), (Quality::Low, 0.5)] {
+            let mut rate = Rate::new(quality);
+            rate.report(300, 60, start);
+            assert!(rate.scale(start) < most);
+            for second in 0..600 {
+                rate.scale(start + Duration::from_secs(second));
+            }
+            assert!((rate.current() - most).abs() < f64::EPSILON, "{quality:?}");
+        }
         assert_eq!(Rate::new(Quality::Low).send_every(), 2);
+    }
+
+    #[test]
+    fn a_very_slow_upload_gets_smaller_and_then_fewer_pictures() {
+        let start = Instant::now();
+        let mut rate = Rate::new(Quality::Auto);
+        let mut seen = Vec::new();
+        for step in 0..8 {
+            rate.report(60, 60, start + LOSS_GAP * 2 * step);
+            seen.push((rate.smaller(), rate.send_every()));
+        }
+        assert_eq!(seen[0], (false, 1));
+        assert!(seen.contains(&(true, 1)), "smaller first: {seen:?}");
+        assert_eq!(seen[7], (true, 2));
+        assert!((rate.current() - LEAST_FULL).abs() < f64::EPSILON);
+        // Both end again, not at the same scale they began.
+        let mut now = start + LOSS_GAP * 16;
+        while rate.current() < SMALLER.1 {
+            now += Duration::from_secs(1);
+            rate.scale(now);
+        }
+        assert_eq!((rate.smaller(), rate.send_every()), (false, 1));
     }
 
     #[test]

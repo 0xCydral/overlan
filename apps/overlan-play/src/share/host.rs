@@ -1041,7 +1041,7 @@ impl ShareHost {
         self.send_sound(sample_rate, sound);
         if let Some((frame, aspect)) = picture {
             self.shown = self.shown.wrapping_add(1);
-            let every = self.streams[0].rate.send_every() * thin_by(self.source_fps);
+            let every = self.send_every() * thin_by(self.source_fps);
             if self.shown.is_multiple_of(every) || self.wants_key() {
                 self.send_picture(frame, aspect)?;
             }
@@ -1568,7 +1568,7 @@ impl ShareHost {
 
     fn send_picture(&mut self, frame: &Frame, aspect: f32) -> Result<()> {
         let now = Instant::now();
-        let (width, height) = scale::fitted(frame.width, frame.height);
+        let (width, height) = scale::fitted(frame.width, frame.height, scale::LIGHT);
         self.low_pixels = width * height;
         self.settle(now);
         let number = self.frame.wrapping_add(1);
@@ -1605,7 +1605,8 @@ impl ShareHost {
             scale
         };
         let begun = Instant::now();
-        let frame = if low && scale::fit(frame, &mut self.scaled) {
+        let most = self.most(which);
+        let frame = if most.is_some_and(|most| scale::fit(frame, most, &mut self.scaled)) {
             &self.scaled
         } else {
             frame
@@ -1651,6 +1652,27 @@ impl ShareHost {
         Ok(Some(output))
     }
 
+    /// What the pictures of stream `which` have to fit; `None` when they keep
+    /// their size.
+    fn most(&self, which: Which) -> Option<(u32, u32)> {
+        if self.streams[which.index()].rate.smaller() {
+            Some(scale::SMALL)
+        } else {
+            (which == Which::Low).then_some(scale::LIGHT)
+        }
+    }
+
+    /// One picture out of how many goes out, for the connections (the streams
+    /// share the pictures' numbers, so the one that needs more decides).
+    fn send_every(&self) -> u32 {
+        (Which::BOTH.into_iter())
+            .filter(|&which| self.followed(which))
+            .map(|which| self.streams[which.index()].rate.send_every())
+            .min()
+            .unwrap_or(1)
+            .max(self.streams[0].rate.quality().send_every())
+    }
+
     /// Whether every viewer of the main stream decodes HEVC.
     fn main_takes_hevc(&self, now: Instant) -> bool {
         let main = self.viewers.iter().filter(|v| v.stream == Which::Main);
@@ -1678,14 +1700,15 @@ impl ShareHost {
         if output.bitstream.is_empty() {
             return Ok(false);
         }
+        let most = self.most(which);
         let stream = &mut self.streams[index];
         stream.recover = false;
         stream.codec = output.codec;
         // Both codecs crop to even dimensions for their chroma planes.
         let mut picture = picture_of(frame, aspect, !1);
-        if low {
+        if let Some(most) = most {
             // Its own size, in the shape of the original.
-            let (width, height) = scale::fitted(frame.width, frame.height);
+            let (width, height) = scale::fitted(frame.width, frame.height, most);
             picture.width = u16::try_from(width).unwrap_or(u16::MAX);
             picture.height = u16::try_from(height).unwrap_or(u16::MAX);
         }
@@ -2118,6 +2141,10 @@ impl ShareHost {
             let Some(sender) = &mut self.opus else {
                 return;
             };
+            let tight = (Which::BOTH.into_iter()).any(|which| {
+                self.streams[which.index()].rate.smaller() && self.viewers.iter().any(|v| v.stream == which)
+            });
+            sender.set_tight(tight);
             let now = wire::wall_ms();
             for datagram in sender.push(rate, samples) {
                 let packet = Packet::AudioOpus {

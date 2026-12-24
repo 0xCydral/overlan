@@ -1,4 +1,4 @@
-//! Smaller pictures for the lighter stream.
+//! Smaller pictures, for the lighter stream and for slow connections.
 //!
 //! A weak PC cannot decode 1080p in time, and the host rarely has room for
 //! two encoders at that size: the lighter stream's pictures fit 1280x720.
@@ -8,18 +8,20 @@
 use crate::libretro::host::Frame;
 
 /// The lighter stream's pictures fit this.
-const MOST: (u32, u32) = (1280, 720);
+pub(crate) const LIGHT: (u32, u32) = (1280, 720);
+/// Those for a connection that carries very little fit this.
+pub(crate) const SMALL: (u32, u32) = (960, 540);
 
-/// The size a `width` x `height` picture has in the lighter stream: its own
-/// when it fits (less an odd row or column, as every encoder cuts it), else
-/// the largest of the same shape that does, in even numbers.
-pub(crate) fn fitted(width: u32, height: u32) -> (u32, u32) {
+/// The size a `width` x `height` picture has when it has to fit `most`: its
+/// own when it does (less an odd row or column, as every encoder cuts it),
+/// else the largest of the same shape that does, in even numbers.
+pub(crate) fn fitted(width: u32, height: u32, most: (u32, u32)) -> (u32, u32) {
     let (width, height) = (width & !1, height & !1);
-    if width <= MOST.0 && height <= MOST.1 {
+    if width <= most.0 && height <= most.1 {
         return (width, height);
     }
     let (w, h) = (u64::from(width), u64::from(height));
-    let (most_w, most_h) = (u64::from(MOST.0), u64::from(MOST.1));
+    let (most_w, most_h) = (u64::from(most.0), u64::from(most.1));
     // The side that is over by more decides.
     let (w, h) = if w * most_h >= h * most_w {
         (most_w, (h * most_w + w / 2) / w)
@@ -30,10 +32,10 @@ pub(crate) fn fitted(width: u32, height: u32) -> (u32, u32) {
     (even(w), even(h))
 }
 
-/// Scales `frame` down into `out` for the lighter stream; `false` when it
-/// goes as it is (it fits, or its pixels are not all there).
-pub(crate) fn fit(frame: &Frame, out: &mut Frame) -> bool {
-    let (width, height) = fitted(frame.width, frame.height);
+/// Scales `frame` down into `out` to fit `most`; `false` when it goes as it
+/// is (it fits, or its pixels are not all there).
+pub(crate) fn fit(frame: &Frame, most: (u32, u32), out: &mut Frame) -> bool {
+    let (width, height) = fitted(frame.width, frame.height, most);
     let source = (frame.width as usize, frame.height as usize);
     if (width, height) == (frame.width & !1, frame.height & !1) || frame.pixels.len() < source.0 * source.1 {
         return false;
@@ -199,18 +201,18 @@ mod tests {
             ((640, 480), (640, 480)),
             ((161, 145), (160, 144)),
         ] {
-            assert_eq!(fitted(width, height), want, "{width}x{height}");
+            assert_eq!(fitted(width, height, LIGHT), want, "{width}x{height}");
         }
         let mut out = Frame::default();
-        assert!(!fit(&frame(640, 480, |_, _| 1), &mut out));
+        assert!(!fit(&frame(640, 480, |_, _| 1), LIGHT, &mut out));
         // Fewer pixels than it says: left for the encoder to refuse.
         let mut short = frame(1920, 1080, |_, _| 1);
         short.pixels.pop();
-        assert!(!fit(&short, &mut out));
+        assert!(!fit(&short, LIGHT, &mut out));
         // Shapes no screen has do not trip it.
         for (width, height) in [(60_000, 2), (2, 60_000), (1, 5000)] {
             let odd = frame(width, height, |_, _| 7);
-            if fit(&odd, &mut out) {
+            if fit(&odd, LIGHT, &mut out) {
                 assert_eq!(out.pixels.len(), (out.width * out.height) as usize);
             }
         }
@@ -220,7 +222,7 @@ mod tests {
     fn a_flat_picture_stays_flat_whatever_the_step() {
         for (width, height) in [(1920, 1080), (1366, 768), (2560, 1440), (3000, 1700)] {
             let mut out = Frame::default();
-            assert!(fit(&frame(width, height, |_, _| 0x00ff_80fe), &mut out));
+            assert!(fit(&frame(width, height, |_, _| 0x00ff_80fe), LIGHT, &mut out));
             assert!(out.pixels.iter().all(|&p| p == 0x00ff_80fe), "{width}x{height}");
             assert_eq!(out.pixels.len(), (out.width * out.height) as usize);
         }
@@ -230,7 +232,7 @@ mod tests {
     fn half_the_size_is_the_exact_average() {
         let mut out = Frame::default();
         let checked = frame(2560, 1440, |x, y| if (x + y) % 2 == 0 { 0x0064_c800 } else { 0 });
-        assert!(fit(&checked, &mut out));
+        assert!(fit(&checked, LIGHT, &mut out));
         assert!(out.pixels.iter().all(|&p| p == 0x0032_6400));
     }
 
@@ -240,7 +242,7 @@ mod tests {
         for bright in 0..3 {
             let mut out = Frame::default();
             let lines = frame(1920, 1080, |x, _| if x % 3 == bright { 0x00c0_c0c0 } else { 0 });
-            assert!(fit(&lines, &mut out));
+            assert!(fit(&lines, LIGHT, &mut out));
             let pair = (out.pixels[600] & 255) + (out.pixels[601] & 255);
             assert!((126..=130).contains(&pair), "column {bright}: {pair}");
         }
@@ -257,7 +259,7 @@ mod tests {
         let mut times: Vec<f64> = (0..200)
             .map(|_| {
                 let begun = std::time::Instant::now();
-                assert!(fit(std::hint::black_box(&source), &mut out));
+                assert!(fit(std::hint::black_box(&source), LIGHT, &mut out));
                 std::hint::black_box(&out);
                 begun.elapsed().as_secs_f64() * 1000.0
             })

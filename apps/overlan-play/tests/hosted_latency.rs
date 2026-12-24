@@ -1112,6 +1112,12 @@ mod quality {
         #[allow(dead_code)] // the preference tests go through every quality
         pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::High, Self::Medium, Self::Low];
     }
+    impl Quality {
+        #[allow(clippy::unused_self)] // as the real one
+        pub(crate) fn send_every(self) -> u32 {
+            1
+        }
+    }
     #[derive(Debug)]
     pub(crate) struct Rate {
         quality: Quality,
@@ -1151,6 +1157,10 @@ mod quality {
         pub(crate) fn send_every(&self) -> u32 {
             self.every
         }
+        #[allow(clippy::unused_self)] // as the real one
+        pub(crate) fn smaller(&self) -> bool {
+            false
+        }
     }
     pub(crate) fn parity_group(_: u16) -> usize {
         10
@@ -1180,6 +1190,7 @@ mod opus {
         pub(crate) fn with_frame(_: usize) -> anyhow::Result<Self> {
             Self::new()
         }
+        pub(crate) fn set_tight(&mut self, _: bool) {}
         pub(crate) fn push(&mut self, _: u32, _: &[i16]) -> Vec<Datagram> {
             Vec::new()
         }

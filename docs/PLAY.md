@@ -307,6 +307,21 @@ Hardware LTR was measured on this PC's AMD encoder (CBR, N64): 2.99 Mbit/s again
 
 **Fast games.** Screens show 60 pictures a second, so a game running faster than ~75 fps sends one picture out of every 2 (`thin_by`; a core says its speed, a shared program's pictures are counted every second): the host encodes and sends half, the sound is untouched, and the key request logic is unchanged (picture numbers count the pictures sent).
 
+**A slow upload** (`share/quality.rs`). Every friend gets the stream from the
+host, so its upload is what runs out first. A full connection (pictures that
+queue and are lost, or a quarter of a report's pieces lost) lowers the bit rate
+whatever quality the host chose: High, Medium and Low say where it starts and
+the most it may be. The step follows what got through, that is remembered for
+three minutes, and the way back up is quick to there and slow beyond. Down to
+0.2x of the usual bit rate: under 0.4x the pictures are made to fit 960x540 and
+the sound goes from 112 to 64 kbit/s, under 0.28x every other picture is sent.
+Lost pictures without a queue only lower Automatic, and to 0.4x at most.
+Measured with `a_friend_watches_over_a_poor_connection` (720p60, 40 ms, one
+friend; pictures a second once settled, before and after): High over 3 Mbit/s 0
+and 60, High over 1.5 Mbit/s 0 and 30, Automatic over 1.5 Mbit/s 1 and 30;
+over 20 Mbit/s nothing changes. The sixth number of `OVERLAN_PLAY_TEST_NET` is
+the upload in kbit/s.
+
 **The lighter stream.** The host normally encodes once for everybody and
 its bit rate follows the worst viewer. When one viewer keeps losing
 pictures (pictures queuing up on the way, alone or with smoothed loss over 8% or repeated troubles: a link that is full; random loss with a flat delay does not count, a lighter stream would not lose fewer pictures and parity and repairs are for it) while another is fine, and the PC has headroom (both encoders together must fit in 55% of a
@@ -363,7 +378,7 @@ seat, which the host takes as leaving at once. Older viewers read `End` as
 the connection closing, as they always did, and older hosts end with no `End`
 (a viewer then finds the room refusing connections for about 6 s).
 
-The test hook `OVERLAN_PLAY_TEST_NET=delay_ms[,jitter_ms[,loss_percent[,outage_from_s,outage_for_s]]]`
+The test hook `OVERLAN_PLAY_TEST_NET=delay_ms[,jitter_ms[,loss_percent[,outage_from_s,outage_for_s[,upload_kbps]]]]`
 covers the shared screen's sockets as well as the rollback game's. The outage
 cuts everything the PC sends or receives over UDP, and its seat reconnection
 attempts, from that second (counting from the first use of the hook) for that
