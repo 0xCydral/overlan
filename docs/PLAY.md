@@ -970,6 +970,38 @@ changed from the game menu (Esc, *Picture filter*, left/right, with an
 instant preview) or in the app's Games settings. Switch games shared from
 the Ryubing window have no Overlan presenter and so no filter.
 
+### Enhancing a friend's game
+
+A shared Switch game is a 720p video of a few megabits, shown on a bigger
+window. With *Original* or *Smooth*, a viewer's window cleans and redraws it
+(`gl/enhance`, compute shaders, OpenGL 4.3; without it the picture is shown as
+always):
+
+1. `fine.glsl` averages luma along the direction of edges, never across, and
+   colour over pixels of a similar luma: ringing and ragged edges go.
+2. `cells`, `spread` and `flat.glsl` even out the steps between flat 4x4 cells
+   up to 56 pixels away: blocks and the bands of dark gradients go. Cells with
+   texture or an edge inside do not take part, and detail beyond what a coarse
+   quantizer gets wrong is put back on top.
+3. ArtCNN C4F16 DN, a small neural network, doubles the luma. It comes after
+   the cleaning because it takes the edges of blocks for edges of the picture.
+4. `show.glsl` scales to the exact rectangle, sharpens without halos and adds
+   a fixed half-level pattern that hides the steps of 8-bit gradients.
+
+The graphics card's time is measured (timer queries, never waited for). The
+budget is 5 ms a picture. The network only comes in when the rest takes under
+0.7 ms; over the budget it goes, then the scaling along edges, then all of it,
+each step logged once and never taken back while the window is open.
+Measured from 720p with the picture of a menu: RTX 4070, 2.2 ms with the
+network and 0.2 ms without, to 1440p; an AMD iGPU with two compute units,
+38 ms with it (so it is left out), 4.6 ms without to 1440p and 3.8 ms to 1080p.
+A picture full of detail costs more: that chip then goes on without the scaling
+along edges (3 ms to 1440p).
+
+`OVERLAN_PLAY_ENHANCE=off` turns it off. The ignored test
+`a_picture_to_look_at` writes what a given picture becomes, and
+`the_card_finds_its_level` tells what a graphics card settles on.
+
 ## In the game
 
 The overlay (`overlay/`) draws flat, opaque panels with Inter (SIL Open
@@ -1131,4 +1163,8 @@ published with it. The rest of Overlan is proprietary and only starts Overlan
 Play as a separate program. Each bundled core keeps its own license, listed in
 the app's About section. The controller silhouettes of "Configurar mando" are
 Kenney's Input Prompts, in the public domain (CC0 1.0,
-`third_party/kenney-input-prompts`).
+`third_party/kenney-input-prompts`). A friend's game is enhanced with
+[ArtCNN](https://github.com/Artoriuz/ArtCNN) (MIT, Joao Chrisostomo and Kacper
+Michajłow) and with the edge-directed scaling of AMD FidelityFX Super
+Resolution 1.0 (MIT, Advanced Micro Devices); both notices are in the shaders
+(`apps/overlan-play/src/gl/enhance`).

@@ -590,7 +590,11 @@ impl App {
                 GlPresenter::open_plain(event_loop, attributes.clone(), max)
             };
             match plain {
-                Ok((window, presenter)) => {
+                Ok((window, mut presenter)) => {
+                    if self.core.is_none() {
+                        presenter.set_viewer();
+                        presenter.set_enhance(enhance_on());
+                    }
                     self.screen = Some(Screen::Gl(Box::new(presenter)));
                     self.window = Some(window);
                 }
@@ -1798,6 +1802,11 @@ fn shown_aspect(geometry: GameGeometry, frame: &Frame) -> f32 {
 /// run the software presenter.
 fn no_gl() -> bool {
     std::env::var_os("OVERLAN_PLAY_TEST_NO_GL").is_some_and(|v| v == "1")
+}
+
+/// Knob `OVERLAN_PLAY_ENHANCE=off`: a friend's game is shown as it arrives.
+fn enhance_on() -> bool {
+    std::env::var_os("OVERLAN_PLAY_ENHANCE").is_none_or(|v| v != "off")
 }
 
 /// Test knob `OVERLAN_PLAY_RATE_WATCH=off`: pace by what the core reports.
