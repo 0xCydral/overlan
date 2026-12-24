@@ -15,6 +15,12 @@ use crate::theme::metrics::{BORDER_WIDTH, RADIUS, RADIUS_CARD, RADIUS_DIALOG, RA
 
 /// The angle of a gradient that runs from the top down.
 const DOWN: Radians = Radians(std::f32::consts::PI);
+/// The angle of the tint of a cover: from the left, falling a little.
+const SLANT: Radians = Radians(100.0 * std::f32::consts::PI / 180.0);
+/// Strength of the tint of a cover where it starts.
+const TINT: f32 = 0.1;
+/// The part of a plane the tint of a cover reaches.
+const TINT_REACH: f32 = 0.72;
 /// The angle of a gradient that runs from left to right.
 const ACROSS: Radians = Radians(std::f32::consts::FRAC_PI_2);
 
@@ -59,6 +65,8 @@ pub struct Look {
     pub edge: Color,
     /// Corner radius.
     pub radius: f32,
+    /// The color of a cover, faintly over the fill from the left.
+    pub tint: Option<Color>,
     /// What it casts on the plane below. Only for opaque fills.
     pub shadow: Shadow,
     /// It is a hollow: shaded under its top edge instead of lit.
@@ -87,6 +95,7 @@ impl Material {
             ring: color::RING,
             edge: color::EDGE,
             radius: RADIUS_CARD,
+            tint: None,
             shadow: cast(0.0, 0.0, 0.0),
             hollow: false,
         };
@@ -213,6 +222,14 @@ pub fn across(from: Color, to: Color) -> Background {
     Linear::new(ACROSS).add_stop(0.0, from).add_stop(1.0, to).into()
 }
 
+/// The tint of a cover: faint at the left, gone before the right end.
+fn wash(tint: Color) -> Background {
+    Linear::new(SLANT)
+        .add_stop(0.0, color::with_alpha(tint, TINT))
+        .add_stop(TINT_REACH, color::with_alpha(tint, 0.0))
+        .into()
+}
+
 /// A line of `tone` that fades out over `fade` at both ends of `width`.
 #[must_use]
 pub fn hairline(tone: Color, fade: f32, width: f32) -> Background {
@@ -268,6 +285,9 @@ pub fn paint(renderer: &mut iced::Renderer, bounds: Rectangle, look: &Look) {
         },
         fall(look.top, look.bottom, look.fade, bounds.height),
     );
+    if let Some(tint) = look.tint {
+        fill(renderer, bounds, radius, wash(tint));
+    }
     if look.ring.a > 0.0 {
         // The ring is a quad of its own: a translucent border of a filled
         // quad would replace the fill under it instead of lying on it.

@@ -306,6 +306,7 @@ fn map(v: View<'_>, member: &Member) -> RouteMap {
         },
         middle,
         standby,
+        ping: member.quality.rtt_ms,
     }
 }
 

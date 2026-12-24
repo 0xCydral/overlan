@@ -4,6 +4,7 @@
 //! in use, with the server under it when it waits as a second route.
 //! [`ping_scale`] shows where a ping falls between great and laggy. The
 //! lines are drawn on a canvas; everything with text is a widget over it.
+//! With the [effects](crate::fx) on, a pulse runs along the line in use.
 
 use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -15,6 +16,7 @@ use iced::widget::canvas::{self, Cache, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{column, container, row, space, stack, text};
 use iced::{Alignment, Color, Element, Length, Padding, Pixels, Point, Rectangle, Size, Theme};
 
+use crate::fx::pulse::Pulse;
 use crate::icon::Icon;
 use crate::theme::metrics::{Metrics, TEXT_SMALL};
 use crate::theme::{color, font};
@@ -76,6 +78,9 @@ pub struct RouteMap {
     pub middle: Middle,
     /// The second route, if there is one.
     pub standby: Option<Standby>,
+    /// The ping of the line in use in milliseconds, when known: how long
+    /// the pulse on it takes.
+    pub ping: Option<u32>,
 }
 
 /// The measures that depend on the room the drawing has.
@@ -114,6 +119,13 @@ pub fn route_map<'a, Message: 'a>(m: &Metrics, map: RouteMap, compact: bool) -> 
         .width(Length::Fill)
         .height(height);
 
+    let pulse = map.ping.filter(|_| live).map(|ping| {
+        container(Pulse::new(ping))
+            .padding(
+                Padding::from([0.0, plan.side + plan.node]).top(MARGIN + (NODE_HEIGHT - Pulse::HEIGHT) / 2.0),
+            )
+            .width(Length::Fill)
+    });
     let middle: Element<'a, Message> = match map.middle {
         Middle::Tag(icon, label) => tag(m, Some(icon), label),
         Middle::Waiting(label) => tag(m, None, label),
@@ -135,7 +147,12 @@ pub fn route_map<'a, Message: 'a>(m: &Metrics, map: RouteMap, compact: bool) -> 
     })
     .width(Length::Fill)
     .height(height);
-    let mut layers = stack![lines, ends, ports].width(Length::Fill).height(height);
+    let mut layers = stack![lines]
+        .push(pulse)
+        .push(ends)
+        .push(ports)
+        .width(Length::Fill)
+        .height(height);
     if let Some(standby) = map.standby {
         layers = layers.push(
             container(stop(m, standby.icon, standby.title, Some(standby.caption)))
