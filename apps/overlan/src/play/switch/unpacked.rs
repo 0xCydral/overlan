@@ -56,6 +56,12 @@ const NAMES: [(u64, &str); 21] = [
     (0x0400_F2C0_115B_6001, "The Legend of Zelda: Tears of the Kingdom"),
 ];
 
+/// The names in [`NAMES`].
+#[cfg(test)]
+pub(crate) fn known_titles() -> impl Iterator<Item = &'static str> {
+    NAMES.iter().map(|(_, name)| *name)
+}
+
 /// What a game folder's metadata says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Program {

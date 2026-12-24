@@ -719,7 +719,9 @@ folders. "Add games > Switch 2 folder" takes the game's folder or any folder
 inside it and copies nothing, since these have hundreds of thousands of files:
 it puts a junction to the folder in the games folder, so the original has to
 stay where it is. Such a game says its id but not its name, so the name comes
-from a short list or from the folder, and there is no cover.
+from a short list or from the folder. Its cover is the `cover.png` or
+`cover.jpg` beside its `exefs`, if the user put one there, or else the picture
+of the game's Wikipedia page (`play/covers.rs`).
 
 **Its folder.** Lichii keeps everything in `user`, beside its program, when
 that folder exists. The program's folder is deleted by every update and

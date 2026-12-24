@@ -765,7 +765,7 @@ catalog! {
     SettingsGames => ("Games", "Juegos"),
     SettingsGamesText => ("Where your games are and how they play.", "D\u{f3}nde est\u{e1}n tus juegos y c\u{f3}mo se juegan."),
     CoversTitle => ("Covers", "Portadas"),
-    CoversText => ("Downloads each game's cover once from the open libretro collection. Only the game's name is sent.", "Descarga una vez la portada de cada juego de la colecci\u{f3}n abierta de libretro. Solo se env\u{ed}a el nombre del juego."),
+    CoversText => ("Downloads each game's cover once from the open libretro collection, or from Wikipedia for Switch games without an icon. Only the game's name is sent.", "Descarga una vez la portada de cada juego de la colecci\u{f3}n abierta de libretro, o de Wikipedia para los juegos de Switch sin icono. Solo se env\u{ed}a el nombre del juego."),
     SettingsInGame => ("During the game", "Durante la partida"),
     VolumeTitle => ("Volume", "Volumen"),
     VolumeText => ("For every console. It can also be changed in the game menu (Esc).", "Para todas las consolas. Tambi\u{e9}n se cambia en el men\u{fa} del juego (Esc)."),
