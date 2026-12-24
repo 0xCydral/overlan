@@ -5,11 +5,12 @@
 
 use iced::widget::text::Wrapping;
 use iced::widget::{container, row, space, stack};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::icon::Icon;
-use crate::theme::color;
-use crate::theme::metrics::{BORDER_WIDTH, RADIUS, TEXT_BASE};
+use crate::style::container as shapes;
+use crate::theme::metrics::{SPACE_LG, SPACE_SM, TEXT_BASE};
+use crate::theme::{color, font};
 
 /// The tone of a toast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,8 +27,8 @@ impl Kind {
     const fn color(self) -> Color {
         match self {
             Self::Ok => color::SUCCESS,
-            Self::Err => color::DANGER_TEXT,
-            Self::Info => color::ACCENT,
+            Self::Err => color::WARN,
+            Self::Info => color::ACCENT_TEXT,
         }
     }
 
@@ -41,7 +42,7 @@ impl Kind {
 }
 
 /// Maximum width of a toast, in pixels.
-pub const MAX_WIDTH: f32 = 340.0;
+pub const MAX_WIDTH: f32 = 450.0;
 
 /// A toast with an icon and a wrapping message.
 pub fn toast<'a, Message: 'a>(kind: Kind, message: impl Into<String>) -> Element<'a, Message> {
@@ -52,29 +53,21 @@ pub fn toast<'a, Message: 'a>(kind: Kind, message: impl Into<String>) -> Element
             kind.icon().view(16.0, tone),
             iced::widget::text(message.into())
                 .size(TEXT_BASE)
+                .font(font::SEMIBOLD)
                 .color(color::TEXT)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Shrink),
         ]
-        .spacing(10)
+        .spacing(SPACE_SM)
         .align_y(Alignment::Center),
     )
-    .padding(Padding::from([9.0, 12.0]))
+    .padding(Padding::from([11.0, SPACE_LG]).left(14.0))
     .max_width(MAX_WIDTH)
-    .style(move |_theme| container::Style {
-        background: Some(color::RAISED.into()),
-        border: Border {
-            color: color::BORDER_STRONG,
-            width: BORDER_WIDTH,
-            radius: RADIUS.into(),
-        },
-        text_color: Some(color::TEXT),
-        ..container::Style::default()
-    })
+    .style(shapes::tooltip)
     .into()
 }
 
-/// Places `toast` over `base`, centered at the bottom with a 16px margin.
+/// Places `toast` over `base`, centered near the bottom, clear of the bar of a running game.
 ///
 /// The result is always a [`stack!`] whose first child is `base`, even with
 /// `None`, so the widget tree of `base` (scroll offsets, focus, ...) is
@@ -88,7 +81,7 @@ pub fn toast_layer<'a, Message: 'a>(
         Some(toast) => container(toast)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(16)
+            .padding(Padding::new(SPACE_LG).bottom(92.0))
             .align_x(Alignment::Center)
             .align_y(Alignment::End)
             .into(),

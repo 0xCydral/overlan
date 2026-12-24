@@ -1,37 +1,50 @@
-//! Owner tools, in three views: invites, members and the server.
+//! Owner tools, in four views: invites, members, the server and the reports
+//! of the members. Each is a list with an inspector about what is chosen in
+//! it.
 
-use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Element, Length, Rectangle};
-use overlan_ipc::{AdminCommand, InviteInfo, Member, ReportInfo, RequestKind, Role, ServerStats, Snapshot};
-use overlan_ui::icon::Icon;
-use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_SMALL};
-use overlan_ui::theme::{color, font};
-use overlan_ui::widget::avatar::avatar;
-use overlan_ui::widget::button::{Size, Variant, button as ui_button, icon_button};
-use overlan_ui::widget::field::selectable;
-use overlan_ui::widget::input::field;
-use overlan_ui::widget::kit::{Tab as KitTab, page_header, tab_bar};
-use overlan_ui::widget::menu::right_click;
-use overlan_ui::widget::property::{help, label, property, setting, settings_group, settings_section, value};
-use overlan_ui::widget::skeleton::skeleton;
-use overlan_ui::widget::tooltip::{Position, tip};
+mod invites;
+mod members;
+mod server;
 
-use super::Ctx;
-use super::reports;
-use super::shell::centered_page;
+use iced::widget::{column, container};
+use iced::{Element, Length, Padding, Rectangle};
+use overlan_ipc::{AdminCommand, InviteInfo, ReportInfo, RequestKind, ServerStats, Snapshot};
+use overlan_ui::theme::color;
+use overlan_ui::theme::metrics::{Metrics, SPACE_SM};
+use overlan_ui::widget::hug::hug;
+use overlan_ui::widget::list::ROW_PADDING;
+use overlan_ui::widget::say;
+use overlan_ui::widget::scroll::scroll;
+use overlan_ui::widget::section::rule;
+use overlan_ui::widget::segmented::choices;
+
+use super::shell::{Frame, PAGE, head, split};
+use super::{Ctx, chat, reports};
 use crate::action::{Action, Dialog, MenuTarget, Purpose};
-use crate::format;
+use crate::app::Message;
 use crate::i18n::{Key, Lang};
 use crate::validate;
 
+/// The least height of the chat under the list.
+const CHAT_UNDER_LIST: f32 = 300.0;
+
 /// The views of the owner tools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub(crate) enum View {
     #[default]
     Invites,
     Members,
     Server,
     Reports,
+}
+
+/// A figure of the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum Figure {
+    #[default]
+    Uptime,
+    Online,
+    Relayed,
 }
 
 /// The invite that was just created, kept so its code can be copied.
@@ -54,18 +67,33 @@ pub(crate) struct State {
     stats: Option<ServerStats>,
     move_to: String,
     reports: reports::State,
+    /// What is chosen in each list; the first one until something is.
+    invite: Option<u32>,
+    member: Option<u32>,
+    figure: Figure,
+    /// Where only one part fits, the inspector is the one that shows.
+    detail: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Msg {
     Show(View),
+    /// Show an invite, a member or a figure in the inspector.
+    ChooseInvite(u32),
+    ChooseMember(u32),
+    ChooseFigure(Figure),
+    /// Back from the inspector to the list, where only one of them fits.
+    Back,
     Label(String),
     Create,
     CopyCode,
     CopyMessage,
     Revoke(u32),
     InviteMenu(Rectangle, u32),
-    Remove { node_id: u32, name: String },
+    Remove {
+        node_id: u32,
+        name: String,
+    },
     RefreshStats,
     RefreshInvites,
     MoveTo(String),
@@ -86,12 +114,52 @@ impl State {
     /// Opens the invites view.
     pub(crate) fn focus_invite(&mut self) {
         self.view = View::Invites;
+        self.detail = false;
+    }
+
+    /// The open view.
+    pub(crate) fn view(&self) -> View {
+        self.view
+    }
+
+    /// What the inspector is about, to notice when it changes.
+    pub(crate) fn subject(&self) -> (Option<u32>, Option<u32>, Figure, Option<&str>) {
+        (self.invite, self.member, self.figure, self.reports.open_id())
+    }
+
+    /// The inspector of a member is open and the member is still in the
+    /// network (`nodes`): one who was removed leaves the list, not the page of
+    /// a neighbour.
+    fn member_open(&self, nodes: impl IntoIterator<Item = u32>) -> bool {
+        self.detail
+            && self
+                .member
+                .is_some_and(|id| nodes.into_iter().any(|node| node == id))
+    }
+
+    /// Leaves the inspector for the list, where only one of them fits.
+    pub(crate) fn close_detail(&mut self) {
+        self.detail = false;
+        if self.view == View::Reports {
+            self.reports.close();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reports(&self) -> &reports::State {
+        &self.reports
     }
 
     pub(crate) fn set_invites(&mut self, invites: Vec<InviteInfo>) {
         // The server refuses the code of an invite that was revoked or used.
         self.created
             .take_if(|created| !invites.iter().any(|i| i.id == created.id));
+        if self.invite.is_some_and(|id| !invites.iter().any(|i| i.id == id)) {
+            self.invite = None;
+            if self.view == View::Invites {
+                self.detail = false;
+            }
+        }
         self.invites = Some(invites);
     }
 
@@ -125,6 +193,9 @@ impl State {
                 expires_at,
             });
         }
+        self.invite = Some(id);
+        // Its code is what comes next: it shows even where only one part fits.
+        self.detail = self.detail || self.view == View::Invites;
         self.created = Some(Created {
             id,
             label,
@@ -137,8 +208,28 @@ impl State {
         match msg {
             Msg::Show(view) => {
                 self.view = view;
+                self.detail = false;
                 // Only here: a server that takes no reports would answer an error.
                 (view == View::Reports && !self.reports.loaded()).then(reports::State::refresh)
+            }
+            Msg::ChooseInvite(id) => {
+                self.invite = Some(id);
+                self.detail = true;
+                None
+            }
+            Msg::ChooseMember(id) => {
+                self.member = Some(id);
+                self.detail = true;
+                None
+            }
+            Msg::ChooseFigure(figure) => {
+                self.figure = figure;
+                self.detail = true;
+                None
+            }
+            Msg::Back => {
+                self.close_detail();
+                None
             }
             Msg::Label(label) => {
                 self.label = validate::limit(&label, validate::MAX_NAME_CHARS);
@@ -209,360 +300,93 @@ fn invite_message(lang: Lang, code: &str) -> String {
 }
 
 /// The page.
-pub(crate) fn view<'a>(state: &'a State, ctx: &Ctx<'_>, snapshot: &'a Snapshot) -> Element<'a, Msg> {
+pub(crate) fn view<'a>(
+    state: &'a State,
+    ctx: &Ctx<'_>,
+    snapshot: &'a Snapshot,
+    chat: &'a chat::State,
+) -> Element<'a, Message> {
     let lang = ctx.lang;
-    let tabs = tab_bar(vec![
-        KitTab {
-            label: lang.t(Key::AdminInvites).to_owned(),
-            badge: 0,
-            selected: state.view == View::Invites,
-            on_press: Msg::Show(View::Invites),
-        },
-        KitTab {
-            label: lang.t(Key::NavMembers).to_owned(),
-            badge: 0,
-            selected: state.view == View::Members,
-            on_press: Msg::Show(View::Members),
-        },
-        KitTab {
-            label: lang.t(Key::AdminServer).to_owned(),
-            badge: 0,
-            selected: state.view == View::Server,
-            on_press: Msg::Show(View::Server),
-        },
-        KitTab {
-            label: lang.t(Key::AdminReports).to_owned(),
-            badge: 0,
-            selected: state.view == View::Reports,
-            on_press: Msg::Show(View::Reports),
-        },
-    ]);
-    let page = match state.view {
-        View::Invites => invites_view(state, ctx),
-        View::Members => members_view(lang, snapshot),
-        View::Server => server_view(state, ctx),
-        View::Reports => reports::view(&state.reports, ctx).map(Msg::Reports),
-    };
-    centered_page(vec![
-        page_header(lang.t(Key::NavManage), lang.t(Key::AdminLead), Vec::new()),
-        column![tabs, overlan_ui::widget::section::divider()].into(),
-        page,
-    ])
-}
-
-/// The blocks of a view, stacked.
-fn column_blocks(blocks: Vec<Element<'_, Msg>>) -> Element<'_, Msg> {
-    column(blocks).spacing(22).width(Length::Fill).into()
-}
-
-/// The line that explains a view.
-fn intro<'a>(body: &str) -> Element<'a, Msg> {
-    text(body.to_owned())
-        .size(TEXT_BASE)
-        .color(color::TEXT_2)
-        .wrapping(text::Wrapping::WordOrGlyph)
-        .into()
-}
-
-fn invites_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let creating = ctx.loading(|p| matches!(p, Purpose::CreateInvite(_)));
-    let can_create = validate::display_name(&state.label).is_ok() && creating.is_none();
-    let form = row![
-        field(lang.t(Key::InviteLabelPlaceholder), &state.label)
-            .on_input(Msg::Label)
-            .on_submit_maybe(can_create.then_some(Msg::Create)),
-        ui_button(lang.t(Key::InviteCreate))
-            .variant(Variant::Primary)
-            .icon(Icon::UserPlus)
-            .loading_maybe(creating)
-            .on_press_maybe(can_create.then_some(Msg::Create)),
+    let frame = &ctx.frame;
+    let m = &frame.m;
+    let views = [
+        (Key::AdminInvites, View::Invites),
+        (Key::NavMembers, View::Members),
+        (Key::AdminServer, View::Server),
+        (Key::AdminReports, View::Reports),
     ]
-    .spacing(SPACE_SM)
-    .align_y(Alignment::Center);
-    let mut new = column![
-        text(lang.t(Key::InviteSection))
-            .size(TEXT_BASE)
-            .font(font::MEDIUM)
-            .color(color::TEXT),
-        form,
-        text(lang.t(Key::InviteHint)).size(TEXT_SMALL).color(color::MUTED),
-    ]
-    .spacing(SPACE_SM);
-
-    if let Some(created) = &state.created {
-        let card = column![
-            text(lang.tf(Key::InviteReady, &[("label", &created.label)]))
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(color::TEXT),
-            container(selectable(&created.code, TEXT_SMALL, true, Msg::Noop).width(Length::Fill))
-                .padding([8.0, 10.0])
-                .width(Length::Fill)
-                .style(|_theme| overlan_ui::style::container::filled(color::BG, 6.0)),
-            row![
-                text(expiry_text(lang, created.expires_at, format::unix_now()))
-                    .size(TEXT_SMALL)
-                    .color(color::MUTED),
-                space::horizontal(),
-                ui_button(lang.t(Key::InviteCopyCode))
-                    .icon(Icon::Copy)
-                    .on_press(Msg::CopyCode),
-                ui_button(lang.t(Key::InviteCopyMessage))
-                    .icon(Icon::Chat)
-                    .variant(Variant::Primary)
-                    .on_press(Msg::CopyMessage),
-            ]
-            .spacing(SPACE_SM)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(SPACE_MD);
-        new = new.push(
-            container(card)
-                .padding(SPACE_LG)
-                .width(Length::Fill)
-                .style(overlan_ui::style::container::panel),
-        );
-    }
-
-    let now = format::unix_now();
-    let pending: Element<'a, Msg> = match &state.invites {
-        None if ctx.loading(|p| *p == Purpose::ListInvites).is_some() => {
-            settings_group(vec![skeleton_row(ctx), skeleton_row(ctx)])
-        }
-        None => settings_group(vec![setting(
-            lang.t(Key::NoData),
-            "",
-            ui_button(lang.t(Key::FixRetry))
-                .icon(Icon::Refresh)
-                .on_press(Msg::RefreshInvites),
-        )]),
-        // A code past its date cannot be used: it is not pending.
-        Some(invites) if invites.iter().all(|i| i.expires_at <= now) => settings_group(vec![setting(
-            lang.t(Key::PendingEmpty),
-            lang.t(Key::PendingEmptyText),
-            space(),
-        )]),
-        Some(invites) => settings_group(
-            invites
-                .iter()
-                .filter(|invite| invite.expires_at > now)
-                .map(|invite| invite_row(invite, lang, now))
-                .collect(),
+    .map(|(name, view)| (lang.t(name).to_owned(), view));
+    let views: Element<'a, Msg> = choices(m, views, &state.view, false, Msg::Show);
+    let (list, detail) = match state.view {
+        View::Invites => (invites::list(state, ctx), invites::detail(state, ctx, snapshot)),
+        View::Members => (
+            members::list(state, ctx, snapshot),
+            members::detail(state, ctx, snapshot),
+        ),
+        View::Server => (server::list(state, ctx), server::detail(state, ctx, snapshot)),
+        View::Reports => (
+            reports::list(&state.reports, ctx).map(Msg::Reports),
+            reports::detail(&state.reports, ctx, snapshot).map(Msg::Reports),
         ),
     };
-    column_blocks(vec![
-        intro(lang.t(Key::AdminInvitesText)),
-        overlan_ui::widget::kit::bordered(container(new).padding([16.0, 18.0])).into(),
-        column![
-            text(lang.t(Key::PendingSection))
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(color::TEXT),
-            pending
-        ]
-        .spacing(SPACE_SM)
-        .into(),
-    ])
-}
-
-fn skeleton_row<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    container(column![skeleton(140, 12, ctx.seconds), skeleton(90, 10, ctx.seconds)].spacing(6))
-        .padding([SPACE_MD, 14.0])
-        .into()
-}
-
-fn expiry_text(lang: Lang, expires_at: u64, now: u64) -> String {
-    let remaining = expires_at.saturating_sub(now);
-    if remaining == 0 {
-        lang.t(Key::Expired).to_owned()
-    } else {
-        lang.tf(Key::ExpiresIn, &[("span", &format::span(remaining))])
-    }
-}
-
-fn invite_row(invite: &InviteInfo, lang: Lang, now: u64) -> Element<'_, Msg> {
-    let id = invite.id;
-    let revoke = tip(
-        icon_button(Icon::Trash).on_press(Msg::Revoke(id)),
-        lang.t(Key::RevokeTip),
-        Position::Left,
-    );
-    let line = setting(
-        invite.label.as_str(),
-        expiry_text(lang, invite.expires_at, now),
-        revoke,
-    );
-    right_click(line, move |at| Msg::InviteMenu(at, id)).into()
-}
-
-fn members_view<'a>(lang: Lang, snapshot: &'a Snapshot) -> Element<'a, Msg> {
-    let now = format::unix_now();
-    let others: Vec<&Member> = crate::roster::sorted(&snapshot.members)
-        .into_iter()
-        .filter(|member| member.role != Role::Owner)
-        .collect();
-    let list: Element<'a, Msg> = if others.is_empty() {
-        settings_group(vec![setting(
-            lang.t(Key::AdminNoMembers),
-            lang.t(Key::AdminNoMembersText),
-            space(),
-        )])
-    } else {
-        settings_group(
-            others
-                .into_iter()
-                .map(|member| member_row(member, lang, now))
-                .collect(),
-        )
-    };
-    column_blocks(vec![intro(lang.t(Key::AdminMembersText)), list])
-}
-
-fn member_row(member: &Member, lang: Lang, now: u64) -> Element<'_, Msg> {
-    let state = if member.online {
-        lang.t(Key::StatusOnline).to_owned()
-    } else {
-        lang.tf(
-            Key::LastSeen,
-            &[("ago", &format::ago(lang, now, member.last_seen))],
-        )
-    };
-    container(
-        row![
-            avatar(&member.name, 24.0, Some(member.online), color::SURFACE),
-            column![
-                row![
-                    text(member.name.as_str())
-                        .size(TEXT_BASE)
-                        .font(font::MEDIUM)
-                        .color(color::TEXT),
-                    text(member.address.to_string())
-                        .size(TEXT_SMALL)
-                        .font(font::MONO)
-                        .color(color::MUTED),
-                ]
-                .spacing(SPACE_SM)
-                .align_y(Alignment::Center),
-                text(state).size(TEXT_SMALL).color(color::MUTED),
-            ]
-            .spacing(2)
+    let list: Element<'a, Msg> = scroll(
+        container(list)
+            .padding(Padding::from([2.0, m.pad - ROW_PADDING]).bottom(m.pad))
             .width(Length::Fill),
-            ui_button(lang.t(Key::MenuRemove))
-                .size(Size::Small)
-                .variant(Variant::Danger)
-                .icon(Icon::UserMinus)
-                .on_press(Msg::Remove {
-                    node_id: member.node_id,
-                    name: member.name.clone(),
-                }),
-        ]
-        .spacing(SPACE_MD)
-        .align_y(Alignment::Center),
     )
-    .padding([10.0, 14.0])
-    .into()
+    .id(PAGE)
+    .height(Length::Fill)
+    .into();
+    let list = list.map(Message::Admin);
+    let list = if frame.very_tall() {
+        let talk = chat::dock(chat, ctx, snapshot, color::PANEL).map(Message::Chat);
+        let under = column![container(rule()).padding([0.0, SPACE_SM]), talk];
+        hug(list, under, 0.0, CHAT_UNDER_LIST)
+    } else {
+        list
+    };
+    let head = head(frame, lang.t(Key::NavManage), String::new(), vec![views]).map(Message::Admin);
+    let open = opened(state, snapshot);
+    split(frame, column![head, list], Some(detail.map(Message::Admin)), open)
 }
 
-fn server_view<'a>(state: &'a State, ctx: &Ctx<'_>) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    let refreshing = ctx.loading(|p| matches!(p, Purpose::Stats));
-    let refresh = ui_button(lang.t(Key::Refresh))
-        .size(Size::Small)
-        .icon(Icon::Refresh)
-        .loading_maybe(refreshing)
-        .on_press_maybe(refreshing.is_none().then_some(Msg::RefreshStats));
-    let figures: Element<'a, Msg> = match state.stats {
-        None if refreshing.is_some() => column![
-            skeleton(Length::Fill, 14, ctx.seconds),
-            skeleton(Length::Fill, 14, ctx.seconds),
-            skeleton(Length::Fill, 14, ctx.seconds)
-        ]
-        .spacing(12)
-        .into(),
-        None => text(lang.t(Key::NoData))
-            .size(TEXT_BASE)
-            .color(color::MUTED)
-            .into(),
-        Some(server) => column![
-            property(
-                help(lang.t(Key::StatsUptime), lang.t(Key::StatsUptimeHelp)),
-                value(format::uptime(server.uptime_secs))
-            ),
-            property(label(lang.t(Key::StatsOnline)), value(server.online.to_string())),
-            property(
-                help(lang.t(Key::StatsRelayed), lang.t(Key::StatsRelayedTip)),
-                value(format::bytes(lang, server.relayed_bytes))
-            ),
-        ]
-        .into(),
-    };
-    let usage = column![
-        row![
-            text(lang.t(Key::ServerSection))
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(color::TEXT),
-            space::horizontal(),
-            refresh,
-        ]
-        .align_y(Alignment::Center),
-        container(figures)
-            .padding([SPACE_SM, 14.0])
-            .width(Length::Fill)
-            .style(overlan_ui::style::container::panel),
-    ]
-    .spacing(SPACE_SM);
+/// In a narrow window the page shows what was chosen, not the list.
+fn opened(state: &State, snapshot: &Snapshot) -> bool {
+    match state.view {
+        View::Reports => state.reports.open_id().is_some(),
+        View::Members => state.member_open(snapshot.members.iter().map(|member| member.node_id)),
+        View::Invites | View::Server => state.detail,
+    }
+}
 
-    let busy = ctx.loading(|p| matches!(p, Purpose::PublishMove));
-    let parsed = parse_endpoints(&state.move_to);
-    let hint = if !state.move_to.trim().is_empty() && parsed.is_none() {
-        text(lang.t(Key::MoveInvalid))
-            .size(TEXT_SMALL)
-            .color(color::DANGER_TEXT)
-    } else {
-        text(lang.t(Key::MoveHint)).size(TEXT_SMALL).color(color::MUTED)
-    };
-    let mover = column![
-        row![
-            field(lang.t(Key::MovePlaceholder), &state.move_to)
-                .on_input(Msg::MoveTo)
-                .on_submit(Msg::Move),
-            ui_button(lang.t(Key::MoveAction))
-                .variant(Variant::Danger)
-                .loading_maybe(busy)
-                .on_press_maybe((parsed.is_some() && busy.is_none()).then_some(Msg::Move)),
-        ]
-        .spacing(SPACE_SM)
-        .align_y(Alignment::Center),
-        hint,
-    ]
-    .spacing(6);
-    column_blocks(vec![
-        intro(lang.t(Key::AdminServerText)),
-        usage.into(),
-        settings_section(
-            lang.t(Key::AdvancedZone),
-            vec![
-                container(
-                    column![
-                        text(lang.t(Key::MoveSection))
-                            .size(TEXT_BASE)
-                            .font(font::MEDIUM)
-                            .color(color::TEXT),
-                        text(lang.t(Key::MoveExplain))
-                            .size(TEXT_SMALL)
-                            .color(color::MUTED)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                        mover,
-                    ]
-                    .spacing(SPACE_SM),
-                )
-                .padding([SPACE_MD, 14.0])
-                .into(),
-            ],
-        ),
-    ])
+/// Whether the page shows the chat, under its list. As [`view`] puts it.
+pub(crate) fn docks_chat(state: &State, frame: &Frame, snapshot: &Snapshot) -> bool {
+    frame.very_tall() && !(frame.narrow && opened(state, snapshot))
+}
+
+/// What a view is about, over its list.
+pub(super) fn lead<'a, M: 'a>(m: &Metrics, text: &str) -> Element<'a, M> {
+    /// The widest line that is comfortable to read, in font sizes.
+    const MEASURE: f32 = 46.0;
+    container(say::quiet(m, text.to_owned()).wrapping(iced::widget::text::Wrapping::WordOrGlyph))
+        .max_width(m.body * MEASURE)
+        .into()
+}
+
+/// Lines `content` up with the titles. Lists of people do without it: their
+/// rows reach out by the same distance, so what is in them lines up.
+pub(super) fn inset<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    container(content)
+        .padding([0.0, ROW_PADDING])
+        .width(Length::Fill)
+        .into()
+}
+
+/// The way back from the inspector to the list, in a narrow window.
+fn back(ctx: &Ctx<'_>) -> Option<(String, Msg)> {
+    ctx.frame
+        .narrow
+        .then(|| (ctx.lang.t(Key::NavManage).to_owned(), Msg::Back))
 }
 
 #[cfg(test)]
@@ -627,6 +451,32 @@ mod tests {
         };
         assert!(message.contains("OVL1-ABC"));
         assert!(message.starts_with("Te invito"));
+    }
+
+    #[test]
+    fn a_new_invite_is_the_chosen_one_until_it_is_gone() {
+        let mut state = State::default();
+        state.set_invites(Vec::new());
+        state.invite_created(4, "Luis".into(), "OVL1-ABC".into(), 9);
+        assert!(state.detail && state.invite == Some(4));
+        state.update(Msg::Back, Lang::En);
+        assert!(!state.detail);
+        state.update(Msg::ChooseInvite(4), Lang::En);
+        state.set_invites(Vec::new());
+        assert!(!state.detail && state.invite.is_none());
+    }
+
+    #[test]
+    fn the_inspector_of_a_removed_member_gives_way_to_the_list() {
+        let mut state = State::default();
+        state.update(Msg::ChooseMember(7), Lang::En);
+        assert!(state.member_open([3, 7]));
+        assert!(
+            !state.member_open([3]),
+            "gone: the list shows, not another member"
+        );
+        state.update(Msg::Back, Lang::En);
+        assert!(!state.member_open([3, 7]));
     }
 
     #[test]

@@ -1,106 +1,106 @@
-//! Lists: navigation items, rows, group headers and the top bar of a page.
+//! Rows that can be chosen, and the names of their columns.
 //!
-//! Rows are dense (40px), separated by 1px dividers and highlighted on
-//! hover; a selected row keeps the selection fill. Group headers are bands
-//! with a label and a muted count, optionally collapsible.
+//! A [`list_row`] lights up under the pointer, keeps a raised fill while it
+//! is the chosen one and can carry quick actions that show over its right
+//! end without moving anything. Lay out the cells with the same widths as
+//! the [`columns`] above them. [`rows`] stacks rows with a thin line between
+//! those at rest.
+//!
+//! ```
+//! use overlan_ui::widget::list::{list_row, rows};
+//!
+//! # #[derive(Clone)] enum Message { Choose(u32) }
+//! # fn view<'a>() -> iced::Element<'a, Message> {
+//! rows(
+//!     (0..3)
+//!         .map(|n| {
+//!             list_row(iced::widget::text(n.to_string()))
+//!                 .selected(n == 0)
+//!                 .on_press(Message::Choose(n))
+//!         })
+//!         .collect(),
+//! )
+//! # }
+//! ```
 
-use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Element, Length, Padding};
-
-use crate::icon::Icon;
-use crate::style::button as button_style;
-use crate::style::container as shapes;
-use crate::theme::metrics::{
-    GROUP_HEIGHT, ICON, ICON_SMALL, ITEM_HEIGHT, RADIUS, ROW_HEIGHT, SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE,
-    TEXT_CAPTION, TEXT_SMALL, TOP_BAR_HEIGHT,
+use iced::advanced::layout;
+use iced::advanced::mouse;
+use iced::advanced::overlay;
+use iced::advanced::renderer::{self, Renderer as _};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget};
+use iced::widget::{Row as Cells, column, container, space};
+use iced::{
+    Alignment, Element, Event, Length, Padding, Point, Rectangle, Size, Theme, Vector, touch, window,
 };
-use crate::theme::{color, font};
-use crate::widget::section::divider;
 
-/// What a navigation item shows at its right edge.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Trailing {
-    /// Nothing.
-    None,
-    /// A quiet count, such as the number of games.
-    Count(String),
-    /// A filled mark for something new, such as unread messages.
-    Badge(u32),
-}
+use crate::style::light::{across, chosen, fill, hairline, paint};
+use crate::theme::color;
+use crate::theme::metrics::{Metrics, RADIUS, RADIUS_CARD, ROW_HEIGHT, SPACE_LG, SPACE_MD};
+use crate::widget::say;
 
-/// A sidebar item: icon, label and an optional count or badge.
-pub fn nav_item<'a, Message: Clone + 'a>(
-    icon: Icon,
-    label: impl Into<String>,
-    selected: bool,
-    trailing: Trailing,
-    on_press: Message,
-) -> Element<'a, Message> {
-    let tone = if selected { color::TEXT } else { color::TEXT_2 };
-    let icon_tone = if selected { color::ACCENT } else { color::MUTED };
-    let mut content = row![
-        icon.view(ICON, icon_tone),
-        text(label.into())
-            .size(TEXT_BASE)
-            .font(font::MEDIUM)
-            .color(tone)
-            .wrapping(text::Wrapping::None),
-        space::horizontal(),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-    match trailing {
-        Trailing::None | Trailing::Badge(0) => {}
-        Trailing::Count(count) => {
-            content = content.push(text(count).size(TEXT_SMALL).color(color::MUTED));
-        }
-        Trailing::Badge(n) => content = content.push(badge(n)),
-    }
-    button(content.height(Length::Fill))
-        .height(ITEM_HEIGHT)
-        .width(Length::Fill)
-        .padding([0.0, SPACE_SM])
-        .on_press(on_press)
-        .style(move |_theme, status| button_style::row(selected, RADIUS, status))
-        .into()
-}
+/// Space around the content of a row, left and right.
+pub const ROW_PADDING: f32 = SPACE_MD;
+/// Where the line between two rows starts: past a face or a cover.
+const LINE_FROM: f32 = 56.0;
+/// The room over which quick actions fade in from the cells under them.
+const FADE: f32 = 32.0;
+/// Space between quick actions and the right end of the row.
+const ACTIONS_RIGHT: f32 = 8.0;
 
-/// A small count of new things (unread messages).
-pub fn badge<'a, Message: 'a>(n: u32) -> Element<'a, Message> {
-    let label = if n > 99 { "99+".to_owned() } else { n.to_string() };
-    container(
-        text(label)
-            .size(TEXT_CAPTION)
-            .font(font::MEDIUM)
-            .color(color::ON_PRIMARY),
-    )
-    .padding([0.0, 6.0])
-    .style(|_theme| shapes::filled(color::PRIMARY, 8.0))
-    .into()
-}
-
-/// Builder for a list row. Convert it with `.into()` or [`Row::view`].
+/// A row of cells around `content`, see the [module](self).
+#[allow(clippy::struct_excessive_bools)]
 pub struct Row<'a, Message> {
     content: Element<'a, Message>,
+    actions: Option<Element<'a, Message>>,
+    /// The table keeps free room for the actions.
+    room: bool,
     selected: bool,
     on_press: Option<Message>,
     height: f32,
     divider: bool,
+    line_from: f32,
+    /// The row grows with its content; `height` is the least it has.
+    fits: bool,
 }
 
-/// A full-width row around `content`, 40px high, with a divider below.
-pub fn list_row<'a, Message>(content: impl Into<Element<'a, Message>>) -> Row<'a, Message> {
+/// A row around `content`, as wide as its list.
+pub fn list_row<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Row<'a, Message> {
     Row {
-        content: content.into(),
+        content: container(content)
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .padding(Padding::from([0.0, ROW_PADDING]))
+            .align_y(Alignment::Center)
+            .into(),
+        actions: None,
+        room: false,
         selected: false,
         on_press: None,
         height: ROW_HEIGHT,
         divider: true,
+        line_from: LINE_FROM,
+        fits: false,
+    }
+}
+
+/// A row of a card that is as high as its content needs, at least `least`:
+/// for texts that wrap, such as the explanation of a setting.
+pub fn fitted_row<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    padding: impl Into<Padding>,
+    least: f32,
+) -> Row<'a, Message> {
+    Row {
+        content: container(content).width(Length::Fill).padding(padding).into(),
+        height: least,
+        fits: true,
+        ..list_row(space())
     }
 }
 
 impl<'a, Message: Clone + 'a> Row<'a, Message> {
-    /// Draws the row as selected.
+    /// Draws the row as the chosen one.
     #[must_use]
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
@@ -121,56 +121,50 @@ impl<'a, Message: Clone + 'a> Row<'a, Message> {
         self
     }
 
-    /// Draws the divider below the row or not (the last row of a bordered
-    /// table has none: the border closes it).
+    /// Quick actions shown over the right end while the pointer is on the
+    /// row. They take no room of their own.
+    #[must_use]
+    pub fn actions(mut self, actions: impl Into<Element<'a, Message>>) -> Self {
+        self.actions = Some(actions.into());
+        self
+    }
+
+    /// The table has free room at its right end for the quick actions: they
+    /// need no backing, and stay visible on the chosen row.
+    #[must_use]
+    pub fn room_for_actions(mut self, room: bool) -> Self {
+        self.room = room;
+        self
+    }
+
+    /// Draws the line below the row or not.
     #[must_use]
     pub fn divider(mut self, divider: bool) -> Self {
         self.divider = divider;
         self
     }
 
-    /// Leaves out the divider below the row.
+    /// Where the line below the row starts, for a row whose first cell is
+    /// wider than a face.
     #[must_use]
-    pub fn no_divider(mut self) -> Self {
-        self.divider = false;
+    pub fn line_from(mut self, x: f32) -> Self {
+        self.line_from = x;
         self
     }
 
     /// Builds the widget.
     #[must_use]
     pub fn view(self) -> Element<'a, Message> {
-        let selected = self.selected;
-        let body = container(self.content)
-            .height(Length::Fill)
-            .width(Length::Fill)
-            .padding([0.0, SPACE_MD])
-            .align_y(Alignment::Center);
-        let item: Element<'a, Message> = match self.on_press {
-            Some(message) => button(body)
-                .height(self.height)
-                .width(Length::Fill)
-                .padding(0)
-                .on_press(message)
-                .style(move |_theme, status| button_style::row(selected, RADIUS, status))
-                .into(),
-            None => container(body)
-                .height(self.height)
-                .width(Length::Fill)
-                .style(move |_theme| {
-                    if selected {
-                        shapes::filled(color::SELECT, RADIUS)
-                    } else {
-                        iced::widget::container::Style::default()
-                    }
-                })
-                .into(),
-        };
-        if self.divider {
-            // Inset, so a highlighted row's rounded corners stay clear of it.
-            column![item, container(divider()).padding([0.0, SPACE_MD])].into()
-        } else {
-            item
-        }
+        Element::new(self)
+    }
+}
+
+impl<Message> std::fmt::Debug for Row<'_, Message> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Row")
+            .field("selected", &self.selected)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
     }
 }
 
@@ -180,133 +174,365 @@ impl<'a, Message: Clone + 'a> From<Row<'a, Message>> for Element<'a, Message> {
     }
 }
 
-/// A group header: a band with a label and a muted count. With `on_toggle`
-/// it shows a chevron and opens or closes the group.
-pub fn group_header<'a, Message: Clone + 'a>(
-    label: impl Into<String>,
-    count: Option<usize>,
-    open: bool,
-    on_toggle: Option<Message>,
+/// Stacks `list`, leaving out the lines that would touch the chosen row or
+/// close the list.
+pub fn rows<'a, Message: Clone + 'a>(list: Vec<Row<'a, Message>>) -> Element<'a, Message> {
+    let mut before_chosen: Vec<bool> = list.iter().skip(1).map(|row| row.selected).collect();
+    before_chosen.push(true);
+    let items = list.into_iter().zip(before_chosen).map(|(row, last)| {
+        let line = row.divider && !row.selected && !last;
+        row.divider(line).view()
+    });
+    column(items).into()
+}
+
+/// The names of the columns of a table, 30px high. Each cell comes with its
+/// width; `spacing` is the one the rows use.
+pub fn columns<'a, Message: 'a>(
+    m: &Metrics,
+    spacing: f32,
+    names: Vec<(String, Length, Alignment)>,
 ) -> Element<'a, Message> {
-    let mut content = row![].spacing(SPACE_SM).align_y(Alignment::Center);
-    if on_toggle.is_some() {
-        let chevron = if open {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
-        let mark: Element<'a, Message> = chevron.view(12.0, color::MUTED).into();
-        content = content.push(mark);
-    }
-    content = content.push(
-        text(label.into())
-            .size(TEXT_SMALL)
-            .font(font::MEDIUM)
-            .color(color::TEXT_2),
-    );
-    if let Some(count) = count {
-        content = content.push(text(count.to_string()).size(TEXT_SMALL).color(color::MUTED));
-    }
-    let band = container(content)
-        .height(GROUP_HEIGHT)
+    let cells = names.into_iter().map(|(name, width, align)| {
+        container(
+            say::small(m, name)
+                .color(color::MUTED)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .width(width)
+        .align_x(align)
+        .clip(true)
+        .into()
+    });
+    container(Cells::with_children(cells).spacing(spacing))
+        .padding(Padding::from([0.0, ROW_PADDING]))
+        .height(30)
         .width(Length::Fill)
-        .padding([0.0, SPACE_LG])
         .align_y(Alignment::Center)
-        .style(shapes::band);
-    let header: Element<'a, Message> = match on_toggle {
-        Some(message) => button(band)
-            .padding(0)
-            .width(Length::Fill)
-            .on_press(message)
-            .style(button_style::bare)
-            .into(),
-        None => band.into(),
-    };
-    column![header, divider()].into()
-}
-
-/// One step of a breadcrumb: a label, pressable to go back to it.
-#[derive(Debug, Clone)]
-pub struct Crumb<Message> {
-    /// The label.
-    pub label: String,
-    /// Where pressing it goes; `None` for the current page.
-    pub on_press: Option<Message>,
-}
-
-/// The bar at the top of the main panel: the breadcrumb on the left and the
-/// page's actions on the right.
-pub fn top_bar<'a, Message: Clone + 'a>(
-    crumbs: Vec<Crumb<Message>>,
-    actions: Vec<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    let last = crumbs.len().saturating_sub(1);
-    let mut trail = row![].spacing(6).align_y(Alignment::Center);
-    for (index, crumb) in crumbs.into_iter().enumerate() {
-        if index > 0 {
-            let mark: Element<'a, Message> = Icon::ChevronRight.view(12.0, color::MUTED).into();
-            trail = trail.push(mark);
-        }
-        let current = index == last;
-        let label = text(crumb.label)
-            .size(TEXT_BASE)
-            .font(if current { font::MEDIUM } else { font::REGULAR })
-            .color(if current { color::TEXT } else { color::TEXT_2 })
-            .wrapping(text::Wrapping::None);
-        let step: Element<'a, Message> = match crumb.on_press {
-            Some(message) if !current => button(label)
-                .padding([2.0, 4.0])
-                .on_press(message)
-                .style(|_theme, status| button_style::row(false, 4.0, status))
-                .into(),
-            _ => container(label).padding([2.0, 4.0]).into(),
-        };
-        trail = trail.push(step);
-    }
-    let bar = row![trail, space::horizontal()]
-        .extend(actions)
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .height(Length::Fill);
-    column![
-        container(bar)
-            .height(TOP_BAR_HEIGHT)
-            .width(Length::Fill)
-            .padding(Padding::from([0.0, 12.0])),
-        divider(),
-    ]
-    .into()
-}
-
-/// A quiet line of text at the right of a bar or header ("12 games").
-pub fn meta<'a, Message: 'a>(label: impl Into<String>) -> Element<'a, Message> {
-    text(label.into())
-        .size(TEXT_SMALL)
-        .color(color::MUTED)
-        .wrapping(text::Wrapping::None)
         .into()
 }
 
-/// An icon followed by a label, in the secondary color: a property inside
-/// a row ("Direct", "Super Bomberman 3").
-pub fn icon_label<'a, Message: 'a>(icon: Icon, label: impl Into<String>) -> Element<'a, Message> {
-    row![
-        icon.view(ICON_SMALL, color::MUTED),
-        text(label.into())
-            .size(TEXT_BASE)
-            .color(color::TEXT_2)
-            .wrapping(text::Wrapping::None),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .into()
+/// An empty cell as wide as `width`.
+pub fn blank<'a, Message: 'a>(width: impl Into<Length>) -> Element<'a, Message> {
+    space().width(width).into()
 }
 
-impl<Message> std::fmt::Debug for Row<'_, Message> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Row")
-            .field("selected", &self.selected)
-            .field("height", &self.height)
-            .finish_non_exhaustive()
+/// How the pointer stands on a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Pointer {
+    #[default]
+    Away,
+    Over,
+    Pressing,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    pressed: bool,
+    /// What was drawn last, to redraw when it changes.
+    drawn: Pointer,
+}
+
+impl<Message> Row<'_, Message> {
+    fn pointer(&self, state: &State, layout: Layout<'_>, cursor: mouse::Cursor) -> Pointer {
+        if !cursor.is_over(layout.bounds()) {
+            Pointer::Away
+        } else if state.pressed && self.on_press.is_some() {
+            Pointer::Pressing
+        } else {
+            Pointer::Over
+        }
+    }
+
+    fn shows_actions(&self, pointer: Pointer) -> bool {
+        self.actions.is_some() && (pointer != Pointer::Away || (self.room && self.selected))
+    }
+}
+
+impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for Row<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        let mut children = vec![Tree::new(&self.content)];
+        children.extend(self.actions.as_ref().map(Tree::new));
+        children
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let mut children = vec![self.content.as_widget()];
+        children.extend(self.actions.as_ref().map(Element::as_widget));
+        tree.diff_children(&children);
+    }
+
+    fn size(&self) -> Size<Length> {
+        let height = if self.fits {
+            Length::Shrink
+        } else {
+            Length::Fixed(self.height)
+        };
+        Size::new(Length::Fill, height)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        if self.fits {
+            let width = limits.max().width;
+            let room = layout::Limits::with_compression(
+                Size::ZERO,
+                Size::new(width, f32::INFINITY),
+                Size::new(false, true),
+            );
+            let content = self
+                .content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &room);
+            let own = content.size().height;
+            let height = own.max(self.height);
+            return layout::Node::with_children(
+                Size::new(width, height),
+                vec![content.move_to(Point::new(0.0, (height - own) / 2.0))],
+            );
+        }
+        let size =
+            limits
+                .width(Length::Fill)
+                .height(self.height)
+                .resolve(Length::Fill, self.height, Size::ZERO);
+        let inside = layout::Limits::new(Size::ZERO, size);
+        let mut nodes = vec![
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &inside),
+        ];
+        if let Some(actions) = &mut self.actions {
+            let node = actions
+                .as_widget_mut()
+                .layout(&mut tree.children[1], renderer, &inside);
+            let own = node.size();
+            nodes.push(node.move_to(Point::new(
+                size.width - own.width - ACTIONS_RIGHT,
+                (size.height - own.height) / 2.0,
+            )));
+        }
+        layout::Node::with_children(size, nodes)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        for ((child, state), layout) in std::iter::once(&mut self.content)
+            .chain(self.actions.as_mut())
+            .zip(&mut tree.children)
+            .zip(layout.children())
+        {
+            child.as_widget_mut().operate(state, layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let (cells, quick) = tree.children.split_at_mut(1);
+        let mut parts = layout.children();
+        let (cells_at, quick_at) = (parts.next(), parts.next());
+        // The quick actions lie on top: they take the pointer first.
+        for (child, state, at) in [
+            (self.actions.as_mut(), quick.first_mut(), quick_at),
+            (Some(&mut self.content), cells.first_mut(), cells_at),
+        ] {
+            if let (Some(child), Some(state), Some(at)) = (child, state, at) {
+                child
+                    .as_widget_mut()
+                    .update(state, event, at, cursor, renderer, clipboard, shell, viewport);
+                if shell.is_event_captured() {
+                    return;
+                }
+            }
+        }
+        let over = cursor.is_over(layout.bounds());
+        let state = tree.state.downcast_mut::<State>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+                if over && self.on_press.is_some() =>
+            {
+                state.pressed = true;
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. })
+                if std::mem::take(&mut state.pressed) =>
+            {
+                if over && let Some(message) = &self.on_press {
+                    shell.publish(message.clone());
+                }
+                shell.capture_event();
+            }
+            Event::Touch(touch::Event::FingerLost { .. }) => state.pressed = false,
+            _ => {}
+        }
+        let pointer = self.pointer(tree.state.downcast_ref(), layout, cursor);
+        let state = tree.state.downcast_mut::<State>();
+        if let Event::Window(window::Event::RedrawRequested(_)) = event {
+            state.drawn = pointer;
+        } else if state.drawn != pointer {
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let inner = std::iter::once(&self.content)
+            .chain(self.actions.as_ref())
+            .zip(&tree.children)
+            .zip(layout.children())
+            .map(|((child, state), layout)| {
+                child
+                    .as_widget()
+                    .mouse_interaction(state, layout, cursor, viewport, renderer)
+            })
+            .max()
+            .unwrap_or_default();
+        if inner == mouse::Interaction::default()
+            && self.on_press.is_some()
+            && cursor.is_over(layout.bounds())
+        {
+            mouse::Interaction::Pointer
+        } else {
+            inner
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let pointer = self.pointer(tree.state.downcast_ref(), layout, cursor);
+        let lit = self.on_press.is_some() && pointer != Pointer::Away;
+        let radius = if self.fits { RADIUS_CARD } else { RADIUS };
+        if self.selected {
+            paint(renderer, bounds, &chosen(radius));
+        } else if lit {
+            let tint = if pointer == Pointer::Pressing { 0.05 } else { 0.03 };
+            fill(renderer, bounds, radius, color::white(tint));
+        } else if self.divider && self.fits {
+            let line = Rectangle {
+                x: bounds.x + SPACE_LG,
+                y: bounds.y + bounds.height - 1.0,
+                width: bounds.width - SPACE_LG * 2.0,
+                height: 1.0,
+            };
+            fill(renderer, line, 0.0, color::LINE);
+        } else if self.divider {
+            let line = Rectangle {
+                x: bounds.x + self.line_from,
+                y: bounds.y + bounds.height - 1.0,
+                width: bounds.width - self.line_from - ROW_PADDING,
+                height: 1.0,
+            };
+            fill(renderer, line, 0.0, hairline(color::LINE, 24.0, line.width));
+        }
+
+        let mut parts = layout.children();
+        if let Some(cells) = parts.next() {
+            self.content
+                .as_widget()
+                .draw(&tree.children[0], renderer, theme, style, cells, cursor, viewport);
+        }
+        if let (Some(actions), Some(at), true) = (&self.actions, parts.next(), self.shows_actions(pointer))
+            && let Some(clip) = bounds.intersection(viewport)
+        {
+            // A layer of its own, over the text of the cells.
+            renderer.with_layer(clip, |renderer| {
+                if !self.room {
+                    let backing = if self.selected {
+                        color::CHOSEN_BACKING
+                    } else {
+                        color::ROW_BACKING
+                    };
+                    let from = at.bounds().x - FADE;
+                    let strip = Rectangle {
+                        x: from,
+                        y: bounds.y + 1.0,
+                        width: FADE,
+                        height: bounds.height - 2.0,
+                    };
+                    fill(
+                        renderer,
+                        strip,
+                        0.0,
+                        across(color::with_alpha(backing, 0.0), backing),
+                    );
+                    let rest = Rectangle {
+                        x: from + FADE,
+                        width: bounds.x + bounds.width - from - FADE - 1.0,
+                        ..strip
+                    };
+                    fill(renderer, rest, RADIUS - 1.0, backing);
+                }
+                actions
+                    .as_widget()
+                    .draw(&tree.children[1], renderer, theme, style, at, cursor, viewport);
+            });
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        let open: Vec<_> = std::iter::once(&mut self.content)
+            .chain(self.actions.as_mut())
+            .zip(&mut tree.children)
+            .zip(layout.children())
+            .filter_map(|((child, state), layout)| {
+                child
+                    .as_widget_mut()
+                    .overlay(state, layout, renderer, viewport, translation)
+            })
+            .collect();
+        (!open.is_empty()).then(|| overlay::Group::with_children(open).overlay())
     }
 }

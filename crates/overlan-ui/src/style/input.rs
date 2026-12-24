@@ -6,6 +6,9 @@ use iced::{Background, Border, Theme};
 use crate::theme::color;
 use crate::theme::metrics::{BORDER_WIDTH, RADIUS};
 
+/// The ring of a field at rest.
+const IDLE: iced::Color = color::white(0.09);
+
 fn border(border_color: iced::Color) -> Border {
     Border {
         color: border_color,
@@ -14,15 +17,15 @@ fn border(border_color: iced::Color) -> Border {
     }
 }
 
-/// Style of a single-line [`text_input()`]: raised background, 1px strong
-/// border, accent border while focused.
+/// Style of a single-line [`text_input()`]: a hollow with a faint
+/// ring, blue while focused.
 #[must_use]
 pub fn input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     let (background, border_color, value) = match status {
-        text_input::Status::Active => (color::RAISED, color::BORDER_STRONG, color::TEXT),
-        text_input::Status::Hovered => (color::RAISED, color::BORDER_STRONGER, color::TEXT),
-        text_input::Status::Focused { .. } => (color::RAISED, color::PRIMARY, color::TEXT),
-        text_input::Status::Disabled => (color::SURFACE, color::BORDER, color::MUTED),
+        text_input::Status::Active => (color::black(0.3), IDLE, color::TEXT),
+        text_input::Status::Hovered => (color::black(0.3), color::white(0.16), color::TEXT),
+        text_input::Status::Focused { .. } => (color::black(0.3), color::ACCENT, color::TEXT),
+        text_input::Status::Disabled => (color::black(0.15), IDLE, color::MUTED),
     };
 
     text_input::Style {
@@ -31,7 +34,16 @@ pub fn input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
         icon: color::TEXT_2,
         placeholder: color::MUTED,
         value,
-        selection: color::with_alpha(color::ACCENT, 0.35),
+        selection: color::with_alpha(color::ACCENT_TEXT, 0.35),
+    }
+}
+
+/// Style of a single-line field whose value is not valid: a red ring.
+#[must_use]
+pub fn invalid(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        border: border(color::DANGER),
+        ..input(theme, status)
     }
 }
 
@@ -65,7 +77,7 @@ pub fn plain(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
         icon: color::TEXT_2,
         placeholder: color::MUTED,
         value: color::TEXT,
-        selection: color::with_alpha(color::ACCENT, 0.35),
+        selection: color::with_alpha(color::ACCENT_TEXT, 0.35),
     }
 }
 
@@ -79,13 +91,13 @@ mod tests {
             &crate::theme::overlan(),
             text_input::Status::Focused { is_hovered: false },
         );
-        assert_eq!(style.border.color, color::PRIMARY);
+        assert_eq!(style.border.color, color::ACCENT);
         assert!((style.border.width - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn idle_uses_strong_border() {
+    fn idle_uses_the_faint_ring() {
         let style = input(&crate::theme::overlan(), text_input::Status::Active);
-        assert_eq!(style.border.color, color::BORDER_STRONG);
+        assert_eq!(style.border.color, IDLE);
     }
 }

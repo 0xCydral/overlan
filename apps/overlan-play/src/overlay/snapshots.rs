@@ -161,6 +161,7 @@ fn scenes() -> Vec<Scene> {
     let mut watch_menu = menu(facts(Status::Watching { ping_ms: Some(60) }), 3);
     watch_menu.items = items(Offers {
         screen: Screen::Watching,
+        enhance: true,
         filters: true,
         ..Offers::default()
     });
@@ -204,6 +205,7 @@ fn scenes() -> Vec<Scene> {
     });
     let mut longest_menu = share_menu.clone();
     longest_menu.items = items(Offers {
+        enhance: false,
         screen: Screen::Sharing,
         seats: true,
         filters: true,
@@ -693,6 +695,7 @@ fn every_menu_item_has_a_label() {
         Item::Mute,
         Item::Quality,
         Item::WatchQuality,
+        Item::Enhance,
         Item::Filter,
         Item::ShowPlayers,
         Item::ShowFps,

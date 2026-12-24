@@ -6,7 +6,9 @@
 //! work (folder dialog, scanning, downloads, covers, starting Overlan Play)
 //! and reports back through [`Event`]s.
 
+mod adding;
 pub(crate) mod choose;
+mod consoles;
 mod game;
 mod library;
 pub(crate) mod problem;
@@ -15,23 +17,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use iced::widget::{column, container, progress_bar, row, space, text};
-use iced::{Alignment, Element, Length, Rectangle};
+use iced::widget::row;
+use iced::{Alignment, Element, Rectangle};
 use overlan_ipc::{Member, Snapshot};
 use overlan_ui::icon::Icon;
-use overlan_ui::style::container as shapes;
 use overlan_ui::theme::color;
-use overlan_ui::theme::font;
-use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, SPACE_SM, TEXT_BASE, TEXT_LARGE, TEXT_SMALL};
-use overlan_ui::widget::button::{Variant, button};
-use overlan_ui::widget::kit::{Tone, bordered, page_header, pill};
-use overlan_ui::widget::property::{setting, settings_group};
-use overlan_ui::widget::toggle::toggle;
+use overlan_ui::theme::metrics::{ICON, ICON_SMALL, INSET, SPACE_SM};
+use overlan_ui::widget::kit::Tone;
+use overlan_ui::widget::say;
+use overlan_ui::widget::stacked::stacked;
 use overlan_ui::widget::tooltip::{Position, explain_with};
+use overlan_ui::widget::truncate::truncate;
+
+pub(crate) use adding::drop_overlay;
 
 use super::Ctx;
-use super::shell::centered_page;
+use super::shell::{panel, split, wrapped};
 use crate::action::{Action, MenuTarget};
+use crate::app::Message;
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::components::InstallError;
@@ -137,6 +140,8 @@ pub(crate) enum Msg {
     /// Back to the library from a game's page.
     Back,
     Menu(Rectangle, usize),
+    /// Show a console of the first-run picker in the inspector.
+    Look(Console),
     Pick(Console, bool),
     ConfirmPicker,
     SkipPicker,
@@ -169,8 +174,6 @@ pub(crate) struct Setup<'a> {
     pub(crate) unpacking: bool,
     /// A game is being made ready to start (the Switch's).
     pub(crate) preparing: bool,
-    /// Files are being dragged over the window.
-    pub(crate) hovering: bool,
     /// This device is connected: friends can join a room it opens.
     pub(crate) online: bool,
 }
@@ -203,6 +206,8 @@ pub(crate) struct State {
     view: View,
     /// The picker's selection; `None` until it is first shown.
     picks: Option<BTreeSet<Console>>,
+    /// The console of the picker shown in the inspector.
+    looked: Option<Console>,
     joining: Option<IpAddr>,
 }
 
@@ -239,6 +244,10 @@ impl State {
                 return None;
             }
             Msg::Menu(at, index) => return Some(Action::OpenMenu(at, MenuTarget::Game(index))),
+            Msg::Look(console) => {
+                self.looked = Some(console);
+                return None;
+            }
             Msg::Pick(console, on) => {
                 let current = self.picks();
                 let picks = self.picks.get_or_insert(current);
@@ -250,7 +259,9 @@ impl State {
                 return None;
             }
             Msg::ConfirmPicker => {
-                let picks = self.picks.take().unwrap_or_default();
+                // What the switches show, touched or not.
+                let picks = self.picks();
+                self.picks = None;
                 let mut actions: Vec<Request> = picks
                     .into_iter()
                     .filter(|c| !self.installed.contains(c))
@@ -346,6 +357,17 @@ impl State {
         self.open
     }
 
+    /// The game of the library called `title`.
+    pub(crate) fn game_titled(&self, title: &str) -> Option<&Game> {
+        self.games.iter().find(|game| game.title == title)
+    }
+
+    /// The cover of the game called `title`, when the library has both.
+    pub(crate) fn art_of(&self, title: &str) -> Option<&Path> {
+        let game = self.game_titled(title)?;
+        self.covers.get(&game.path).map(|cover| cover.art.as_path())
+    }
+
     /// The console needs the user's BIOS and does not have it yet.
     pub(crate) fn needs_bios(&self, console: Console) -> bool {
         console.bios_dir().is_some() && !self.bios.contains_key(&console)
@@ -362,7 +384,32 @@ impl State {
     /// Something is downloading or a game room is being looked into (the
     /// buttons show a spinner).
     pub(crate) fn busy(&self) -> bool {
-        !self.installing.is_empty() || self.joining.is_some() || self.scanning
+        // Looking at dropped files has no known end: its bar moves too.
+        let checking = self.importing.as_ref().is_some_and(|at| at.games == 0);
+        !self.installing.is_empty()
+            || self.setting_up_switch
+            || self.joining.is_some()
+            || self.scanning
+            || checking
+    }
+
+    /// The game the inspector shows: the open one, or else the first of `shown`
+    /// (what [`Self::shown`] gave: a page that draws many games asks for it
+    /// once, not once per game).
+    fn chosen_in(&self, shown: &[usize]) -> Option<usize> {
+        self.open
+            .or_else(|| shown.first().copied())
+            .or_else(|| (!self.games.is_empty()).then_some(0))
+    }
+
+    /// The console of the picker the inspector shows: the one pressed, or
+    /// else the first with games.
+    fn looked_at(&self) -> Option<Console> {
+        self.looked.or_else(|| {
+            Console::ALL
+                .into_iter()
+                .find(|console| self.games.iter().any(|g| g.console == *console))
+        })
     }
 
     /// The picker's selection: what the user chose, or the consoles that
@@ -383,11 +430,12 @@ impl State {
                     && (query.is_empty() || game.title.to_lowercase().contains(&query))
             })
             .collect();
+        // Lowercasing allocates: once per game, not once per comparison.
         let games = &self.games;
         match self.sort {
-            Sort::Name => shown.sort_by_key(|&i| games[i].title.to_lowercase()),
-            Sort::Console => shown.sort_by_key(|&i| (games[i].console, games[i].title.to_lowercase())),
-            Sort::Players => shown.sort_by_key(|&i| {
+            Sort::Name => shown.sort_by_cached_key(|&i| games[i].title.to_lowercase()),
+            Sort::Console => shown.sort_by_cached_key(|&i| (games[i].console, games[i].title.to_lowercase())),
+            Sort::Players => shown.sort_by_cached_key(|&i| {
                 (
                     std::cmp::Reverse(games[i].max_players()),
                     games[i].title.to_lowercase(),
@@ -398,198 +446,75 @@ impl State {
     }
 }
 
-/// The page.
+/// The least room the chat keeps under the inspector.
+const CHAT_MIN: f32 = 214.0;
+
+/// The section: the list of games and, beside it, the chosen one, with the
+/// `chat` under it when there is room. In a narrow window a game is a page
+/// of its own.
 pub(crate) fn view<'a>(
     state: &'a State,
     ctx: &Ctx<'_>,
     snapshot: &'a Snapshot,
     setup: Setup<'a>,
     data: Option<&Path>,
-) -> Element<'a, Msg> {
-    let lang = ctx.lang;
-    if let Some(index) = state.open
-        && let Some(game) = state.games.get(index)
-    {
-        return game::view(state, ctx, index, game, setup, data);
-    }
-    match setup.folder {
-        None => {
-            let mut blocks = vec![page_header(
-                lang.t(Key::NavLibrary),
-                lang.t(Key::PlayIntroTitle),
-                Vec::new(),
-            )];
-            blocks.extend(import_card(state, ctx));
-            blocks.push(drop_zone(lang, setup));
-            centered_page(blocks)
-        }
-        Some(_) if !setup.picked && !state.games.is_empty() && state.importing.is_none() => {
-            picker(state, lang)
-        }
-        Some(_) => library::view(state, ctx, snapshot, setup),
-    }
-}
-
-/// The empty library: a large place to drop games, the buttons that do the
-/// same without dragging, and the consoles Overlan plays.
-pub(crate) fn drop_zone<'a>(lang: Lang, setup: Setup<'_>) -> Element<'a, Msg> {
-    let hovering = setup.hovering;
-    let mut consoles = row![].spacing(6);
-    for console in Console::ALL {
-        consoles = consoles.push(pill(Tone::Neutral, console.name(), false));
-    }
-    let buttons = row![
-        button(lang.t(Key::ChooseFiles))
-            .variant(Variant::Primary)
-            .icon(Icon::Plus)
-            .on_press(Msg::PickGames),
-        button(lang.t(if setup.folder.is_some() {
-            Key::PlayChangeFolder
-        } else {
-            Key::PlayChooseFolder
-        }))
-        .icon(Icon::Folder)
-        .on_press(Msg::PickFolder),
-    ]
-    .spacing(8);
-    let content = column![
-        container(Icon::Download.view(26.0, if hovering { color::ACCENT } else { color::TEXT_2 }))
-            .width(56)
-            .height(56)
-            .center(56)
-            .style(|_theme| shapes::filled(color::RAISED, 28.0)),
-        text(lang.t(Key::EmptyDropTitle))
-            .size(TEXT_LARGE + 4.0)
-            .font(font::SEMIBOLD)
-            .color(color::TEXT),
-        text(lang.t(Key::EmptyDropText))
-            .size(TEXT_BASE)
-            .color(color::TEXT_2)
-            .align_x(Alignment::Center)
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .width(Length::Fill),
-        container(buttons).padding([SPACE_SM, 0.0]),
-        text(lang.t(Key::EmptyFolderHint))
-            .size(TEXT_SMALL)
-            .color(color::MUTED)
-            .align_x(Alignment::Center)
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .width(Length::Fill),
-    ]
-    .spacing(SPACE_MD)
-    .max_width(460)
-    .align_x(Alignment::Center);
-    let zone = container(content)
-        .padding([56.0, 24.0])
-        .width(Length::Fill)
-        .center_x(Length::Fill)
-        .style(move |_theme| iced::widget::container::Style {
-            background: Some(
-                if hovering {
-                    color::with_alpha(color::ACCENT, 0.06)
-                } else {
-                    color::SURFACE
-                }
-                .into(),
-            ),
-            border: iced::Border {
-                color: if hovering {
-                    color::ACCENT
-                } else {
-                    color::BORDER_STRONG
-                },
-                width: if hovering { 2.0 } else { 1.0 },
-                radius: 12.0.into(),
-            },
-            ..iced::widget::container::Style::default()
-        });
-    column![
-        zone,
-        column![
-            text(lang.t(Key::EmptyConsoles))
-                .size(TEXT_SMALL)
-                .font(font::SEMIBOLD)
-                .color(color::TEXT_2),
-            consoles.wrap().vertical_spacing(6),
-        ]
-        .spacing(8),
-    ]
-    .spacing(SPACE_LG)
-    .into()
-}
-
-/// How far copying dropped games is, with a button to stop it.
-pub(crate) fn import_card<'a>(state: &State, ctx: &Ctx<'_>) -> Option<Element<'a, Msg>> {
-    let lang = ctx.lang;
-    let progress = state.importing.as_ref()?;
-    let copying = progress.games > 0;
-    let title = if copying {
-        lang.tf(Key::ImportCopying, &[("game", &progress.current)])
+    chat: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let picking = setup.folder.is_some()
+        && !setup.picked
+        && !state.games.is_empty()
+        && state.importing.is_none()
+        && state.open.is_none();
+    let empty = setup.folder.is_none() || (state.games.is_empty() && !state.scanning);
+    // Worked out once: every card of a long library asks which is chosen.
+    let shown = if picking || empty {
+        Vec::new()
     } else {
-        lang.t(Key::ImportChecking).to_owned()
+        state.shown()
     };
-    let mut facts = row![].spacing(SPACE_MD).align_y(Alignment::Center);
-    if copying {
-        facts = facts.push(
-            text(lang.tf(
-                Key::ImportCount,
-                &[
-                    ("i", &progress.game.to_string()),
-                    ("n", &progress.games.to_string()),
-                ],
-            ))
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2),
-        );
-        facts = facts.push(
-            text(lang.tf(
-                Key::ImportBytes,
-                &[
-                    ("done", &crate::format::bytes(lang, progress.copied)),
-                    ("total", &crate::format::bytes(lang, progress.total)),
-                ],
-            ))
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2),
-        );
-    }
-    let bar = progress_bar(0.0..=1.0, if copying { progress.fraction() } else { 0.0 })
-        .girth(6)
-        .style(|_theme| iced::widget::progress_bar::Style {
-            background: color::RAISED.into(),
-            bar: color::PRIMARY.into(),
-            border: iced::Border {
-                radius: 3.0.into(),
-                ..iced::Border::default()
-            },
-        });
-    let card = container(
-        row![
-            container(Icon::Download.view(18.0, color::ACCENT))
-                .width(36)
-                .height(36)
-                .center(36)
-                .style(|_theme| shapes::filled(color::RAISED, 8.0)),
-            column![
-                text(title)
-                    .size(TEXT_BASE)
-                    .font(font::SEMIBOLD)
-                    .color(color::TEXT)
-                    .wrapping(text::Wrapping::None),
-                bar,
-                facts,
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-            button(lang.t(Key::Cancel)).on_press(Msg::CancelImport),
-        ]
-        .spacing(SPACE_MD)
-        .align_y(Alignment::Center),
+    let chosen_index = state.chosen_in(&shown);
+    let list = if picking {
+        consoles::picker(state, ctx)
+    } else if empty {
+        adding::view(state, ctx, setup)
+    } else {
+        // Narrow, the list is alone: nothing in it is the chosen game.
+        library::view(
+            state,
+            ctx,
+            snapshot,
+            setup,
+            &shown,
+            chosen_index.filter(|_| !ctx.frame.narrow),
+        )
+    };
+    let chosen = chosen_index.and_then(|index| Some((index, state.games.get(index)?)));
+    let subject = if picking {
+        state
+            .looked_at()
+            .map(|console| consoles::about(state, ctx, console))
+    } else if empty {
+        Some(consoles::playable(ctx))
+    } else if let Some((index, game)) = chosen {
+        // The first run goes on where the game was opened from.
+        let back = ctx.frame.narrow || !setup.picked;
+        Some(game::view(state, ctx, index, game, setup, data, back))
+    } else {
+        Some(consoles::waiting(ctx))
+    };
+    let right = subject.map(|subject| {
+        let subject = subject.map(Message::Play);
+        match chat {
+            Some(chat) => stacked(subject, panel(chat), INSET, CHAT_MIN),
+            None => subject,
+        }
+    });
+    split(
+        &ctx.frame,
+        list.map(Message::Play),
+        right,
+        state.open.is_some() && !empty,
     )
-    .padding([14.0, 18.0])
-    .width(Length::Fill)
-    .clip(true);
-    Some(bordered(card).into())
 }
 
 /// Whether a game can start, and if not, what is missing.
@@ -615,12 +540,12 @@ pub(crate) fn readiness(state: &State, console: Console) -> (Tone, Key) {
 pub(crate) const fn mode_look(console: Console) -> (Icon, Key, Key) {
     match console.together() {
         Together::Rollback if matches!(console, Console::Gba) => {
-            (Icon::Link, Key::ModeLink, Key::ModeLinkHelp)
+            (Icon::Cable, Key::ModeLink, Key::ModeLinkHelp)
         }
         Together::Rollback if matches!(console, Console::Ds) => {
-            (Icon::Signal, Key::ModeDsWireless, Key::ModeDsWirelessHelp)
+            (Icon::Wifi, Key::ModeDsWireless, Key::ModeDsWirelessHelp)
         }
-        Together::Rollback => (Icon::Network, Key::ModeRollback, Key::ModeRollbackHelp),
+        Together::Rollback => (Icon::Users, Key::ModeRollback, Key::ModeRollbackHelp),
         Together::Share => (Icon::Monitor, Key::ModeShare, Key::ModeShareHelp),
         Together::Lan => (Icon::Network, Key::ModeLan, Key::ModeLanHelp),
         Together::Adhoc => (Icon::Signal, Key::ModeAdhoc, Key::ModeAdhocHelp),
@@ -628,20 +553,20 @@ pub(crate) const fn mode_look(console: Console) -> (Icon, Key, Key) {
     }
 }
 
-/// The way a console plays with friends, with its explanation on hover.
-pub(crate) fn mode_mark<'a>(lang: Lang, console: Console, with_label: bool) -> Element<'a, Msg> {
+/// The way a console plays with friends, with its explanation on hover. On
+/// one line, cut where its room ends.
+fn mode_mark<'a>(ctx: &Ctx<'_>, console: Console, with_label: bool) -> Element<'a, Msg> {
+    let lang = ctx.lang;
     let (icon, name, help) = mode_look(console);
-    let mut content = row![icon.view(15.0, color::ACCENT)]
-        .spacing(8)
+    let label = with_label.then(|| {
+        truncate(lang.t(name))
+            .size(ctx.frame.m.body)
+            .color(color::TEXT_SOFT)
+    });
+    let content = row![icon.view(ICON, color::MUTED)]
+        .push(label)
+        .spacing(SPACE_SM)
         .align_y(Alignment::Center);
-    if with_label {
-        content = content.push(
-            text(lang.t(name))
-                .size(TEXT_BASE)
-                .color(color::TEXT_2)
-                .wrapping(text::Wrapping::None),
-        );
-    }
     explain_with(content, Some(icon), lang.t(name), lang.t(help), Position::Top)
 }
 
@@ -654,61 +579,8 @@ pub(crate) fn has_room(member: &Member) -> bool {
             .is_some_and(|h| h.port == Some(overlan_lobby::ROOM_PORT))
 }
 
-/// The first-run choice of consoles to install.
-fn picker(state: &State, lang: Lang) -> Element<'_, Msg> {
-    let picks = state.picks();
-    let mut rows = Vec::new();
-    let mut total = 0;
-    for console in Console::ALL {
-        let games = state.games.iter().filter(|g| g.console == console).count();
-        let size = console.core().file().size;
-        let on = picks.contains(&console);
-        if on && !state.installed.contains(&console) {
-            total += size;
-        }
-        let detail = match games {
-            0 => megabytes(size),
-            1 => format!("{} \u{b7} {}", lang.t(Key::PlayPickerOneGame), megabytes(size)),
-            n => format!(
-                "{} \u{b7} {}",
-                lang.tf(Key::PlayPickerGames, &[("n", &n.to_string())]),
-                megabytes(size)
-            ),
-        };
-        let control: Element<'_, Msg> = if state.installed.contains(&console) {
-            text(lang.t(Key::ConsoleInstalled))
-                .size(TEXT_SMALL)
-                .color(color::MUTED)
-                .into()
-        } else {
-            toggle(on, move |on| Msg::Pick(console, on))
-        };
-        rows.push(setting(console.name(), detail, control));
-    }
-    let actions = row![
-        button(lang.t(Key::PlayPickerSkip))
-            .variant(Variant::Ghost)
-            .on_press(Msg::SkipPicker),
-        space::horizontal(),
-        button(lang.tf(Key::PlayPickerDownload, &[("size", &megabytes(total))]))
-            .variant(Variant::Primary)
-            .icon(Icon::Download)
-            .on_press(Msg::ConfirmPicker),
-    ]
-    .align_y(Alignment::Center);
-    centered_page(vec![
-        page_header(
-            lang.t(Key::PlayPickerTitle),
-            lang.t(Key::PlayPickerText),
-            Vec::new(),
-        ),
-        settings_group(rows),
-        actions.into(),
-    ])
-}
-
 /// A short line explaining why the play buttons are off.
-fn busy_note<'a>(lang: Lang, setup: Setup<'_>) -> Option<Element<'a, Msg>> {
+fn busy_note<'a>(ctx: &Ctx<'_>, setup: Setup<'_>) -> Option<Element<'a, Msg>> {
     let key = if setup.running.is_some() {
         Key::PlayBusy
     } else if setup.unpacking {
@@ -718,16 +590,16 @@ fn busy_note<'a>(lang: Lang, setup: Setup<'_>) -> Option<Element<'a, Msg>> {
     } else {
         return None;
     };
-    Some(note_line(lang.t(key)))
+    Some(note_line(ctx, ctx.lang.t(key)))
 }
 
-/// A short muted line with an info mark, under the ways to play.
-fn note_line<'a>(body: &str) -> Element<'a, Msg> {
+/// A short quiet line with an info mark, under the ways to play.
+fn note_line<'a>(ctx: &Ctx<'_>, body: &str) -> Element<'a, Msg> {
     row![
-        Icon::Info.view(13.0, color::MUTED),
-        text(body.to_owned()).size(TEXT_SMALL).color(color::MUTED)
+        Icon::Info.view(ICON_SMALL, color::TEXT_2),
+        wrapped(say::small(&ctx.frame.m, body.to_owned()))
     ]
-    .spacing(6)
+    .spacing(7)
     .align_y(Alignment::Center)
     .into()
 }
@@ -742,18 +614,6 @@ fn players_long(lang: Lang, game: &Game) -> String {
         Key::PlayersUpToLong
     };
     lang.tf(key, &[("n", &n)])
-}
-
-/// A console badge drawn in place of a missing cover.
-fn badge<'a>(console: Console, size: f32) -> Element<'a, Msg> {
-    container(
-        text(console.badge())
-            .size(size)
-            .font(font::SEMIBOLD)
-            .color(color::MUTED),
-    )
-    .center(Length::Fill)
-    .into()
 }
 
 /// A download size for people: whole megabytes, at least 1.
@@ -812,6 +672,38 @@ mod tests {
     }
 
     #[test]
+    fn confirming_an_untouched_picker_installs_the_consoles_it_shows_on() {
+        let mut state = State::default();
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Zelda", Console::Snes),
+            game("Emerald", Console::Gba),
+        ])));
+        assert_eq!(
+            state.update(Msg::ConfirmPicker),
+            Some(Action::Play(vec![
+                Request::Install(Console::Snes),
+                Request::Install(Console::Gba),
+                Request::FinishSetup
+            ]))
+        );
+    }
+
+    #[test]
+    fn the_inspector_follows_the_order_of_the_list() {
+        let mut state = State::default();
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Zelda", Console::Snes),
+            game("Contra", Console::Nes),
+        ])));
+        state.update(Msg::Sort(Sort::Console));
+        assert_eq!(
+            state.chosen_in(&state.shown()),
+            Some(1),
+            "the NES comes before the SNES"
+        );
+    }
+
+    #[test]
     fn a_game_page_opens_follows_a_rescan_and_closes() {
         let mut state = State::default();
         state.update(Msg::Event(Event::Scanned(vec![
@@ -845,6 +737,39 @@ mod tests {
         state.update(Msg::Filter(None));
         state.update(Msg::Sort(Sort::Players));
         assert_eq!(state.shown(), vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn the_inspector_shows_the_first_game_until_one_is_chosen() {
+        let mut state = State::default();
+        assert_eq!(state.chosen_in(&state.shown()), None);
+        state.update(Msg::Event(Event::Scanned(vec![
+            game("Zelda", Console::Snes),
+            game("Contra", Console::Nes),
+        ])));
+        assert_eq!(
+            state.chosen_in(&state.shown()),
+            Some(1),
+            "the first of the list as ordered"
+        );
+        state.update(Msg::Open(0));
+        assert_eq!(state.chosen_in(&state.shown()), Some(0));
+        state.update(Msg::Back);
+        state.update(Msg::Search("nothing like it".into()));
+        assert!(
+            state.chosen_in(&state.shown()).is_some(),
+            "a search without results keeps a game"
+        );
+    }
+
+    #[test]
+    fn the_picker_looks_at_a_console_with_games_first() {
+        let mut state = State::default();
+        assert_eq!(state.looked_at(), None);
+        state.update(Msg::Event(Event::Scanned(vec![game("Emerald", Console::Gba)])));
+        assert_eq!(state.looked_at(), Some(Console::Gba));
+        state.update(Msg::Look(Console::Wii));
+        assert_eq!(state.looked_at(), Some(Console::Wii));
     }
 
     #[test]

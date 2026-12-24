@@ -1,4 +1,4 @@
-//! Toggle switch: a 34x20 track with a 14px knob.
+//! Toggle switch: a 36x22 track with a 16px knob.
 
 use iced::widget::{button, container};
 use iced::{Alignment, Background, Border, Element, Length};
@@ -7,10 +7,10 @@ use crate::style::container as shapes;
 use crate::theme::color;
 use crate::theme::metrics::BORDER_WIDTH;
 
-const TRACK_WIDTH: f32 = 32.0;
-const TRACK_HEIGHT: f32 = 18.0;
-const KNOB: f32 = 14.0;
-const INSET: f32 = 2.0;
+const TRACK_WIDTH: f32 = 36.0;
+const TRACK_HEIGHT: f32 = 22.0;
+const KNOB: f32 = 16.0;
+const INSET: f32 = 3.0;
 
 /// A toggle switch showing `is_on`. Pressing it emits `on_toggle(!is_on)`.
 pub fn toggle<'a, Message: Clone + 'a>(
@@ -30,8 +30,8 @@ fn build<'a, Message: Clone + 'a>(is_on: bool, press: Option<Message>) -> Elemen
 
     let knob_color = match (enabled, is_on) {
         (false, _) => color::MUTED,
-        (true, true) => color::ON_PRIMARY,
-        (true, false) => color::TEXT_2,
+        (true, true) => color::ON_SOLID,
+        (true, false) => color::PRIMARY,
     };
     let knob = container("")
         .width(KNOB)
@@ -60,10 +60,10 @@ fn track(is_on: bool, status: button::Status) -> button::Style {
     let (fill, border) = match (status, is_on) {
         (button::Status::Disabled, true) => (color::ACTIVE, color::BORDER),
         (button::Status::Disabled, false) => (color::RAISED, color::BORDER),
-        (_, true) if hovered => (color::PRIMARY_HOVER, color::PRIMARY_HOVER),
-        (_, true) => (color::PRIMARY, color::PRIMARY),
-        (_, false) if hovered => (color::HOVER, color::BORDER_STRONGER),
-        (_, false) => (color::ACTIVE, color::BORDER_STRONG),
+        (_, true) if hovered => (color::ACCENT_HOVER, color::ACCENT_HOVER),
+        (_, true) => (color::ACCENT, color::ACCENT),
+        (_, false) if hovered => (color::black(0.4), color::white(0.2)),
+        (_, false) => (color::black(0.5), color::white(0.14)),
     };
 
     button::Style {

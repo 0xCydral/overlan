@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use super::catalog::Console;
 use super::library::Game;
 use super::switch::icon::{self, IconError};
+use super::tint;
 
 /// Where the collection is.
 const BASE: &str = "https://raw.githubusercontent.com/libretro-thumbnails";
@@ -43,6 +44,8 @@ pub(crate) struct Cover {
     pub(crate) art: PathBuf,
     /// The blurred, darkened backdrop.
     pub(crate) backdrop: PathBuf,
+    /// The color that stands out in the art, to tint the card of its game.
+    pub(crate) tint: [u8; 3],
 }
 
 /// Why a cover could not be fetched.
@@ -86,6 +89,16 @@ fn key(game: &Game) -> String {
     overlan_lobby::to_hex(&hasher.finalize()[..8])
 }
 
+impl Files {
+    fn with(self, tint: [u8; 3]) -> Cover {
+        Cover {
+            art: self.art,
+            backdrop: self.backdrop,
+            tint,
+        }
+    }
+}
+
 /// The game's file name without its extension.
 fn stem(game: &Game) -> String {
     game.path
@@ -94,10 +107,16 @@ fn stem(game: &Game) -> String {
         .unwrap_or_default()
 }
 
-fn paths(data: &Path, game: &Game) -> (Cover, PathBuf) {
+/// Where the files of a cover go.
+struct Files {
+    art: PathBuf,
+    backdrop: PathBuf,
+}
+
+fn paths(data: &Path, game: &Game) -> (Files, PathBuf) {
     let base = folder(data).join(key(game));
     (
-        Cover {
+        Files {
             art: base.with_extension("png"),
             backdrop: base.with_extension("bg.jpg"),
         },
@@ -105,10 +124,15 @@ fn paths(data: &Path, game: &Game) -> (Cover, PathBuf) {
     )
 }
 
-/// The cover of `game`, if it was fetched before.
+/// The cover of `game`, if it was fetched before (blocking: it reads the
+/// art for its color).
 pub(crate) fn cached(data: &Path, game: &Game) -> Option<Cover> {
-    let (cover, _) = paths(data, game);
-    (cover.art.is_file() && cover.backdrop.is_file()).then_some(cover)
+    let (files, _) = paths(data, game);
+    if !files.backdrop.is_file() {
+        return None;
+    }
+    let art = image::open(&files.art).ok()?;
+    Some(files.with(tint::of(&art)))
 }
 
 /// Whether `game` should be looked up: no cover yet, and no recent
@@ -207,7 +231,7 @@ pub(crate) fn fetch(data: &Path, game: &Game) -> Result<Cover, CoverError> {
         let _ = std::fs::write(&missing, b"");
         return Err(CoverError::Missing);
     };
-    save(&bytes, &cover).map_err(CoverError::Failed)?;
+    let cover = save(&bytes, cover).map_err(CoverError::Failed)?;
     let _ = std::fs::remove_file(&missing);
     Ok(cover)
 }
@@ -224,7 +248,7 @@ fn switch_cover(data: &Path, game: &Game) -> Result<Cover, CoverError> {
     };
     match found {
         Ok(bytes) => {
-            save(&bytes, &cover).map_err(CoverError::Failed)?;
+            let cover = save(&bytes, cover).map_err(CoverError::Failed)?;
             let _ = std::fs::remove_file(&missing);
             Ok(cover)
         }
@@ -236,8 +260,8 @@ fn switch_cover(data: &Path, game: &Game) -> Result<Cover, CoverError> {
     }
 }
 
-/// Writes the scaled art and its backdrop.
-fn save(bytes: &[u8], cover: &Cover) -> Result<(), String> {
+/// Writes the scaled art and its backdrop to `files`.
+fn save(bytes: &[u8], files: Files) -> Result<Cover, String> {
     use image::imageops::FilterType;
 
     let art = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
@@ -259,13 +283,14 @@ fn save(bytes: &[u8], cover: &Cover) -> Result<(), String> {
             *channel = u8::try_from(u16::from(*channel) * 42 / 100).unwrap_or(u8::MAX);
         }
     }
-    let temporary = cover.art.with_extension("tmp");
+    let temporary = files.art.with_extension("tmp");
     art.save_with_format(&temporary, image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
     backdrop
-        .save_with_format(&cover.backdrop, image::ImageFormat::Jpeg)
+        .save_with_format(&files.backdrop, image::ImageFormat::Jpeg)
         .map_err(|e| e.to_string())?;
-    std::fs::rename(&temporary, &cover.art).map_err(|e| e.to_string())
+    std::fs::rename(&temporary, &files.art).map_err(|e| e.to_string())?;
+    Ok(files.with(tint::of(&art)))
 }
 
 #[cfg(test)]

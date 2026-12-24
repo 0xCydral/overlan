@@ -7,4 +7,5 @@
 pub mod button;
 pub mod container;
 pub mod input;
+pub mod light;
 pub mod scrollable;

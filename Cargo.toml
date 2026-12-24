@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*", "tools/*"]
 exclude = ["crates/overlan-compat/v0.13.0", "crates/overlan-compat/v0.14.0", "third_party/ggrs"]
 
 [workspace.package]
-version = "0.23.3"
+version = "0.24.0"
 edition = "2024"
 rust-version = "1.93"
 authors = ["Jean Christopher"]
@@ -71,7 +71,9 @@ clap = { version = "4.5", features = ["derive"] }
 directories = "6"
 sys-locale = "0.3"
 embed-resource = "3"
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "svg", "image", "advanced", "x11", "wayland", "linux-theme-detection"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "svg", "image", "canvas", "advanced", "x11", "wayland", "linux-theme-detection"] }
+# The renderer `iced` draws with, for the primitives of the effects.
+iced_wgpu = { version = "0.14", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

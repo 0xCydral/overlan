@@ -1,37 +1,36 @@
-//! A game's page: a back button, the cover, the buttons, the facts, how it
-//! is played with friends (drawn), and its file.
+//! The inspector of a game: its buttons, its cover and facts, what is
+//! missing before it can start, how it is played with friends, its updates
+//! and DLCs, and its file.
 
 use std::path::Path;
 
-use iced::widget::{column, container, image, row, space, text};
-use iced::{Alignment, ContentFit, Element, Length};
+use iced::widget::{column, container, row};
+use iced::{Alignment, Element, Length, Padding};
 use overlan_ui::icon::Icon;
-use overlan_ui::style::container as shapes;
-use overlan_ui::theme::metrics::{SPACE_LG, SPACE_MD, TEXT_BASE, TEXT_DISPLAY, TEXT_SMALL};
-use overlan_ui::theme::{color, font};
-use overlan_ui::widget::button::{Size, Variant, button};
-use overlan_ui::widget::kit::{
-    Stat, Tone, back_button, bordered, icon_box, pill, player_dots, section_title, stat_label, stat_strip,
-};
+use overlan_ui::theme::color;
+use overlan_ui::theme::metrics::{Metrics, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XM};
+use overlan_ui::widget::button::{Variant, button};
+use overlan_ui::widget::cover::cover;
+use overlan_ui::widget::kit::{Tone, chip};
 use overlan_ui::widget::menu::more_button;
-use overlan_ui::widget::property::{help, label, property, value};
-use overlan_ui::widget::section::divider;
+use overlan_ui::widget::plane::{Material, card, plane};
+use overlan_ui::widget::property::{Fact, fact, facts, help};
+use overlan_ui::widget::route::route_mark;
+use overlan_ui::widget::say;
+use overlan_ui::widget::section::{divider, section};
 use overlan_ui::widget::segmented::segmented;
 use overlan_ui::widget::toggle::{toggle, toggle_disabled};
-use overlan_ui::widget::tooltip::{Position, tip};
+use overlan_ui::widget::tooltip::{Position, explain_with, tip};
 
-use super::{Msg, Setup, State, badge, busy_note, megabytes, mode_look, note_line, readiness};
+use super::{Msg, Setup, State, busy_note, megabytes, mode_look, note_line, readiness};
 use crate::i18n::{Key, Lang};
 use crate::play::catalog::{Console, Together};
 use crate::play::launch::Way;
 use crate::play::library::Game;
 use crate::play::switch::Missing;
-use crate::play::switch::content::Extras;
-use crate::screen::Ctx;
-use crate::screen::shell::centered_page;
-
-/// Width of the cover column.
-const COVER_WIDTH: f32 = 240.0;
+use crate::play::switch::content::{Extras, Update};
+use crate::screen::shell::{Subject, inspector, wrapped};
+use crate::screen::{Ctx, tint_of};
 
 /// One way to play, as offered on the page.
 struct Option_ {
@@ -41,19 +40,6 @@ struct Option_ {
     way: Way,
     button: Key,
     recommended: bool,
-    /// What the picture of the way shows: screens and controllers.
-    flow: Flow,
-}
-
-/// The little picture of a way to play.
-#[derive(Clone, Copy)]
-enum Flow {
-    /// Several PCs linked: each one plays.
-    EachOwn,
-    /// One screen, several controllers.
-    Shared,
-    /// One screen, one controller.
-    Alone,
 }
 
 /// The ways to play `console` with friends and alone, best first.
@@ -65,11 +51,11 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
     match console.together() {
         Together::Rollback => {
             let (icon, title, text) = if console == Console::Gba {
-                (Icon::Link, Key::ModeLink, Key::PlayTogetherGba)
+                (Icon::Cable, Key::PlayCreate, Key::PlayTogetherGba)
             } else if console == Console::Ds {
-                (Icon::Signal, Key::ModeDsWireless, Key::PlayTogetherDs)
+                (Icon::Wifi, Key::PlayCreate, Key::PlayTogetherDs)
             } else {
-                (Icon::Network, Key::WayEachOwn, Key::PlayTogetherRollback)
+                (Icon::Users, Key::PlayCreate, Key::PlayTogetherRollback)
             };
             list.push(Option_ {
                 icon,
@@ -78,7 +64,6 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
                 way: Way::Host,
                 button: Key::PlayCreate,
                 recommended: true,
-                flow: Flow::EachOwn,
             });
             if console.can_share() {
                 list.push(Option_ {
@@ -88,18 +73,16 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
                     way: Way::Share,
                     button: Key::WayShareButton,
                     recommended: false,
-                    flow: Flow::Shared,
                 });
             }
         }
         Together::Share => list.push(Option_ {
             icon: Icon::Monitor,
-            title: Key::PlayChoiceShare,
+            title: Key::PlayCreate,
             body: lang.tf(Key::PlayTogetherShare, &[("n", &players)]),
             way: Way::Share,
             button: Key::PlayCreate,
             recommended: true,
-            flow: Flow::Shared,
         }),
         // The game itself finds the others: starting is the same as alone.
         Together::Lan => {
@@ -118,7 +101,6 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
                     way: Way::Share,
                     button: Key::PlayCreate,
                     recommended: true,
-                    flow: Flow::EachOwn,
                 });
             } else {
                 list.push(Option_ {
@@ -128,18 +110,16 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
                     way: Way::Host,
                     button: Key::WaySoloButton,
                     recommended: true,
-                    flow: Flow::EachOwn,
                 });
             }
         }
         Together::Adhoc => list.push(Option_ {
             icon: Icon::Signal,
-            title: Key::ModeAdhoc,
+            title: Key::PlayCreate,
             body: lang.tf(Key::PlayTogetherAdhoc, &[("n", &players)]),
             way: Way::Host,
             button: Key::PlayCreate,
             recommended: true,
-            flow: Flow::EachOwn,
         }),
         Together::Alone => {}
     }
@@ -151,14 +131,13 @@ fn options(lang: Lang, game: &Game) -> Vec<Option_> {
         button: Key::WaySoloButton,
         // Alone it is the only way: nothing to recommend it over.
         recommended: false,
-        flow: Flow::Alone,
     });
     list
 }
 
 /// How "Play" starts a game: alone, except on the Switch, where the game
 /// itself finds friends (and starting is the same either way).
-const fn play_way(console: Console) -> Way {
+pub(super) const fn play_way(console: Console) -> Way {
     match console.together() {
         Together::Lan => Way::Host,
         _ => Way::Alone,
@@ -166,7 +145,7 @@ const fn play_way(console: Console) -> Way {
 }
 
 /// The room "Create a game" opens, for consoles that have one.
-const fn together_way(console: Console) -> Option<Way> {
+pub(super) const fn together_way(console: Console) -> Option<Way> {
     match console.together() {
         Together::Rollback | Together::Adhoc => Some(Way::Host),
         Together::Share => Some(Way::Share),
@@ -175,7 +154,17 @@ const fn together_way(console: Console) -> Option<Way> {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+/// An inspector at least this wide shows the cover at its full size.
+const WIDE_FROM: f32 = 700.0;
+/// A narrower one than this puts the buttons of its cards under their text.
+const BESIDE_FROM: f32 = 600.0;
+/// The widest an explanation grows, for lines that are easy to read.
+const READABLE: f32 = 640.0;
+/// Where the text of a card starts: past its icon.
+const TEXT_FROM: f32 = 62.0;
+
+/// The inspector of the game at `index`. `back` when it is a page of its
+/// own.
 pub(super) fn view<'a>(
     state: &'a State,
     ctx: &Ctx<'_>,
@@ -183,397 +172,399 @@ pub(super) fn view<'a>(
     game: &'a Game,
     setup: Setup<'a>,
     data: Option<&Path>,
+    back: bool,
 ) -> Element<'a, Msg> {
     let lang = ctx.lang;
+    let m = &ctx.frame.m;
     let console = game.console;
-    let installed = state.installed.contains(&console);
-    let free = setup.running.is_none() && !setup.unpacking;
-    // A room needs the network: friends could not join it offline.
-    let together_free = free && setup.online;
-    let wide = ctx.window.width >= 1000.0;
+    let mut body = column![summary(state, ctx, game)]
+        .push(missing(state, ctx, console))
+        .spacing(m.gap);
+    if console.max_players() > 1 {
+        body = body.push(players_picker(ctx, game, index));
+    }
+    body = body.push(section(
+        m,
+        lang.t(Key::GameHowToPlay),
+        ways(ctx, index, game, setup),
+    ));
+    if console == Console::Switch {
+        body = body.push(section(
+            m,
+            lang.t(Key::ExtrasTitle),
+            extras_card(ctx, state, game),
+        ));
+    }
+    body = body.push(section(
+        m,
+        lang.t(Key::PropFile),
+        file_card(ctx, index, game, data),
+    ));
 
-    // One main button, "Play": it also installs what is missing first (or
-    // says what is). Opening a room for friends is the second one.
-    let mut actions = row![].spacing(8).align_y(Alignment::Center);
-    if let Some(together) = together_way(console) {
+    let (tone, status) = readiness(state, console);
+    let tone = if tone == Tone::Warn {
+        color::WARN
+    } else {
+        color::TEXT_2
+    };
+    inspector(
+        &ctx.frame,
+        Subject {
+            mark: None,
+            title: game.title.clone(),
+            line: vec![
+                (lang.t(status).to_owned(), tone),
+                (console.name().to_owned(), color::TEXT_2),
+            ],
+            actions: actions(state, ctx, index, game, setup),
+            back: back.then(|| (lang.t(Key::NavLibrary).to_owned(), Msg::Back)),
+        },
+        body,
+    )
+}
+
+/// The buttons of the head: "Create a game" leads and "Play" is the second
+/// one, except for the games played alone. "Play" also installs what is
+/// missing first, or says what is.
+fn actions<'a>(
+    state: &State,
+    ctx: &Ctx<'_>,
+    index: usize,
+    game: &Game,
+    setup: Setup<'_>,
+) -> Vec<Element<'a, Msg>> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
+    let free = setup.running.is_none() && !setup.unpacking;
+    // The button that brings what is missing is the main one then.
+    let ready = readiness(state, game.console).1 == Key::StatusReady;
+    let main = if ready {
+        Variant::Primary
+    } else {
+        Variant::Secondary
+    };
+    let together = together_way(game.console);
+    let play = button(lang.t(Key::WaySoloButton))
+        .icon(Icon::Play)
+        .metrics(m)
+        .on_press_maybe(free.then_some(Msg::Start(index, play_way(game.console))));
+    let mut actions = Vec::new();
+    if let Some(together) = together {
+        let folded = ctx.frame.folds_inspector();
+        let play = play.folded(folded);
+        actions.push(if folded {
+            tip(play, lang.t(Key::WaySoloButton), Position::Bottom)
+        } else {
+            play.into()
+        });
+        // A room needs the network: friends could not join it offline.
         let create = button(lang.t(Key::PlayCreate))
-            .size(Size::Large)
             .icon(Icon::Users)
-            .on_press_maybe(together_free.then_some(Msg::Start(index, together)));
-        // Off because of the network: say so where the button is.
-        actions = actions.push(if free && !setup.online {
+            .variant(main)
+            .metrics(m)
+            .on_press_maybe((free && setup.online).then_some(Msg::Start(index, together)));
+        actions.push(if free && !setup.online {
             tip(create, lang.t(Key::PlayNeedsConnection), Position::Bottom)
         } else {
             create.into()
         });
-    }
-    actions = actions.push(
-        button(lang.t(Key::WaySoloButton))
-            .size(Size::Large)
-            .variant(Variant::Primary)
-            .icon(Icon::Play)
-            .on_press_maybe(free.then_some(Msg::Start(index, play_way(console)))),
-    );
-    actions = actions.push(more_button(lang.t(Key::MenuMore), move |at| Msg::Menu(at, index)));
-
-    let title = column![
-        text(console.name().to_uppercase())
-            .size(TEXT_SMALL)
-            .font(font::SEMIBOLD)
-            .color(color::TEXT_2),
-        text(game.title.as_str())
-            .size(TEXT_DISPLAY)
-            .font(font::BOLD)
-            .color(color::TEXT)
-            .wrapping(text::Wrapping::WordOrGlyph),
-    ]
-    .spacing(6)
-    .width(Length::Fill);
-
-    let (tone, status) = readiness(state, console);
-    let (mode_icon, mode_name, mode_help) = mode_look(console);
-    let max = game.max_players();
-    let facts = stat_strip(vec![
-        Stat {
-            label: stat_label(lang.t(Key::PropStatus)),
-            value: container(pill(tone, lang.t(status), true))
-                .padding([2.0, 0.0])
-                .into(),
-        },
-        Stat {
-            label: stat_label(lang.t(Key::PropPlayers)),
-            value: row![
-                player_dots(max, max),
-                text(if max == 1 {
-                    lang.t(Key::PlayersOne).to_owned()
-                } else if game.players.is_exact() {
-                    lang.tf(Key::PlayersExact, &[("n", &max.to_string())])
-                } else {
-                    lang.tf(Key::PlayersUpTo, &[("n", &max.to_string())])
-                })
-                .size(TEXT_BASE + 2.0)
-                .font(font::SEMIBOLD)
-                .color(color::TEXT)
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into(),
-        },
-        Stat {
-            label: help(lang.t(Key::PropOnline), lang.t(mode_help)),
-            value: row![
-                mode_icon.view(18.0, color::ACCENT),
-                text(lang.t(mode_name))
-                    .size(TEXT_BASE + 2.0)
-                    .font(font::SEMIBOLD)
-                    .color(color::TEXT)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-        },
-    ]);
-
-    // Narrow windows put a small cover beside the title instead of a
-    // column of its own.
-    let heading: Element<'a, Msg> = if wide {
-        row![title, actions]
-            .spacing(SPACE_LG)
-            .align_y(Alignment::End)
-            .into()
     } else {
-        row![
-            cover(state, game, 120.0),
-            column![title, actions].spacing(SPACE_LG)
-        ]
-        .spacing(24)
-        .align_y(Alignment::End)
-        .into()
-    };
-    let mut right = column![heading, facts].spacing(24);
-    if console.max_players() > 1 {
-        right = right.push(players_picker(lang, game, index));
+        actions.push(play.variant(main).into());
     }
+    actions.push(more_button(lang.t(Key::MenuMore), move |at| Msg::Menu(at, index)));
+    actions
+}
 
-    if !installed {
+/// The cover and what the game is.
+fn summary<'a>(state: &'a State, ctx: &Ctx<'_>, game: &'a Game) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
+    let console = game.console;
+    let (tone, status) = readiness(state, console);
+    let max = game.max_players();
+    let players = if max == 1 {
+        lang.t(Key::PlayersOne).to_owned()
+    } else if game.players.is_exact() {
+        lang.tf(Key::PlayersExact, &[("n", &max.to_string())])
+    } else {
+        lang.tf(Key::PlayersUpTo, &[("n", &max.to_string())])
+    };
+    let (icon, mode, help) = mode_look(console);
+    let wide = ctx.frame.inspector >= WIDE_FROM;
+    let (width, height, pad, gap) = match wide {
+        true if ctx.frame.large() => (248.0, 248.0, SPACE_XM, SPACE_XL),
+        true => (220.0, 220.0, SPACE_XM, SPACE_XL),
+        false => (148.0, 160.0, SPACE_LG, SPACE_LG),
+    };
+    let facts = facts(
+        m,
+        vec![
+            Fact {
+                value: say::strong(m, lang.t(status))
+                    .color(if tone == Tone::Warn {
+                        color::WARN
+                    } else {
+                        color::TEXT
+                    })
+                    .align_x(Alignment::End)
+                    .into(),
+                ..fact(m, lang.t(Key::PropStatus), "", "")
+            },
+            fact(m, lang.t(Key::PropConsole), console.name(), ""),
+            fact(m, lang.t(Key::PropPlayers), players, ""),
+            Fact {
+                value: explain_with(
+                    say::strong(m, lang.t(mode)).align_x(Alignment::End),
+                    Some(icon),
+                    lang.t(mode),
+                    lang.t(help),
+                    Position::Bottom,
+                ),
+                ..fact(m, lang.t(Key::PropOnline), "", "")
+            },
+        ],
+        1,
+        if wide { SPACE_LG } else { 0.0 },
+    );
+    let art = state.covers.get(&game.path).map(|cover| cover.art.as_path());
+    card(
+        container(
+            row![cover(art, width, height), container(facts).width(Length::Fill)]
+                .spacing(gap)
+                .align_y(Alignment::Center),
+        )
+        .padding(pad)
+        .width(Length::Fill),
+    )
+    .tint(tint_of(state, &game.title))
+    .into()
+}
+
+/// What is missing before the console's games can start, with the button
+/// that brings it.
+pub(super) fn missing<'a>(state: &State, ctx: &Ctx<'_>, console: Console) -> Option<Element<'a, Msg>> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
+    let main = |label: String, icon| button(label).icon(icon).variant(Variant::Primary).metrics(m);
+    if !state.installed.contains(&console) {
         let installing = state.installing.contains(&console);
-        right = right.push(prerequisite(
+        let action = if installing {
+            button(lang.t(Key::StatusInstalling))
+                .metrics(m)
+                .loading(ctx.seconds)
+        } else {
+            main(
+                lang.tf(
+                    Key::PlayInstall,
+                    &[
+                        ("console", console.name()),
+                        ("size", &megabytes(console.core().file().size)),
+                    ],
+                ),
+                Icon::Download,
+            )
+            .on_press(Msg::Install(console))
+        };
+        return Some(prerequisite(
+            ctx,
             Icon::Download,
             lang.tf(Key::GameNeedsConsole, &[("console", console.name())]),
             lang.t(Key::PlayInstallNote).to_owned(),
-            button(lang.tf(
-                Key::PlayInstall,
-                &[
-                    ("console", console.name()),
-                    ("size", &megabytes(console.core().file().size)),
-                ],
-            ))
-            .variant(Variant::Primary)
-            .icon(Icon::Download)
-            .loading_maybe(installing.then_some(ctx.seconds))
-            .on_press_maybe((!installing).then_some(Msg::Install(console)))
-            .into(),
+            action.into(),
         ));
-    } else if state.needs_bios(console) {
-        right = right.push(prerequisite(
+    }
+    if state.needs_bios(console) {
+        return Some(prerequisite(
+            ctx,
             Icon::Key,
             lang.t(Key::BiosNeededTitle).to_owned(),
             lang.tf(Key::BiosNeededText, &[("console", console.name())]),
-            button(lang.t(Key::BiosPick))
-                .variant(Variant::Primary)
-                .icon(Icon::Folder)
+            main(lang.t(Key::BiosPick).to_owned(), Icon::Folder)
                 .on_press(Msg::PickBios(console))
                 .into(),
         ));
-    } else if let Some(missing) = state.switch_missing(console) {
-        let (title, body) = match missing {
-            Missing::NewerKeys => (Key::SwitchNewerTitle, Key::SwitchNewerText),
-            Missing::Keys | Missing::Firmware => (Key::SwitchNeededTitle, Key::SwitchNeededText),
-        };
-        let busy = state.setting_up_switch;
-        right = right.push(prerequisite(
-            Icon::Key,
-            lang.t(title).to_owned(),
-            lang.t(body).to_owned(),
-            button(lang.t(Key::SwitchSetUp))
-                .variant(Variant::Primary)
-                .icon(Icon::Folder)
-                .loading_maybe(busy.then_some(ctx.seconds))
-                .on_press_maybe((!busy).then_some(Msg::SetUpSwitch))
-                .into(),
-        ));
     }
+    let (title, body) = match state.switch_missing(console)? {
+        Missing::NewerKeys => (Key::SwitchNewerTitle, Key::SwitchNewerText),
+        Missing::Keys | Missing::Firmware => (Key::SwitchNeededTitle, Key::SwitchNeededText),
+    };
+    let action = if state.setting_up_switch {
+        button(lang.t(Key::SwitchSetUp)).metrics(m).loading(ctx.seconds)
+    } else {
+        main(lang.t(Key::SwitchSetUp).to_owned(), Icon::Folder).on_press(Msg::SetUpSwitch)
+    };
+    Some(prerequisite(
+        ctx,
+        Icon::Key,
+        lang.t(title).to_owned(),
+        lang.t(body).to_owned(),
+        action.into(),
+    ))
+}
 
-    let mut ways = column![];
-    let all = options(lang, game);
-    let count = all.len();
-    for (position, option) in all.into_iter().enumerate() {
-        // The Switch's local wireless play without a room needs no network
-        // of Overlan's to start.
-        let needs_network = match option.way {
-            Way::Alone => false,
-            Way::Host => console.together() != Together::Lan,
-            Way::Share | Way::Join(_) => true,
-        };
-        let enabled = if needs_network { together_free } else { free };
-        ways = ways.push(way_row(lang, &option, index, enabled));
-        if position + 1 < count {
-            ways = ways.push(divider());
-        }
-    }
-    // Consoles without a way to play together say why, instead of hiding it.
-    if console.together() == Together::Alone {
-        ways = ways.push(divider());
-        ways = ways.push(unavailable_row(lang, console));
-    }
-    let mut how = column![section_title(lang.t(Key::GameHowToPlay)), bordered(ways)].spacing(12);
-    if let Some(note) = busy_note(lang, setup) {
-        how = how.push(note);
-    } else if !setup.online && together_way(console).is_some() {
-        how = how.push(note_line(lang.t(Key::PlayNeedsConnection)));
-    }
-    right = right.push(how);
-    if console == Console::Switch {
-        right = right.push(
-            column![
-                section_title(lang.t(Key::ExtrasTitle)),
-                extras_card(lang, state, game)
-            ]
-            .spacing(12),
-        );
-    }
-    right = right.push(
-        column![
-            section_title(lang.t(Key::PropFile)),
-            file_card(lang, index, game, data)
-        ]
-        .spacing(12),
-    );
-
-    let body: Element<'a, Msg> = if wide {
-        row![cover(state, game, COVER_WIDTH), right.width(Length::Fill)]
-            .spacing(32)
-            .align_y(Alignment::Start)
+/// A card tinted in amber: what is missing, and its button.
+fn prerequisite<'a>(
+    ctx: &Ctx<'_>,
+    icon: Icon,
+    title: String,
+    body: String,
+    action: Element<'a, Msg>,
+) -> Element<'a, Msg> {
+    let m = &ctx.frame.m;
+    let mark = plane(
+        Material::Block,
+        container(icon.glyph(18.0, color::WARN)).center(Length::Fixed(44.0)),
+    )
+    .radius(11.0);
+    let texts = column![wrapped(say::lead(m, title)), wrapped(say::quiet(m, body))].width(Length::Fill);
+    let line = row![mark, texts].spacing(SPACE_LG).align_y(Alignment::Center);
+    let content: Element<'a, Msg> = if ctx.frame.inspector < BESIDE_FROM {
+        column![line, container(action).align_right(Length::Fill)]
+            .spacing(SPACE_MD)
             .into()
     } else {
-        right.into()
+        line.push(action).into()
     };
-    centered_page(vec![back_button(lang.t(Key::NavLibrary), Msg::Back), body])
+    plane(
+        Material::Tinted(color::WARN),
+        container(content)
+            .padding(Padding::new(SPACE_MD).right(SPACE_LG))
+            .width(Length::Fill),
+    )
+    .into()
 }
 
 /// Lets the user say how many players this game takes, when the app does not
 /// know or is wrong: automatic, or a number up to the console's top.
-fn players_picker<'a>(lang: Lang, game: &Game, index: usize) -> Element<'a, Msg> {
+fn players_picker<'a>(ctx: &Ctx<'_>, game: &Game, index: usize) -> Element<'a, Msg> {
+    let lang = ctx.lang;
     let choices = std::iter::once((lang.t(Key::PlayersAuto).to_owned(), None))
         .chain((1..=game.console.max_players()).map(|n| (n.to_string(), Some(n))));
     row![
-        help(lang.t(Key::PropPlayers), lang.t(Key::PlayersPickHelp)),
+        row![
+            say::quiet(&ctx.frame.m, lang.t(Key::PropPlayers)),
+            explain_with(
+                Icon::Help.view(13.0, color::MUTED),
+                Some(Icon::Info),
+                lang.t(Key::PropPlayers),
+                lang.t(Key::PlayersPickHelp),
+                Position::Top,
+            ),
+        ]
+        .spacing(SPACE_SM)
+        .align_y(Alignment::Center),
         segmented(choices, &game.players.chosen(), move |n| Msg::Players(index, n)),
     ]
     .spacing(SPACE_LG)
     .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(SPACE_SM)
     .into()
 }
 
-/// The cover in a bordered frame.
-fn cover<'a>(state: &'a State, game: &Game, width: f32) -> Element<'a, Msg> {
-    let art: Element<'a, Msg> = match state.covers.get(&game.path) {
-        Some(cover) => image(image::Handle::from_path(&cover.art))
-            .content_fit(ContentFit::Contain)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-        None => badge(game.console, 30.0),
-    };
-    bordered(container(art).padding(20).width(width).height(width * 1.25))
-        .width(width)
-        .into()
-}
-
-/// What is missing before the game can start, with the button that fixes
-/// it.
-fn prerequisite(icon: Icon, title: String, body: String, action: Element<'_, Msg>) -> Element<'_, Msg> {
+/// A line of a card of explanations: an icon, a title, what it means and
+/// something at the right.
+pub(super) fn kind<'a>(
+    m: &Metrics,
+    icon: Icon,
+    title: String,
+    body: Element<'a, Msg>,
+    end: Option<Element<'a, Msg>>,
+) -> Element<'a, Msg> {
     container(
         row![
-            icon.view(18.0, color::WARN),
-            column![
-                text(title)
-                    .size(TEXT_BASE)
-                    .font(font::SEMIBOLD)
-                    .color(color::TEXT),
-                text(body)
-                    .size(TEXT_SMALL)
-                    .color(color::TEXT_2)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-            action,
+            route_mark(icon, false),
+            container(column![wrapped(say::strong(m, title)), body].max_width(READABLE)).width(Length::Fill),
         ]
-        .spacing(SPACE_MD)
+        .push(end)
+        .spacing(14)
         .align_y(Alignment::Center),
     )
-    .padding([14.0, 18.0])
+    .padding([SPACE_MD, SPACE_LG])
     .width(Length::Fill)
-    .style(|_theme| iced::widget::container::Style {
-        background: Some(color::with_alpha(color::WARN, 0.06).into()),
-        border: iced::Border {
-            color: color::with_alpha(color::WARN, 0.3),
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..iced::widget::container::Style::default()
-    })
     .into()
 }
 
-/// The picture of a way to play: screens and controllers.
-fn flow_view<'a>(flow: Flow) -> Element<'a, Msg> {
-    let tone = color::TEXT_2;
-    let link = || -> Element<'a, Msg> {
-        container(space())
-            .width(14)
-            .height(1.5)
-            .style(move |_theme| shapes::filled(color::ACCENT, 1.0))
-            .into()
-    };
-    let screen = || -> Element<'a, Msg> { Icon::Monitor.view(18.0, tone).into() };
-    let pad = || -> Element<'a, Msg> { Icon::Gamepad.view(16.0, tone).into() };
-    let items: Vec<Element<'a, Msg>> = match flow {
-        Flow::EachOwn => vec![screen(), link(), screen()],
-        Flow::Shared => vec![screen(), link(), pad(), pad(), pad()],
-        Flow::Alone => vec![screen(), pad()],
-    };
-    container(row(items).spacing(6).align_y(Alignment::Center))
-        .width(130)
-        .align_x(Alignment::Center)
+/// The line between two parts of a card, under their text.
+pub(super) fn text_divider<'a>() -> Element<'a, Msg> {
+    container(divider())
+        .padding(Padding::ZERO.left(TEXT_FROM).right(SPACE_LG))
         .into()
 }
 
-/// One way to play: icon, name, explanation, picture and its button.
-fn way_row<'a>(lang: Lang, option: &Option_, index: usize, enabled: bool) -> Element<'a, Msg> {
-    let mut title = row![
-        text(lang.t(option.title))
-            .size(TEXT_BASE)
-            .font(font::SEMIBOLD)
-            .color(color::TEXT)
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    if option.recommended {
-        title = title.push(pill(Tone::Accent, lang.t(Key::Recommended), false));
+/// How the game is played with friends and alone, and why not when it
+/// cannot be now.
+fn ways<'a>(ctx: &Ctx<'_>, index: usize, game: &Game, setup: Setup<'_>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
+    let console = game.console;
+    let free = setup.running.is_none() && !setup.unpacking;
+    let mut list = column![];
+    for (position, option) in options(lang, game).into_iter().enumerate() {
+        if position > 0 {
+            list = list.push(text_divider());
+        }
+        // The head has the buttons of the main ways: only another one
+        // brings its own.
+        let from_head = option.way == Way::Alone
+            || option.way == play_way(console)
+            || Some(option.way) == together_way(console);
+        let end = if !from_head {
+            Some(
+                button(lang.t(option.button))
+                    .metrics(m)
+                    .on_press_maybe((free && setup.online).then_some(Msg::Start(index, option.way)))
+                    .into(),
+            )
+        } else if option.recommended {
+            Some(chip(m, Tone::Neutral, lang.t(Key::Recommended), false))
+        } else {
+            None
+        };
+        list = list.push(kind(
+            m,
+            option.icon,
+            lang.t(option.title).to_owned(),
+            wrapped(say::quiet(m, option.body.replace("**", ""))),
+            end,
+        ));
     }
-    let action =
-        button(lang.t(option.button)).on_press_maybe(enabled.then_some(Msg::Start(index, option.way)));
-    container(
-        row![
-            icon_box(option.icon, 44.0),
-            column![
-                title,
-                text(option.body.clone())
-                    .size(TEXT_SMALL)
-                    .color(color::TEXT_2)
-                    .line_height(1.5)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-            flow_view(option.flow),
-            container(action).width(140).align_x(Alignment::End),
-        ]
-        .spacing(SPACE_LG)
-        .align_y(Alignment::Center),
-    )
-    .padding([16.0, 18.0])
-    .width(Length::Fill)
-    .into()
-}
-
-/// Playing together, not offered for this console, and why.
-fn unavailable_row<'a>(lang: Lang, console: Console) -> Element<'a, Msg> {
-    container(
-        row![
-            icon_box(Icon::Users, 44.0),
-            column![
-                text(lang.t(Key::PlayWithFriends))
-                    .size(TEXT_BASE)
-                    .font(font::SEMIBOLD)
-                    .color(color::MUTED),
-                text(lang.tf(Key::PlayTogetherNone, &[("console", console.name())]))
-                    .size(TEXT_SMALL)
-                    .color(color::MUTED)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-        ]
-        .spacing(SPACE_LG)
-        .align_y(Alignment::Center),
-    )
-    .padding([16.0, 18.0])
-    .width(Length::Fill)
-    .into()
+    // Consoles without a way to play together say why, instead of hiding it.
+    if console.together() == Together::Alone {
+        list = list.push(text_divider());
+        list = list.push(kind(
+            m,
+            Icon::Users,
+            lang.t(Key::PlayWithFriends).to_owned(),
+            wrapped(say::quiet(
+                m,
+                lang.tf(Key::PlayTogetherNone, &[("console", console.name())]),
+            )),
+            None,
+        ));
+    }
+    let why = busy_note(ctx, setup).or_else(|| {
+        (!setup.online && together_way(console).is_some())
+            .then(|| note_line(ctx, lang.t(Key::PlayNeedsConnection)))
+    });
+    column![card(list)].push(why).spacing(10).into()
 }
 
 /// A Switch game's updates and DLCs: a line that says what the game plays
 /// with (or how to add them), and, opened, each file with a switch per DLC.
-#[allow(clippy::too_many_lines)]
-fn extras_card<'a>(lang: Lang, state: &'a State, game: &'a Game) -> Element<'a, Msg> {
+fn extras_card<'a>(ctx: &Ctx<'_>, state: &'a State, game: &'a Game) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
     let extras = game
         .extras
         .as_ref()
         .filter(|e| !e.updates.is_empty() || !e.addons.is_empty());
     let Some(extras) = extras else {
-        return bordered(extras_row(
+        return card(kind(
+            m,
             Icon::Download,
             lang.t(Key::ExtrasNone).to_owned(),
-            text(lang.t(Key::ExtrasHowTo))
-                .size(TEXT_SMALL)
-                .color(color::TEXT_2)
-                .line_height(1.5)
-                .wrapping(text::Wrapping::WordOrGlyph)
-                .into(),
+            wrapped(say::quiet(m, lang.t(Key::ExtrasHowTo))),
             None,
         ))
         .into();
@@ -609,47 +600,20 @@ fn extras_card<'a>(lang: Lang, state: &'a State, game: &'a Game) -> Element<'a, 
         } else {
             Icon::ChevronRight
         })
+        .metrics(m)
         .on_press(Msg::Extras(!open));
-    let summary = extras_row(
+    let mut list = column![kind(
+        m,
         Icon::Download,
         title,
-        text(format!("{update} \u{b7} {dlc}"))
-            .size(TEXT_SMALL)
-            .color(color::TEXT_2)
-            .into(),
+        wrapped(say::quiet(m, format!("{update} \u{b7} {dlc}"))),
         Some(toggle_list.into()),
-    );
-    let mut list = column![summary];
+    )];
     if open {
-        let in_use = extras.update().map(|update| &update.path);
-        for update in &extras.updates {
-            let name = update
-                .version_name
-                .clone()
-                .unwrap_or_else(|| format!("v{}", update.version));
-            let needs_keys = keys.is_some_and(|keys| update.generation > keys);
-            let mark: Element<'a, Msg> = if in_use == Some(&update.path) {
-                pill(Tone::Accent, lang.t(Key::ExtrasInUse), false)
-            } else if in_use.is_none() || needs_keys {
-                text(lang.t(if needs_keys {
-                    Key::ExtrasDlcNeedsKeys
-                } else {
-                    Key::ExtrasUpdateUnused
-                }))
-                .size(TEXT_SMALL)
-                .color(color::MUTED)
-                .into()
-            } else {
-                space().into()
-            };
-            list = list.push(divider());
-            list = list.push(file_row(
-                lang.tf(Key::ExtrasUpdateRow, &[("version", &name)]),
-                &update.path,
-                None,
-                mark,
-            ));
-        }
+        list = extras.updates.iter().fold(list, |list, update| {
+            list.push(text_divider())
+                .push(update_row(ctx, extras, update, keys))
+        });
         for addon in &extras.addons {
             let usable = Some(addon.generation) <= keys;
             let switch: Element<'a, Msg> = if usable {
@@ -658,93 +622,80 @@ fn extras_card<'a>(lang: Lang, state: &'a State, game: &'a Game) -> Element<'a, 
             } else {
                 toggle_disabled(false)
             };
-            list = list.push(divider());
-            list = list.push(file_row(
+            list = list.push(text_divider()).push(file_row(
+                m,
                 addon.name.clone(),
                 &addon.path,
                 (!usable).then(|| lang.t(Key::ExtrasDlcNeedsKeys)),
-                switch,
+                Some(switch),
             ));
         }
     }
-    bordered(list).into()
+    card(list).into()
 }
 
-/// The first line of the updates and DLCs card: icon, title, detail and an
-/// optional button, laid out as the ways to play are.
-fn extras_row<'a>(
-    icon: Icon,
-    title: String,
-    detail: Element<'a, Msg>,
-    action: Option<Element<'a, Msg>>,
-) -> Element<'a, Msg> {
-    let mut line = row![
-        icon_box(icon, 44.0),
-        column![
-            text(title)
-                .size(TEXT_BASE)
-                .font(font::SEMIBOLD)
-                .color(color::TEXT),
-            detail,
-        ]
-        .spacing(4)
-        .width(Length::Fill),
-    ]
-    .spacing(SPACE_LG)
-    .align_y(Alignment::Center);
-    if let Some(action) = action {
-        line = line.push(action);
-    }
-    container(line).padding([16.0, 18.0]).width(Length::Fill).into()
+/// One update file, and whether the game plays with it.
+fn update_row<'a>(ctx: &Ctx<'_>, extras: &Extras, update: &'a Update, keys: Option<u8>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
+    let name = update
+        .version_name
+        .clone()
+        .unwrap_or_else(|| format!("v{}", update.version));
+    let in_use = extras.update().map(|update| &update.path);
+    let needs_keys = keys.is_some_and(|keys| update.generation > keys);
+    let mark: Option<Element<'a, Msg>> = if in_use == Some(&update.path) {
+        Some(chip(m, Tone::Accent, lang.t(Key::ExtrasInUse), false))
+    } else if in_use.is_none() || needs_keys {
+        let why = if needs_keys {
+            Key::ExtrasDlcNeedsKeys
+        } else {
+            Key::ExtrasUpdateUnused
+        };
+        Some(say::small(m, lang.t(why)).into())
+    } else {
+        None
+    };
+    file_row(
+        m,
+        lang.tf(Key::ExtrasUpdateRow, &[("version", &name)]),
+        &update.path,
+        None,
+        mark,
+    )
 }
 
 /// One update or DLC: its name, its file (and why it is off, when it has
 /// to be) and its mark or switch, lined up under the card's first line.
 fn file_row<'a>(
+    m: &Metrics,
     name: String,
     path: &Path,
     warning: Option<&'a str>,
-    control: Element<'a, Msg>,
+    control: Option<Element<'a, Msg>>,
 ) -> Element<'a, Msg> {
     let file = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut texts = column![
-        text(name)
-            .size(TEXT_BASE)
-            .font(font::MEDIUM)
-            .color(color::TEXT)
-            .wrapping(text::Wrapping::WordOrGlyph),
-        text(file)
-            .size(TEXT_SMALL)
-            .font(font::MONO)
-            .color(color::MUTED)
-            .wrapping(text::Wrapping::WordOrGlyph),
-    ]
-    .spacing(2)
-    .width(Length::Fill);
-    if let Some(warning) = warning {
-        texts = texts.push(text(warning).size(TEXT_SMALL).color(color::WARN));
-    }
+    let texts = column![wrapped(say::strong(m, name)), wrapped(say::small(m, file))]
+        .push(warning.map(|warning| wrapped(say::small(m, warning).color(color::WARN))))
+        .width(Length::Fill);
     container(
-        row![texts, control]
+        row![texts]
+            .push(control)
             .spacing(SPACE_LG)
             .align_y(Alignment::Center),
     )
-    // Text starts where the first line's title does (icon 44 + gap).
-    .padding(iced::Padding {
-        top: 12.0,
-        right: 18.0,
-        bottom: 12.0,
-        left: 18.0 + 44.0 + SPACE_LG,
-    })
+    .padding(Padding::from([10.0, SPACE_LG]).left(TEXT_FROM))
     .width(Length::Fill)
     .into()
 }
 
 /// The game's file: its name, size, archive state and where it is.
-fn file_card<'a>(lang: Lang, index: usize, game: &'a Game, data: Option<&Path>) -> Element<'a, Msg> {
+fn file_card<'a>(ctx: &Ctx<'_>, index: usize, game: &'a Game, data: Option<&Path>) -> Element<'a, Msg> {
+    let lang = ctx.lang;
+    let m = &ctx.frame.m;
     let file = game
         .archive
         .as_ref()
@@ -753,41 +704,50 @@ fn file_card<'a>(lang: Lang, index: usize, game: &'a Game, data: Option<&Path>) 
             |inside| Some(inside.entry.clone()),
         )
         .unwrap_or_default();
-    let mut facts = column![
-        property(
-            label(lang.t(Key::PropFile)),
-            text(file)
-                .size(TEXT_SMALL)
-                .font(font::MONO)
-                .color(color::TEXT)
-                .wrapping(text::Wrapping::WordOrGlyph),
-        ),
-        property(label(lang.t(Key::PropSize)), value(megabytes(game.size))),
-        property(label(lang.t(Key::PropEmulator)), value(game.console.core().name)),
+    let line = |label: Element<'a, Msg>, value: String| {
+        container(
+            row![
+                container(label).width(104),
+                wrapped(say::plain(m, value).color(color::TEXT))
+            ]
+            .spacing(SPACE_MD),
+        )
+        .padding([7.0, 0.0])
+    };
+    let label = |key| Element::from(say::quiet(m, lang.t(key)));
+    let mut list = column![
+        line(label(Key::PropFile), file),
+        line(label(Key::PropSize), crate::format::bytes(lang, game.size)),
+        line(label(Key::PropEmulator), game.console.core().name.to_owned()),
     ];
     if game.archive.is_some() {
         let unpacked = data.is_some_and(|data| game.playable(data).is_some());
-        facts = facts.push(property(
+        let state = if unpacked {
+            Key::ArchiveUnpacked
+        } else {
+            Key::ArchivePacked
+        };
+        list = list.push(line(
             help(lang.t(Key::PropArchive), lang.t(Key::PropArchiveHelp)),
-            value(lang.t(if unpacked {
-                Key::ArchiveUnpacked
-            } else {
-                Key::ArchivePacked
-            })),
+            lang.t(state).to_owned(),
         ));
     }
-    bordered(
-        container(
-            row![
-                facts.width(Length::Fill),
-                button(lang.t(Key::MenuReveal))
-                    .icon(Icon::Folder)
-                    .on_press(Msg::Reveal(index)),
-            ]
+    let reveal = button(lang.t(Key::MenuReveal))
+        .icon(Icon::Folder)
+        .metrics(m)
+        .on_press(Msg::Reveal(index));
+    let content: Element<'a, Msg> = if ctx.frame.inspector < BESIDE_FROM {
+        column![list, container(reveal).padding([SPACE_SM, 0.0])].into()
+    } else {
+        row![list.width(Length::Fill), reveal]
             .spacing(SPACE_LG)
-            .align_y(Alignment::Center),
-        )
-        .padding([10.0, 18.0]),
+            .align_y(Alignment::Center)
+            .into()
+    };
+    card(
+        container(content)
+            .padding([SPACE_SM, SPACE_LG])
+            .width(Length::Fill),
     )
     .into()
 }
