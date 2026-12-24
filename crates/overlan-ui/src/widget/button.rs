@@ -84,6 +84,7 @@ pub struct Button<Message> {
     on_press: Option<Message>,
     loading: Option<f32>,
     folded: bool,
+    stretched: bool,
     metrics: Metrics,
 }
 
@@ -99,6 +100,7 @@ pub fn button<Message>(label: impl Into<String>) -> Button<Message> {
         on_press: None,
         loading: None,
         folded: false,
+        stretched: false,
         metrics: Metrics::REGULAR,
     }
 }
@@ -116,6 +118,7 @@ pub fn icon_button<Message>(icon: Icon) -> Button<Message> {
         on_press: None,
         loading: None,
         folded: false,
+        stretched: false,
         metrics: Metrics::REGULAR,
     }
 }
@@ -147,6 +150,13 @@ impl<Message> Button<Message> {
     #[must_use]
     pub fn folded(mut self, folded: bool) -> Self {
         self.folded = folded;
+        self
+    }
+
+    /// Fills the width of its place when `stretched`, at the same height.
+    #[must_use]
+    pub fn stretched(mut self, stretched: bool) -> Self {
+        self.stretched = stretched;
         self
     }
 
@@ -237,7 +247,7 @@ impl<Message> Button<Message> {
 
         let (width, padding) = if icon_only {
             (Length::Fixed(height), Padding::ZERO)
-        } else if size == Size::Block {
+        } else if size == Size::Block || self.stretched {
             (Length::Fill, Padding::from([0.0, size.padding()]))
         } else {
             (Length::Shrink, Padding::from([0.0, size.padding()]))
