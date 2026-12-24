@@ -1215,7 +1215,7 @@ impl App {
                 let menu = palette::view(
                     state,
                     &self.ctx(),
-                    &self.play.games,
+                    &self.play,
                     self.snapshot.as_ref().map_or(&[][..], |s| s.members.as_slice()),
                     self.is_owner(),
                 );
