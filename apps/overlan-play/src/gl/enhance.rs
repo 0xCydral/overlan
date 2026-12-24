@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use glow::HasContext;
 
 use super::shader;
@@ -318,6 +318,8 @@ impl Enhancer {
                 }
             }
         }
+        // A card that cannot be timed cannot be held to the budget.
+        ensure!(!self.governor.deaf(), "the graphics card gives no times");
         let enlarged = ratio(job.rect.2, job.src.0).min(ratio(job.rect.3, job.src.1));
         let wants_model = self.governor.level == Level::Full && enlarged >= MODEL_FROM;
         if wants_model && let Err(error) = self.model.build(gl) {
@@ -326,7 +328,11 @@ impl Enhancer {
         }
         let with_model = wants_model && self.model.ready() && self.governor.level == Level::Full;
         let targets = self.targets(gl, job.src, with_model)?;
-        let timed = self.governor.wants_time(with_model || !wants_model) && self.timer.begin(gl);
+        let wants_time = self.governor.wants_time(with_model || !wants_model);
+        let timed = wants_time && self.timer.begin(gl);
+        if wants_time && !timed {
+            self.governor.missed();
+        }
         // SAFETY: the context is current; every name is this module's own or
         // the picture's texture, and the state is put back by the caller.
         unsafe {
@@ -853,6 +859,8 @@ struct Governor {
     tried: bool,
     /// Pictures shown at this level since the last one timed.
     untimed: u32,
+    /// Times in a row a picture was meant to be timed and no reading came.
+    deaf: u32,
 }
 
 impl Default for Governor {
@@ -864,6 +872,7 @@ impl Default for Governor {
             settled: false,
             tried: false,
             untimed: 0,
+            deaf: 0,
         }
     }
 }
@@ -879,6 +888,9 @@ impl Governor {
     const FAR_OVER: f32 = 3.0;
     const FEW: usize = 5;
     const SKIP: u32 = 8;
+    /// A card that gives no reading this many times in a row cannot be held to
+    /// the budget: nothing is done to its pictures.
+    const DEAF: u32 = 30;
     /// Results a decision is made from.
     const MANY: usize = 30;
     /// Once settled, one picture in this many is timed.
@@ -895,8 +907,24 @@ impl Governor {
         true
     }
 
+    /// A picture that was meant to be timed was not (no query was free).
+    fn missed(&mut self) {
+        self.deaf += 1;
+    }
+
+    /// The card gave no readings, so there is nothing to hold it to.
+    fn deaf(&self) -> bool {
+        self.deaf >= Self::DEAF
+    }
+
     /// Takes a picture's time; the milliseconds that made it change level.
     fn add(&mut self, ms: f32) -> Option<f32> {
+        // Nothing takes no time: a driver that says so has no timer.
+        if ms.is_nan() || ms <= 0.0 {
+            self.missed();
+            return None;
+        }
+        self.deaf = 0;
         if self.skip > 0 {
             self.skip -= 1;
             return None;
@@ -913,7 +941,7 @@ impl Governor {
         self.settled = true;
         // A card with little to do runs slowly: its better times say more.
         let quick = sorted[sorted.len() / 4] <= Self::QUICK;
-        let level = if self.level == Level::Clean && quick && !self.tried {
+        let level = if self.level == Level::Clean && quick && !self.tried && middle <= Self::BUDGET {
             Level::Full
         } else if middle > Self::BUDGET {
             match self.level {
@@ -1199,6 +1227,36 @@ mod rules {
             governor.add(if index % 4 == 0 { 30.0 } else { 3.0 });
         }
         assert_eq!(governor.level, Level::Clean);
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_timed_is_given_up() {
+        let mut governor = Governor::default();
+        for _ in 0..Governor::DEAF - 1 {
+            governor.missed();
+        }
+        assert!(!governor.deaf());
+        governor.add(1.0);
+        assert!(!governor.deaf(), "a reading is heard");
+        for _ in 0..Governor::DEAF {
+            governor.add(0.0);
+        }
+        assert!(governor.deaf(), "readings of nothing are none");
+        governor.set(Level::Plain);
+        assert!(!governor.deaf(), "a new level starts again");
+    }
+
+    #[test]
+    fn the_network_needs_a_card_within_the_budget_too() {
+        let mut governor = Governor::default();
+        for _ in 0..Governor::SKIP {
+            governor.add(1.0);
+        }
+        // Two quick pictures among slow ones: the rest takes too long.
+        for ms in [0.5, 0.5, 30.0, 30.0, 30.0] {
+            governor.add(ms);
+        }
+        assert_eq!(governor.level, Level::Plain, "a step down, not up to the network");
     }
 
     #[test]
