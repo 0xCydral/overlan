@@ -2,8 +2,7 @@
 //!
 //! A [`property`] is a label and a value side by side, as in the panel at the
 //! right of a page. A [`setting`] is a row with a title, a one-line
-//! explanation and a control; [`settings_group`] stacks them in a bordered
-//! list. Labels that are not obvious take a help mark ([`help`]) whose
+//! explanation and a control. Labels that are not obvious take a help mark ([`help`]) whose
 //! tooltip explains them.
 
 use iced::widget::{column, container, row, space, text};
@@ -221,19 +220,6 @@ pub fn setting<'a, Message: 'a>(
     .padding([14.0, 16.0])
     .width(Length::Fill)
     .into()
-}
-
-/// A bordered list of rows (settings, consoles, invites), with dividers.
-pub fn settings_group<'a, Message: 'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    let mut list = column![];
-    let count = rows.len();
-    for (index, item) in rows.into_iter().enumerate() {
-        list = list.push(item);
-        if index + 1 < count {
-            list = list.push(divider());
-        }
-    }
-    container(list).width(Length::Fill).style(shapes::panel).into()
 }
 
 /// A short status in the secondary color with a colored dot before it.

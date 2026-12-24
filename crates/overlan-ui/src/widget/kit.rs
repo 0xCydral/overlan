@@ -1,15 +1,12 @@
-//! The pieces of a page: tabs, status pills, stat strips, tables, the back
-//! button, the view switch and other small visual marks.
+//! The pieces of a page: status pills, the count badge, the view switch and
+//! other small visual marks.
 
-use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::widget::{container, row, space, text};
+use iced::{Alignment, Border, Color, Element, Length};
 
 use crate::icon::Icon;
-use crate::style::button as button_style;
 use crate::style::container as shapes;
-use crate::theme::metrics::{
-    BORDER_WIDTH, Metrics, RADIUS, RADIUS_CARD, TEXT_BASE, TEXT_CAPTION, TEXT_LARGE, TEXT_SMALL, TEXT_TITLE,
-};
+use crate::theme::metrics::{BORDER_WIDTH, Metrics, RADIUS_CARD, TEXT_CAPTION};
 use crate::theme::{color, font};
 use crate::widget::segmented::{segment, segment_group};
 use crate::widget::tooltip::{Position, tip};
@@ -117,7 +114,8 @@ pub fn hollow_dot<'a, Message: 'a>(tone: Color) -> Element<'a, Message> {
         .into()
 }
 
-/// A count of new things: unread messages. Nothing for zero.
+/// A count of new things: unread messages. Nothing for zero. White on
+/// [`color::ACCENT_DEEP`], as white on [`color::ACCENT`] is too faint at this size.
 pub fn count_badge<'a, Message: 'a>(count: u32) -> Option<Element<'a, Message>> {
     let label = match count {
         0 => return None,
@@ -135,60 +133,9 @@ pub fn count_badge<'a, Message: 'a>(count: u32) -> Option<Element<'a, Message>> 
         .height(18)
         .padding([0.0, 6.0])
         .align_y(Alignment::Center)
-        .style(|_theme| shapes::filled(color::ACCENT, 9.0))
+        .style(|_theme| shapes::filled(color::ACCENT_DEEP, 9.0))
         .into(),
     )
-}
-
-/// A labelled value of a [`stat_strip`].
-pub struct Stat<'a, Message> {
-    /// The label above the value.
-    pub label: Element<'a, Message>,
-    /// The value.
-    pub value: Element<'a, Message>,
-}
-
-impl<Message> std::fmt::Debug for Stat<'_, Message> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Stat").finish_non_exhaustive()
-    }
-}
-
-/// A muted label for a [`Stat`].
-pub fn stat_label<'a, Message: 'a>(label: impl Into<String>) -> Element<'a, Message> {
-    text(label.into())
-        .size(TEXT_SMALL)
-        .font(font::MEDIUM)
-        .color(color::TEXT_2)
-        .into()
-}
-
-/// Height of a [`stat_strip`]: cells and their dividers share it, so the
-/// dividers run from edge to edge.
-const STRIP_HEIGHT: f32 = 56.0;
-
-/// A bordered strip of values side by side, split by thin lines.
-pub fn stat_strip<'a, Message: 'a>(stats: Vec<Stat<'a, Message>>) -> Element<'a, Message> {
-    let count = stats.len();
-    let mut strip = row![].height(Length::Shrink);
-    for (index, stat) in stats.into_iter().enumerate() {
-        strip = strip.push(
-            container(column![stat.label, stat.value].spacing(4))
-                .padding([0.0, 14.0])
-                .height(STRIP_HEIGHT)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-        );
-        if index + 1 < count {
-            strip = strip.push(
-                container(space())
-                    .width(1)
-                    .height(STRIP_HEIGHT)
-                    .style(|_theme| shapes::filled(color::BORDER, 0.0)),
-            );
-        }
-    }
-    bordered(strip.width(Length::Fill)).into()
 }
 
 /// A bordered block on the page (tables, panels, strips).
@@ -207,56 +154,6 @@ pub fn bordered<'a, Message: 'a>(
             },
             ..iced::widget::container::Style::default()
         })
-}
-
-/// The header row of a table: muted column names on a band.
-pub fn table_header<'a, Message: 'a>(cells: Element<'a, Message>) -> Element<'a, Message> {
-    container(cells)
-        .height(32)
-        .width(Length::Fill)
-        .padding([0.0, 12.0])
-        .align_y(Alignment::Center)
-        .style(|_theme| shapes::filled(color::white(0.03), RADIUS))
-        .into()
-}
-
-/// The frame of a table or list: a bordered block with a little room
-/// inside, so rows highlight as rounded blocks clear of the border.
-pub fn table_frame<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    bordered(container(content).padding(4).width(Length::Fill)).into()
-}
-
-/// A column name for [`table_header`].
-pub fn column_name<'a, Message: 'a>(name: impl Into<String>) -> Element<'a, Message> {
-    text(name.into())
-        .size(TEXT_CAPTION)
-        .font(font::MEDIUM)
-        .color(color::TEXT_2)
-        .wrapping(text::Wrapping::None)
-        .into()
-}
-
-/// A plain link-like button that goes back: "← Library".
-pub fn back_button<'a, Message: Clone + 'a>(
-    label: impl Into<String>,
-    on_press: Message,
-) -> Element<'a, Message> {
-    let arrow: Element<'a, Message> = Icon::Back.view(16.0, color::TEXT_2).into();
-    button(
-        row![
-            arrow,
-            text(label.into())
-                .size(TEXT_BASE)
-                .font(font::MEDIUM)
-                .color(color::TEXT_2),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding(Padding::from([6.0, 10.0]).left(6.0))
-    .on_press(on_press)
-    .style(|_theme, status| button_style::row(false, RADIUS, status))
-    .into()
 }
 
 /// One choice of a [`view_switch`].
@@ -300,50 +197,4 @@ pub fn player_marks<'a, Message: 'a>(count: u8) -> Element<'a, Message> {
     }))
     .spacing(3)
     .into()
-}
-
-/// The title and description at the top of a page, with its actions on
-/// the right.
-pub fn page_header<'a, Message: 'a>(
-    title: impl Into<String>,
-    description: impl Into<String>,
-    actions: Vec<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    let description = description.into();
-    let mut texts = column![
-        text(title.into())
-            .size(TEXT_TITLE)
-            .font(font::BOLD)
-            .color(color::TEXT)
-    ]
-    .spacing(6)
-    .width(Length::Fill);
-    if !description.is_empty() {
-        texts = texts.push(text(description).size(TEXT_BASE).color(color::TEXT_2));
-    }
-    row![texts]
-        .push(row(actions).spacing(8).align_y(Alignment::Center))
-        .spacing(16)
-        .align_y(Alignment::Center)
-        .into()
-}
-
-/// A section title inside a page.
-pub fn section_title<'a, Message: 'a>(title: impl Into<String>) -> Element<'a, Message> {
-    text(title.into())
-        .size(TEXT_LARGE)
-        .font(font::SEMIBOLD)
-        .color(color::TEXT)
-        .into()
-}
-
-/// An icon in a bordered square, for rows that describe a choice.
-pub fn icon_box<'a, Message: 'a>(icon: Icon, size: f32) -> Element<'a, Message> {
-    let glyph: Element<'a, Message> = icon.view(size * 0.42, color::TEXT).into();
-    container(glyph)
-        .width(size)
-        .height(size)
-        .center(size)
-        .style(|_theme| shapes::raised(10.0))
-        .into()
 }

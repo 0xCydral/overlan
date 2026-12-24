@@ -2,8 +2,7 @@
 //!
 //! Components in this crate are stateless. Animated pieces (the
 //! [spinner](crate::widget::spinner), the [skeleton](crate::widget::skeleton)
-//! pulse and the connecting arc of the [power button](crate::widget::power))
-//! take a time value in **seconds** from the caller and derive their frame
+//! pulse) take a time value in **seconds** from the caller and derive their frame
 //! from it with the pure functions below.
 //!
 //! The simplest way to drive them is a [`Clock`] stored in the application
