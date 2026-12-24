@@ -41,6 +41,11 @@ pub(crate) fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+/// Whether the player wants enhanced pictures now.
+pub(super) fn wanted() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// The size the window shows the picture at, or `None` when it wants the
 /// picture's own pixels (a filter).
 pub(crate) fn set_window(size: Option<(u32, u32)>) {
@@ -52,7 +57,7 @@ fn window() -> Option<(u32, u32)> {
     let packed = WINDOW.load(Ordering::Relaxed);
     #[allow(clippy::cast_possible_truncation)] // the two halves
     let size = ((packed >> 32) as u32, packed as u32);
-    (packed != 0 && ON.load(Ordering::Relaxed)).then_some(size)
+    (packed != 0 && wanted()).then_some(size)
 }
 
 /// The size to make of a `picture` shown at `window`, if it is worth it.
