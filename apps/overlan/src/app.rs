@@ -1309,7 +1309,16 @@ impl App {
             )
             .map(Message::Play),
             Tab::Members => members::view(&self.members, ctx, snapshot).map(Message::Members),
-            Tab::Chat => chat::view(&self.chat, ctx, snapshot).map(Message::Chat),
+            Tab::Chat => chat::view(
+                &self.chat,
+                ctx,
+                snapshot,
+                chat::Around {
+                    library: &self.play,
+                    chosen: self.members.selected(),
+                    inspector: None,
+                },
+            ),
             Tab::Manage => admin::view(&self.admin, ctx, snapshot).map(Message::Admin),
             Tab::Settings => settings::view(
                 &self.settings,

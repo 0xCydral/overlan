@@ -24,11 +24,11 @@ pub(crate) use banner::{diagnostics_notice, problem, update_ready};
 // Screens move into the frame one by one.
 #[allow(unused_imports)]
 pub(crate) use frame::{
-    Frame, INSPECTOR, PAGE, Subject, centered_fill, centered_page, head, inspector, panel, split, wrapped,
+    Frame, INSPECTOR, PAGE, Subject, centered_page, head, inspector, panel, split, wrapped,
 };
 #[allow(unused_imports)]
 pub(crate) use room::{Room, bar, player_name};
-pub(crate) use sidebar::{Sidebar, sidebar};
+pub(crate) use sidebar::{Sidebar, initials, sidebar};
 
 /// Widest the only block of a window without a network gets, see [`solo`].
 pub(crate) const SOLO_WIDTH: f32 = 456.0;
