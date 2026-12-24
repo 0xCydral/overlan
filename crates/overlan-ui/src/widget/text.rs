@@ -1,8 +1,9 @@
 //! Text helpers with the design-system typography applied.
 
-use iced::Color;
+use iced::advanced::text::{self as advanced, Paragraph as _, Renderer as Shaper};
 use iced::widget::text as iced_text;
 use iced::widget::text::{IntoFragment, Text};
+use iced::{Color, Font, Pixels, Size, alignment};
 
 use crate::theme::metrics::{TEXT_BASE, TEXT_CAPTION, TEXT_SMALL};
 use crate::theme::{color, font};
@@ -41,6 +42,24 @@ pub fn caption<'a>(content: impl IntoFragment<'a>) -> Text<'a> {
     styled(content, TEXT_CAPTION, color::MUTED)
 }
 
+/// The width `content` takes on one line, in whole pixels.
+#[must_use]
+pub fn width(content: &str, size: f32, font: Font) -> f32 {
+    <iced::Renderer as Shaper>::Paragraph::with_text(advanced::Text {
+        content,
+        bounds: Size::INFINITE,
+        size: Pixels(size),
+        line_height: advanced::LineHeight::default(),
+        font,
+        align_x: advanced::Alignment::Default,
+        align_y: alignment::Vertical::Top,
+        shaping: advanced::Shaping::Advanced,
+        wrapping: advanced::Wrapping::None,
+    })
+    .min_width()
+    .ceil()
+}
+
 /// Truncates `input` to at most `max_chars` characters, replacing the cut
 /// tail with an ellipsis (`U+2026`).
 ///
@@ -72,7 +91,14 @@ pub fn ellipsize(input: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ellipsize;
+    use super::*;
+
+    #[test]
+    fn longer_texts_are_wider() {
+        let size = TEXT_BASE;
+        assert!(width("Most players", size, font::SEMIBOLD) > width("All", size, font::SEMIBOLD) * 2.0);
+        assert!(width("", size, font::BODY) < 1.0);
+    }
 
     #[test]
     fn short_text_is_untouched() {

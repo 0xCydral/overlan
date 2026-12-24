@@ -148,9 +148,9 @@ pub enum Icon {
     Dot,
     /// Three linked computers.
     Network,
-    /// Two wide rows.
+    /// A frame split in rows.
     Rows,
-    /// A grid of cards.
+    /// Four tiles.
     Cards,
     /// A cross in a circle.
     XCircle,
@@ -162,11 +162,15 @@ pub enum Icon {
     Megaphone,
     /// A window with a panel at its right.
     PanelRight,
+    /// Wireless waves.
+    Wifi,
+    /// Two plugs joined by a cable.
+    Cable,
 }
 
 impl Icon {
     /// Every icon, in declaration order. Handy for galleries and tests.
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 63] = [
         Self::Power,
         Self::Chat,
         Self::Help,
@@ -228,6 +232,8 @@ impl Icon {
         Self::AtSign,
         Self::Megaphone,
         Self::PanelRight,
+        Self::Wifi,
+        Self::Cable,
     ];
 
     /// A short human-readable name.
@@ -295,6 +301,8 @@ impl Icon {
             Self::AtSign => "at-sign",
             Self::Megaphone => "megaphone",
             Self::PanelRight => "panel-right",
+            Self::Wifi => "wifi",
+            Self::Cable => "cable",
         }
     }
 
@@ -441,10 +449,10 @@ impl Icon {
                 r#"<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>"#
             ),
             Self::Rows => stroke_svg!(
-                r#"<rect width="18" height="7" x="3" y="3" rx="1"/><rect width="18" height="7" x="3" y="14" rx="1"/>"#
+                r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M21 9H3"/><path d="M21 15H3"/>"#
             ),
             Self::Cards => stroke_svg!(
-                r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/><path d="M12 3v18"/>"#
+                r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>"#
             ),
             Self::XCircle => {
                 stroke_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>"#)
@@ -458,6 +466,12 @@ impl Icon {
             Self::PanelRight => {
                 stroke_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#)
             }
+            Self::Wifi => stroke_svg!(
+                r#"<path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/>"#
+            ),
+            Self::Cable => stroke_svg!(
+                r#"<path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/>"#
+            ),
             Self::Stethoscope => stroke_svg!(
                 r#"<path d="M11 2v2"/><path d="M5 2v2"/><path d="M5 3H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1"/><path d="M8 15a6 6 0 0 0 12 0v-3"/><circle cx="20" cy="10" r="2"/>"#
             ),
