@@ -29,6 +29,8 @@ use crate::libretro::host::Frame;
 #[cfg(windows)]
 pub(crate) mod d3d11_hevc;
 #[cfg(windows)]
+pub(crate) mod enhance;
+#[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
 mod hardware;
@@ -42,6 +44,8 @@ pub(crate) mod stream;
 #[cfg(windows)]
 mod surface;
 
+#[cfg(all(windows, test))]
+pub(crate) use self::gpu::Greys;
 #[cfg(windows)]
 pub(crate) use self::surface::Surface;
 #[cfg(windows)]
@@ -66,6 +70,9 @@ const TRIAL_PICTURES: u32 = 36;
 /// colour channel, of 255): the card scales the colour planes its own way.
 #[cfg(windows)]
 const MOST_DIFFERENCE: f64 = 6.0;
+/// A card that enlarges its pictures may take this long to decode one.
+#[cfg(windows)]
+const WORTH_ENLARGING: Duration = Duration::from_millis(4);
 /// A decoder that gives no picture for more pictures in a row than this is
 /// holding them back (or stuck).
 #[cfg(windows)]
@@ -180,7 +187,7 @@ impl Hevc {
 /// Hands a picture the card holds to the window: `frame` has only its size.
 #[cfg(windows)]
 fn show(picture: Surface, frame: &mut Frame, surface: &mut Option<Surface>) {
-    let (width, height) = picture.size();
+    let (width, height) = picture.picture();
     frame.width = width;
     frame.height = height;
     frame.pixels.clear();
@@ -348,8 +355,11 @@ impl ViewerDecoder {
         #[cfg(windows)]
         if self.choice != Choice::Cpu {
             match hardware::Hardware::new() {
-                Ok(hardware) => {
+                Ok(mut hardware) => {
                     tracing::info!(card = hardware.name(), "hardware video decoder ready");
+                    if self.choice == Choice::Hardware {
+                        hardware.enhance();
+                    }
                     self.hardware = Some(hardware);
                     self.stage = match self.choice {
                         Choice::Hardware => Stage::Hardware,
@@ -611,7 +621,8 @@ impl ViewerDecoder {
             times[times.len() / 2]
         };
         let (cpu, hardware) = (median(&mut trial.cpu), median(&mut trial.hardware));
-        let faster = hardware < cpu;
+        let enlarges = self.hardware.as_ref().is_some_and(hardware::Hardware::enlarges);
+        let faster = better(cpu, hardware, enlarges);
         tracing::info!(
             cpu_ms = cpu.as_secs_f64() * 1000.0,
             hardware_ms = hardware.as_secs_f64() * 1000.0,
@@ -619,12 +630,23 @@ impl ViewerDecoder {
             "video decoders compared"
         );
         if faster {
+            if let Some(hardware) = &mut self.hardware {
+                hardware.enhance();
+            }
             self.stage = Stage::Hardware;
         } else {
             self.hardware = None;
             self.stage = Stage::Cpu;
         }
     }
+}
+
+/// Whether the card's decoder is the one to use, from the time each takes for
+/// a picture: the quicker one, but a card that also `enlarges` its pictures
+/// (see `enhance`) is worth a little more time.
+#[cfg(windows)]
+fn better(cpu: Duration, hardware: Duration, enlarges: bool) -> bool {
+    hardware < cpu || (enlarges && hardware < WORTH_ENLARGING)
 }
 
 /// Reads the card's picture back and compares it with the CPU's.
@@ -680,6 +702,16 @@ fn mean_difference(a: &[u32], b: &[u32]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_card_that_enlarges_is_worth_a_little_more_time() {
+        let ms = Duration::from_millis;
+        assert!(better(ms(3), ms(1), false));
+        assert!(!better(ms(1), ms(2), false));
+        assert!(better(ms(1), ms(2), true));
+        assert!(!better(ms(1), ms(9), true), "too slow for any of it");
+    }
 
     #[test]
     fn choices_parse() {
