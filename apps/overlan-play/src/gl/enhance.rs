@@ -897,8 +897,11 @@ impl Default for Governor {
 }
 
 impl Governor {
-    /// The card's milliseconds a picture may take.
-    const BUDGET: f32 = 5.0;
+    /// The card's milliseconds a picture may take. They are added to the
+    /// picture's way to the window (it is shown when the card is done with it),
+    /// and a weak card, shared with the video decoder, must not get later
+    /// pictures for a nicer one.
+    const BUDGET: f32 = 2.5;
     /// The network takes some eight to twelve times what the rest does
     /// (measured on two very different cards); with less than this for the
     /// rest it is worth a try.
@@ -1236,7 +1239,7 @@ mod rules {
         assert_eq!(feed(&mut quick, 2.0, 1000), 1000, "it stays");
 
         let mut slow = Governor::default();
-        assert_eq!(feed(&mut slow, 4.5, 1000), 1000, "within the budget");
+        assert_eq!(feed(&mut slow, 2.0, 1000), 1000, "within the budget");
         assert_eq!(slow.level, Level::Clean);
         feed(&mut slow, 6.0, 1000);
         assert_eq!(slow.level, Level::Plain);
@@ -1258,7 +1261,7 @@ mod rules {
     fn single_slow_pictures_change_nothing() {
         let mut governor = Governor::default();
         for index in 0..1000 {
-            governor.add(if index % 4 == 0 { 30.0 } else { 3.0 });
+            governor.add(if index % 4 == 0 { 30.0 } else { 1.5 });
         }
         assert_eq!(governor.level, Level::Clean);
     }

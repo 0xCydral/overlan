@@ -989,14 +989,21 @@ always):
    a fixed half-level pattern that hides the steps of 8-bit gradients.
 
 The graphics card's time is measured (timer queries, never waited for). The
-budget is 5 ms a picture. The network only comes in when the rest takes under
-0.7 ms; over the budget it goes, then the scaling along edges, then all of it,
-each step logged once and never taken back while the window is open.
+budget is 2.5 ms a picture: a picture is shown when the card is done with it, so
+the time is added to its way to the window, and a weak card that also decodes
+the video must not get later pictures for a nicer one. The network only comes in
+when the rest takes under 0.7 ms; over the budget it goes, then the scaling
+along edges, then all of it, each step logged once and never taken back while
+the window is open. A card that gives no times (no free query, or only zeros)
+cannot be held to the budget, and one that reports an OpenGL error in the first
+pictures of each kind cannot be trusted: both get their pictures as they arrive.
+
 Measured from 720p with the picture of a menu: RTX 4070, 2.2 ms with the
 network and 0.2 ms without, to 1440p; an AMD iGPU with two compute units,
-38 ms with it (so it is left out), 4.6 ms without to 1440p and 3.8 ms to 1080p.
-A picture full of detail costs more: that chip then goes on without the scaling
-along edges (3 ms to 1440p).
+38 ms with it, 4.6 ms without to 1440p and 3.8 ms to 1080p, 3 ms without the
+scaling along edges: over the budget at every level, so its pictures are shown as
+they arrive; an RX 7800 XT, 1.2 ms with the network and 0.25 ms without, to
+1440p.
 
 On an RTX card none of this runs while its video decoder is in use: the video
 processor that turns the decoded picture into a texture also enlarges it to the
