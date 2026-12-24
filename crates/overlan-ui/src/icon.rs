@@ -162,11 +162,15 @@ pub enum Icon {
     Megaphone,
     /// A window with a panel at its right.
     PanelRight,
+    /// A crown: the owner of the network.
+    Crown,
+    /// Radio waves: a router.
+    Wifi,
 }
 
 impl Icon {
     /// Every icon, in declaration order. Handy for galleries and tests.
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 63] = [
         Self::Power,
         Self::Chat,
         Self::Help,
@@ -228,6 +232,8 @@ impl Icon {
         Self::AtSign,
         Self::Megaphone,
         Self::PanelRight,
+        Self::Crown,
+        Self::Wifi,
     ];
 
     /// A short human-readable name.
@@ -295,6 +301,8 @@ impl Icon {
             Self::AtSign => "at-sign",
             Self::Megaphone => "megaphone",
             Self::PanelRight => "panel-right",
+            Self::Crown => "crown",
+            Self::Wifi => "wifi",
         }
     }
 
@@ -458,6 +466,12 @@ impl Icon {
             Self::PanelRight => {
                 stroke_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#)
             }
+            Self::Crown => stroke_svg!(
+                r#"<path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z"/> <path d="M5 21h14"/>"#
+            ),
+            Self::Wifi => stroke_svg!(
+                r#"<path d="M12 20h.01"/> <path d="M2 8.82a15 15 0 0 1 20 0"/> <path d="M5 12.859a10 10 0 0 1 14 0"/> <path d="M8.5 16.429a5 5 0 0 1 7 0"/>"#
+            ),
             Self::Stethoscope => stroke_svg!(
                 r#"<path d="M11 2v2"/><path d="M5 2v2"/><path d="M5 3H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1"/><path d="M8 15a6 6 0 0 0 12 0v-3"/><circle cx="20" cy="10" r="2"/>"#
             ),
