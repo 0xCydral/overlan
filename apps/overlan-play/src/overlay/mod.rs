@@ -1799,6 +1799,19 @@ mod tests {
             Item::Quality
         );
         assert!(!items(Offers::default()).contains(&Item::WatchQuality));
+        // Only a viewer is offered the switch, and only where the card can.
+        let enhancing = |screen, enhance| {
+            items(Offers {
+                screen,
+                enhance,
+                ..Offers::default()
+            })
+            .contains(&Item::Enhance)
+        };
+        assert!(enhancing(Screen::Watching, true));
+        assert!(!enhancing(Screen::Watching, false));
+        assert!(!enhancing(Screen::Sharing, true));
+        assert!(!enhancing(Screen::Own, true));
         let wii = items(Offers {
             wiimotes: 2,
             ..Offers::default()

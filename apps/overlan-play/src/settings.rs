@@ -256,6 +256,10 @@ mod tests {
             Settings::load(Some(&path)).run_ahead,
             "older settings keep run-ahead on"
         );
+        assert!(
+            Settings::load(Some(&path)).enhance,
+            "older settings enhance a friend's game"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(Settings::load(Some(&path)).filter("n64"), Filter::Smooth);
         assert_eq!(Settings::default().filter("nes"), Filter::Original);
