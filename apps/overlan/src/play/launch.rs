@@ -257,14 +257,23 @@ pub(crate) fn watch(
     )
 }
 
-/// The arguments to share the window of `program` (an emulator of its own,
-/// Ryubing) running `game`; `program_args` start the game in it.
+/// An emulator of its own whose window is shared.
+#[derive(Debug, Clone)]
+pub(crate) struct Program<'a> {
+    pub(crate) path: &'a Path,
+    /// What starts the game in it.
+    pub(crate) arguments: Vec<OsString>,
+    /// The UDP port it reads the friends' controllers from (Lichii); without
+    /// it, the program is told where to find them as it starts (Ryubing).
+    pub(crate) pads: Option<u16>,
+}
+
+/// The arguments to share the window of `program` running `game`.
 pub(crate) fn share_program_arguments(
     data: &Path,
     game: &Game,
     content: Option<&Content>,
-    program: &Path,
-    program_args: Vec<OsString>,
+    program: Program<'_>,
     player: Player<'_>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
@@ -275,21 +284,27 @@ pub(crate) fn share_program_arguments(
         game.path.clone().into(),
         "--title".into(),
         game.title.clone().into(),
-        "--console".into(),
-        game.console.id().into(),
         "--settings".into(),
         settings_file(data).into(),
         "--players".into(),
         game.share_players().max(2).to_string().into(),
     ];
+    // Friends in a room of the Switch are told they can also play in their
+    // own Ryubing, which would never find a game that runs in Lichii.
+    if game.runs_on() == game.console {
+        args.extend(["--console".into(), game.console.id().into()]);
+    }
     if !player.name.is_empty() {
         args.extend(["--name".into(), player.name.into()]);
     }
     if let Some(json) = content.and_then(|content| serde_json::to_string(content).ok()) {
         args.extend(["--content".into(), json.into()]);
     }
-    args.extend(["--external".into(), program.into(), "--".into()]);
-    args.extend(program_args);
+    if let Some(port) = program.pads {
+        args.extend(["--external-pads".into(), port.to_string().into()]);
+    }
+    args.extend(["--external".into(), program.path.into(), "--".into()]);
+    args.extend(program.arguments);
     args
 }
 
@@ -300,14 +315,13 @@ pub(crate) fn share_program(
     data: &Path,
     game: &Game,
     content: Option<&Content>,
-    program: &Path,
-    program_args: Vec<OsString>,
+    program: Program<'_>,
     me: Player<'_>,
 ) -> io::Result<Child> {
-    tracing::info!(game = %game.title, program = %program.display(), "sharing a program's screen");
+    tracing::info!(game = %game.title, program = %program.path.display(), "sharing a program's screen");
     // This player has no window of its own to close: it is asked over its
     // input instead (see `close`).
-    let args = share_program_arguments(data, game, content, program, program_args, me);
+    let args = share_program_arguments(data, game, content, program, me);
     logged(command(player, data, args, me), data)?
         .stdin(Stdio::piped())
         .spawn()
@@ -374,6 +388,7 @@ mod tests {
             archive: None,
             players: crate::play::players::Players::default(),
             extras: None,
+            lichii: false,
         }
     }
 
@@ -606,12 +621,15 @@ mod tests {
             data,
             &kart,
             Some(&content),
-            &program,
-            vec![
-                "--root-data-dir".into(),
-                "switch".into(),
-                kart.path.clone().into(),
-            ],
+            Program {
+                path: &program,
+                arguments: vec![
+                    "--root-data-dir".into(),
+                    "switch".into(),
+                    kart.path.clone().into(),
+                ],
+                pads: None,
+            },
             ME,
         ));
         assert_eq!(&args[..3], ["--host", "--mode", "share"]);
@@ -629,6 +647,55 @@ mod tests {
         let tail = ["--external", program.as_str(), "--", "--root-data-dir", "switch"];
         assert_eq!(&args[args.len() - 6..args.len() - 1], tail);
         assert!(args[args.len() - 1].ends_with("Kart.nsp"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_switch_2_game_is_shared_from_lichii_with_a_port_for_the_controllers() {
+        let game = Game {
+            path: PathBuf::from("Kart.nup"),
+            console: Console::Switch2,
+            together: Console::Switch2.together(),
+            ..game()
+        };
+        let args = text(&share_program_arguments(
+            Path::new("data"),
+            &game,
+            None,
+            Program {
+                path: Path::new("lichii.exe"),
+                arguments: vec!["Kart.nup".into()],
+                pads: Some(40_123),
+            },
+            ME,
+        ));
+        assert!(args.windows(2).any(|w| w == ["--external-pads", "40123"]));
+        assert!(args.windows(2).any(|w| w == ["--players", "4"]));
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--external", "lichii.exe", "--", "Kart.nup"]
+        );
+        assert!(args.windows(2).any(|w| w == ["--console", "nsw2"]));
+        // A Switch game in Lichii does not offer friends their own Ryubing.
+        let picked = Game {
+            console: Console::Switch,
+            lichii: true,
+            ..game
+        };
+        let program = Program {
+            path: Path::new("lichii.exe"),
+            arguments: Vec::new(),
+            pads: Some(40_123),
+        };
+        let args = text(&share_program_arguments(
+            Path::new("data"),
+            &picked,
+            None,
+            program,
+            ME,
+        ));
+        assert!(!args.iter().any(|a| a == "--console"));
+        assert!(args.windows(2).any(|w| w == ["--players", "4"]));
     }
 
     #[test]

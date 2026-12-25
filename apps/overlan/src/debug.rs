@@ -94,6 +94,8 @@ fn with_extension(folder: &Path, extension: &str) -> Vec<PathBuf> {
 
 /// The newest log of each emulator that keeps its own, by its folder's name.
 fn emulator_logs(data: &Path) -> Vec<(String, PathBuf)> {
+    let lichii = crate::play::switch::lichii::log_file(data);
+    let lichii = lichii.is_file().then(|| ("lichii".to_owned(), lichii));
     fs::read_dir(data.join("components"))
         .into_iter()
         .flatten()
@@ -103,6 +105,7 @@ fn emulator_logs(data: &Path) -> Vec<(String, PathBuf)> {
             let newest = with_extension(&folder, "log").into_iter().next()?;
             Some((name_of(&component.path()), newest))
         })
+        .chain(lichii)
         .collect()
 }
 
@@ -171,6 +174,9 @@ mod tests {
         )?;
         fs::write(data.join("logs").join("overlan-play.1.log"), "the game before")?;
         fs::write(logs.join("old.log"), "emulator")?;
+        let lichii = crate::play::switch::lichii::log_file(&data);
+        fs::create_dir_all(lichii.parent().unwrap_or(&data))?;
+        fs::write(lichii, "the other emulator")?;
         fs::write(data.join("play-settings.json"), "{\"quality\":\"high\"}")?;
         fs::write(data.join("debug").join("window-1-1.png"), b"picture")?;
         fs::write(data.join("debug").join("other.txt"), b"not ours")?;
@@ -184,6 +190,7 @@ mod tests {
             names,
             [
                 "installed.txt",
+                "logs/lichii.log",
                 "logs/overlan-play.1.log",
                 "logs/overlan-play.log",
                 "logs/ryujinx-1.log",

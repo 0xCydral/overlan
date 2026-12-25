@@ -12,7 +12,7 @@ service, server and protocol do not change for it.
 | Rollback | Every player | Button presses (a few bytes a frame) | NES (4 players), SNES (5). Friends without the game can play by watching the host's screen (a helper on the host's PC plays their seat) |
 | Linked GBAs | Every player runs every GBA of the game | Button presses (rollback) | GBA multiplayer for up to 4: Kirby, Mario Kart, Four Swords, Pokémon trades… each player with their own save |
 | Linked DSs | Every player runs every DS of the game | Buttons and touches (lockstep) | DS wireless play for up to 4: Skyjo, Mario Kart DS… each PC shows its own console |
-| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube, Wii and PS2 together (4 players); also offered for NES and SNES. Never for handhelds |
+| Screen share | The host only | Video and sound out, buttons in | Genesis, PS1, N64, GameCube, Wii, PS2 and Switch 2 together (4 players), and Switch games set to run in Lichii; also offered for NES and SNES. Never for handhelds |
 | Link cable | Every player, each with their own save | The emulated cable's data | Legacy (gpSP): no longer offered by the app |
 | Local network | Every player, in Ryubing | The game's own local wireless traffic, over the Overlan network | Switch games with local wireless play (up to 8 consoles). On Windows the host's Ryubing is also shared: friends without the game play on its screen, the rest with their own Ryubing |
 | Ad hoc | Every player, in PPSSPP | The PSP's own ad hoc wireless traffic, through the host's built-in ad hoc server, over the Overlan network | PSP games with ad hoc multiplayer (up to 8 consoles) |
@@ -462,7 +462,8 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
   (four levels deep) for known extensions and grouped by console. Titles drop
   the usual dump tags.
 - **Consoles (components).** One emulator core per console, downloaded on
-  demand from the `components-1` release of the releases repository into the
+  demand from the `components-1` release of the releases repository (Lichii
+  from its own project's release, see "Nintendo Switch 2") into the
   user's data folder (`%LOCALAPPDATA%\Overlan\Overlan\data\play\components`,
   `~/.local/share/overlan/play/components`). Sizes and SHA-256 hashes are
   pinned in `src/play/catalog.rs`, so a core is trusted for its bytes; it is
@@ -528,7 +529,8 @@ The **Play** tab (`apps/overlan/src/screen/play.rs`, `src/play/`, `src/app/playi
 | PlayStation 2 | LRPS2 (PCSX2, OpenGL 4.3+) | Screen share | 4 (multitap) |
 | Wii | Dolphin (`.wbfs`, `.rvz`, `.wia`, `.gcz`, `.iso`) | Screen share | 4 (Wii remotes) |
 | PlayStation Portable | PPSSPP (OpenGL) | Ad hoc over the Overlan network (`.iso`, `.cso`, `.chd`, `.pbp`) | 8 |
-| Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`) | Local network | 8 consoles |
+| Nintendo Switch | Ryubing 1.4.0 (its own program, `.nsp`, `.xci`), or Lichii by choice | Local network; in Lichii, screen share | 8 consoles; in Lichii, 4 |
+| Nintendo Switch 2 (Windows, experimental) | Lichii build 731 (its own program, `.nsp`, `.xci`, `.nup`, unpacked folder) | Screen share | 4 |
 
 The Players column is the console's top. The library shows each game's own
 number when it knows it: the app compiles in libretro-database's max-users
@@ -717,6 +719,101 @@ differ: the game's local wireless play does not find copies of another
 version. The screen is the way suggested in any case: it takes a seat in the
 room, while an own Ryubing only meets the host's once both enter the game's
 local wireless mode.
+
+## Nintendo Switch 2
+
+Switch 2 support is experimental: it is only as good as its emulator, and
+some games do not start yet or run slowly. The emulator is
+[Lichii](https://github.com/zortos293/Lichii) (GPL-3.0-or-later, a fork of
+Eden and yuzu), on Windows only. Overlan has nothing of the console's: as for
+the Switch, the keys, the system software and the games are the user's own.
+
+**Where it comes from.** The project warns that every other site offering
+Lichii is fake. Overlan downloads one file, from the project's own GitHub
+release, and pins its size and SHA-256 (`LICHII` in `play/catalog.rs`;
+`Pinned::source` is the address of a component that is not mirrored). The
+project calls that file the same in every build, so the name on disk has the
+build in it: that is how an update is noticed. To move to another build, change
+the four fields and add the old folder's name to `replaces`.
+
+**Which console a game is for** (`play/switch/npdm.rs`, `content.rs`). Switch 2
+games come in the same files as Switch games. A program's metadata
+(`main.npdm`) has a signed block whose name, `ACID`, is 0x200 bytes in for the
+Switch and 0x300 for the Switch 2, which is also how Lichii tells them apart.
+Overlan reads it from the program NCA with the user's keys. Names say nothing,
+and what cannot be told apart (no keys yet, a damaged file) is a Switch game. A
+`.nup`, Lichii's own container, is not encrypted: it says its console, version
+and icon without keys, and only Lichii opens it. An update whose program is
+a Switch 2 one makes its Switch game a Switch 2 game.
+
+**Games kept as a folder** (`play/switch/unpacked.rs`). An unpacked Switch 2
+game is a folder with `exefs` (the program) and `romfs` (its files), often as
+`base` and `updates/<version>`. Lichii opens its `exefs/main`, and it needs no
+keys. Overlan lists it as one game, with the newest update that has both
+folders. "Add games > Switch 2 folder" takes the game's folder or any folder
+inside it and copies nothing, since these have hundreds of thousands of files:
+it puts a junction to the folder in the games folder, so the original has to
+stay where it is. Such a game says its id but not its name, so the name comes
+from a short list or from the folder. Its cover is the `cover.png` or
+`cover.jpg` beside its `exefs`, if the user put one there, or else the picture
+of the game's Wikipedia page (`play/covers.rs`).
+
+**Its folder.** Lichii keeps everything in `user`, beside its program, when
+that folder exists. The program's folder is deleted by every update and
+removal, so `user` is only a junction there, to `<data>/lichii`
+(`play/switch/link.rs`): deleting it leaves the saves alone. A real
+`user` folder with files in it is never deleted. Before every start Overlan
+(`play/switch/lichii/`):
+
+- copies the keys in place for the Switch to `keys`, and gives it the system
+  software already installed for Ryubing as hard links (`nand/system/Contents/registered`);
+- sets in `config/qt-config.ini` only what it owns, and leaves the rest: no
+  first start wizard, update check, Discord status, or question on closing;
+  the Nextendo online services off and airplane mode on; the language and the
+  volume; the folders of the game's update and DLCs; who holds each controller;
+- puts the user's name on the profile in use;
+- links the game's update and the DLCs left on in a hidden `.overlan-lichii`
+  folder beside them, because Lichii reads whole folders and would take every
+  update and the DLCs switched off. The links go when the game ends. On a disk
+  without hard links it reads the files' own folder, switched off DLCs
+  included.
+
+A new configuration starts docked; after that the mode is the user's. The game
+opens over the whole screen when Lichii was last closed that way.
+
+**Player 1** is the first controller connected, or the keyboard when there is
+none; a mapping the user made in Lichii for a connected controller stays. Lichii
+names a controller by SDL's id, which depends on the driver that reads it, so
+the app asks `overlan-play --list-pads`, which sets SDL up as Lichii does and
+prints each controller's mapping, with the user's own changes.
+
+**`lichii.exe`, not `eden-cli.exe`.** Both open a game from the command line, but
+the second does not read updates and DLCs from files of their own, nor
+`nx2_switches.txt`, the tuning for Switch 2 games its project ships. Lichii needs
+Microsoft's Visual C++ libraries and brings only their installer: when they are
+missing Overlan says so and offers to run it.
+
+**Together.** The host shares the screen as with Ryubing (`share/external`):
+Overlan Play starts Lichii, captures the part of its window with the game (a
+child window titled `Lichii`) and its sound. Lichii is not changed for Overlan,
+so it hands no pictures over itself. The friends' controllers reach it through a
+protocol it already speaks, DSU (cemuhook), over UDP: `--external-pads <port>`
+opens a small server (`share/external/dsu.rs`) whose pads 0 to 2 are players 2 to
+4, always connected, still while nobody holds them. The server listens on
+127.0.0.1 only, checks the length and CRC of every packet, and answers only a
+port held by the process it started. Lichii's own local wireless play is not set up:
+each friend playing in their own Lichii is not offered.
+
+**Switch games in Lichii.** A Switch game's page has the choice *Emulator*:
+Ryubing (the default) or Lichii, kept in `lichii_games` in
+`play-settings.json`. The two keep separate saves. A room of a Switch game in
+Lichii does not name its console, so friends are not offered to join with their own
+Ryubing, which would not find it.
+
+**Trying it without a commercial game.** The ignored tests `real_install`,
+`real_prepare`, `real_start_and_close` (app) and `real_window` (player) work with
+a real Lichii in a folder of your choice and any homebrew. Windows does not
+capture windows of a hidden desktop, so the shared picture needs a visible one.
 
 ## Linked GBAs
 
@@ -1003,7 +1100,8 @@ uses the key `viewer`). Defaults keep the look each console always had:
 Smooth for N64, GameCube, PS2 and viewers, Original for the rest. It is
 changed from the game menu (Esc, *Picture filter*, left/right, with an
 instant preview) or in the app's Games settings. Switch games shared from
-the Ryubing window have no Overlan presenter and so no filter.
+the Ryubing window, and games shared from Lichii's, have no Overlan presenter
+and so no filter.
 
 ### Enhancing a friend's game
 
